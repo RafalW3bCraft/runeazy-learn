@@ -1,0 +1,1583 @@
+[
+  {
+    "id": "worker-leads-with-token",
+    "part": "w1",
+    "title": "Worker 1: lead, then write with a fencing token",
+    "summary": "The code in the stock worker that takes a lease, waits to lead, and sends its token inside every database transaction.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Worker 1's variables"
+      },
+      {
+        "id": "ttl",
+        "kind": "meter",
+        "label": "Worker 1's lease: time left",
+        "max": 10,
+        "unit": "s"
+      },
+      {
+        "id": "etcd",
+        "kind": "table",
+        "label": "etcd: keys under stock-sync/",
+        "cols": [
+          "key",
+          "create revision"
+        ]
+      },
+      {
+        "id": "db",
+        "kind": "table",
+        "label": "PostgreSQL: the rows it writes",
+        "cols": [
+          "row",
+          "value"
+        ]
+      }
+    ],
+    "code": {
+      "title": "StockWorker, as TypeScript",
+      "lang": "ts",
+      "text": "async function run() {\n  const lease = await etcd.grant(10)       // TTL 10 s\n  etcd.keepAlive(lease)                    // about every 3.3 s\n  const token = await campaign('stock-sync/', lease)\n  // back once my key is the oldest: token = its revision\n  for await (const { sku, count } of paidOrders()) {\n    levels[sku] -= count\n    const ok = await writeStock(sku, levels[sku], token)\n    if (!ok) return stepDown()       // a newer leader wrote\n  }\n}\n\nfunction writeStock(sku, qty, token) {\n  return db.tx(async (tx) => {       // false: ROLLBACK\n    const fence = await tx.query(\n      `UPDATE stock_fence SET token = $1\n        WHERE name = 'stock-sync' AND token <= $1`, [token])\n    if (fence.rowCount === 0) return false\n    await tx.query(\n      'UPDATE stock SET qty = $1 WHERE sku = $2', [qty, sku])\n    return true                      // COMMIT\n  })\n}"
+    },
+    "steps": [
+      {
+        "title": "Take a lease",
+        "text": "Worker 1 starts and asks etcd for a lease with a TTL of 10 seconds. It gets lease `694d8a3f2c1b7e05`. The database still holds the token of an earlier leader, 1802.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-lease",
+              "text": "lease",
+              "sub": "694d8a3f2c1b7e05"
+            },
+            {
+              "id": "v-token",
+              "text": "token",
+              "sub": "(none)"
+            },
+            {
+              "id": "v-qty",
+              "text": "levels['MUG-01']",
+              "sub": "41"
+            }
+          ],
+          "ttl": 10,
+          "etcd": [],
+          "db": [
+            {
+              "id": "d-fence",
+              "text": "stock_fence",
+              "sub": "token 1802"
+            },
+            {
+              "id": "d-mug",
+              "text": "stock: MUG-01",
+              "sub": "qty 41"
+            }
+          ]
+        },
+        "hi": [
+          "v-lease"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Keep it alive",
+        "text": "From now on etcd's client renews the lease about every 3.3 seconds, a third of the TTL. Each answer sets it back to 10 seconds. If the renewals stop, the lease runs out by itself.",
+        "set": {
+          "ttl": 9
+        },
+        "hi": [
+          "ttl"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Campaign: the oldest key leads",
+        "text": "Each worker creates a key under `stock-sync/`, attached to its lease. Worker 1's was created at revision 1834, the lowest, so it leads at once. That revision is its fencing token.",
+        "set": {
+          "etcd": [
+            {
+              "id": "k1",
+              "text": "stock-sync/694d8a3f2c1b7e05",
+              "sub": "1834, worker 1"
+            },
+            {
+              "id": "k2",
+              "text": "stock-sync/694d8a3f2c1b7e0b",
+              "sub": "1835, worker 2"
+            },
+            {
+              "id": "k3",
+              "text": "stock-sync/694d8a3f2c1b7e11",
+              "sub": "1836, worker 3"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-lease",
+              "text": "lease",
+              "sub": "694d8a3f2c1b7e05"
+            },
+            {
+              "id": "v-token",
+              "text": "token",
+              "sub": "1834"
+            },
+            {
+              "id": "v-qty",
+              "text": "levels['MUG-01']",
+              "sub": "41"
+            }
+          ],
+          "ttl": 10
+        },
+        "hi": [
+          "k1",
+          "v-token"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "A paid order: MUG-01 to 40",
+        "text": "An order for one mug is paid. The worker lowers its own count in memory from 41 to 40. Only the leader writes that number to the database.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-lease",
+              "text": "lease",
+              "sub": "694d8a3f2c1b7e05"
+            },
+            {
+              "id": "v-token",
+              "text": "token",
+              "sub": "1834"
+            },
+            {
+              "id": "v-qty",
+              "text": "levels['MUG-01']",
+              "sub": "40"
+            }
+          ]
+        },
+        "hi": [
+          "v-qty"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Move the fence first",
+        "text": "The transaction starts by raising `stock_fence` to 1834, only if it holds 1834 or less. It holds 1802, so 1 row changes, and the write may go on.",
+        "set": {
+          "db": [
+            {
+              "id": "d-fence",
+              "text": "stock_fence",
+              "sub": "token 1834"
+            },
+            {
+              "id": "d-mug",
+              "text": "stock: MUG-01",
+              "sub": "qty 41"
+            }
+          ]
+        },
+        "hi": [
+          "d-fence"
+        ],
+        "line": [
+          15,
+          18
+        ]
+      },
+      {
+        "title": "Then write the stock",
+        "text": "In the same transaction the worker sets MUG-01 to 40, and commits. The fence and the stock change together, or not at all.",
+        "set": {
+          "db": [
+            {
+              "id": "d-fence",
+              "text": "stock_fence",
+              "sub": "token 1834"
+            },
+            {
+              "id": "d-mug",
+              "text": "stock: MUG-01",
+              "sub": "qty 40"
+            }
+          ]
+        },
+        "hi": [
+          "d-mug"
+        ],
+        "line": [
+          19,
+          21
+        ]
+      },
+      {
+        "title": "A 14 s pause, and a new leader",
+        "text": "Worker 1 works out 39 for the next order, and a full garbage collection stops it for 14 seconds. No renewals go out. The lease expires, etcd deletes key 1834, and worker 2 leads with 1835 and writes 34.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-lease",
+              "text": "lease",
+              "sub": "694d8a3f2c1b7e05"
+            },
+            {
+              "id": "v-token",
+              "text": "token",
+              "sub": "1834"
+            },
+            {
+              "id": "v-qty",
+              "text": "levels['MUG-01']",
+              "sub": "39"
+            }
+          ],
+          "ttl": 0,
+          "etcd": [
+            {
+              "id": "k2",
+              "text": "stock-sync/694d8a3f2c1b7e0b",
+              "sub": "1835, worker 2"
+            },
+            {
+              "id": "k3",
+              "text": "stock-sync/694d8a3f2c1b7e11",
+              "sub": "1836, worker 3"
+            }
+          ],
+          "db": [
+            {
+              "id": "d-fence",
+              "text": "stock_fence",
+              "sub": "token 1835"
+            },
+            {
+              "id": "d-mug",
+              "text": "stock: MUG-01",
+              "sub": "qty 34"
+            }
+          ]
+        },
+        "bad": [
+          "v-lease"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Worker 1 wakes: the fence says no",
+        "text": "Worker 1 carries on from where it stopped and sends 39 with token 1834. `stock_fence` holds 1835, so `token <= 1834` matches no row: `UPDATE 0`. The transaction rolls back, and MUG-01 stays at 34.",
+        "hi": [
+          "d-fence"
+        ],
+        "bad": [
+          "v-token"
+        ],
+        "line": [
+          15,
+          18
+        ]
+      },
+      {
+        "title": "Step down",
+        "text": "`writeStock` returns false, so worker 1 stops acting as leader. Its own lease check would have come too late, after the write. The database caught it because the token travels with the write.",
+        "hi": [
+          "v-token"
+        ],
+        "line": 9
+      }
+    ]
+  },
+  {
+    "id": "build-lease-lock",
+    "part": "lock",
+    "title": "Build it: a lease lock with fencing tokens",
+    "summary": "A lock that expires by itself, hands out a bigger number with every grant, and a store that refuses any number smaller than one it has seen.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "lock",
+        "kind": "vars",
+        "label": "LeaseLock on the lock server (seconds after 12:00)"
+      },
+      {
+        "id": "left",
+        "kind": "meter",
+        "label": "Lease left, by the server's clock",
+        "max": 10,
+        "unit": "s"
+      },
+      {
+        "id": "store",
+        "kind": "table",
+        "label": "FencedStore",
+        "cols": [
+          "field",
+          "value"
+        ]
+      }
+    ],
+    "code": {
+      "title": "lease-lock.ts",
+      "lang": "ts",
+      "text": "class LeaseLock {                  // runs on the lock server\n  holder: string | null = null\n  expiresAt = 0                    // by the server's clock\n  token = 1833                     // the last token given out\n\n  acquire(client: string, ttl: number, now: number) {\n    if (this.holder && now < this.expiresAt) return null\n    this.holder = client\n    this.expiresAt = now + ttl\n    this.token += 1                // every grant: a bigger one\n    return this.token\n  }\n\n  renew(client: string, ttl: number, now: number) {\n    if (this.holder !== client || now >= this.expiresAt)\n      return false                 // too late: the lock moved\n    this.expiresAt = now + ttl\n    return true\n  }\n}\n\nclass FencedStore {                // the resource checks it\n  maxToken = 0\n  rows = new Map<string, number>()\n\n  write(token: number, key: string, value: number) {\n    if (token < this.maxToken) return false  // stale holder\n    this.maxToken = token\n    this.rows.set(key, value)\n    return true\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "A free lock",
+        "text": "Nobody holds the lock. `token` remembers the last number handed out, 1833. Time here is in seconds after 12:00, read from the lock server's own clock.",
+        "set": {
+          "lock": [
+            {
+              "id": "l-holder",
+              "text": "holder",
+              "sub": "null"
+            },
+            {
+              "id": "l-exp",
+              "text": "expiresAt",
+              "sub": "0"
+            },
+            {
+              "id": "l-token",
+              "text": "token",
+              "sub": "1833"
+            },
+            {
+              "id": "l-now",
+              "text": "now",
+              "sub": "00.0"
+            }
+          ],
+          "left": 0,
+          "store": [
+            {
+              "id": "s-max",
+              "text": "maxToken",
+              "sub": "0"
+            },
+            {
+              "id": "s-mug",
+              "text": "MUG-01",
+              "sub": "41"
+            }
+          ]
+        },
+        "hi": [
+          "l-token"
+        ],
+        "line": [
+          1,
+          4
+        ]
+      },
+      {
+        "title": "Worker 1 acquires it",
+        "text": "Worker 1 asks for 10 seconds. The lock is free, so it becomes the holder until 10.0, and the token goes up by one: worker 1 gets 1834.",
+        "set": {
+          "lock": [
+            {
+              "id": "l-holder",
+              "text": "holder",
+              "sub": "worker 1"
+            },
+            {
+              "id": "l-exp",
+              "text": "expiresAt",
+              "sub": "10.0"
+            },
+            {
+              "id": "l-token",
+              "text": "token",
+              "sub": "1834"
+            },
+            {
+              "id": "l-now",
+              "text": "now",
+              "sub": "00.0"
+            }
+          ],
+          "left": 10
+        },
+        "hi": [
+          "l-holder",
+          "l-token"
+        ],
+        "line": [
+          8,
+          11
+        ]
+      },
+      {
+        "title": "Worker 2 is turned away",
+        "text": "Worker 2 asks a moment later. There is a holder, and 00.1 is before 10.0, so `acquire` returns null. Worker 2 will try again.",
+        "set": {
+          "lock": [
+            {
+              "id": "l-holder",
+              "text": "holder",
+              "sub": "worker 1"
+            },
+            {
+              "id": "l-exp",
+              "text": "expiresAt",
+              "sub": "10.0"
+            },
+            {
+              "id": "l-token",
+              "text": "token",
+              "sub": "1834"
+            },
+            {
+              "id": "l-now",
+              "text": "now",
+              "sub": "00.1"
+            }
+          ]
+        },
+        "bad": [
+          "l-holder"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Worker 1 renews at 02.4",
+        "text": "Worker 1 still holds the lock and is in time, so the lease runs to 12.4 now. A holder that keeps renewing keeps the lock for as long as it lives.",
+        "set": {
+          "lock": [
+            {
+              "id": "l-holder",
+              "text": "holder",
+              "sub": "worker 1"
+            },
+            {
+              "id": "l-exp",
+              "text": "expiresAt",
+              "sub": "12.4"
+            },
+            {
+              "id": "l-token",
+              "text": "token",
+              "sub": "1834"
+            },
+            {
+              "id": "l-now",
+              "text": "now",
+              "sub": "02.4"
+            }
+          ],
+          "left": 10
+        },
+        "hi": [
+          "l-exp"
+        ],
+        "line": [
+          14,
+          18
+        ]
+      },
+      {
+        "title": "Worker 1 writes with 1834",
+        "text": "Worker 1 writes MUG-01 = 40 and sends 1834 with it. 1834 is not below 0, so the store accepts and remembers 1834 as the highest token seen.",
+        "set": {
+          "store": [
+            {
+              "id": "s-max",
+              "text": "maxToken",
+              "sub": "1834"
+            },
+            {
+              "id": "s-mug",
+              "text": "MUG-01",
+              "sub": "40"
+            }
+          ]
+        },
+        "hi": [
+          "s-max",
+          "s-mug"
+        ],
+        "line": [
+          26,
+          29
+        ]
+      },
+      {
+        "title": "A pause, and worker 2 acquires",
+        "text": "Worker 1 freezes at 03.1 in a long garbage collection, and stops renewing. At 12.4 the lease is over. Worker 2 asks again: `now` is not before `expiresAt`, so it gets the lock and token 1835.",
+        "set": {
+          "lock": [
+            {
+              "id": "l-holder",
+              "text": "holder",
+              "sub": "worker 2"
+            },
+            {
+              "id": "l-exp",
+              "text": "expiresAt",
+              "sub": "22.4"
+            },
+            {
+              "id": "l-token",
+              "text": "token",
+              "sub": "1835"
+            },
+            {
+              "id": "l-now",
+              "text": "now",
+              "sub": "12.4"
+            }
+          ],
+          "left": 10
+        },
+        "hi": [
+          "l-holder",
+          "l-token"
+        ],
+        "line": [
+          7,
+          11
+        ]
+      },
+      {
+        "title": "Worker 2 writes with 1835",
+        "text": "Worker 2 sells six mugs and writes MUG-01 = 34 with token 1835. The store raises `maxToken` to 1835.",
+        "set": {
+          "store": [
+            {
+              "id": "s-max",
+              "text": "maxToken",
+              "sub": "1835"
+            },
+            {
+              "id": "s-mug",
+              "text": "MUG-01",
+              "sub": "34"
+            }
+          ],
+          "left": 8
+        },
+        "hi": [
+          "s-max",
+          "s-mug"
+        ],
+        "line": [
+          28,
+          29
+        ]
+      },
+      {
+        "title": "Worker 1 wakes and writes 39",
+        "text": "At 17.3 worker 1 runs again and sends MUG-01 = 39 with 1834, the token it still holds. 1834 is below 1835, so the store refuses it. MUG-01 stays at 34.",
+        "set": {
+          "lock": [
+            {
+              "id": "l-holder",
+              "text": "holder",
+              "sub": "worker 2"
+            },
+            {
+              "id": "l-exp",
+              "text": "expiresAt",
+              "sub": "22.4"
+            },
+            {
+              "id": "l-token",
+              "text": "token",
+              "sub": "1835"
+            },
+            {
+              "id": "l-now",
+              "text": "now",
+              "sub": "17.3"
+            }
+          ],
+          "left": 5
+        },
+        "bad": [
+          "s-max"
+        ],
+        "line": 27
+      },
+      {
+        "title": "Its renewal fails too",
+        "text": "Worker 1 then tries to renew. The holder is worker 2, so `renew` returns false, and worker 1 learns it lost the lock. By then its stale write has already been refused.",
+        "bad": [
+          "l-holder"
+        ],
+        "line": [
+          15,
+          16
+        ]
+      },
+      {
+        "title": "Why the store must check",
+        "text": "The lock cannot stop a client that is frozen: it only learns the truth after it wakes. The token carries the lock's decision to where the damage would happen, the store, which needs no clock at all.",
+        "hi": [
+          "s-max",
+          "l-token"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "etcd-election",
+    "part": "lock",
+    "title": "Inside etcd: the election recipe",
+    "summary": "etcd's own client elects a leader with one transaction per candidate, a watch on the key just ahead, and lease renewals at a third of the TTL.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "keys",
+        "kind": "table",
+        "label": "etcd: keys under stock-sync/",
+        "cols": [
+          "key",
+          "create revision"
+        ]
+      },
+      {
+        "id": "wait",
+        "kind": "table",
+        "label": "Who is waiting on which key",
+        "cols": [
+          "worker",
+          "watching"
+        ]
+      },
+      {
+        "id": "cv",
+        "kind": "vars",
+        "label": "Worker 2's campaign"
+      }
+    ],
+    "code": {
+      "title": "etcd client/v3/concurrency, in short",
+      "lang": "ts",
+      "text": "// election.go: Campaign\nasync function campaign(prefix, lease, val) {\n  const key = prefix + hex(lease)        // stock-sync/694d...\n  const resp = await etcd.txn({\n    if: [createRevision(key), '=', 0],   // not there yet\n    then: [put(key, val, { lease })],\n    else: [get(key)],\n  })\n  let myRev = resp.header.revision       // the put's revision\n  if (!resp.succeeded) myRev = resp.kvs[0].createRevision\n  await waitDeletes(prefix, myRev - 1)\n  return myRev                           // I lead\n}\n\n// key.go: wait until every older key is gone\nasync function waitDeletes(prefix, maxCreateRev) {\n  for (;;) {\n    const resp = await etcd.get(prefix, { maxCreateRev,\n      sortBy: 'createRevision', order: 'desc', limit: 1 })\n    if (resp.kvs.length === 0) return    // none older\n    const k = resp.kvs[0].key            // the one just ahead\n    await watchUntilDeleted(k, resp.header.revision)\n  }\n}\n\n// lease.go: renew a third of the way into the TTL\nfunction onKeepAliveResponse(ttl) {\n  if (ttl <= 0) return closeKeepAlive()  // the lease is gone\n  nextKeepAlive = Date.now() + (ttl * 1000) / 3\n}"
+    },
+    "real": {
+      "label": "etcd-io/etcd: client/v3/concurrency/election.go",
+      "url": "https://github.com/etcd-io/etcd/blob/main/client/v3/concurrency/election.go",
+      "text": "`Campaign()` puts `prefix + lease ID` in a txn guarded by `CreateRevision(k) = 0`, then calls `waitDeletes()` from key.go with its revision minus one. lease.go schedules the next keepalive at TTL / 3."
+    },
+    "steps": [
+      {
+        "title": "One key name per lease",
+        "text": "Each worker has a session with its own lease, and its key is the prefix plus the lease ID in hex. Worker 2's key is `stock-sync/694d8a3f2c1b7e0b`. Nothing is in etcd under the prefix yet.",
+        "set": {
+          "keys": [],
+          "wait": [],
+          "cv": [
+            {
+              "id": "c-key",
+              "text": "key",
+              "sub": "stock-sync/694d8a3f2c1b7e0b"
+            },
+            {
+              "id": "c-rev",
+              "text": "myRev",
+              "sub": "?"
+            },
+            {
+              "id": "c-max",
+              "text": "maxCreateRev",
+              "sub": "?"
+            }
+          ]
+        },
+        "hi": [
+          "c-key"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "Create the key, if it is not there",
+        "text": "Worker 1 goes first. One transaction checks that its key has never been created, then puts it, attached to its lease. etcd commits it at revision 1834.",
+        "set": {
+          "keys": [
+            {
+              "id": "k1",
+              "text": "stock-sync/694d8a3f2c1b7e05",
+              "sub": "1834, worker 1"
+            }
+          ]
+        },
+        "hi": [
+          "k1"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "The revision is the place in line",
+        "text": "Workers 2 and 3 do the same and get 1835 and 1836. The put happened in that transaction, so its header revision is the key's create revision. A worker restarting on the same lease takes the `else` branch and keeps its old place.",
+        "set": {
+          "keys": [
+            {
+              "id": "k1",
+              "text": "stock-sync/694d8a3f2c1b7e05",
+              "sub": "1834, worker 1"
+            },
+            {
+              "id": "k2",
+              "text": "stock-sync/694d8a3f2c1b7e0b",
+              "sub": "1835, worker 2"
+            },
+            {
+              "id": "k3",
+              "text": "stock-sync/694d8a3f2c1b7e11",
+              "sub": "1836, worker 3"
+            }
+          ],
+          "cv": [
+            {
+              "id": "c-key",
+              "text": "key",
+              "sub": "stock-sync/694d8a3f2c1b7e0b"
+            },
+            {
+              "id": "c-rev",
+              "text": "myRev",
+              "sub": "1835"
+            },
+            {
+              "id": "c-max",
+              "text": "maxCreateRev",
+              "sub": "?"
+            }
+          ]
+        },
+        "hi": [
+          "k2",
+          "c-rev"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "Worker 1: nobody older",
+        "text": "Worker 1 asks for keys created at revision 1833 or before. There are none, so `waitDeletes` returns, `campaign` returns 1834, and worker 1 leads.",
+        "hi": [
+          "k1"
+        ],
+        "line": [
+          18,
+          20
+        ]
+      },
+      {
+        "title": "Worker 2 watches only the key ahead",
+        "text": "Worker 2 asks for the newest key created at 1834 or before: worker 1's. It watches that one key. Worker 3 watches worker 2's, not the leader's, so a change of leader wakes one worker, not all of them.",
+        "set": {
+          "wait": [
+            {
+              "id": "q-w2",
+              "text": "worker 2",
+              "sub": "stock-sync/694d8a3f2c1b7e05"
+            },
+            {
+              "id": "q-w3",
+              "text": "worker 3",
+              "sub": "stock-sync/694d8a3f2c1b7e0b"
+            }
+          ],
+          "cv": [
+            {
+              "id": "c-key",
+              "text": "key",
+              "sub": "stock-sync/694d8a3f2c1b7e0b"
+            },
+            {
+              "id": "c-rev",
+              "text": "myRev",
+              "sub": "1835"
+            },
+            {
+              "id": "c-max",
+              "text": "maxCreateRev",
+              "sub": "1834"
+            }
+          ]
+        },
+        "hi": [
+          "q-w2",
+          "q-w3",
+          "c-max"
+        ],
+        "line": [
+          18,
+          22
+        ]
+      },
+      {
+        "title": "Renewals at a third of the TTL",
+        "text": "Every keepalive answer carries the TTL, 10 seconds. The client schedules the next renewal 3.3 seconds later, so one or two renewals can be lost before the lease runs out.",
+        "hi": [
+          "k1",
+          "k2",
+          "k3"
+        ],
+        "line": 29
+      },
+      {
+        "title": "The lease runs out",
+        "text": "Worker 1 freezes in a garbage collection and stops renewing. Ten seconds after the last renewal etcd revokes its lease and deletes every key attached to it. Worker 2's watch sees the delete.",
+        "set": {
+          "keys": [
+            {
+              "id": "k2",
+              "text": "stock-sync/694d8a3f2c1b7e0b",
+              "sub": "1835, worker 2"
+            },
+            {
+              "id": "k3",
+              "text": "stock-sync/694d8a3f2c1b7e11",
+              "sub": "1836, worker 3"
+            }
+          ]
+        },
+        "hi": [
+          "q-w2"
+        ],
+        "bad": [
+          "k1"
+        ],
+        "line": 22
+      },
+      {
+        "title": "Look again: worker 2 leads",
+        "text": "The loop asks once more for keys created at 1834 or before. There are none now, so `campaign` returns 1835. Worker 2 leads, and 1835 is the token it sends to PostgreSQL.",
+        "set": {
+          "wait": [
+            {
+              "id": "q-w3",
+              "text": "worker 3",
+              "sub": "stock-sync/694d8a3f2c1b7e0b"
+            }
+          ]
+        },
+        "hi": [
+          "k2",
+          "c-rev"
+        ],
+        "line": [
+          17,
+          20
+        ]
+      },
+      {
+        "title": "Worker 1 hears TTL 0",
+        "text": "When worker 1 wakes, its next keepalive is answered with a TTL of 0: the lease no longer exists. Its client closes the keepalive and the election is lost. Any write it sent before that is stopped only by the token.",
+        "line": 28
+      }
+    ]
+  },
+  {
+    "id": "redis-reminder-lock",
+    "part": "redis",
+    "title": "The reminder job: one Redis key as a lock",
+    "summary": "An efficiency lock in Redis: one SET takes it, a compare-and-delete script releases it, and a pause longer than the expiry lets two workers through.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "redis",
+        "kind": "table",
+        "label": "Redis: the lock key",
+        "cols": [
+          "key",
+          "value"
+        ]
+      },
+      {
+        "id": "ttl",
+        "kind": "meter",
+        "label": "Time before Redis deletes the key (PX 30000)",
+        "max": 30,
+        "unit": "s"
+      },
+      {
+        "id": "todo",
+        "kind": "list",
+        "label": "Carts due a reminder email"
+      },
+      {
+        "id": "sent",
+        "kind": "list",
+        "label": "Emails sent, and by which worker"
+      }
+    ],
+    "code": {
+      "title": "reminders.ts",
+      "lang": "ts",
+      "text": "async function runReminders(me: string) {\n  const token = `${me}:${randomHex(20)}`  // unique per try\n  const ok = await redis.set('lock:cart-reminder', token,\n    'NX', 'PX', 30000)            // only if absent, for 30 s\n  if (!ok) return                 // someone else runs it\n  try {\n    for (const cart of await dueCarts()) {\n      await mail.send(reminder(cart))\n      await markReminded(cart)\n    }\n  } finally {\n    await release('lock:cart-reminder', token)\n  }\n}\n\nconst RELEASE = `\n  if redis.call(\"get\", KEYS[1]) == ARGV[1] then\n    return redis.call(\"del\", KEYS[1])\n  else\n    return 0\n  end`\n\nfunction release(key: string, token: string) {\n  return redis.eval(RELEASE, 1, key, token) // not a plain DEL\n}"
+    },
+    "real": {
+      "label": "Redis docs: Distributed locks with Redis",
+      "url": "https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/",
+      "text": "The single-instance lock: `SET resource_name my_random_value NX PX 30000`, released by a script that deletes the key only if it still holds that value (`DELEX key IFEQ` since Redis 8.4). If correctness matters, the page says to implement fencing tokens."
+    },
+    "steps": [
+      {
+        "title": "02:00: four carts are due a reminder",
+        "text": "At 02:00 workers 1 and 2 start the cart reminder job. Worker 3 is restarting. Four carts are due an email, and nothing is stored under `lock:cart-reminder` yet.",
+        "set": {
+          "redis": [],
+          "ttl": 0,
+          "todo": [
+            {
+              "id": "c1",
+              "text": "cart 7710",
+              "sub": "due"
+            },
+            {
+              "id": "c2",
+              "text": "cart 7711",
+              "sub": "due"
+            },
+            {
+              "id": "c3",
+              "text": "cart 7712",
+              "sub": "due"
+            },
+            {
+              "id": "c4",
+              "text": "cart 7713",
+              "sub": "due"
+            }
+          ],
+          "sent": []
+        },
+        "line": 1
+      },
+      {
+        "title": "Worker 1 sets the key, worker 2 gets nil",
+        "text": "`NX` sets the key only if it does not exist, so one `SET` wins. Worker 2's `SET` a millisecond later returns nil, and it skips this run. `PX 30000` makes Redis delete the key after 30 seconds, so a crashed holder cannot keep it for ever.",
+        "set": {
+          "redis": [
+            {
+              "id": "lock",
+              "text": "lock:cart-reminder",
+              "sub": "w1:8f3a…"
+            }
+          ],
+          "ttl": 30
+        },
+        "hi": [
+          "lock"
+        ],
+        "line": [
+          2,
+          5
+        ]
+      },
+      {
+        "title": "Worker 1 sends two emails",
+        "text": "Worker 1 reads the four due carts and starts down the list. Carts 7710 and 7711 get their email and are marked as reminded. Four seconds have passed, so the key has 26 left.",
+        "set": {
+          "todo": [
+            {
+              "id": "c3",
+              "text": "cart 7712",
+              "sub": "due"
+            },
+            {
+              "id": "c4",
+              "text": "cart 7713",
+              "sub": "due"
+            }
+          ],
+          "sent": [
+            {
+              "id": "c1",
+              "text": "cart 7710",
+              "sub": "worker 1"
+            },
+            {
+              "id": "c2",
+              "text": "cart 7711",
+              "sub": "worker 1"
+            }
+          ],
+          "ttl": 26
+        },
+        "hi": [
+          "c1",
+          "c2"
+        ],
+        "line": [
+          7,
+          9
+        ]
+      },
+      {
+        "title": "A 33 second pause: the key expires",
+        "text": "Before the third email, a full garbage collection stops worker 1 at 02:00:04. Nothing renews this key. At 02:00:30 Redis deletes it. Worker 1 is frozen inside its loop and does not know.",
+        "set": {
+          "redis": [],
+          "ttl": 0
+        },
+        "bad": [
+          "lock"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Worker 3 takes the free key",
+        "text": "Worker 3 is back at 02:00:35 and runs the job it missed. The key does not exist, so its `SET NX` succeeds, with its own random value. Two workers now believe they hold the lock.",
+        "set": {
+          "redis": [
+            {
+              "id": "lock",
+              "text": "lock:cart-reminder",
+              "sub": "w3:c41d…"
+            }
+          ],
+          "ttl": 30
+        },
+        "hi": [
+          "lock"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Worker 3 emails cart 7712",
+        "text": "Worker 3 asks which carts are still due and gets 7712 and 7713. It sends the reminder for 7712 and marks it.",
+        "set": {
+          "todo": [
+            {
+              "id": "c4",
+              "text": "cart 7713",
+              "sub": "due"
+            }
+          ],
+          "sent": [
+            {
+              "id": "c1",
+              "text": "cart 7710",
+              "sub": "worker 1"
+            },
+            {
+              "id": "c2",
+              "text": "cart 7711",
+              "sub": "worker 1"
+            },
+            {
+              "id": "c3",
+              "text": "cart 7712",
+              "sub": "worker 3"
+            }
+          ],
+          "ttl": 29
+        },
+        "hi": [
+          "c3"
+        ],
+        "line": [
+          7,
+          9
+        ]
+      },
+      {
+        "title": "Worker 1 wakes and sends 7712 again",
+        "text": "At 02:00:37 worker 1 carries on inside its loop, with the list it read at 02:00. It emails cart 7712 a second time, then 7713. It never looks at the key, and even a check just before each send could be followed by the same pause.",
+        "set": {
+          "todo": [],
+          "sent": [
+            {
+              "id": "c1",
+              "text": "cart 7710",
+              "sub": "worker 1"
+            },
+            {
+              "id": "c2",
+              "text": "cart 7711",
+              "sub": "worker 1"
+            },
+            {
+              "id": "c3",
+              "text": "cart 7712",
+              "sub": "worker 3"
+            },
+            {
+              "id": "c3b",
+              "text": "cart 7712",
+              "sub": "worker 1, again"
+            },
+            {
+              "id": "c4",
+              "text": "cart 7713",
+              "sub": "worker 1"
+            }
+          ],
+          "ttl": 28
+        },
+        "hi": [
+          "c4"
+        ],
+        "bad": [
+          "c3b"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Worker 1 releases: not its value",
+        "text": "Worker 1's `finally` runs the release script with `w1:8f3a…`. The key holds `w3:c41d…`, so the script returns 0 and deletes nothing. A plain `DEL` would have removed worker 3's lock and let yet another worker start.",
+        "set": {
+          "ttl": 27
+        },
+        "hi": [
+          "lock"
+        ],
+        "line": [
+          17,
+          21
+        ]
+      },
+      {
+        "title": "Worker 3 finishes: six emails, four carts",
+        "text": "Worker 3 still has 7713 on its list and emails it again, then releases: the value matches, so the key goes. Nothing could refuse the late sends: the random value does not grow, and the email service checks no token. Two customers got two emails. Fine for a reminder, not for stock.",
+        "set": {
+          "sent": [
+            {
+              "id": "c1",
+              "text": "cart 7710",
+              "sub": "worker 1"
+            },
+            {
+              "id": "c2",
+              "text": "cart 7711",
+              "sub": "worker 1"
+            },
+            {
+              "id": "c3",
+              "text": "cart 7712",
+              "sub": "worker 3"
+            },
+            {
+              "id": "c3b",
+              "text": "cart 7712",
+              "sub": "worker 1, again"
+            },
+            {
+              "id": "c4",
+              "text": "cart 7713",
+              "sub": "worker 1"
+            },
+            {
+              "id": "c4b",
+              "text": "cart 7713",
+              "sub": "worker 3, again"
+            }
+          ],
+          "redis": [],
+          "ttl": 0
+        },
+        "bad": [
+          "c4b"
+        ],
+        "line": 12
+      }
+    ]
+  },
+  {
+    "id": "etcd-lease-expiry",
+    "part": "lock",
+    "title": "Inside etcd: who decides a lease is over",
+    "summary": "The etcd leader keeps expiry times in a heap, checks it twice a second and revokes late leases through Raft, and a new leader gives every lease fresh time.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "heap",
+        "kind": "list",
+        "label": "The leader's heap of expiry times",
+        "ends": [
+          "soonest",
+          "latest"
+        ]
+      },
+      {
+        "id": "expired",
+        "kind": "list",
+        "label": "expiredC: leases waiting for a revoke"
+      },
+      {
+        "id": "keys",
+        "kind": "table",
+        "label": "Keys attached to each lease (on every member)",
+        "cols": [
+          "key",
+          "lease"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "The etcd cluster (seconds after 12:00:00)"
+      }
+    ],
+    "code": {
+      "title": "lessor.go, in short",
+      "lang": "ts",
+      "text": "// lessor.go: every member has one, the leader's is primary\nfunction refresh(l: Lease, extend = 0) {\n  l.expiry = now() + extend + l.ttl\n  heap.update(l)                       // min-heap by expiry\n}\n\nfunction renew(id: LeaseID) {          // a keepalive arrives\n  if (!primary) throw ErrNotPrimary    // leader only\n  refresh(leases.get(id))              // memory only, no Raft\n  return leases.get(id).ttl\n}\n\nfunction tick() {                      // every 500 ms\n  if (!primary) return                 // followers never expire\n  const late: Lease[] = []\n  while (heap.size && heap.peek().time <= now()) {\n    const item = heap.peek()\n    item.time = now() + 3              // look again in 3 s\n    heap.fix(item)\n    late.push(item.lease)\n  }\n  if (late.length) expiredC.send(late) // server: LeaseRevoke\n}\n\nfunction revoke(id: LeaseID) {         // applied through Raft\n  const tx = kv.write()\n  for (const key of sorted(leases.get(id).keys))\n    tx.deleteRange(key)\n  leases.delete(id)\n  tx.end()                             // all in one txn\n}\n\nfunction promote(extend: number) {     // I am the leader now\n  primary = true\n  for (const l of leases.values()) refresh(l, extend)\n}"
+    },
+    "real": {
+      "label": "etcd-io/etcd: server/lease/lessor.go",
+      "url": "https://github.com/etcd-io/etcd/blob/main/server/lease/lessor.go",
+      "text": "`runLoop()` calls `revokeExpiredLeases()` every 500 ms. `Renew()` returns `ErrNotPrimary` off the leader. `Promote(extend)` refreshes every lease to extend plus its TTL, and etcdserver/server.go passes the election timeout as `extend`."
+    },
+    "steps": [
+      {
+        "title": "Three leases, soonest expiry first",
+        "text": "Each worker holds a lease with a TTL of 10 s. The etcd leader, etcd-1, keeps the expiry times in a min-heap, here in seconds after 12:00:00. Every member stores the leases and the keys attached to them, but only the leader tracks when they end.",
+        "set": {
+          "heap": [
+            {
+              "id": "L1",
+              "text": "lease 694d8a3f2c1b7e05",
+              "sub": "worker 1, ends 27.0"
+            },
+            {
+              "id": "L2",
+              "text": "lease 694d8a3f2c1b7e0b",
+              "sub": "worker 2, ends 28.0"
+            },
+            {
+              "id": "L3",
+              "text": "lease 694d8a3f2c1b7e11",
+              "sub": "worker 3, ends 29.0"
+            }
+          ],
+          "keys": [
+            {
+              "id": "k1",
+              "text": "stock-sync/694d8a3f2c1b7e05",
+              "sub": "lease 694d8a3f2c1b7e05"
+            },
+            {
+              "id": "k2",
+              "text": "stock-sync/694d8a3f2c1b7e0b",
+              "sub": "lease 694d8a3f2c1b7e0b"
+            },
+            {
+              "id": "k3",
+              "text": "stock-sync/694d8a3f2c1b7e11",
+              "sub": "lease 694d8a3f2c1b7e11"
+            }
+          ],
+          "expired": [],
+          "vars": [
+            {
+              "id": "leader",
+              "text": "leader",
+              "sub": "etcd-1"
+            },
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "20.0"
+            }
+          ]
+        },
+        "line": 1
+      },
+      {
+        "title": "A keepalive moves a lease to the back",
+        "text": "At 20.3 worker 1's keepalive reaches the leader. `renew` sets the expiry to now plus the TTL, 30.3, and the heap puts the lease in its new place. Renewals do not go through Raft: only the leader's memory changes.",
+        "set": {
+          "heap": [
+            {
+              "id": "L2",
+              "text": "lease 694d8a3f2c1b7e0b",
+              "sub": "worker 2, ends 28.0"
+            },
+            {
+              "id": "L3",
+              "text": "lease 694d8a3f2c1b7e11",
+              "sub": "worker 3, ends 29.0"
+            },
+            {
+              "id": "L1",
+              "text": "lease 694d8a3f2c1b7e05",
+              "sub": "worker 1, ends 30.3"
+            }
+          ],
+          "vars": [
+            {
+              "id": "leader",
+              "text": "leader",
+              "sub": "etcd-1"
+            },
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "20.3"
+            }
+          ]
+        },
+        "hi": [
+          "L1"
+        ],
+        "line": [
+          7,
+          10
+        ]
+      },
+      {
+        "title": "The etcd leader crashes",
+        "text": "etcd-1 dies at 21.0, and its heap dies with it. The other members still have every lease and key, because grants went through Raft. What they never had is the expiry times: a follower does not expire leases, and it never saw the renewals.",
+        "set": {
+          "heap": [],
+          "vars": [
+            {
+              "id": "leader",
+              "text": "leader",
+              "sub": "none: election"
+            },
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "21.0"
+            }
+          ]
+        },
+        "bad": [
+          "leader"
+        ],
+        "line": 14
+      },
+      {
+        "title": "etcd-2 is elected and promoted",
+        "text": "At 22.1 etcd-2 leads and calls `promote` with the election timeout, 1 s by default. It cannot know how much time each lease had left, so it gives every lease a full TTL plus that second: 22.1 + 1 + 10 = 33.1.",
+        "set": {
+          "heap": [
+            {
+              "id": "L1",
+              "text": "lease 694d8a3f2c1b7e05",
+              "sub": "worker 1, ends 33.1"
+            },
+            {
+              "id": "L2",
+              "text": "lease 694d8a3f2c1b7e0b",
+              "sub": "worker 2, ends 33.1"
+            },
+            {
+              "id": "L3",
+              "text": "lease 694d8a3f2c1b7e11",
+              "sub": "worker 3, ends 33.1"
+            }
+          ],
+          "vars": [
+            {
+              "id": "leader",
+              "text": "leader",
+              "sub": "etcd-2"
+            },
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "22.1"
+            }
+          ]
+        },
+        "hi": [
+          "leader",
+          "L1",
+          "L2",
+          "L3"
+        ],
+        "line": [
+          33,
+          35
+        ]
+      },
+      {
+        "title": "Worker 1 freezes, the others renew",
+        "text": "Worker 1 stops in a long garbage collection at 22.5 and sends nothing more. Workers 2 and 3 keep renewing with the new leader about every 3.3 s, and each renewal sets their lease to 10 s from then. Worker 1's lease, `694d8a3f2c1b7e05`, stays at 33.1, at the front.",
+        "set": {
+          "heap": [
+            {
+              "id": "L1",
+              "text": "lease 694d8a3f2c1b7e05",
+              "sub": "worker 1, ends 33.1"
+            },
+            {
+              "id": "L2",
+              "text": "lease 694d8a3f2c1b7e0b",
+              "sub": "worker 2, ends 41.1"
+            },
+            {
+              "id": "L3",
+              "text": "lease 694d8a3f2c1b7e11",
+              "sub": "worker 3, ends 41.7"
+            }
+          ],
+          "vars": [
+            {
+              "id": "leader",
+              "text": "leader",
+              "sub": "etcd-2"
+            },
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "33.0"
+            }
+          ]
+        },
+        "hi": [
+          "L2",
+          "L3"
+        ],
+        "line": [
+          2,
+          4
+        ]
+      },
+      {
+        "title": "33.5: the loop finds a late lease",
+        "text": "Every 500 ms the leader looks at the front of the heap. At 33.5 worker 1's lease is past its time. The loop sends it to `expiredC`, and leaves it in the heap with a new time, 36.5, to check that the revoke went through.",
+        "set": {
+          "heap": [
+            {
+              "id": "L1",
+              "text": "lease 694d8a3f2c1b7e05",
+              "sub": "worker 1, recheck 36.5"
+            },
+            {
+              "id": "L2",
+              "text": "lease 694d8a3f2c1b7e0b",
+              "sub": "worker 2, ends 41.1"
+            },
+            {
+              "id": "L3",
+              "text": "lease 694d8a3f2c1b7e11",
+              "sub": "worker 3, ends 41.7"
+            }
+          ],
+          "expired": [
+            {
+              "id": "L1",
+              "text": "lease 694d8a3f2c1b7e05",
+              "sub": "worker 1, TTL 10 s"
+            }
+          ],
+          "vars": [
+            {
+              "id": "leader",
+              "text": "leader",
+              "sub": "etcd-2"
+            },
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "33.5"
+            }
+          ]
+        },
+        "bad": [
+          "L1"
+        ],
+        "line": [
+          16,
+          22
+        ]
+      },
+      {
+        "title": "The revoke goes through Raft",
+        "text": "The server reads `expiredC` and proposes a `LeaseRevoke`, like any write. Once it commits, every member runs `revoke`: one transaction deletes the lease and its key, `stock-sync/694d8a3f2c1b7e05`. Worker 2's watch sees the delete, and worker 2 leads.",
+        "set": {
+          "heap": [
+            {
+              "id": "L2",
+              "text": "lease 694d8a3f2c1b7e0b",
+              "sub": "worker 2, ends 41.1"
+            },
+            {
+              "id": "L3",
+              "text": "lease 694d8a3f2c1b7e11",
+              "sub": "worker 3, ends 41.7"
+            }
+          ],
+          "expired": [],
+          "keys": [
+            {
+              "id": "k2",
+              "text": "stock-sync/694d8a3f2c1b7e0b",
+              "sub": "lease 694d8a3f2c1b7e0b"
+            },
+            {
+              "id": "k3",
+              "text": "stock-sync/694d8a3f2c1b7e11",
+              "sub": "lease 694d8a3f2c1b7e11"
+            }
+          ],
+          "vars": [
+            {
+              "id": "leader",
+              "text": "leader",
+              "sub": "etcd-2"
+            },
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "33.6"
+            }
+          ]
+        },
+        "bad": [
+          "k1"
+        ],
+        "line": [
+          25,
+          30
+        ]
+      },
+      {
+        "title": "Longer after a failover, never shorter",
+        "text": "Worker 1 last renewed at 20.3, so with etcd-1 alive its lease would have ended at 30.3. The change of leader stretched it to 33.5. That is the safe side: a new leader only adds time, so the lock is not given away while its holder still renews in time.",
+        "set": {
+          "vars": [
+            {
+              "id": "leader",
+              "text": "leader",
+              "sub": "etcd-2"
+            },
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "33.6"
+            },
+            {
+              "id": "lived",
+              "text": "worker 1's lease lived",
+              "sub": "13.2 s, TTL 10 s"
+            }
+          ]
+        },
+        "hi": [
+          "lived"
+        ]
+      }
+    ]
+  }
+]

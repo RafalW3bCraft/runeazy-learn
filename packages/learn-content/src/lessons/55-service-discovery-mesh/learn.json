@@ -1,0 +1,240 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "One order, two services to find",
+        "subtitle": "Checkout must pick a live inventory and a live payment instance.",
+        "callouts": { "checkout": "which of these addresses are alive now?" },
+        "packets": [
+          { "path": ["shoppers", "checkout"], "label": "POST /checkout", "kind": "request", "info": "A shopper pays for order 5120." },
+          { "path": ["checkout", "inv1"], "label": "reserve 2 items", "kind": "request", "info": "Checkout calls one inventory instance at 10.0.1.11." },
+          { "path": ["checkout", "pay2"], "label": "charge 42.00", "kind": "request", "info": "And one payment instance at 10.0.1.14, at the same time." },
+          { "path": ["pay2", "checkout"], "label": "200 OK", "kind": "response", "info": "The card is charged." }
+        ]
+      },
+      {
+        "title": "A registry knows; a mesh asks it for you",
+        "subtitle": "Consul tracks the instances and sends the sidecar its config.",
+        "callouts": { "consul": "who is alive, and where", "envoy": "picks, encrypts, retries" },
+        "packets": [
+          { "path": ["pay3", "consul"], "label": "register payment", "kind": "internal", "info": "A new instance registers its name and address with Consul." },
+          { "path": ["consul", "envoy"], "label": "xDS: 3 endpoints", "kind": "internal", "info": "The control plane pushes the new list to the sidecar." },
+          { "path": ["checkout", "envoy", "pay3"], "label": "charge 42.00 (mTLS)", "kind": "request", "info": "Checkout calls localhost; the sidecar picks an instance and encrypts the call." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Why discovery",
+    "steps": [
+      {
+        "title": "A deploy gives the instance a new IP",
+        "subtitle": "Payment 1 is replaced: 10.0.1.13 is gone, 10.0.1.41 is new.",
+        "badges": { "pay1": "was 10.0.1.13, now .41" },
+        "callouts": { "checkout": "its list still says 10.0.1.13" },
+        "packets": [
+          { "path": ["pay1", "consul"], "label": "deregister .13", "kind": "internal", "info": "The old instance leaves the registry as it shuts down." },
+          { "path": ["pay1", "consul"], "label": "register .41", "kind": "internal", "info": "Its replacement starts on a new address and registers." }
+        ]
+      },
+      {
+        "title": "The old address answers nothing",
+        "subtitle": "The call waits for its 1 s connect timeout, then the order fails.",
+        "focus": ["shoppers", "checkout", "pay1"],
+        "callouts": { "pay1": "nothing listens on 10.0.1.13" },
+        "packets": [
+          { "path": ["checkout", "pay1"], "label": "connect 10.0.1.13", "kind": "error", "drop": true, "info": "The static list sends the call to the old address: connect ETIMEDOUT." },
+          { "path": ["checkout", "shoppers"], "label": "502 payment failed", "kind": "error", "info": "The shopper's order fails after a second of waiting." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Service registry",
+    "steps": [
+      {
+        "title": "Register on start, check every 5 s",
+        "subtitle": "Consul keeps each instance's address and its health check result.",
+        "focus": ["consul", "inv1", "inv2"],
+        "badges": { "consul": "inventory: 2 passing" },
+        "packets": [
+          { "path": ["inv2", "consul"], "label": "register inventory", "kind": "internal", "info": "Inventory 2 registers: name, address 10.0.1.12, port 8080." },
+          { "path": ["consul", "inv2"], "label": "GET /health", "kind": "internal", "info": "Consul's agent checks it every 5 seconds." },
+          { "path": ["inv2", "consul"], "label": "200 OK", "kind": "response", "info": "Passing: inventory 2 is in the answers Consul gives." }
+        ]
+      },
+      {
+        "title": "A crash is noticed by the check",
+        "subtitle": "No goodbye: two failed checks in a row and it is critical.",
+        "focus": ["consul", "inv1", "inv2"],
+        "down": ["inv2"],
+        "badges": { "consul": "inventory: 1 passing" },
+        "callouts": { "inv2": "critical after 2 failed checks" },
+        "packets": [
+          { "path": ["consul", "inv2"], "label": "GET /health", "kind": "error", "drop": true, "info": "The first check fails: connection refused." },
+          { "path": ["consul", "inv2"], "label": "GET /health", "kind": "error", "drop": true, "info": "The second one fails 5 seconds later. Consul marks it critical." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Client-side or server-side",
+    "steps": [
+      {
+        "title": "Client-side: watch, then pick",
+        "subtitle": "The caller holds a watch on Consul and chooses an instance itself.",
+        "focus": ["checkout", "consul", "pay1", "pay2", "pay3"],
+        "callouts": { "checkout": "keeps the list, picks round-robin" },
+        "packets": [
+          { "path": ["checkout", "consul"], "label": "watch payment?passing", "kind": "request", "info": "A blocking query: Consul answers when the list changes." },
+          { "path": ["consul", "checkout"], "label": "3 instances, index 812", "kind": "response", "info": "The new list arrives about a second after the change." },
+          { "path": ["checkout", "pay3"], "label": "charge 42.00", "kind": "request", "info": "Checkout calls the instance it picked, with no hop in between." }
+        ]
+      },
+      {
+        "title": "Server-side: one address, chosen for you",
+        "subtitle": "A load balancer or Service IP in between does the picking.",
+        "callouts": { "envoy": "one stable address in front of all" },
+        "packets": [
+          { "path": ["checkout", "envoy"], "label": "payment:8080", "kind": "request", "info": "The caller knows one name and one address only." },
+          { "path": ["envoy", "pay1"], "label": "charge 42.00", "kind": "request", "info": "The proxy in between picks a live instance." },
+          { "path": ["pay1", "envoy", "checkout"], "label": "200 OK", "kind": "response", "info": "The answer comes back the same way." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "DNS and its TTL",
+    "steps": [
+      {
+        "title": "Ask DNS, keep the answer 30 s",
+        "subtitle": "Any program can resolve payment.service.consul. No library needed.",
+        "focus": ["checkout", "consul", "pay1", "pay2", "pay3"],
+        "badges": { "checkout": "cache: 30 s left" },
+        "packets": [
+          { "path": ["checkout", "consul"], "label": "A? payment.service.consul", "kind": "request", "info": "A DNS query to Consul on port 8600." },
+          { "path": ["consul", "checkout"], "label": "3 addresses, TTL 30", "kind": "response", "info": "Only passing instances, to be cached for 30 seconds." }
+        ]
+      },
+      {
+        "title": "The cache outlives the instance",
+        "subtitle": "Payment 2 is replaced 4 s later; the cache keeps it for 26 s more.",
+        "focus": ["checkout", "consul", "pay2"],
+        "badges": { "checkout": "cache: 26 s left", "pay2": "old IP gone" },
+        "callouts": { "consul": "already answers the new address" },
+        "packets": [
+          { "path": ["pay2", "consul"], "label": "deregister .14", "kind": "internal", "info": "The old instance leaves Consul: its DNS answer changes at once." },
+          { "path": ["checkout", "pay2"], "label": "connect 10.0.1.14", "kind": "error", "drop": true, "info": "The caller still uses its cached answer, and the call fails." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Sidecar and control plane",
+    "steps": [
+      {
+        "title": "The control plane pushes, sidecars follow",
+        "subtitle": "Consul watches the registry and sends Envoy its config over xDS.",
+        "focus": ["consul", "envoy", "pay1", "pay2", "pay3"],
+        "badges": { "envoy": "config v7" },
+        "packets": [
+          { "path": ["pay3", "consul"], "label": "register payment-v2", "kind": "internal", "info": "A change in the registry: one more payment instance." },
+          { "path": ["consul", "envoy"], "label": "EDS: 3 endpoints, v8", "kind": "internal", "info": "The control plane sends the sidecar the new list as config version 8." },
+          { "path": ["envoy", "consul"], "label": "ACK v8", "kind": "response", "info": "The sidecar accepts it and from now on uses three instances." }
+        ]
+      },
+      {
+        "title": "The app only ever calls localhost",
+        "subtitle": "Its sidecar makes the real call to the sidecar on the other side.",
+        "callouts": { "checkout": "calls 127.0.0.1:9192", "consul": "down: sidecars keep their last config" },
+        "down": ["consul"],
+        "packets": [
+          { "path": ["checkout", "envoy"], "label": "POST /v1/payment", "kind": "request", "info": "The service code is unchanged: it calls a local port." },
+          { "path": ["envoy", "pay2"], "label": "POST /v1/payment", "kind": "request", "info": "The sidecar uses config v8, even with the control plane down." },
+          { "path": ["pay2", "envoy", "checkout"], "label": "200 OK", "kind": "response", "info": "The answer comes back through the sidecar." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Retries, timeouts, ejection",
+    "steps": [
+      {
+        "title": "Failed on one host, retried on another",
+        "subtitle": "Envoy sends the call again, to a host it has not tried.",
+        "focus": ["checkout", "envoy", "inv1", "inv2"],
+        "down": ["inv1"],
+        "badges": { "envoy": "retry budget: 20%" },
+        "packets": [
+          { "path": ["checkout", "envoy", "inv1"], "label": "reserve 2 items", "kind": "error", "drop": true, "info": "Inventory 1 has crashed: connection refused." },
+          { "path": ["envoy", "inv2"], "label": "retry: reserve", "kind": "retry", "info": "Envoy retries on inventory 2, within the retry budget." },
+          { "path": ["inv2", "envoy", "checkout"], "label": "200 OK", "kind": "response", "info": "The order goes on. The app never saw the failure." }
+        ]
+      },
+      {
+        "title": "Three failures in a row: ejected",
+        "subtitle": "Outlier ejection acts before any health check has run.",
+        "focus": ["envoy", "inv1", "inv2", "consul"],
+        "down": ["inv1"],
+        "callouts": { "envoy": "inv1 ejected for 30 s", "consul": "still sees inv1 as passing" },
+        "packets": [
+          { "path": ["envoy", "inv2"], "label": "reserve 1 item", "kind": "request", "info": "New calls go only to inventory 2 while inventory 1 is ejected." },
+          { "path": ["inv2", "envoy"], "label": "200 OK", "kind": "response", "info": "No call waits on the dead host any more." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "mTLS and traffic splitting",
+    "steps": [
+      {
+        "title": "Both sides show a certificate",
+        "subtitle": "The control plane issues each service its identity.",
+        "focus": ["checkout", "envoy", "consul", "pay1"],
+        "callouts": { "pay1": "caller is spiffe://.../svc/checkout" },
+        "packets": [
+          { "path": ["consul", "envoy"], "label": "leaf cert: checkout", "kind": "internal", "info": "The sidecar gets a short-lived certificate naming the checkout service." },
+          { "path": ["envoy", "pay1"], "label": "TLS: both certs", "kind": "request", "info": "Each side checks the other's certificate. The call is private and signed." },
+          { "path": ["pay1", "envoy"], "label": "200 OK (encrypted)", "kind": "response", "info": "Only checkout may call payment: the policy can now be enforced." }
+        ]
+      },
+      {
+        "title": "5% to the canary, whatever the count",
+        "subtitle": "The sidecar splits by weight, not by number of instances.",
+        "focus": ["envoy", "pay1", "pay2", "pay3"],
+        "badges": { "pay3": "5% of calls", "pay1": "47.5%", "pay2": "47.5%" },
+        "packets": [
+          { "path": ["envoy", "pay1"], "label": "charge (v1)", "kind": "request", "info": "Most calls go to version 1." },
+          { "path": ["envoy", "pay2"], "label": "charge (v1)", "kind": "request", "info": "Shared evenly between the two v1 instances." },
+          { "path": ["envoy", "pay3"], "label": "charge (v2 canary)", "kind": "request", "info": "One call in twenty goes to version 2, the canary." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "The cost",
+    "steps": [
+      {
+        "title": "Two more hops on every call",
+        "subtitle": "Out through one sidecar, in through another: about a millisecond.",
+        "focus": ["checkout", "envoy", "pay2"],
+        "badges": { "envoy": "+0.5 to 1 ms per hop" },
+        "packets": [
+          { "path": ["checkout", "envoy"], "label": "hop 1: localhost", "kind": "request", "info": "The app hands the call to its own sidecar." },
+          { "path": ["envoy", "pay2"], "label": "hop 2: sidecar to pod", "kind": "request", "info": "Through the payment pod's sidecar too, drawn here as one hop." },
+          { "path": ["pay2", "envoy", "checkout"], "label": "200 OK", "kind": "response", "info": "And both again on the way back, with mTLS on top." }
+        ]
+      },
+      {
+        "title": "A proxy in every pod, a plane to run",
+        "subtitle": "Memory times thousands of pods, and one more system that can break.",
+        "callouts": { "envoy": "tens of MB in every pod", "consul": "a bad push reaches every sidecar" },
+        "packets": [
+          { "path": ["consul", "envoy"], "label": "config push", "kind": "internal", "info": "Every rule change goes to every sidecar that needs it." },
+          { "path": ["envoy", "consul"], "label": "ACK", "kind": "response", "info": "A wrong rule is accepted everywhere at once, so roll it out slowly." }
+        ]
+      }
+    ]
+  }
+]

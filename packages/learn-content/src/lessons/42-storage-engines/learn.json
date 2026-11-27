@@ -1,0 +1,239 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "A B-tree changes a page in place",
+        "subtitle": "InnoDB finds the row's 16 KB page and rewrites that whole page.",
+        "focus": ["app", "wal", "btree"],
+        "callouts": { "btree": "a 100-byte row dirties a 16 KB page" },
+        "packets": [
+          { "path": ["app", "wal", "btree"], "label": "INSERT cart event", "kind": "request", "info": "One row of cart_events is logged, then its page is changed in place." }
+        ]
+      },
+      {
+        "title": "An LSM tree only writes new files",
+        "subtitle": "RocksDB collects writes in memory, then merges files in the background.",
+        "focus": ["app", "wal", "memtable", "l0", "compaction", "levels"],
+        "callouts": { "memtable": "collects writes in memory", "compaction": "pays later: rewrites the data" },
+        "packets": [
+          { "path": ["app", "wal", "memtable"], "label": "INSERT cart event", "kind": "request", "info": "The same row is logged, then kept in memory. No page is looked up." },
+          { "path": ["memtable", "l0"], "label": "flush: new sorted file", "kind": "internal", "info": "When memory is full, the writes go to disk as one new sorted file." },
+          { "path": ["l0", "compaction"], "label": "4 level-0 files", "kind": "internal", "info": "A background job, compaction, picks up the files." },
+          { "path": ["compaction", "levels"], "label": "merged files", "kind": "internal", "info": "It merges them into bigger sorted files. No file is ever changed." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Write-ahead log",
+    "steps": [
+      {
+        "title": "Append to the log, sync, then confirm",
+        "subtitle": "An append is sequential and fast, and the commit waits only for it.",
+        "focus": ["app", "wal"],
+        "callouts": { "wal": "append + fsync before the commit returns" },
+        "packets": [
+          { "path": ["app", "wal"], "label": "INSERT … COMMIT", "kind": "request", "info": "The new row is added to the end of the log and synced to disk." },
+          { "path": ["wal", "app"], "label": "COMMIT ok (1 ms)", "kind": "response", "info": "Only now is the commit confirmed. It took 1 ms." }
+        ]
+      },
+      {
+        "title": "After a crash, the engine replays the log",
+        "subtitle": "What was only in memory is gone. The log still has every confirmed row.",
+        "focus": ["app", "wal", "memtable", "btree"],
+        "badges": { "memtable": "empty after the crash" },
+        "callouts": { "wal": "still holds the row" },
+        "packets": [
+          { "path": ["wal", "memtable"], "label": "replay: INSERT (88412, 17)", "kind": "internal", "info": "RocksDB reads its WAL and puts the row back into the memtable." },
+          { "path": ["wal", "btree"], "label": "replay: redo page 4417", "kind": "internal", "info": "InnoDB does the same from its redo log for a page it had not written back." },
+          { "path": ["app", "memtable", "app"], "label": "row (88412, 17): found", "kind": "response", "info": "The app reads the row it was told is committed. Nothing was lost." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "B-tree pages",
+    "steps": [
+      {
+        "title": "A write changes one leaf page in place",
+        "subtitle": "Root, internal page, leaf: the row goes into 16 KB page 4417.",
+        "focus": ["app", "wal", "btree"],
+        "badges": { "btree": "1 dirty page · 16 KB" },
+        "callouts": { "btree": "written back later, as a whole page" },
+        "packets": [
+          { "path": ["app", "wal"], "label": "INSERT … COMMIT", "kind": "request", "info": "The row is logged first, and the commit returns." },
+          { "path": ["wal", "btree"], "label": "row → leaf page 4417", "kind": "internal", "info": "InnoDB walks down to leaf page 4417 and changes it in place." }
+        ]
+      },
+      {
+        "title": "A full page splits into two",
+        "subtitle": "Two half-full pages take its place, and the parent page changes too.",
+        "focus": ["wal", "btree"],
+        "badges": { "btree": "3 dirty pages" },
+        "callouts": { "btree": "split: 1 full page becomes 2 half-full" },
+        "packets": [
+          { "path": ["wal", "btree"], "label": "row → full leaf: split", "kind": "internal", "info": "The next row's leaf has no room left, so it splits into two pages." }
+        ]
+      },
+      {
+        "title": "A read touches 3 or 4 pages",
+        "subtitle": "The walk from the root to a leaf stays short, however big the table.",
+        "focus": ["app", "btree"],
+        "callouts": { "btree": "root → internal → leaf" },
+        "packets": [
+          { "path": ["app", "btree"], "label": "SELECT … cart 88412", "kind": "request", "info": "The app asks for the latest 20 events of cart 88412." },
+          { "path": ["btree", "app"], "label": "20 rows · 4 pages", "kind": "response", "info": "InnoDB answers after reading about 4 pages." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Memtable and SSTables",
+    "steps": [
+      {
+        "title": "The write lands in memory, sorted",
+        "subtitle": "After the WAL the memtable holds it. The log is the only disk write.",
+        "focus": ["app", "wal", "memtable"],
+        "badges": { "memtable": "38 MB of 64 MB" },
+        "callouts": { "memtable": "sorted in memory" },
+        "packets": [
+          { "path": ["app", "wal", "memtable"], "label": "INSERT (88412, 17)", "kind": "request", "info": "The row is logged, then added to the sorted memtable." },
+          { "path": ["memtable", "app"], "label": "COMMIT ok (1 ms)", "kind": "response", "info": "Committed. No file on disk was looked up or changed." }
+        ]
+      },
+      {
+        "title": "A full memtable becomes one new file",
+        "subtitle": "At 64 MB it is written out as an immutable SSTable in level 0.",
+        "focus": ["app", "wal", "memtable", "l0"],
+        "badges": { "l0": "3 files" },
+        "callouts": { "l0": "new file #9032, never changed again", "memtable": "a new, empty one takes writes" },
+        "packets": [
+          { "path": ["memtable", "l0"], "label": "flush: SST #9032", "kind": "internal", "info": "The full memtable is written out as one sorted file." },
+          { "path": ["app", "wal", "memtable"], "label": "INSERT (88412, 18)", "kind": "request", "info": "The next write goes into a fresh memtable. It did not wait for the flush." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Compaction",
+    "steps": [
+      {
+        "title": "Four level-0 files trigger a merge",
+        "subtitle": "Level-0 files overlap each other, so compaction merges them into level 1.",
+        "focus": ["memtable", "l0", "compaction", "levels"],
+        "badges": { "l0": "4 files → compacting" },
+        "callouts": { "levels": "inside a level, files do not overlap" },
+        "packets": [
+          { "path": ["memtable", "l0"], "label": "flush: the 4th file", "kind": "internal", "info": "One more flush, and level 0 holds 4 files: the trigger." },
+          { "path": ["l0", "compaction"], "label": "4 level-0 files", "kind": "internal", "info": "Compaction reads all four overlapping files." },
+          { "path": ["compaction", "levels"], "label": "new level-1 files", "kind": "internal", "info": "It writes them out again as sorted level-1 files with no overlap." }
+        ]
+      },
+      {
+        "title": "The data is rewritten on its way down",
+        "subtitle": "Each level is about 10 times bigger than the one above it.",
+        "focus": ["l0", "compaction", "levels"],
+        "badges": { "l0": "0 files" },
+        "callouts": { "compaction": "drops old versions and deleted rows", "levels": "each level about 10× the one above" },
+        "packets": [
+          { "path": ["levels", "compaction"], "label": "level 1 is over its size", "kind": "internal", "info": "Level 1 has grown past its target, so compaction takes a file from it." },
+          { "path": ["compaction", "levels"], "label": "level 1 → level 2", "kind": "internal", "info": "The same rows are written once more, one level down." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Reads and bloom filters",
+    "steps": [
+      {
+        "title": "A point lookup skips most files",
+        "subtitle": "Each file's bloom filter says certainly not here, or maybe here.",
+        "focus": ["app", "memtable", "l0", "levels"],
+        "callouts": { "l0": "10 bits per key, wrong about 1% of the time" },
+        "packets": [
+          { "path": ["app", "memtable"], "label": "SELECT … (88412, 17)", "kind": "request", "info": "The lookup checks the memtable first. The row is not there." },
+          { "path": ["memtable", "l0"], "label": "bloom: certainly not here", "kind": "internal", "info": "Every level-0 file is asked. Their filters rule them out without a read." },
+          { "path": ["l0", "levels"], "label": "bloom: maybe here", "kind": "internal", "info": "At most one file per level is asked. One filter says maybe, so it is read." },
+          { "path": ["levels", "l0", "memtable", "app"], "label": "1 row", "kind": "response", "info": "The row comes back after reading one file, not all of them." }
+        ]
+      },
+      {
+        "title": "A range scan cannot use the filter",
+        "subtitle": "It reads from every level-0 file and every level, then merges.",
+        "focus": ["app", "memtable", "l0", "levels"],
+        "callouts": { "l0": "a scan reads every level-0 file" },
+        "packets": [
+          { "path": ["app", "memtable", "l0", "levels"], "label": "SELECT … LIMIT 20", "kind": "request", "info": "The cart's latest 20 events: a range, so no filter can rule a file out." },
+          { "path": ["levels", "l0", "memtable", "app"], "label": "20 rows · 7 sorted runs", "kind": "response", "info": "The 20 rows are merged from 7 sorted runs." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Amplification",
+    "steps": [
+      {
+        "title": "Write amplification: 1 MB in, many out",
+        "subtitle": "The log, the flush and every merge write the same bytes again.",
+        "badges": { "app": "wrote 1 MB" },
+        "callouts": { "levels": "leveled compaction: about 33 in the tuning guide" },
+        "packets": [
+          { "path": ["app", "wal", "memtable"], "label": "write: a 1 MB batch", "kind": "request", "info": "The app writes 1 MB of rows. The log writes it to disk once." },
+          { "path": ["memtable", "l0"], "label": "flush: the same 1 MB", "kind": "internal", "info": "The flush writes it a second time, into a level-0 file." },
+          { "path": ["l0", "compaction", "levels"], "label": "merge: written again", "kind": "internal", "info": "Compaction writes it again into level 1." },
+          { "path": ["levels", "compaction", "levels"], "label": "and again, a level down", "kind": "internal", "info": "And once more at each level it moves down to." }
+        ]
+      },
+      {
+        "title": "Read and space amplification",
+        "subtitle": "Disk reads per query, and size on disk divided by the size of the data.",
+        "focus": ["app", "memtable", "l0", "levels"],
+        "callouts": { "l0": "read: one scan, 7 sorted runs", "levels": "space: old versions wait for a merge" },
+        "packets": [
+          { "path": ["app", "memtable", "l0", "levels"], "label": "SELECT … LIMIT 20", "kind": "request", "info": "One query has to look in several places on disk." },
+          { "path": ["levels", "l0", "memtable", "app"], "label": "20 rows · 7 sorted runs", "kind": "response", "info": "Read amplification counts those reads: here 7 sorted runs for 20 rows." }
+        ]
+      },
+      {
+        "title": "A B-tree can do worse on writes",
+        "subtitle": "A 200-byte change rewrites a whole 16 KB page.",
+        "focus": ["app", "wal", "btree"],
+        "badges": { "btree": "200 bytes → 16 KB" },
+        "callouts": { "btree": "cheap to read: about 4 pages a scan" },
+        "packets": [
+          { "path": ["app", "wal", "btree"], "label": "UPDATE: 200 bytes", "kind": "request", "info": "A small change is logged and dirties one page." },
+          { "path": ["btree", "app"], "label": "20 rows · 4 pages", "kind": "response", "info": "Reading stays cheap: the engine paid on the write instead." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Write stalls",
+    "steps": [
+      {
+        "title": "Level 0 piles up, and writes are slowed",
+        "subtitle": "Compaction is behind. At 20 level-0 files RocksDB slows every write.",
+        "badges": { "l0": "20 files · slowing" },
+        "callouts": { "compaction": "still at its 120 MB/s cap", "app": "commits take 400 ms" },
+        "packets": [
+          { "path": ["memtable", "l0"], "label": "flush: 64 MB", "kind": "internal", "info": "A flash sale fills the memtable faster than compaction can merge." },
+          { "path": ["l0", "compaction"], "label": "level-0 files", "kind": "internal", "info": "Compaction takes what it can. The pile still grows to 20 files." },
+          { "path": ["app", "wal", "memtable"], "label": "INSERT (held 380 ms)", "kind": "retry", "info": "RocksDB holds each write back before it may enter the WAL." },
+          { "path": ["memtable", "app"], "label": "COMMIT (412 ms)", "kind": "response", "info": "The commit returns after 412 ms, not 1 ms." }
+        ]
+      },
+      {
+        "title": "At 36 files, writes stop",
+        "subtitle": "No write gets in until compaction has merged the pile.",
+        "badges": { "l0": "36 files · stopped" },
+        "callouts": { "app": "INSERT waits 5 s, then 503" },
+        "packets": [
+          { "path": ["app", "wal"], "label": "INSERT cart event", "kind": "error", "drop": true, "info": "Writes are stopped. After 5 s the app gives up." },
+          { "path": ["l0", "compaction"], "label": "36 level-0 files", "kind": "internal", "info": "Compaction works through the whole pile." },
+          { "path": ["compaction", "levels"], "label": "merged into level 1", "kind": "internal", "info": "Only when level 0 is short again do writes get in." }
+        ]
+      }
+    ]
+  }
+]

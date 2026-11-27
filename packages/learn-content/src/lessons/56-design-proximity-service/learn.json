@@ -1,0 +1,255 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "One question: what is near this point?",
+        "subtitle": "A phone in Soho asks for places within 500 m of where it is.",
+        "focus": ["phones", "lb", "lbs1"],
+        "callouts": { "phones": "lat 51.5136, lng -0.1365, r = 500 m" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1"], "label": "GET /search/nearby", "kind": "request", "info": "The app sends its position and a radius of 500 m." },
+          { "path": ["lbs1", "lb", "phones"], "label": "200 OK · 20 places", "kind": "response", "info": "The 20 best places within 500 m, nearest first." }
+        ]
+      },
+      {
+        "title": "Thousands of reads, a trickle of writes",
+        "subtitle": "Searches never stop; a business changes its details now and then.",
+        "badges": { "phones": "5,800 searches / s", "owners": "about 1 change / s" },
+        "callouts": { "lbs2": "read-only: many copies", "biz": "the few writes go here" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs2"], "label": "GET /search/nearby", "kind": "request", "info": "Another search, served by the second location service." },
+          { "path": ["owners", "biz", "primary"], "label": "PUT /places/48211", "kind": "request", "info": "A café changes its opening hours: one write to the primary." },
+          { "path": ["primary", "replica"], "label": "WAL record", "kind": "internal", "info": "The change streams to the read replica." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Requirements and numbers",
+    "steps": [
+      {
+        "title": "Write down the load first",
+        "subtitle": "100 million users, 5 searches a day each: about 5,800 a second.",
+        "focus": ["phones", "lb", "lbs1", "lbs2"],
+        "badges": { "phones": "peak 17,000 / s", "lb": "answer under 100 ms" },
+        "callouts": { "lbs1": "searches are 5,000 times the writes" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1"], "label": "search", "kind": "request", "info": "One of 5,800 searches a second, on average." },
+          { "path": ["phones", "lb", "lbs2"], "label": "search", "kind": "request", "info": "At peak, three times as many." }
+        ]
+      },
+      {
+        "title": "The index part of the data is small",
+        "subtitle": "200 million places at 24 bytes each is 4.8 GB: it fits in memory.",
+        "focus": ["primary", "replica", "lbs1"],
+        "badges": { "primary": "200 M places", "lbs1": "index: 4.8 GB" },
+        "callouts": { "primary": "full details: about 200 GB" },
+        "packets": [
+          { "path": ["replica", "lbs1"], "label": "id, lat, lng", "kind": "internal", "info": "Only the id and two coordinates are needed to search: 24 bytes a place." },
+          { "path": ["owners", "biz", "primary"], "label": "1 write / s", "kind": "request", "info": "About 100,000 changes a day: barely one a second." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Why lat and lng indexes are slow",
+    "steps": [
+      {
+        "title": "Each index narrows one direction",
+        "subtitle": "The latitude band runs right across the city, east to west.",
+        "focus": ["lbs1", "replica"],
+        "callouts": { "replica": "lat band 9,115 rows, lng band 8,881" },
+        "badges": { "lbs1": "wants 622" },
+        "packets": [
+          { "path": ["lbs1", "replica"], "label": "lat BETWEEN AND lng ...", "kind": "request", "info": "A range on lat and a range on lng, each with its own B-tree." },
+          { "path": ["replica", "lbs1"], "label": "791 in the box · 89 ms", "kind": "response", "info": "Two whole bands were read to find the small square where they cross." }
+        ]
+      },
+      {
+        "title": "More searches, a busier database",
+        "subtitle": "Every search reads two bands, so the replica does the heavy lifting.",
+        "badges": { "replica": "77,000 rows read / s" },
+        "callouts": { "replica": "work grows with the city, not the answer" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1", "replica"], "label": "search: SQL", "kind": "request", "info": "Every search reaches the database." },
+          { "path": ["phones", "lb", "lbs2", "replica"], "label": "search: SQL", "kind": "request", "info": "So does the next one, from the other service." },
+          { "path": ["replica", "lbs2", "lb", "phones"], "label": "200 OK · slow", "kind": "response", "info": "The answer is right, but it took tens of milliseconds." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Geohash",
+    "steps": [
+      {
+        "title": "Halve the map, again and again",
+        "subtitle": "Longitude, then latitude: 1 for the upper half, 0 for the lower.",
+        "focus": ["phones", "lb", "lbs1"],
+        "callouts": { "lbs1": "01111 01011 10101 ... = g c p v h c" },
+        "badges": { "phones": "51.5136, -0.1365" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1"], "label": "lat, lng", "kind": "request", "info": "The service turns the point into bits, 5 bits to a base-32 character." },
+          { "path": ["lbs1", "cache"], "label": "GET geo:6:gcpvhc", "kind": "request", "info": "Six characters name a cell about 760 m by 610 m in London." }
+        ]
+      },
+      {
+        "title": "A shared prefix means containment",
+        "subtitle": "Every point in gcpvhc is also in gcpvh and gcpv: one index range.",
+        "focus": ["lbs1", "replica"],
+        "callouts": { "replica": "geohash LIKE 'gcpvhc%' is a b-tree range" },
+        "badges": { "lbs1": "precision 6" },
+        "packets": [
+          { "path": ["lbs1", "replica"], "label": "geohash LIKE 'gcpvhc%'", "kind": "request", "info": "A prefix is a contiguous range in an ordinary index on the geohash column." },
+          { "path": ["replica", "lbs1"], "label": "places in gcpvhc", "kind": "response", "info": "Only the places in that one small cell come back." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "The edge problem",
+    "steps": [
+      {
+        "title": "The café over the border is missed",
+        "subtitle": "The searcher is in gcpvhc; a café 200 m north is in gcpvhf.",
+        "focus": ["lbs1", "cache", "phones"],
+        "callouts": { "lbs1": "searched only gcpvhc", "phones": "the nearest café is not listed" },
+        "packets": [
+          { "path": ["lbs1", "cache"], "label": "GET geo:6:gcpvhc", "kind": "request", "info": "Only the searcher's own cell is fetched." },
+          { "path": ["lbs1", "lb", "phones"], "label": "200 OK · places missing", "kind": "error", "info": "Places just over the border, inside the radius, are not in the answer." }
+        ]
+      },
+      {
+        "title": "Search the cell and its 8 neighbours",
+        "subtitle": "Nine cells at least as big as the radius cover any circle from the middle.",
+        "focus": ["lbs1", "cache", "replica"],
+        "badges": { "cache": "9 keys: 8 hits, 1 miss" },
+        "callouts": { "lbs1": "then keep only places within 500 m" },
+        "packets": [
+          { "path": ["lbs1", "cache"], "label": "MGET 9 cells", "kind": "request", "info": "gcpvhc and gcpvhf, gcpvj4, gcpvj1, gcpvj0, gcpvhb, gcpvh8, gcpvh9, gcpvhd." },
+          { "path": ["cache", "lbs1"], "label": "8 hits, 1 miss", "kind": "response", "info": "Eight cells come from Redis; one is not cached yet." },
+          { "path": ["lbs1", "replica"], "label": "SELECT cell gcpvhf", "kind": "retry", "info": "The missed cell is read from the replica and then cached." },
+          { "path": ["lbs1", "lb", "phones"], "label": "200 OK · all places", "kind": "response", "info": "Every place within 500 m, the café over the border too." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Quadtree",
+    "steps": [
+      {
+        "title": "Split a square when it holds over 100",
+        "subtitle": "Dense Soho gets tiny cells; empty parkland keeps big ones.",
+        "focus": ["replica", "lbs1", "lbs2"],
+        "badges": { "lbs1": "4,249 leaves", "lbs2": "4,249 leaves" },
+        "callouts": { "replica": "SELECT id, lat, lng FROM places" },
+        "packets": [
+          { "path": ["replica", "lbs1"], "label": "200,000 places", "kind": "internal", "info": "At start-up the service loads every place and builds its tree in memory." },
+          { "path": ["replica", "lbs2"], "label": "200,000 places", "kind": "internal", "info": "Each service builds its own copy of the tree." }
+        ]
+      },
+      {
+        "title": "A search reads a few small leaves",
+        "subtitle": "No database, no cache: the tree is in the service's memory.",
+        "focus": ["phones", "lb", "lbs1"],
+        "callouts": { "lbs1": "42 leaves, 1,265 places, 1.6 ms" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1"], "label": "GET /search/nearby", "kind": "request", "info": "The search walks down the tree to the leaves that touch its circle." },
+          { "path": ["lbs1", "lb", "phones"], "label": "200 OK · 1.2 ms", "kind": "response", "info": "About as many places read as returned, and nothing missed." }
+        ]
+      },
+      {
+        "title": "A new server must build before it serves",
+        "subtitle": "Building takes seconds; until then the load balancer skips it.",
+        "down": ["lbs1"],
+        "callouts": { "lbs1": "restarting: building tree", "lb": "sends everything to service 2" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs2"], "label": "search", "kind": "request", "info": "While service 1 builds its tree, service 2 takes every search." },
+          { "path": ["lbs2", "lb", "phones"], "label": "200 OK", "kind": "response", "info": "Answered from service 2's own tree." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Other grids: S2, H3 and R-trees",
+    "steps": [
+      {
+        "title": "Same job, different cells",
+        "subtitle": "S2 uses squares on a cube; H3 hexagons; PostGIS an R-tree.",
+        "focus": ["lbs1", "cache", "replica"],
+        "callouts": { "lbs1": "H3: 6 neighbours, all one distance", "replica": "PostGIS: GiST R-tree, ST_DWithin" },
+        "packets": [
+          { "path": ["lbs1", "cache"], "label": "GET h3:9:{cell id}", "kind": "request", "info": "With H3 the key is a 64-bit hexagon id, and a ring of 6 neighbours is searched." },
+          { "path": ["lbs1", "replica"], "label": "ST_DWithin(geog, pt, 500)", "kind": "request", "info": "Or PostgreSQL does it all, with a PostGIS R-tree over bounding boxes." }
+        ]
+      },
+      {
+        "title": "Hexagons have no corner neighbours",
+        "subtitle": "A square cell has 8 neighbours at two distances; a hexagon 6 at one.",
+        "focus": ["lbs2", "cache"],
+        "badges": { "cache": "res 9: 0.105 km² a cell" },
+        "callouts": { "lbs2": "gridDisk(cell, 1): 7 cells" },
+        "packets": [
+          { "path": ["lbs2", "cache"], "label": "MGET 7 hexagons", "kind": "request", "info": "The searcher's hexagon and the 6 around it." },
+          { "path": ["cache", "lbs2"], "label": "7 hits", "kind": "response", "info": "Seven cells to read instead of nine." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Read path: index servers and a cell cache",
+    "steps": [
+      {
+        "title": "Identical services that only read",
+        "subtitle": "Add copies behind the load balancer as searches grow.",
+        "focus": ["lb", "lbs1", "lbs2"],
+        "callouts": { "lb": "round robin over ready services" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1"], "label": "search", "kind": "request", "info": "Any service can answer any search: none holds data the others lack." },
+          { "path": ["phones", "lb", "lbs2"], "label": "search", "kind": "request", "info": "The next one goes to the other service." }
+        ]
+      },
+      {
+        "title": "Busy cells come from the cache",
+        "subtitle": "The same cells are asked for all day, so Redis answers most.",
+        "focus": ["lbs1", "lbs2", "cache", "replica"],
+        "badges": { "cache": "hit rate climbing" },
+        "callouts": { "replica": "only misses reach here" },
+        "packets": [
+          { "path": ["lbs1", "cache"], "label": "MGET geo:6:...", "kind": "request", "info": "Nine keys in one round trip." },
+          { "path": ["cache", "lbs1"], "label": "9 hits", "kind": "response", "info": "Soho's cells were cached by an earlier search." },
+          { "path": ["lbs2", "replica"], "label": "SELECT cell gcpuzu", "kind": "retry", "info": "A rarely searched cell in Greenwich is read from the replica." },
+          { "path": ["lbs2", "cache"], "label": "SET geo:6:gcpuzu", "kind": "internal", "info": "And kept for the next search there." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Writes, updates and sharding",
+    "steps": [
+      {
+        "title": "A change: primary, replica, cache key",
+        "subtitle": "The business service writes once and drops the cell it touched.",
+        "focus": ["owners", "biz", "primary", "replica", "cache"],
+        "callouts": { "biz": "DEL geo:6:gcpvhc" },
+        "packets": [
+          { "path": ["owners", "biz"], "label": "PUT /places/48211", "kind": "request", "info": "A café in Soho moves two doors down." },
+          { "path": ["biz", "primary"], "label": "UPDATE places", "kind": "request", "info": "The new point and geohash are written to the primary." },
+          { "path": ["primary", "replica"], "label": "WAL record", "kind": "internal", "info": "Streaming replication copies it to the replica." },
+          { "path": ["biz", "cache"], "label": "DEL geo:6:gcpvhc", "kind": "internal", "info": "The cached cell is dropped; the next search reads it fresh." }
+        ]
+      },
+      {
+        "title": "A quadtree waits for its next rebuild",
+        "subtitle": "In-memory trees pick changes up when rebuilt, often nightly.",
+        "focus": ["replica", "lbs1", "lbs2"],
+        "badges": { "lbs1": "12 places not in tree", "lbs2": "12 places not in tree" },
+        "callouts": { "replica": "shard by region when one is not enough" },
+        "packets": [
+          { "path": ["replica", "lbs1"], "label": "rebuild: all places", "kind": "internal", "info": "The rebuilt tree includes every change since the last one." },
+          { "path": ["replica", "lbs2"], "label": "rebuild: all places", "kind": "internal", "info": "Each service rebuilds and swaps in its new tree on its own." }
+        ]
+      }
+    ]
+  }
+]

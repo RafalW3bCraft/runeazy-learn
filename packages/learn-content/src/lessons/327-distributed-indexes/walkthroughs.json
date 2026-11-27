@@ -1,0 +1,885 @@
+[
+  {
+    "id": "baseline",
+    "title": "Eight shards, no lookup vindex",
+    "summary": "Checkout looks customer 4217 up by email. Without a vindex on email VTGate scatters to all 8 shards; one returns the row.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "Checkout looks customer 4217 up by email. Without a vindex on email VTGate scatters to all 8 shards; one returns the row. Vitess shards the customer table by customer_id; VTGate either scatters a query by email to every shard or reads a lookup vindex first.",
+      "facts": [
+        [
+          "Shard count",
+          "8"
+        ],
+        [
+          "Lookup vindex",
+          "Off"
+        ],
+        [
+          "Shards queried",
+          "8"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A lookup by email",
+        "subtitle": "No sharding key in the query.",
+        "show": [
+          "app",
+          "vtgate"
+        ],
+        "focus": [
+          "app",
+          "vtgate"
+        ],
+        "text": "At checkout the order service runs **SELECT * FROM customer WHERE email = 'ana@shop.io'**. The customer table is sharded by **customer_id** with the hash vindex across **8 shards**, and the query does not say which customer_id it wants. VTGate parses the query and looks in the VSchema for a vindex on email.",
+        "callouts": {
+          "vtgate": "8 shards"
+        },
+        "facts": [
+          [
+            "Shard count",
+            "8"
+          ],
+          [
+            "Lookup vindex",
+            "Off"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL from the order service",
+          "text": "SELECT * FROM customer WHERE email = 'ana@shop.io';"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "vtgate"
+            ],
+            "label": "by email",
+            "kind": "request",
+            "info": "The checkout lookup."
+          }
+        ]
+      },
+      {
+        "title": "Where the row lives",
+        "subtitle": "Hash of customer_id.",
+        "show": [
+          "home"
+        ],
+        "focus": [
+          "home"
+        ],
+        "text": "Customer **4217** was placed by the hash vindex: its keyspace_id is **551de109551cfcdb**, which falls in key range **40-60** at 8 shards. That shard’s MySQL has the row and a local index on email; every other shard has an email index too, over different customers.",
+        "callouts": {
+          "home": "shard 40-60"
+        },
+        "facts": [
+          [
+            "keyspace_id",
+            "551de109…"
+          ],
+          [
+            "Home shard",
+            "40-60"
+          ]
+        ],
+        "artefact": {
+          "title": "VSchema (excerpt)",
+          "text": "\"customer\": {\n  \"column_vindexes\": [\n    {\"column\": \"customer_id\", \"name\": \"hash\"}\n  ]\n}"
+        },
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "home"
+            ],
+            "label": "keyspace_id",
+            "kind": "request",
+            "info": "Placed by customer_id."
+          }
+        ]
+      },
+      {
+        "title": "Scatter to 8 shards",
+        "subtitle": "No vindex for email.",
+        "show": [
+          "s1",
+          "sn"
+        ],
+        "focus": [
+          "vtgate",
+          "s1",
+          "home",
+          "sn"
+        ],
+        "text": "No vindex covers email, so the plan is a **Scatter**: VTGate sends the query to all **8** shards in parallel. Each uses its local email index and answers quickly, but 7 of them answer with **no rows**, and VTGate must wait for the slowest before it can reply.",
+        "callouts": {
+          "vtgate": "8 queries"
+        },
+        "facts": [
+          [
+            "Shards queried",
+            "8"
+          ],
+          [
+            "Empty answers",
+            "7"
+          ]
+        ],
+        "artefact": {
+          "title": "vexplain plan (excerpt)",
+          "text": "\"OperatorType\": \"Route\",\n\"Variant\": \"Scatter\",\n\"Keyspace\": {\"Name\": \"commerce\", \"Sharded\": true}"
+        },
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "s1"
+            ],
+            "label": "scatter",
+            "kind": "request",
+            "info": "No rows here."
+          },
+          {
+            "path": [
+              "vtgate",
+              "sn"
+            ],
+            "label": "scatter",
+            "kind": "request",
+            "info": "No rows here either."
+          }
+        ]
+      },
+      {
+        "title": "8 shards queried",
+        "subtitle": "Scatter to 8 shards.",
+        "show": [],
+        "focus": [
+          "vtgate",
+          "home"
+        ],
+        "text": "The home shard 40-60 returns the one row through its local email index. In all, **8** shards ran the query, 7 of them for nothing. The cost grows with every shard added, and the reply waits for the slowest of them.",
+        "callouts": {
+          "home": "1 row"
+        },
+        "facts": [
+          [
+            "Shards queried",
+            "8"
+          ],
+          [
+            "Rows found",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "vexplain plan (excerpt)",
+          "text": "\"Variant\": \"Scatter\"\n# 8 shards, 1 row"
+        },
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "home"
+            ],
+            "label": "by email",
+            "kind": "request",
+            "info": "The shard with the row."
+          },
+          {
+            "path": [
+              "home",
+              "vtgate"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Found by the local index."
+          }
+        ]
+      },
+      {
+        "title": "What an insert costs",
+        "subtitle": "1 row, or 2 with the lookup.",
+        "show": [],
+        "focus": [
+          "app",
+          "vtgate",
+          "home"
+        ],
+        "text": "A new customer is **one write**, to the home shard chosen by the hash of customer_id. Each shard’s local email index is updated in the same MySQL transaction, which is why local indexes are cheap to keep and expensive to query.",
+        "callouts": {
+          "vtgate": "1 write"
+        },
+        "facts": [
+          [
+            "Writes per insert",
+            "1"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "home"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "One row, one shard."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Local indexes scatter, global ones route.",
+        "text": "The table is sharded by customer_id across 8 shards, each with a local index on email. A lookup by email scatters to **all 8 shards**; it is correct and simple, and it costs one query per shard.",
+        "callouts": {
+          "vtgate": "8 shards"
+        },
+        "facts": [
+          [
+            "Shards queried",
+            "8"
+          ],
+          [
+            "Shard count",
+            "8"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "vtgate"
+            ],
+            "label": "by email",
+            "kind": "request",
+            "info": "The next checkout."
+          },
+          {
+            "path": [
+              "home",
+              "vtgate"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "The customer."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "lookup",
+    "title": "A lookup vindex on email",
+    "summary": "The team adds a consistent_lookup_unique vindex on email. The same lookup costs one lookup query and one shard, and every insert writes a lookup row too.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The team adds a consistent_lookup_unique vindex on email. The same lookup costs one lookup query and one shard, and every insert writes a lookup row too. Vitess shards the customer table by customer_id; VTGate either scatters a query by email to every shard or reads a lookup vindex first.",
+      "facts": [
+        [
+          "Shard count",
+          "8"
+        ],
+        [
+          "Lookup vindex",
+          "On"
+        ],
+        [
+          "Shards queried",
+          "1"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A lookup by email",
+        "subtitle": "No sharding key in the query.",
+        "show": [
+          "app",
+          "vtgate"
+        ],
+        "focus": [
+          "app",
+          "vtgate"
+        ],
+        "text": "At checkout the order service runs **SELECT * FROM customer WHERE email = 'ana@shop.io'**. The customer table is sharded by **customer_id** with the hash vindex across **8 shards**, and the query does not say which customer_id it wants. VTGate parses the query and looks in the VSchema for a vindex on email.",
+        "callouts": {
+          "vtgate": "8 shards"
+        },
+        "facts": [
+          [
+            "Shard count",
+            "8"
+          ],
+          [
+            "Lookup vindex",
+            "On"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL from the order service",
+          "text": "SELECT * FROM customer WHERE email = 'ana@shop.io';"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "vtgate"
+            ],
+            "label": "by email",
+            "kind": "request",
+            "info": "The checkout lookup."
+          }
+        ]
+      },
+      {
+        "title": "Where the row lives",
+        "subtitle": "Hash of customer_id.",
+        "show": [
+          "home"
+        ],
+        "focus": [
+          "home"
+        ],
+        "text": "Customer **4217** was placed by the hash vindex: its keyspace_id is **551de109551cfcdb**, which falls in key range **40-60** at 8 shards. That shard’s MySQL has the row and a local index on email; every other shard has an email index too, over different customers.",
+        "callouts": {
+          "home": "shard 40-60"
+        },
+        "facts": [
+          [
+            "keyspace_id",
+            "551de109…"
+          ],
+          [
+            "Home shard",
+            "40-60"
+          ]
+        ],
+        "artefact": {
+          "title": "VSchema (excerpt)",
+          "text": "\"customer\": {\n  \"column_vindexes\": [\n    {\"column\": \"customer_id\", \"name\": \"hash\"},\n    {\"column\": \"email\", \"name\": \"customer_email_idx\"}\n  ]\n}"
+        },
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "home"
+            ],
+            "label": "keyspace_id",
+            "kind": "request",
+            "info": "Placed by customer_id."
+          }
+        ]
+      },
+      {
+        "title": "Read the lookup row",
+        "subtitle": "email -> keyspace_id.",
+        "show": [
+          "lookup"
+        ],
+        "focus": [
+          "vtgate",
+          "lookup"
+        ],
+        "text": "The email column has a **consistent_lookup_unique** vindex. VTGate first reads the lookup table, one row per email, in the unsharded lookup keyspace: ana@shop.io maps to keyspace_id 551de109…. That single query turns the email into a shard.",
+        "callouts": {
+          "lookup": "1 lookup"
+        },
+        "facts": [
+          [
+            "Lookups",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Lookup query (VTGate)",
+          "text": "select email, keyspace_id from customer_email_idx\n where email in ('ana@shop.io')"
+        },
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "lookup"
+            ],
+            "label": "email?",
+            "kind": "internal",
+            "info": "The global index."
+          },
+          {
+            "path": [
+              "lookup",
+              "vtgate"
+            ],
+            "label": "551de109…",
+            "kind": "response",
+            "info": "The keyspace_id."
+          }
+        ]
+      },
+      {
+        "title": "1 shard queried",
+        "subtitle": "Lookup to 1 shard (40-60).",
+        "show": [],
+        "focus": [
+          "vtgate",
+          "home"
+        ],
+        "text": "The home shard 40-60 returns the one row through its local email index. In all, **1** shard ran the query plus one lookup query on the unsharded lookup keyspace. The cost stays the same however many shards the keyspace grows to, because the lookup names the shard.",
+        "callouts": {
+          "home": "1 row"
+        },
+        "facts": [
+          [
+            "Shards queried",
+            "1"
+          ],
+          [
+            "Rows found",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "vexplain plan (excerpt)",
+          "text": "\"Variant\": \"EqualUnique\",\n\"Vindex\": \"customer_email_idx\""
+        },
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "home"
+            ],
+            "label": "by email",
+            "kind": "request",
+            "info": "The shard with the row."
+          },
+          {
+            "path": [
+              "home",
+              "vtgate"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Found by the local index."
+          }
+        ]
+      },
+      {
+        "title": "What an insert costs",
+        "subtitle": "1 row, or 2 with the lookup.",
+        "show": [],
+        "focus": [
+          "app",
+          "vtgate",
+          "lookup",
+          "home"
+        ],
+        "text": "A new customer is **two writes**: the lookup row first, in its own transaction, then the customer row on its home shard. No two-phase commit; if the second write fails, an orphan lookup row is left and later reads ignore it because no customer row owns it.",
+        "callouts": {
+          "vtgate": "2 writes"
+        },
+        "facts": [
+          [
+            "Writes per insert",
+            "2"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "lookup"
+            ],
+            "label": "lookup row",
+            "kind": "internal",
+            "info": "Written first."
+          },
+          {
+            "path": [
+              "vtgate",
+              "home"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Then the customer row."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Local indexes scatter, global ones route.",
+        "text": "The table is sharded by customer_id across 8 shards, each with a local index on email. The lookup vindex turns an email into a keyspace_id, so a lookup costs **1 lookup and 1 shard** and every insert writes two rows.",
+        "callouts": {
+          "vtgate": "1 shard"
+        },
+        "facts": [
+          [
+            "Shards queried",
+            "1"
+          ],
+          [
+            "Shard count",
+            "8"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "vtgate"
+            ],
+            "label": "by email",
+            "kind": "request",
+            "info": "The next checkout."
+          },
+          {
+            "path": [
+              "home",
+              "vtgate"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "The customer."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "resharded",
+    "title": "Resharding to sixteen makes it worse",
+    "summary": "Traffic grows and the keyspace is resharded from 8 to 16 shards. Queries by customer_id get faster; the email lookup now costs 16 queries.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Traffic grows and the keyspace is resharded from 8 to 16 shards. Queries by customer_id get faster; the email lookup now costs 16 queries. Vitess shards the customer table by customer_id; VTGate either scatters a query by email to every shard or reads a lookup vindex first.",
+      "facts": [
+        [
+          "Shard count",
+          "16"
+        ],
+        [
+          "Lookup vindex",
+          "Off"
+        ],
+        [
+          "Shards queried",
+          "16"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A lookup by email",
+        "subtitle": "No sharding key in the query.",
+        "show": [
+          "app",
+          "vtgate"
+        ],
+        "focus": [
+          "app",
+          "vtgate"
+        ],
+        "text": "At checkout the order service runs **SELECT * FROM customer WHERE email = 'ana@shop.io'**. The customer table is sharded by **customer_id** with the hash vindex across **16 shards**, and the query does not say which customer_id it wants. VTGate parses the query and looks in the VSchema for a vindex on email.",
+        "callouts": {
+          "vtgate": "16 shards"
+        },
+        "facts": [
+          [
+            "Shard count",
+            "16"
+          ],
+          [
+            "Lookup vindex",
+            "Off"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL from the order service",
+          "text": "SELECT * FROM customer WHERE email = 'ana@shop.io';"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "vtgate"
+            ],
+            "label": "by email",
+            "kind": "request",
+            "info": "The checkout lookup."
+          }
+        ]
+      },
+      {
+        "title": "Where the row lives",
+        "subtitle": "Hash of customer_id.",
+        "show": [
+          "home"
+        ],
+        "focus": [
+          "home"
+        ],
+        "text": "Customer **4217** was placed by the hash vindex: its keyspace_id is **551de109551cfcdb**, which falls in key range **50-60** at 16 shards. That shard’s MySQL has the row and a local index on email; every other shard has an email index too, over different customers.",
+        "callouts": {
+          "home": "shard 50-60"
+        },
+        "facts": [
+          [
+            "keyspace_id",
+            "551de109…"
+          ],
+          [
+            "Home shard",
+            "50-60"
+          ]
+        ],
+        "artefact": {
+          "title": "VSchema (excerpt)",
+          "text": "\"customer\": {\n  \"column_vindexes\": [\n    {\"column\": \"customer_id\", \"name\": \"hash\"}\n  ]\n}"
+        },
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "home"
+            ],
+            "label": "keyspace_id",
+            "kind": "request",
+            "info": "Placed by customer_id."
+          }
+        ]
+      },
+      {
+        "title": "Scatter to 16 shards",
+        "subtitle": "No vindex for email.",
+        "show": [
+          "s1",
+          "sn"
+        ],
+        "focus": [
+          "vtgate",
+          "s1",
+          "home",
+          "sn"
+        ],
+        "text": "No vindex covers email, so the plan is a **Scatter**: VTGate sends the query to all **16** shards in parallel. Each uses its local email index and answers quickly, but 15 of them answer with **no rows**, and VTGate must wait for the slowest before it can reply.",
+        "callouts": {
+          "vtgate": "16 queries"
+        },
+        "facts": [
+          [
+            "Shards queried",
+            "16"
+          ],
+          [
+            "Empty answers",
+            "15"
+          ]
+        ],
+        "artefact": {
+          "title": "vexplain plan (excerpt)",
+          "text": "\"OperatorType\": \"Route\",\n\"Variant\": \"Scatter\",\n\"Keyspace\": {\"Name\": \"commerce\", \"Sharded\": true}"
+        },
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "s1"
+            ],
+            "label": "scatter",
+            "kind": "request",
+            "info": "No rows here."
+          },
+          {
+            "path": [
+              "vtgate",
+              "sn"
+            ],
+            "label": "scatter",
+            "kind": "request",
+            "info": "No rows here either."
+          }
+        ]
+      },
+      {
+        "title": "16 shards queried",
+        "subtitle": "Scatter to 16 shards.",
+        "show": [],
+        "focus": [
+          "vtgate",
+          "home"
+        ],
+        "text": "The home shard 50-60 returns the one row through its local email index. In all, **16** shards ran the query, 15 of them for nothing. The cost grows with every shard added, and the reply waits for the slowest of them.",
+        "callouts": {
+          "home": "1 row"
+        },
+        "facts": [
+          [
+            "Shards queried",
+            "16"
+          ],
+          [
+            "Rows found",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "vexplain plan (excerpt)",
+          "text": "\"Variant\": \"Scatter\"\n# 16 shards, 1 row"
+        },
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "home"
+            ],
+            "label": "by email",
+            "kind": "request",
+            "info": "The shard with the row."
+          },
+          {
+            "path": [
+              "home",
+              "vtgate"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Found by the local index."
+          }
+        ]
+      },
+      {
+        "title": "What an insert costs",
+        "subtitle": "1 row, or 2 with the lookup.",
+        "show": [],
+        "focus": [
+          "app",
+          "vtgate",
+          "home"
+        ],
+        "text": "A new customer is **one write**, to the home shard chosen by the hash of customer_id. Each shard’s local email index is updated in the same MySQL transaction, which is why local indexes are cheap to keep and expensive to query.",
+        "callouts": {
+          "vtgate": "1 write"
+        },
+        "facts": [
+          [
+            "Writes per insert",
+            "1"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "vtgate",
+              "home"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "One row, one shard."
+          }
+        ]
+      },
+      {
+        "title": "2,000 lookups a second",
+        "subtitle": "32,000 MySQL queries a second.",
+        "show": [],
+        "focus": [
+          "app",
+          "vtgate",
+          "s1",
+          "sn"
+        ],
+        "text": "At the evening peak checkout does **2,000** email lookups a second. Each scatters to 16 shards: **32,000** MySQL queries a second, **30,000** of them returning nothing, and every lookup waits for the slowest of the 16. Before the reshard it was 16,000. Adding shards added load. The fix is the lookup vindex: 2,000 lookup queries plus 2,000 single-shard queries.",
+        "callouts": {
+          "vtgate": "32,000/s"
+        },
+        "facts": [
+          [
+            "Scatter at 16 shards",
+            "32,000/s"
+          ],
+          [
+            "With lookup vindex",
+            "4,000/s"
+          ]
+        ],
+        "artefact": {
+          "title": "Arithmetic",
+          "text": "2000 lookups/s x 16 shards = 32000 queries/s\n2000 lookups/s x (1 lookup + 1 shard) = 4000 queries/s"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "vtgate"
+            ],
+            "label": "2,000/s",
+            "kind": "request",
+            "info": "Peak checkout traffic."
+          },
+          {
+            "path": [
+              "vtgate",
+              "sn"
+            ],
+            "label": "scatter",
+            "kind": "request",
+            "info": "Sixteen copies of each."
+          },
+          {
+            "path": [
+              "sn",
+              "vtgate"
+            ],
+            "label": "0 rows",
+            "kind": "error",
+            "info": "Fifteen empty answers."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Local indexes scatter, global ones route.",
+        "text": "The table is sharded by customer_id across 16 shards, each with a local index on email. A lookup by email scatters to **all 16 shards**; it is correct and simple, and it costs one query per shard.",
+        "callouts": {
+          "vtgate": "16 shards"
+        },
+        "facts": [
+          [
+            "Shards queried",
+            "16"
+          ],
+          [
+            "Shard count",
+            "16"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "vtgate"
+            ],
+            "label": "by email",
+            "kind": "request",
+            "info": "The next checkout."
+          },
+          {
+            "path": [
+              "home",
+              "vtgate"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "The customer."
+          }
+        ]
+      }
+    ]
+  }
+]

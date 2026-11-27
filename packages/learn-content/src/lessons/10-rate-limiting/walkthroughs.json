@@ -1,0 +1,2559 @@
+[
+  {
+    "id": "three-a-second",
+    "title": "Limiting each client to three requests a second",
+    "summary": "Read the two lines of NGINX config that set a limit per client, and follow a normal user through them.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "The shop's API server can handle about **8 requests a second** in total. Nothing stops a single client from sending more than that all by itself.\n\nA **rate limiter** stands in front of the API and gives every client its own allowance. In this example you read the two lines of NGINX config that set the allowance, and follow a normal user through it, including the moment a page fires five requests at once.",
+      "facts": [
+        [
+          "Rate limiter",
+          "NGINX (limit_req)"
+        ],
+        [
+          "Allowance",
+          "3 requests a second per client address"
+        ],
+        [
+          "Burst",
+          "5 extra, passed on at once"
+        ],
+        [
+          "Over the limit",
+          "429 Too Many Requests"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Every request passes NGINX first",
+        "subtitle": "The limiter stands in front of the API",
+        "show": [
+          "user",
+          "limiter",
+          "api"
+        ],
+        "callouts": {
+          "limiter": "checks the allowance, then forwards"
+        },
+        "text": "A customer at `198.51.100.24` opens shop.example.com. Their browser asks the API for the product list.\n\nThe request does not go to the API server directly. It arrives at **NGINX**, which decides in well under a millisecond whether this client is within its allowance. If it is, NGINX forwards the request to the Node.js API and passes the answer back.\n\nThe API server can handle about **8 requests a second**. Past that it slows down and fails for everyone. The limiter's job is to make sure no single client can use all of that.",
+        "facts": [
+          [
+            "Client address",
+            "198.51.100.24"
+          ],
+          [
+            "API capacity",
+            "about 8 requests a second, in total"
+          ],
+          [
+            "The check takes",
+            "well under 1 ms"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter"
+            ],
+            "label": "GET /api/products",
+            "kind": "request",
+            "info": "User → NGINX: GET /api/products"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products",
+            "kind": "request",
+            "info": "NGINX → API server: within the limit, forwarded"
+          },
+          {
+            "path": [
+              "api",
+              "limiter"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → NGINX: 200 OK"
+          },
+          {
+            "path": [
+              "limiter",
+              "user"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "NGINX → user: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log",
+          "text": "198.51.100.24 - - [13/Nov/2026:12:00:01 +0000]\n    \"GET /api/products HTTP/1.1\" 200 1843 \"-\"\n    \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) ... Chrome/142.0.0.0\""
+        }
+      },
+      {
+        "title": "The rule: two lines of config",
+        "subtitle": "Who is counted, and how fast they may go",
+        "focus": [
+          "limiter"
+        ],
+        "callouts": {
+          "limiter": "one counter per client address"
+        },
+        "text": "The first line, `limit_req_zone`, says **what to count and how fast**. `$binary_remote_addr` is the address of the client, so every address is counted separately. `zone=api:10m` reserves 10 MB of memory for the counters, enough for about 160,000 addresses. `rate=3r/s` is the allowance: 3 requests a second.\n\nThe line `limit_req` switches the rule on for everything under `/api/` and allows a **burst** of 5. More on that in a moment.\n\n`limit_req_status 429` picks the answer for a client that is over the limit: **429 Too Many Requests**. Without that line NGINX answers 503, which looks as if the shop itself were broken.",
+        "facts": [
+          [
+            "Counted per",
+            "client address"
+          ],
+          [
+            "Rate",
+            "3 requests a second"
+          ],
+          [
+            "Burst",
+            "5"
+          ],
+          [
+            "Over the limit",
+            "429 (NGINX's default is 503)"
+          ]
+        ],
+        "artefact": {
+          "title": "/etc/nginx/conf.d/shop.conf",
+          "text": "limit_req_zone $binary_remote_addr zone=api:10m rate=3r/s;\nlimit_req_status 429;\n\nserver {\n    server_name shop.example.com;\n    location /api/ {\n        limit_req zone=api burst=5 nodelay;\n        proxy_pass http://10.0.2.11:3000;\n    }\n}"
+        }
+      },
+      {
+        "title": "Each client address gets its own allowance",
+        "subtitle": "NGINX keeps a counter (a bucket) per address",
+        "focus": [
+          "user",
+          "limiter",
+          "api"
+        ],
+        "badges": {
+          "limiter": "user: 5 of 6 tokens"
+        },
+        "callouts": {
+          "limiter": "takes 1 token from this address's bucket"
+        },
+        "text": "Picture a small **bucket of tokens** for every client address. With this config the bucket holds **6 tokens**: 1, plus the burst of 5.\n\nEvery request takes one token. Tokens come back at the rate: **3 a second**, which is one every 333 ms, until the bucket is full again. A request that finds the bucket empty is rejected.\n\nThe customer's request takes one token, 5 are left, and the request goes through.\n\nNGINX's own documentation calls this method a *leaky bucket*. With `nodelay`, as here, it behaves like the token bucket just described, which is easier to picture.",
+        "facts": [
+          [
+            "Bucket for 198.51.100.24",
+            "6 tokens when full"
+          ],
+          [
+            "Each request",
+            "takes 1 token"
+          ],
+          [
+            "Refill",
+            "1 token every 333 ms"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → NGINX: GET /api/cart, takes 1 token"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "NGINX → API server: forwarded"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "user"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK"
+          }
+        ]
+      },
+      {
+        "title": "A page load: five requests at once",
+        "subtitle": "This is what the extra allowance (the burst) is for",
+        "focus": [
+          "user",
+          "limiter",
+          "api"
+        ],
+        "badges": {
+          "limiter": "user: 1 of 6 tokens"
+        },
+        "callouts": {
+          "user": "5 requests at once, then quiet"
+        },
+        "text": "The customer opens a product page. The page needs five things from the API **at the same moment**: the product, its price, the stock, the reviews and the cart.\n\nPeople do not send requests evenly. They send a handful at once, then nothing while they read. `burst=5` exists for exactly this. The bucket is full after a quiet moment, so all five requests find a token and pass straight through.\n\nWhile the customer reads the page, the bucket refills. Two seconds later it is full again.",
+        "facts": [
+          [
+            "Requests in the same instant",
+            "5"
+          ],
+          [
+            "Tokens before",
+            "6"
+          ],
+          [
+            "Tokens after",
+            "1"
+          ],
+          [
+            "Rejected",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products/42",
+            "kind": "request",
+            "info": "User → API server: the product"
+          },
+          {
+            "path": [
+              "user",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/prices/42",
+            "kind": "request",
+            "info": "User → API server: its price"
+          },
+          {
+            "path": [
+              "user",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/stock/42",
+            "kind": "request",
+            "info": "User → API server: the stock"
+          },
+          {
+            "path": [
+              "user",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/reviews?product=42",
+            "kind": "request",
+            "info": "User → API server: the reviews"
+          },
+          {
+            "path": [
+              "user",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → API server: the cart"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "user"
+            ],
+            "label": "200 OK (all five)",
+            "kind": "response",
+            "info": "API server → user: five answers, all 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log (address, time, request, status)",
+          "text": "198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/products/42\" 200\n198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/prices/42\" 200\n198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/stock/42\" 200\n198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/reviews?product=42\" 200\n198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/cart\" 200"
+        }
+      },
+      {
+        "title": "The same page with no extra allowance",
+        "subtitle": "Why the rule is not simply \"3 a second\"",
+        "focus": [
+          "user",
+          "limiter"
+        ],
+        "badges": {
+          "limiter": "what if: no burst"
+        },
+        "callouts": {
+          "limiter": "no burst: one request per 333 ms, no more"
+        },
+        "text": "Suppose the config said only `limit_req zone=api;` with no burst. NGINX does not count \"3 in each second\". It spaces requests out: at `3r/s`, **one request every 333 ms**. A request that arrives sooner is over the limit.\n\nSo of the five requests the page fires together, the first passes and **four are rejected**. The page appears with no price, no stock and no reviews, for a customer who did nothing wrong.\n\nWith `burst=5` but without `nodelay`, nothing is rejected, but NGINX holds the extra requests back and lets one go every 333 ms. The fifth waits 1.3 seconds. `burst=5 nodelay` passes the handful on at once and still holds the long-run rate at 3 a second.",
+        "facts": [
+          [
+            "No burst",
+            "1 passes, 4 get 429"
+          ],
+          [
+            "burst=5",
+            "all pass, the 5th waits 1.3 s"
+          ],
+          [
+            "burst=5 nodelay",
+            "all pass at once"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter"
+            ],
+            "label": "GET /api/prices/42",
+            "kind": "request",
+            "info": "No burst: the second request comes less than 333 ms after the first, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "user"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → user: 429 Too Many Requests"
+          },
+          {
+            "path": [
+              "user",
+              "limiter"
+            ],
+            "label": "GET /api/stock/42",
+            "kind": "request",
+            "info": "No burst: the third request is rejected too",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "user"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → user: 429 Too Many Requests"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log with \"limit_req zone=api;\"",
+          "text": "198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/products/42\" 200\n198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/prices/42\" 429\n198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/stock/42\" 429\n198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/reviews?product=42\" 429\n198.51.100.24 [13/Nov/2026:12:00:09] \"GET /api/cart\" 429"
+        }
+      },
+      {
+        "title": "A normal user never notices",
+        "subtitle": "What you tune, and what to remember",
+        "badges": {
+          "limiter": "user: 6 of 6 tokens"
+        },
+        "callouts": {
+          "user": "never sees the limiter at all"
+        },
+        "text": "This customer sends 1 or 2 requests a second on average, in small bursts. The rule allows 3 a second with a burst of 5, so they never see a 429. A good limit is **invisible to real users**.\n\nYou tune three things. The **rate** should sit above what a real person needs and below what the server can take from one client. The **burst** should cover one page load. The **key** decides who shares a bucket: here, each address has its own.\n\nOne detail to remember: NGINX just answers 429. It does not tell the client when to come back unless you add a `Retry-After` header yourself. The next example shows a client that does hit the limit.",
+        "facts": [
+          [
+            "This user sends",
+            "1 to 2 requests a second"
+          ],
+          [
+            "Allowed",
+            "3 a second, burst 5"
+          ],
+          [
+            "429s seen by this user",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=2",
+            "kind": "request",
+            "info": "User → API server: the next page of products"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "user"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "scraper-hits-the-limit",
+    "title": "A script floods the API with requests",
+    "summary": "A script sends 10 requests a second. See where they stop, what NGINX logs, and why the normal user is fine.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "Someone points a script at the shop to copy the whole catalogue. It sends **10 requests a second**, without pause. The API server can handle about 8 in total, so without a limit this one script would slow the shop down for everyone.\n\nIn this example you watch the limiter stop most of those requests before they reach the API, read the log lines it writes, and check on a normal user at the same time.",
+      "facts": [
+        [
+          "The bot",
+          "python-requests, 10 requests a second"
+        ],
+        [
+          "Its address",
+          "198.51.100.66"
+        ],
+        [
+          "Allowed through",
+          "3 a second"
+        ],
+        [
+          "Rejected",
+          "7 a second, with 429"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A script starts copying the catalogue",
+        "subtitle": "The first requests pass on the extra allowance",
+        "show": [
+          "bot",
+          "limiter",
+          "api"
+        ],
+        "badges": {
+          "limiter": "bot: bucket draining"
+        },
+        "callouts": {
+          "bot": "one request every 100 ms, no pauses"
+        },
+        "text": "At 12:00:04 a Python script at `198.51.100.66` starts requesting catalogue pages: page 1, page 2, page 3, **one every 100 ms**.\n\nTo NGINX this is just another address, with its own full bucket of 6 tokens. The first requests each find a token and go through to the API like anyone else's.\n\nBut the script takes 10 tokens a second and only 3 a second come back. The bucket is draining.",
+        "facts": [
+          [
+            "Bot sends",
+            "10 requests a second"
+          ],
+          [
+            "Tokens come back",
+            "3 a second"
+          ],
+          [
+            "Bucket",
+            "6 tokens, draining"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "bot",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=1",
+            "kind": "request",
+            "info": "Bot → API server: page 1, a token was free"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=2",
+            "kind": "request",
+            "info": "Bot → API server: page 2, a token was free"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=3",
+            "kind": "request",
+            "info": "Bot → API server: page 3, a token was free"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "bot"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → bot: 200 OK for each page so far"
+          }
+        ],
+        "artefact": {
+          "title": "scrape.py (on the bot's machine)",
+          "text": "import requests\n\npage = 1\nwhile True:\n    requests.get(f\"http://shop.example.com/api/products?page={page}\")\n    page += 1        # no pause, and nobody looks at the status code"
+        }
+      },
+      {
+        "title": "The allowance runs out: too many requests (429)",
+        "subtitle": "The ninth request is turned away at the door",
+        "focus": [
+          "bot",
+          "limiter"
+        ],
+        "badges": {
+          "limiter": "bot: 0 tokens"
+        },
+        "callouts": {
+          "limiter": "no token: answers 429 itself"
+        },
+        "text": "After 8 requests in 700 ms the bucket is empty. The ninth request finds no token.\n\nNGINX does not forward it. It answers by itself, immediately: **429 Too Many Requests**. The API server never sees the request and spends nothing on it.\n\nNGINX also writes a line to its **error log**. This is the line an engineer searches for when someone reports 429s: `limiting requests`, the zone name, and the `client:` address that went over. `excess` is how far over the rate that client is.",
+        "facts": [
+          [
+            "Passed so far",
+            "8 requests in 700 ms"
+          ],
+          [
+            "Request 9",
+            "429 Too Many Requests"
+          ],
+          [
+            "Reached the API",
+            "no"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=9",
+            "kind": "request",
+            "info": "Bot → NGINX: page 9, no token, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "bot"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → bot: 429 Too Many Requests"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/error.log",
+          "text": "2026/11/13 12:00:04 [error] 31#31: *1042 limiting requests,\n    excess: 5.600 by zone \"api\", client: 198.51.100.66,\n    server: shop.example.com,\n    request: \"GET /api/products?page=9 HTTP/1.1\",\n    host: \"shop.example.com\""
+        }
+      },
+      {
+        "title": "Each second, three get through and seven are refused",
+        "subtitle": "The steady state, second after second",
+        "focus": [
+          "bot",
+          "limiter",
+          "api"
+        ],
+        "badges": {
+          "limiter": "3 pass · 7 rejected / s"
+        },
+        "callouts": {
+          "api": "gets 3 requests a second from the bot"
+        },
+        "text": "The script does not slow down, so every second now looks the same: a token comes back every 333 ms, the next request takes it and passes, and the two or three requests behind it are rejected.\n\nOut of 10 requests a second, **3 reach the API and 7 get 429**. The script can send as fast as it likes. What comes out on the other side of the limiter is never more than the allowed rate.\n\nThe access log shows it clearly. The last field is the client's **user agent**, the name the program gives itself. `python-requests/2.32.3` gives the script away. A real browser says `Mozilla/5.0 ... Chrome/...`.",
+        "facts": [
+          [
+            "Bot sends",
+            "10 a second"
+          ],
+          [
+            "Pass",
+            "3 a second"
+          ],
+          [
+            "Rejected with 429",
+            "7 a second"
+          ],
+          [
+            "Load on the API from the bot",
+            "3 a second, not 10"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=10",
+            "kind": "request",
+            "info": "Bot → NGINX: page 10, no token, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "bot"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → bot: 429 Too Many Requests"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=11",
+            "kind": "request",
+            "info": "Bot → API server: page 11, a token was free"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "bot"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → bot: 200 OK for page 11"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=12",
+            "kind": "request",
+            "info": "Bot → NGINX: page 12, no token, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "bot"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → bot: 429 Too Many Requests"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log",
+          "text": "198.51.100.66 - - [13/Nov/2026:12:00:04 +0000]\n    \"GET /api/products?page=10 HTTP/1.1\" 429 169 \"-\" \"python-requests/2.32.3\"\n198.51.100.66 - - [13/Nov/2026:12:00:05 +0000]\n    \"GET /api/products?page=11 HTTP/1.1\" 200 1843 \"-\" \"python-requests/2.32.3\"\n198.51.100.66 - - [13/Nov/2026:12:00:05 +0000]\n    \"GET /api/products?page=12 HTTP/1.1\" 429 169 \"-\" \"python-requests/2.32.3\""
+        }
+      },
+      {
+        "title": "The normal user is untouched",
+        "subtitle": "A separate bucket for a separate address",
+        "show": [
+          "user"
+        ],
+        "badges": {
+          "limiter": "bot: 0 · user: 6 tokens"
+        },
+        "callouts": {
+          "user": "own address, own bucket: all 200"
+        },
+        "text": "While the script is being turned away, the customer from the first example opens a product page.\n\nTheir requests come from a different address, `198.51.100.24`, so NGINX looks in a **different bucket**. That bucket is full. The customer's requests pass, in the same second in which the script gets 429 after 429.\n\nThis is the whole point of limiting **per client** instead of in total: the heavy client pays for its own behaviour, and nobody else does. The API now carries 3 requests a second from the script plus 1 or 2 from the customer, well under the 8 it can handle.",
+        "facts": [
+          [
+            "Bucket for 198.51.100.66 (bot)",
+            "empty"
+          ],
+          [
+            "Bucket for 198.51.100.24 (user)",
+            "full"
+          ],
+          [
+            "API load",
+            "about 5 of 8 requests a second"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products/42",
+            "kind": "request",
+            "info": "User → API server: passes, their own bucket is full"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "user"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=13",
+            "kind": "request",
+            "info": "Bot → NGINX: page 13, no token, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "bot"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → bot: 429 Too Many Requests"
+          }
+        ]
+      },
+      {
+        "title": "What the script gets back",
+        "subtitle": "A status code, an HTML page and no advice",
+        "focus": [
+          "bot",
+          "limiter"
+        ],
+        "callouts": {
+          "bot": "ignores the 429 and keeps sending"
+        },
+        "text": "Here is the rejected response in full. Three things are worth knowing.\n\nThe status is **429** only because the config says `limit_req_status 429`. The body is NGINX's small built-in **HTML error page**, not JSON, so an API client that expects JSON will trip over it.\n\nAnd there is **no `Retry-After` header**. NGINX does not tell the client when to try again. A well-behaved client that gets a 429 waits, then retries more slowly. This script ignores the status and keeps going, which costs it 7 failed requests a second and costs the shop almost nothing.",
+        "facts": [
+          [
+            "Status",
+            "429 Too Many Requests"
+          ],
+          [
+            "Body",
+            "NGINX's HTML error page, 169 bytes"
+          ],
+          [
+            "Retry-After",
+            "not sent unless you add it"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=14",
+            "kind": "request",
+            "info": "Bot → NGINX: page 14, no token, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "bot"
+            ],
+            "label": "429 (HTML page)",
+            "kind": "error",
+            "info": "NGINX → bot: 429 with an HTML error page"
+          }
+        ],
+        "artefact": {
+          "title": "curl -i http://shop.example.com/api/products?page=14",
+          "text": "HTTP/1.1 429 Too Many Requests\nServer: nginx/1.26.2\nDate: Fri, 13 Nov 2026 12:00:05 GMT\nContent-Type: text/html\nContent-Length: 169\nConnection: keep-alive\n\n<html>\n<head><title>429 Too Many Requests</title></head>\n..."
+        }
+      },
+      {
+        "title": "What the limiter did, and what it cannot do",
+        "subtitle": "Cheap protection with known limits",
+        "badges": {
+          "limiter": "bot: 0 · user: 6 tokens"
+        },
+        "callouts": {
+          "limiter": "3 a second per address, whoever asks"
+        },
+        "text": "Without the limiter, the script's 10 requests a second plus normal traffic would push the API past its 8 a second, and **every** customer would get slow pages and errors. With it, the script is held to 3 a second and nobody else notices.\n\n**What it costs:** almost nothing to run. Each check is one lookup in memory. The real cost is choosing the numbers: too strict and real users get 429, too loose and the limit protects nothing.\n\n**What it cannot do:** each address gets its own bucket, so an attacker with 1,000 addresses gets 1,000 buckets. A rate limit stops one greedy client. A flood from many machines needs other tools.\n\nTo tell polite clients when to come back, add a `Retry-After` header as shown below.",
+        "facts": [
+          [
+            "Bot held to",
+            "3 requests a second"
+          ],
+          [
+            "Normal users affected",
+            "none"
+          ],
+          [
+            "Does not stop",
+            "many addresses at once"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → API server: passes as always"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "user"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=16",
+            "kind": "request",
+            "info": "Bot → NGINX: page 16, no token, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "bot"
+            ],
+            "label": "429 + Retry-After: 1",
+            "kind": "error",
+            "info": "NGINX → bot: 429, now with Retry-After: 1"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/nginx/conf.d/shop.conf",
+          "text": "location /api/ {\n    limit_req zone=api burst=5 nodelay;\n    error_page 429 = @limited;\n    proxy_pass http://10.0.2.11:3000;\n}\nlocation @limited {\n    add_header Retry-After 1 always;\n    return 429;\n}"
+        }
+      }
+    ]
+  },
+  {
+    "id": "one-shared-bucket",
+    "title": "Everyone ends up sharing one allowance",
+    "summary": "A load balancer goes in front, and suddenly the bot gets normal users blocked. Two lines of config fix it.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The shop grows and puts a **load balancer** in front of its API hosts. Nobody touches the rate limit config. A day later customers start getting 429 errors on ordinary pages.\n\nThe limit is keyed on the client address, and NGINX now sees the **same address on every request**: the load balancer's. In this example you watch one scraper lock everyone out, find the clue in the log, and fix it with two lines.",
+      "facts": [
+        [
+          "New part",
+          "HAProxy load balancer, 10.0.0.5"
+        ],
+        [
+          "Symptom",
+          "normal users get 429"
+        ],
+        [
+          "Clue in the log",
+          "client: 10.0.0.5 on every line"
+        ],
+        [
+          "Fix",
+          "set_real_ip_from + real_ip_header"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A load balancer goes in front",
+        "subtitle": "NGINX no longer talks to customers directly",
+        "show": [
+          "shopper",
+          "lb",
+          "limiter",
+          "api"
+        ],
+        "callouts": {
+          "lb": "opens its own connection to NGINX"
+        },
+        "text": "The shop now runs two API hosts, so a load balancer (HAProxy) takes every request first and passes it on to one of them. Only one host is drawn here: NGINX with the rate limit, and the Node.js API behind it.\n\nA customer at `198.51.100.24` asks for the product list. It works exactly as before, with one difference that nobody thinks about: the connection that reaches NGINX is now opened **by the load balancer**, from `10.0.0.5`.\n\nThe rate limit config has not changed. It still counts per `$binary_remote_addr`.",
+        "facts": [
+          [
+            "Customer",
+            "198.51.100.24"
+          ],
+          [
+            "Load balancer, inside address",
+            "10.0.0.5"
+          ],
+          [
+            "Rate limit key",
+            "$binary_remote_addr, unchanged"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "lb"
+            ],
+            "label": "GET /api/products",
+            "kind": "request",
+            "info": "User → load balancer: GET /api/products"
+          },
+          {
+            "path": [
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/products",
+            "kind": "request",
+            "info": "Load balancer → NGINX: forwarded, from 10.0.0.5"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products",
+            "kind": "request",
+            "info": "NGINX → API server: within the limit, forwarded"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "lb",
+              "shopper"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK, back through the load balancer"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/haproxy/haproxy.cfg",
+          "text": "frontend shop\n    bind 203.0.113.10:80\n    default_backend api_hosts\n\nbackend api_hosts\n    option forwardfor       # adds X-Forwarded-For: <client address>\n    server api1 10.0.2.10:80 check\n    server api2 10.0.2.20:80 check"
+        }
+      },
+      {
+        "title": "NGINX sees one address for everybody",
+        "subtitle": "So it can no longer tell customers apart",
+        "focus": [
+          "shopper",
+          "lb",
+          "limiter",
+          "api"
+        ],
+        "badges": {
+          "limiter": "1 bucket: 10.0.0.5"
+        },
+        "callouts": {
+          "limiter": "every request looks like 10.0.0.5"
+        },
+        "text": "Look at NGINX's access log. The first field is the client address, the thing the limit is keyed on. Before the change it showed a different address for each customer. Now **every line says `10.0.0.5`**.\n\n`$binary_remote_addr` is the address at the other end of the connection. That used to be the customer. Now it is the load balancer, for every request from everyone.\n\nSo there is no longer one bucket per customer. There is **one bucket for the whole world**: 6 tokens, refilled at 3 a second, shared by every shopper. On a quiet day nobody notices.",
+        "facts": [
+          [
+            "Address NGINX sees",
+            "10.0.0.5, always"
+          ],
+          [
+            "Buckets in use",
+            "1, for everybody"
+          ],
+          [
+            "Shared allowance",
+            "3 requests a second in total"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "lb",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → API server: counted by NGINX as 10.0.0.5"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "lb",
+              "shopper"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK, back through the load balancer"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log (two different customers)",
+          "text": "10.0.0.5 - - [13/Nov/2026:14:02:11 +0000] \"GET /api/products HTTP/1.1\"\n    200 1843 \"-\" \"Mozilla/5.0 (Windows NT 10.0; ...) Chrome/142.0.0.0\"\n10.0.0.5 - - [13/Nov/2026:14:02:12 +0000] \"GET /api/cart HTTP/1.1\"\n    200 312 \"-\" \"Mozilla/5.0 (iPhone; ...) Mobile/15E148 Safari/604.1\""
+        }
+      },
+      {
+        "title": "The bot uses up the shared allowance",
+        "subtitle": "Its requests arrive from 10.0.0.5 too",
+        "show": [
+          "scraper"
+        ],
+        "focus": [
+          "scraper",
+          "lb",
+          "limiter",
+          "api"
+        ],
+        "badges": {
+          "limiter": "shared bucket: 0 tokens"
+        },
+        "callouts": {
+          "scraper": "drains a bucket it shares with everyone"
+        },
+        "text": "The scraper from the previous example comes back, still at 10 requests a second. Its requests also pass through the load balancer, so NGINX counts them in the same bucket as everyone else's.\n\nIn under a second the shared bucket is empty. From then on the bot takes most of the tokens as they come back, simply because it asks most often: 10 times a second, against a customer's 1 or 2.\n\nNGINX is doing exactly what the config says: no more than 3 requests a second from `10.0.0.5`.",
+        "facts": [
+          [
+            "Bot sends",
+            "10 requests a second"
+          ],
+          [
+            "Counted as",
+            "10.0.0.5, like everyone"
+          ],
+          [
+            "Shared bucket",
+            "empty"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=1",
+            "kind": "request",
+            "info": "Bot → API server: passes, takes a shared token"
+          },
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=2",
+            "kind": "request",
+            "info": "Bot → API server: passes, takes a shared token"
+          },
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=9",
+            "kind": "request",
+            "info": "Bot → NGINX: the shared bucket is empty, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "lb",
+              "scraper"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → bot: 429 Too Many Requests"
+          }
+        ]
+      },
+      {
+        "title": "A normal customer is refused (429)",
+        "subtitle": "Punished for someone else's traffic",
+        "focus": [
+          "shopper",
+          "lb",
+          "limiter"
+        ],
+        "badges": {
+          "limiter": "shared bucket: 0 tokens"
+        },
+        "callouts": {
+          "shopper": "did nothing wrong, still gets 429"
+        },
+        "text": "The customer opens a product page. Their requests reach NGINX, NGINX looks in the bucket for `10.0.0.5`, and it is empty. **429 Too Many Requests.** The page loads without prices or stock.\n\nThe customer has sent a handful of requests all day. The limiter was built to protect normal users from the bot. Now it lets the bot **shut them out**.\n\nThe error log holds the clue. Read the `client:` field: it is the load balancer's address, on every single line. When every rejection names the same internal address, the limiter is counting the wrong thing.",
+        "facts": [
+          [
+            "Customer's requests today",
+            "a handful"
+          ],
+          [
+            "Result",
+            "429 on most of them"
+          ],
+          [
+            "client: in the error log",
+            "10.0.0.5, every time"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/products/42",
+            "kind": "request",
+            "info": "User → NGINX: the shared bucket is empty, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "lb",
+              "shopper"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → user: 429 Too Many Requests"
+          },
+          {
+            "path": [
+              "shopper",
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/prices/42",
+            "kind": "request",
+            "info": "User → NGINX: rejected again",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "lb",
+              "shopper"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → user: 429 Too Many Requests"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/error.log",
+          "text": "2026/11/13 14:07:40 [error] 31#31: *88213 limiting requests,\n    excess: 5.412 by zone \"api\", client: 10.0.0.5,\n    server: shop.example.com,\n    request: \"GET /api/products/42 HTTP/1.1\",\n    host: \"shop.example.com\""
+        }
+      },
+      {
+        "title": "The fix: read the real address from the header",
+        "subtitle": "Two lines from NGINX's realip module",
+        "focus": [
+          "shopper",
+          "lb",
+          "limiter",
+          "api"
+        ],
+        "callouts": {
+          "lb": "adds X-Forwarded-For: 198.51.100.24"
+        },
+        "text": "The load balancer knows the real address, and it has been writing it into a header on every request all along: `X-Forwarded-For: 198.51.100.24`.\n\nTwo lines tell NGINX to use it. `real_ip_header X-Forwarded-For` says where the real address is. `set_real_ip_from 10.0.0.5` says **whose word to take for it**: only connections that come from the load balancer.\n\nThat second line matters. Anyone can type an `X-Forwarded-For` header. If NGINX believed it from any sender, the bot could claim a new address on every request and get a fresh bucket each time.\n\nAfter `nginx -s reload`, `$binary_remote_addr` is the customer's address again, and the `limit_req` lines work unchanged.",
+        "facts": [
+          [
+            "Header from the load balancer",
+            "X-Forwarded-For: 198.51.100.24"
+          ],
+          [
+            "Trusted sender",
+            "10.0.0.5 only"
+          ],
+          [
+            "Key after the fix",
+            "198.51.100.24"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "lb"
+            ],
+            "label": "GET /api/products/42",
+            "kind": "request",
+            "info": "User → load balancer: GET /api/products/42"
+          },
+          {
+            "path": [
+              "lb",
+              "limiter"
+            ],
+            "label": "GET + X-Forwarded-For",
+            "kind": "request",
+            "info": "Load balancer → NGINX: with X-Forwarded-For: 198.51.100.24"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products/42",
+            "kind": "request",
+            "info": "NGINX → API server: counted against 198.51.100.24, passes"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "lb",
+              "shopper"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK, back through the load balancer"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/nginx/conf.d/shop.conf",
+          "text": "set_real_ip_from 10.0.0.5;          # believe the header from here only\nreal_ip_header   X-Forwarded-For;   # the real client address is in it\n\n# unchanged:\nlimit_req_zone $binary_remote_addr zone=api:10m rate=3r/s;\nlimit_req_status 429;"
+        }
+      },
+      {
+        "title": "Each client has its own allowance again",
+        "subtitle": "Three questions to ask of any rate limit",
+        "badges": {
+          "limiter": "bot: 0 · user: 6 tokens"
+        },
+        "callouts": {
+          "limiter": "one bucket per real address again"
+        },
+        "text": "The bot's requests are counted against `198.51.100.66` again and the customer's against `198.51.100.24`. The bot gets its 429s. The customer gets their page.\n\nThree questions to ask of any rate limit. **What is the key?** An address is easy, but it must be the real client's, and a whole office or phone network can sit behind one address. For logged-in clients an API key or user id is a better key. **How big is the burst?** At least one page load.\n\n**Where is the count kept?** Each NGINX host has its own zone. With two hosts behind the load balancer, a client can get close to 3 a second from each of them. One limit across all hosts needs a shared counter, usually in Redis.",
+        "facts": [
+          [
+            "Bucket for 198.51.100.66 (bot)",
+            "empty: 429"
+          ],
+          [
+            "Bucket for 198.51.100.24 (user)",
+            "full: 200"
+          ],
+          [
+            "The limit holds",
+            "per NGINX host, not in total"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=31",
+            "kind": "request",
+            "info": "Bot → NGINX: the bot's own bucket is empty, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "lb",
+              "scraper"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → bot: 429 Too Many Requests"
+          },
+          {
+            "path": [
+              "shopper",
+              "lb",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/stock/42",
+            "kind": "request",
+            "info": "User → API server: passes, the user's own bucket is full"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "lb",
+              "shopper"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK, back through the load balancer"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log (real addresses again)",
+          "text": "198.51.100.66 - - [13/Nov/2026:14:31:02 +0000]\n    \"GET /api/products?page=31 HTTP/1.1\" 429 169 \"-\" \"python-requests/2.32.3\"\n198.51.100.24 - - [13/Nov/2026:14:31:02 +0000]\n    \"GET /api/stock/42 HTTP/1.1\" 200 58 \"-\" \"Mozilla/5.0 ... Chrome/142.0.0.0\""
+        }
+      }
+    ]
+  },
+  {
+    "id": "counter-store-down",
+    "title": "The limiter's counter store goes down",
+    "summary": "Redis, which holds the counters, restarts. See a limiter that refuses everyone, one that lets everyone in, and the usual answer.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "The shop now runs two API hosts, so the per-client count has moved out of NGINX's memory into **Redis**, an in-memory data store that both hosts share. One counter, one limit, whichever host a request lands on.\n\nThat makes Redis a part the limiter **depends on**. In this example Redis goes away for two minutes. You see the two obvious reactions, refuse everything or allow everything, why each is wrong by itself, and what teams usually run instead.",
+      "facts": [
+        [
+          "Counters live in",
+          "Redis, 10.0.3.5:6379"
+        ],
+        [
+          "Shared limit",
+          "180 requests a minute per client"
+        ],
+        [
+          "Fail closed",
+          "the limiter itself causes an outage"
+        ],
+        [
+          "Fail open",
+          "no limit at the moment you need one"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The count now lives in Redis",
+        "subtitle": "One counter per client, shared by both hosts",
+        "show": [
+          "user",
+          "bot",
+          "limiter",
+          "redis",
+          "api"
+        ],
+        "callouts": {
+          "limiter": "asks Redis before it forwards anything",
+          "redis": "one counter per client, per minute"
+        },
+        "text": "For every request, NGINX now asks **Redis** to add 1 to that client's counter and reads the new total back. Up to 180 in the current minute, the request passes. Above that, NGINX answers 429.\n\nRedis is an in-memory data store. It runs on its own machine, `10.0.3.5`, and both API hosts use it, so a client gets **one** allowance, whichever host its request lands on. Only one host is drawn here. The `limit_req` lines from the earlier examples were deleted: why count twice?\n\nNGINX cannot talk to Redis by itself. The shop runs **OpenResty**, a build of NGINX that can run small scripts written in Lua, with a library called `lua-resty-redis`. The script below runs for every request under `/api/`, before the request is forwarded.\n\nThe round trip to Redis takes about half a millisecond. Nobody notices it. But every request now needs it.",
+        "facts": [
+          [
+            "Counter store",
+            "Redis, 10.0.3.5:6379"
+          ],
+          [
+            "Limit",
+            "180 a minute per client, both hosts together"
+          ],
+          [
+            "Extra time per request",
+            "about 0.5 ms"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → NGINX: GET /api/cart"
+          },
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "INCR (user's counter)",
+            "kind": "internal",
+            "info": "NGINX → Redis: add 1 to the counter for 198.51.100.24"
+          },
+          {
+            "path": [
+              "redis",
+              "limiter"
+            ],
+            "label": "17",
+            "kind": "internal",
+            "info": "Redis → NGINX: 17 so far this minute, under 180"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "NGINX → API server: within the limit, forwarded"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "user"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=181",
+            "kind": "request",
+            "info": "Bot → NGINX: its counter says 181, over 180, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "bot"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → bot: 429 Too Many Requests"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/nginx/lua/limit.lua (runs for every request under /api/)",
+          "text": "local red = require(\"resty.redis\"):new()\nred:set_timeouts(1000, 1000, 1000)        -- connect, send, read: 1 s each\nlocal ok, err = red:connect(\"10.0.3.5\", 6379)\nif not ok then return ngx.exit(500) end   -- Redis did not answer\nlocal minute = math.floor(ngx.time() / 60)\nlocal key = \"rl:\" .. ngx.var.remote_addr .. \":\" .. minute\nlocal count = red:incr(key)               -- add 1, read the new total\nif count == 1 then red:expire(key, 60) end\nred:set_keepalive(10000, 100)             -- keep the connection for reuse\nif count > 180 then return ngx.exit(429) end"
+        }
+      },
+      {
+        "title": "Redis restarts for a kernel update",
+        "subtitle": "Nobody thought of the rate limiter",
+        "focus": [
+          "limiter",
+          "redis"
+        ],
+        "down": [
+          "redis"
+        ],
+        "cut": [
+          [
+            "limiter",
+            "redis"
+          ]
+        ],
+        "badges": {
+          "redis": "restarting"
+        },
+        "callouts": {
+          "redis": "back in about two minutes",
+          "limiter": "cannot read or add to any counter"
+        },
+        "text": "At 15:02 the machine that runs Redis is restarted to install a kernel update. It will be back in about two minutes. The API hosts are untouched, and the API itself is perfectly healthy.\n\nThe limiter is not. Its next attempt to connect to `10.0.3.5:6379` is **refused**, and so is every one after it. NGINX cannot tell whether this client is at request 3 or request 3,000.\n\nThe script now has to answer a question nobody asked when it was written: **what do you do with a request you cannot count?** There are only two answers. Refuse it, which is called *failing closed*. Or let it through, which is called *failing open*.\n\nNGINX's error log records every failed connection, with the request that was waiting for it.",
+        "facts": [
+          [
+            "Redis",
+            "down for about 2 minutes"
+          ],
+          [
+            "API server",
+            "healthy"
+          ],
+          [
+            "Requests the limiter can count",
+            "none"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter"
+            ],
+            "label": "GET /api/products",
+            "kind": "request",
+            "info": "User → NGINX: GET /api/products"
+          },
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "INCR (user's counter)",
+            "kind": "internal",
+            "info": "NGINX → Redis: connection refused",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/error.log",
+          "text": "2026/11/13 15:02:11 [error] 31#31: *90412 connect() failed\n    (111: Connection refused), client: 198.51.100.24,\n    server: shop.example.com,\n    request: \"GET /api/products HTTP/1.1\",\n    host: \"shop.example.com\""
+        }
+      },
+      {
+        "title": "Fail closed: the limiter takes the shop down",
+        "subtitle": "Every request gets an error, and the API sits idle",
+        "focus": [
+          "user",
+          "bot",
+          "limiter",
+          "api"
+        ],
+        "down": [
+          "redis"
+        ],
+        "cut": [
+          [
+            "limiter",
+            "redis"
+          ]
+        ],
+        "badges": {
+          "limiter": "500 to everyone",
+          "api": "0 requests"
+        },
+        "callouts": {
+          "limiter": "cannot count, so it refuses",
+          "api": "healthy, and receiving nothing"
+        },
+        "text": "The script was written to refuse: `if not ok then return ngx.exit(500) end`. So every request, from every client, now gets **500 Internal Server Error**. The normal user and the bot are treated alike.\n\nLook at the API server. It is healthy and has nothing to do. The shop is down for two minutes because a **counter** is unavailable. The part that was added to protect the API has become the reason nobody can reach it.\n\nIt gets worse once the Redis machine is fully off. Then nothing refuses the connection, and each request waits for the script's 1 second timeout before it fails. Without `set_timeouts` the wait would be 60 seconds, the default.\n\nFailing closed is the right choice in a few places: a limit on login attempts, or on an expensive paid action. There, letting everything through is the greater risk.",
+        "facts": [
+          [
+            "User's request",
+            "500"
+          ],
+          [
+            "Bot's request",
+            "500"
+          ],
+          [
+            "Requests that reach the API",
+            "0"
+          ],
+          [
+            "Actually broken",
+            "a counter store, not the shop"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter"
+            ],
+            "label": "GET /api/products/42",
+            "kind": "request",
+            "info": "User → NGINX: cannot be counted, refused",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "user"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "NGINX → user: 500 Internal Server Error"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=7",
+            "kind": "request",
+            "info": "Bot → NGINX: cannot be counted, refused",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "bot"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "NGINX → bot: 500 Internal Server Error"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log (address, time, request, status)",
+          "text": "198.51.100.24 [13/Nov/2026:15:02:11] \"GET /api/products/42\" 500\n198.51.100.66 [13/Nov/2026:15:02:11] \"GET /api/products?page=7\" 500\n198.51.100.24 [13/Nov/2026:15:02:12] \"GET /api/prices/42\" 500\n198.51.100.31 [13/Nov/2026:15:02:12] \"GET /api/cart\" 500"
+        }
+      },
+      {
+        "title": "Fail open: no limit when it matters",
+        "subtitle": "The quick patch lets everything through",
+        "focus": [
+          "bot",
+          "limiter",
+          "api"
+        ],
+        "down": [
+          "redis"
+        ],
+        "cut": [
+          [
+            "limiter",
+            "redis"
+          ]
+        ],
+        "badges": {
+          "limiter": "passes everything",
+          "api": "12 of 8 req/s"
+        },
+        "callouts": {
+          "bot": "all 10 a second get through now",
+          "api": "over capacity: slow for everyone"
+        },
+        "text": "The engineer on call changes one line, so that the script lets a request pass when Redis cannot be reached. The 500s stop at once. This is failing open, and for a shop's product pages it is the better default: a missing counter should not close the shop.\n\nBut now there is **no limit at all**. The bot's 10 requests a second all reach the API, on top of normal traffic. The API can handle about 8 a second. It slows down and starts failing, for everyone. This is the overload the limiter was installed to prevent, and it arrives exactly while the limiter is blind.\n\nNothing warns anyone, either. The script passes requests in silence. A limiter that has stopped limiting looks, on every dashboard, like a quiet day.",
+        "facts": [
+          [
+            "Bot gets through",
+            "10 a second, all of them"
+          ],
+          [
+            "API load",
+            "about 12 a second, capacity 8"
+          ],
+          [
+            "Warning to the team",
+            "none"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=8",
+            "kind": "request",
+            "info": "Bot → NGINX: GET /api/products?page=8"
+          },
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "INCR (bot's counter)",
+            "kind": "internal",
+            "info": "NGINX → Redis: connection refused, check skipped",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=8",
+            "kind": "request",
+            "info": "NGINX → API server: not counted, forwarded anyway"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=9",
+            "kind": "request",
+            "info": "Bot → API server: not counted, forwarded anyway"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=10",
+            "kind": "request",
+            "info": "Bot → API server: not counted, forwarded anyway"
+          }
+        ],
+        "artefact": {
+          "title": "git diff /etc/nginx/lua/limit.lua",
+          "text": " local ok, err = red:connect(\"10.0.3.5\", 6379)\n-if not ok then return ngx.exit(500) end   -- fail closed\n+if not ok then return end                 -- fail open: skip the check"
+        }
+      },
+      {
+        "title": "The usual answer: fail open onto a local limit",
+        "subtitle": "A fallback that needs no network, and an alarm",
+        "focus": [
+          "user",
+          "limiter",
+          "redis",
+          "api"
+        ],
+        "badges": {
+          "limiter": "2 layers"
+        },
+        "callouts": {
+          "limiter": "local bucket first, then the shared count"
+        },
+        "text": "The usual answer has three parts: a **local limit** that needs no network, a script that **fails open** quickly, and an **alarm**.\n\n**A local fallback.** The `limit_req` lines from the first example go back in. They keep a bucket per client in this host's own memory: 3 a second, burst 5. That check needs no network, so it cannot lose its store. NGINX runs it first. Only then does the script ask Redis for the exact shared count.\n\n**Fail open, quickly.** If Redis does not answer, the script lets the request pass. The local bucket has already capped it. The timeouts drop from 1 second to 50 ms: a healthy Redis answers in under a millisecond, and nobody should wait long for a dead one.\n\n**An alarm.** The script writes an error line every time it has to skip the count. An alert on that line tells the team that the shared limit is off, before they find out the hard way.",
+        "facts": [
+          [
+            "Layer 1",
+            "limit_req in NGINX memory, per host"
+          ],
+          [
+            "Layer 2",
+            "shared count in Redis, both hosts"
+          ],
+          [
+            "Redis timeouts",
+            "50 ms (were 1 s)"
+          ],
+          [
+            "If Redis fails",
+            "pass, log, alert"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → NGINX: passes the local bucket first"
+          },
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "INCR (user's counter)",
+            "kind": "internal",
+            "info": "NGINX → Redis: then the shared count, 18 this minute"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "NGINX → API server: both checks passed, forwarded"
+          }
+        ],
+        "artefact": {
+          "title": "shop.conf and limit.lua (the changed lines)",
+          "text": "# /etc/nginx/conf.d/shop.conf, inside location /api/\nlimit_req zone=api burst=5 nodelay;           # 1. local, in memory\naccess_by_lua_file /etc/nginx/lua/limit.lua;  # 2. shared, in Redis\n-- /etc/nginx/lua/limit.lua\nred:set_timeouts(50, 50, 50)                  -- ms, were 1000\nlocal ok, err = red:connect(\"10.0.3.5\", 6379)\nif not ok then\n    ngx.log(ngx.ERR, \"counter store: \", err)  -- the alert watches this\n    return                                    -- fail open\nend"
+        }
+      },
+      {
+        "title": "The same restart, with the fallback in place",
+        "subtitle": "What happens now, and what it costs",
+        "down": [
+          "redis"
+        ],
+        "cut": [
+          [
+            "limiter",
+            "redis"
+          ]
+        ],
+        "badges": {
+          "redis": "restarting",
+          "limiter": "local limit only",
+          "api": "5 of 8 req/s"
+        },
+        "callouts": {
+          "limiter": "Redis is gone: the local buckets still hold",
+          "bot": "held to 3 a second by the local bucket"
+        },
+        "text": "At 21:30 a second update restarts Redis again. This time the shop barely notices: the bot is still held back, the normal user still gets pages, and the team is told.\n\nThe local bucket turns the bot's extra requests away before the script even runs. The normal user's requests pass the local bucket, the script cannot reach Redis, logs one line and lets them through. The API stays at about 5 requests a second.\n\n**What it costs.** For those two minutes the limit is looser than promised. Each host counts alone, so with two hosts a client can get up to 3 a second from each, and the 180 a minute quota is not enforced at all. While the Redis machine is fully off, every request also waits 50 ms for it.\n\n**The takeaway.** A rate limiter is a guard, not the product. Decide what it does when it cannot count **before** the day its store goes down, and make the fallback something that needs no network.",
+        "facts": [
+          [
+            "Normal user",
+            "200, as always"
+          ],
+          [
+            "Bot",
+            "3 a second pass, 7 get 429"
+          ],
+          [
+            "Shared quota during the outage",
+            "not enforced"
+          ],
+          [
+            "The team finds out from",
+            "an alert on the log line"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "user",
+              "limiter"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → NGINX: passes the local bucket"
+          },
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "INCR (user's counter)",
+            "kind": "internal",
+            "info": "NGINX → Redis: connection refused, logged, check skipped",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "NGINX → API server: forwarded on the local limit alone"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "user"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK"
+          },
+          {
+            "path": [
+              "bot",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=9",
+            "kind": "request",
+            "info": "Bot → NGINX: no token in the local bucket, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "bot"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "NGINX → bot: 429 Too Many Requests"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/error.log",
+          "text": "2026/11/13 21:30:07 [error] 31#31: *204117 [lua] limit.lua:5:\n    counter store: connection refused, client: 198.51.100.24,\n    server: shop.example.com, request: \"GET /api/cart HTTP/1.1\",\n    host: \"shop.example.com\""
+        }
+      }
+    ]
+  },
+  {
+    "id": "double-at-the-boundary",
+    "title": "A limit twice as generous as it says",
+    "summary": "A scraper gets 360 requests through a limit of 180 a minute, and the first fix multiplies the limit by the number of hosts.",
+    "level": "expert",
+    "kind": "failure",
+    "overview": {
+      "text": "The limit says **180 requests a minute** per client. Every dashboard agrees that no client ever went over it. Yet once a minute the API receives 360 requests from one client inside two seconds, and slows down for everyone.\n\nThe counter is not broken. It counts in **fixed windows**, one per clock minute, and a client that knows this can stand on the line between two windows. In this example you watch that happen, see why the first fix makes the limit depend on the number of hosts, and end with one token bucket that every host shares.",
+      "facts": [
+        [
+          "The rule",
+          "180 a minute per client"
+        ],
+        [
+          "What gets through",
+          "360 in two seconds"
+        ],
+        [
+          "First fix",
+          "a bucket per host: limit × hosts"
+        ],
+        [
+          "Real fix",
+          "one token bucket, updated atomically"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One counter per client, per clock minute",
+        "subtitle": "Both hosts add to the same number in Redis",
+        "show": [
+          "shopper",
+          "lb",
+          "limiter",
+          "limiter2",
+          "redis",
+          "api"
+        ],
+        "callouts": {
+          "lb": "sends requests to both hosts in turn",
+          "redis": "key: client address + minute number"
+        },
+        "text": "The shop runs two NGINX hosts behind a load balancer. For every request, a host asks **Redis**, an in-memory data store that both hosts share, to add 1 to a counter and return the new total. Up to 180, the request passes. Above 180, NGINX answers 429. (NGINX does this with a small Lua script, as at the start of the previous example. It is the only limit in use here: the `limit_req` lines were removed when the count moved to Redis.)\n\nThe counter's name contains the client address and the **number of the current minute**: the clock time in seconds, divided by 60 and rounded down. So at 12:01:00 every client quietly gets a new counter that starts at zero, and the old one expires.\n\nThis is called a **fixed window**. It is often the first rate limiter a team builds on Redis, because it is two commands: `INCR` and `EXPIRE`.\n\nIn the output below, both hosts add to the same counter for one shopper. `MONITOR` prints every command Redis receives, with the time and the address it came from.",
+        "facts": [
+          [
+            "Limit",
+            "180 a minute per client"
+          ],
+          [
+            "Window",
+            "one clock minute, :00 to :59"
+          ],
+          [
+            "Counter key",
+            "rl:<address>:<minute number>"
+          ],
+          [
+            "NGINX hosts",
+            "10.0.2.10 and 10.0.2.20"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/products",
+            "kind": "request",
+            "info": "User → host 1, through the load balancer"
+          },
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "INCR → 1",
+            "kind": "internal",
+            "info": "Host 1 → Redis: add 1 to the shopper's counter, now 1"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products",
+            "kind": "request",
+            "info": "Host 1 → API server: 1 is within 180, forwarded"
+          },
+          {
+            "path": [
+              "shopper",
+              "lb",
+              "limiter2"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → host 2, through the load balancer"
+          },
+          {
+            "path": [
+              "limiter2",
+              "redis"
+            ],
+            "label": "INCR → 2",
+            "kind": "internal",
+            "info": "Host 2 → Redis: add 1 to the same counter, now 2"
+          },
+          {
+            "path": [
+              "limiter2",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "Host 2 → API server: 2 is within 180, forwarded"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "lb",
+              "shopper"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK for both requests"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.3.5 MONITOR",
+          "text": "OK\n1794571207.482913 [0 10.0.2.10:51322] \"incr\" \"rl:198.51.100.24:29909520\"\n1794571207.483377 [0 10.0.2.10:51322] \"expire\"\n    \"rl:198.51.100.24:29909520\" \"60\"\n1794571208.107254 [0 10.0.2.20:40718] \"incr\" \"rl:198.51.100.24:29909520\""
+        }
+      },
+      {
+        "title": "The scraper waits for the last second",
+        "subtitle": "12:00:59: a whole minute's allowance at once",
+        "show": [
+          "scraper"
+        ],
+        "focus": [
+          "scraper",
+          "lb",
+          "limiter",
+          "limiter2",
+          "redis",
+          "api"
+        ],
+        "badges": {
+          "redis": "counter: 180 of 180"
+        },
+        "callouts": {
+          "scraper": "silent for 59 s, then 180 at once",
+          "redis": "180 is not above 180: every one passes"
+        },
+        "text": "The scraper from the earlier examples has learned the rule. It sends nothing for 59 seconds. Then, at **12:00:59**, it sends 180 requests within half a second.\n\nThe counter for this minute climbs from 1 to 180. Each request finds a total that is not above the limit, so **all 180 pass**. The limiter has done exactly what it was told.\n\nNotice what the rule does not say. \"180 a minute\" was meant as \"about 3 a second\". But a fixed window only counts. It has no opinion on **how fast** the 180 arrive. The API can handle about 8 requests a second, and 180 have just landed in one.",
+        "facts": [
+          [
+            "Time",
+            "12:00:59"
+          ],
+          [
+            "Sent",
+            "180 requests in half a second"
+          ],
+          [
+            "Counter",
+            "180 of 180"
+          ],
+          [
+            "Rejected",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=1",
+            "kind": "request",
+            "info": "Bot → host 1: the first of 180"
+          },
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "INCR → 1",
+            "kind": "internal",
+            "info": "Host 1 → Redis: the bot's counter for this minute, now 1"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=1",
+            "kind": "request",
+            "info": "Host 1 → API server: 1 is within 180, forwarded"
+          },
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter2"
+            ],
+            "label": "GET /api/products?page=180",
+            "kind": "request",
+            "info": "Bot → host 2: the last of 180, half a second later"
+          },
+          {
+            "path": [
+              "limiter2",
+              "redis"
+            ],
+            "label": "INCR → 180",
+            "kind": "internal",
+            "info": "Host 2 → Redis: the same counter, now 180"
+          },
+          {
+            "path": [
+              "limiter2",
+              "api"
+            ],
+            "label": "GET /api/products?page=180",
+            "kind": "request",
+            "info": "Host 2 → API server: 180 is not above 180, forwarded"
+          }
+        ]
+      },
+      {
+        "title": "One second later the counter is new",
+        "subtitle": "12:01:00: another 180, all allowed",
+        "focus": [
+          "scraper",
+          "lb",
+          "limiter",
+          "limiter2",
+          "redis",
+          "api"
+        ],
+        "badges": {
+          "redis": "new counter: 180 of 180",
+          "api": "360 in 2 s · does 8/s"
+        },
+        "callouts": {
+          "redis": "new minute, new key, count starts at 0",
+          "api": "45 seconds of work has just arrived"
+        },
+        "text": "At **12:01:00** the minute number changes, so the key changes. Redis has never seen `rl:198.51.100.66:29909521`, and `INCR` on a missing key starts from zero. The scraper sends another 180 requests. All 180 pass.\n\nThat is **360 requests in under two seconds**, under a rule that says 180 a minute. Lay a 60 second span over the clock from 12:00:30 to 12:01:30 and it contains 360. A fixed window allows up to **twice the limit** across any boundary, and all of it can arrive at once.\n\nThe API works through about 8 requests a second, so this backlog takes 45 seconds to clear. A shopper who opens the cart at 12:01:02 waits behind it.\n\nRedis shows both counters. Neither is above 180. (`TTL` is the number of seconds until a key expires.)",
+        "facts": [
+          [
+            "12:00:59",
+            "180 pass (minute 29909520)"
+          ],
+          [
+            "12:01:00",
+            "180 pass (minute 29909521)"
+          ],
+          [
+            "Inside two seconds",
+            "360 requests"
+          ],
+          [
+            "API backlog",
+            "about 45 s at 8 a second"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=181",
+            "kind": "request",
+            "info": "Bot → host 1: the first request of the new minute"
+          },
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "INCR → 1",
+            "kind": "internal",
+            "info": "Host 1 → Redis: a new key, so the count is 1 again"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=181",
+            "kind": "request",
+            "info": "Host 1 → API server: 1 is within 180, forwarded"
+          },
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter2"
+            ],
+            "label": "GET /api/products?page=360",
+            "kind": "request",
+            "info": "Bot → host 2: the last of the second 180"
+          },
+          {
+            "path": [
+              "limiter2",
+              "redis"
+            ],
+            "label": "INCR → 180",
+            "kind": "internal",
+            "info": "Host 2 → Redis: the new counter, now 180"
+          },
+          {
+            "path": [
+              "limiter2",
+              "api"
+            ],
+            "label": "GET /api/products?page=360",
+            "kind": "request",
+            "info": "Host 2 → API server: forwarded, request 360 in two seconds"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.3.5 (at 12:01:07)",
+          "text": "10.0.3.5:6379> GET rl:198.51.100.66:29909520\n\"180\"\n10.0.3.5:6379> GET rl:198.51.100.66:29909521\n\"180\"\n10.0.3.5:6379> TTL rl:198.51.100.66:29909520\n(integer) 52"
+        }
+      },
+      {
+        "title": "Every number says the limiter is fine",
+        "subtitle": "The symptom is at the API, the cause is a clock",
+        "badges": {
+          "limiter": "429s sent: 0",
+          "limiter2": "429s sent: 0",
+          "api": "slow once a minute"
+        },
+        "callouts": {
+          "shopper": "waits 40 s for the cart",
+          "api": "slow for 45 s, fine, then slow again"
+        },
+        "text": "The engineer on call sees an API that slows down about once a minute, and a rate limiter whose every number is **spotless**. Nothing points at the real cause.\n\nNo counter ever passed 180. No 429 was sent to this client. Its total, 180 a minute, is exactly what the rule permits. Nothing points at the rate limiter, so the first hours go into the API: its database, its memory, its last deploy.\n\nThe clue is in the **timing**. The spikes begin at second :59 or :00 of a minute, every time. Count how many requests **arrive** in each second, not in each minute, and one address stands out: 180 in a single second, then silence.\n\nA per-minute limit watched on per-minute charts will never show this. The burst hides inside the unit you measure in.",
+        "facts": [
+          [
+            "429s sent to the scraper",
+            "0"
+          ],
+          [
+            "Highest counter value",
+            "180, the limit"
+          ],
+          [
+            "API response time",
+            "normal, then 40 s, in a cycle"
+          ],
+          [
+            "Spikes begin at",
+            "second :59 or :00"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "lb",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → API server: allowed, but queued behind the burst"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "lb",
+              "shopper"
+            ],
+            "label": "200 OK after 40 s",
+            "kind": "response",
+            "info": "API server → user: 200 OK, 40 seconds late"
+          }
+        ]
+      },
+      {
+        "title": "The obvious fix multiplies the limit",
+        "subtitle": "A bucket on each host is a limit for each host",
+        "focus": [
+          "scraper",
+          "lb",
+          "limiter",
+          "limiter2",
+          "api"
+        ],
+        "badges": {
+          "limiter": "own bucket: 3/s",
+          "limiter2": "own bucket: 3/s",
+          "api": "6/s from one client"
+        },
+        "callouts": {
+          "lb": "half of the requests to each host",
+          "limiter2": "knows nothing of host 1's bucket"
+        },
+        "text": "The team switches the Redis counter off and puts `limit_req` back on both hosts. The boundary burst is gone, but now **each host counts by itself**, and the limit is multiplied by the number of hosts.\n\n`limit_req` is the **token bucket** from the first example. Tokens come back at 3 a second and the bucket holds 6, so a client never gets more than 6 at once, at any moment on the clock. But the buckets live in **that host's own memory**. The load balancer spreads the scraper's requests over two hosts, and each host hands it a full, separate bucket: 3 a second from host 1 plus 3 a second from host 2.\n\nThe limit is now **3 a second times the number of hosts**. On a busy day the shop scales out to four hosts, and one client may send 12 requests a second to an API that can handle 8. The limit gets weaker exactly when traffic is highest.",
+        "facts": [
+          [
+            "Each host allows",
+            "3 a second, burst 5"
+          ],
+          [
+            "With 2 hosts",
+            "6 a second for one client"
+          ],
+          [
+            "With 4 hosts",
+            "12 a second. The API handles 8."
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=1",
+            "kind": "request",
+            "info": "Bot → API server: passes, host 1's bucket has a token"
+          },
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter2",
+              "api"
+            ],
+            "label": "GET /api/products?page=2",
+            "kind": "request",
+            "info": "Bot → API server: passes, host 2's bucket has a token"
+          },
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=41",
+            "kind": "request",
+            "info": "Bot → host 1: host 1's bucket is empty, rejected",
+            "drop": true
+          },
+          {
+            "path": [
+              "limiter",
+              "lb",
+              "scraper"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "Host 1 → bot: 429 Too Many Requests"
+          },
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter2",
+              "api"
+            ],
+            "label": "GET /api/products?page=42",
+            "kind": "request",
+            "info": "Bot → API server: passes, host 2 has a token again"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/nginx/conf.d/shop.conf (the same file on both hosts)",
+          "text": "limit_req_zone $binary_remote_addr zone=api:10m rate=3r/s;\n# zone=api:10m is 10 MB of THIS host's memory.\n# The other host has its own 10 MB and its own counts.\n\nlocation /api/ {\n    limit_req zone=api burst=5 nodelay;\n    proxy_pass http://10.0.2.11:3000;\n}"
+        }
+      },
+      {
+        "title": "One bucket in Redis, updated in one step",
+        "subtitle": "A token bucket that every host shares",
+        "focus": [
+          "limiter",
+          "limiter2",
+          "redis"
+        ],
+        "badges": {
+          "redis": "bucket: holds 6"
+        },
+        "callouts": {
+          "redis": "runs the whole script as one step"
+        },
+        "text": "The fix keeps both good ideas: the **token bucket**, which has no window edge, and the **single shared count** in Redis, which does not care how many hosts there are.\n\nA bucket is two numbers per client: tokens left, and when they were last topped up. To spend a token, a host must read both, add the tokens earned since then, check that one is left, and write the result back. If two hosts do that at the same moment as separate commands, both can read \"1 token left\" and both let a request through.\n\nSo the read, the sum and the write go to Redis as **one script**, written in Lua. Redis runs a script from start to finish and runs no other command in between. That is what *atomic* means here. Each host sends `EVAL`, the Redis command that runs a script, with the script, the client's key, the rate and the bucket size, and gets back 1 (pass) or 0 (answer 429).\n\nThe script takes the time from Redis, so the hosts' clocks do not have to agree.",
+        "facts": [
+          [
+            "Algorithm",
+            "token bucket: 3 a second, holds 6"
+          ],
+          [
+            "Stored as",
+            "two fields under one key per client"
+          ],
+          [
+            "Atomic because",
+            "Redis runs a script as one step"
+          ],
+          [
+            "Clock used",
+            "Redis's own (TIME)"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "EVAL bucket (host 1)",
+            "kind": "internal",
+            "info": "Host 1 → Redis: run the bucket script for 198.51.100.66"
+          },
+          {
+            "path": [
+              "redis",
+              "limiter"
+            ],
+            "label": "1: pass",
+            "kind": "internal",
+            "info": "Redis → host 1: a token was taken, let it pass"
+          },
+          {
+            "path": [
+              "limiter2",
+              "redis"
+            ],
+            "label": "EVAL bucket (host 2)",
+            "kind": "internal",
+            "info": "Host 2 → Redis: the same script, the same bucket"
+          },
+          {
+            "path": [
+              "redis",
+              "limiter2"
+            ],
+            "label": "0: answer 429",
+            "kind": "internal",
+            "info": "Redis → host 2: the bucket is empty, answer 429"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/nginx/lua/bucket.lua (sent to Redis with EVAL)",
+          "text": "local rate, size = tonumber(ARGV[1]), tonumber(ARGV[2])   -- 3 a second, 6\nlocal t = redis.call('TIME')                  -- Redis's own clock\nlocal now = t[1] + t[2] / 1e6\nlocal b = redis.call('HMGET', KEYS[1], 'tokens', 'at')\nlocal tokens = tonumber(b[1]) or size         -- a new client starts full\ntokens = math.min(size, tokens + (now - (tonumber(b[2]) or now)) * rate)\nif tokens < 1 then return 0 end               -- empty: NGINX answers 429\nredis.call('HSET', KEYS[1], 'tokens', tokens - 1, 'at', now)\nredis.call('EXPIRE', KEYS[1], 60)\nreturn 1                                      -- one token taken: pass"
+        }
+      },
+      {
+        "title": "The same burst, against the shared bucket",
+        "subtitle": "What gets through now, and what the fix costs",
+        "badges": {
+          "redis": "bucket: 0 tokens",
+          "api": "3/s from the scraper"
+        },
+        "callouts": {
+          "scraper": "180 sent, 8 passed",
+          "api": "never more than 6 at once"
+        },
+        "text": "At 12:00:59 the scraper sends its 180 requests again. The bucket holds 6 tokens, and 2 more come back during that second. **Eight pass and 172 get 429.** At 12:01:00 nothing special happens, because a bucket has no minute to roll over. Tokens return at 3 a second, with two hosts or with twenty.\n\n**What it costs.** Every request now needs a round trip to Redis, about half a millisecond, and Redis is a part the limiter cannot work without. The previous example shows what to do when it is down. The script is also code you own: test it like any other.\n\n**The takeaway.** Ask three things of any limit. How much can a client get **in its best second**, not on average? Does the number change when you **add a host**? Is check-and-update **one atomic step**? If you need a true \"N per minute\" rule, a *sliding window*, which also weighs the previous minute's count, removes the boundary too.",
+        "facts": [
+          [
+            "Burst of 180 at 12:00:59",
+            "8 pass, 172 get 429"
+          ],
+          [
+            "At 12:01:00",
+            "nothing changes"
+          ],
+          [
+            "Sustained",
+            "3 a second, on any number of hosts"
+          ],
+          [
+            "Price",
+            "a Redis round trip on every request"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter"
+            ],
+            "label": "GET /api/products?page=1",
+            "kind": "request",
+            "info": "Bot → host 1: the first of 180"
+          },
+          {
+            "path": [
+              "limiter",
+              "redis"
+            ],
+            "label": "EVAL → 1",
+            "kind": "internal",
+            "info": "Host 1 → Redis: a token was left, pass"
+          },
+          {
+            "path": [
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/products?page=1",
+            "kind": "request",
+            "info": "Host 1 → API server: forwarded"
+          },
+          {
+            "path": [
+              "scraper",
+              "lb",
+              "limiter2"
+            ],
+            "label": "GET /api/products?page=10",
+            "kind": "request",
+            "info": "Bot → host 2: request 10 of the burst"
+          },
+          {
+            "path": [
+              "limiter2",
+              "redis"
+            ],
+            "label": "EVAL → 0",
+            "kind": "internal",
+            "info": "Host 2 → Redis: the shared bucket is empty"
+          },
+          {
+            "path": [
+              "limiter2",
+              "lb",
+              "scraper"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "Host 2 → bot: 429 Too Many Requests"
+          },
+          {
+            "path": [
+              "shopper",
+              "lb",
+              "limiter",
+              "api"
+            ],
+            "label": "GET /api/cart",
+            "kind": "request",
+            "info": "User → API server: own bucket, full, passes"
+          },
+          {
+            "path": [
+              "api",
+              "limiter",
+              "lb",
+              "shopper"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "API server → user: 200 OK, at normal speed"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log (host 2)",
+          "text": "198.51.100.66 - - [13/Nov/2026:12:00:59 +0000]\n    \"GET /api/products?page=8 HTTP/1.1\" 200 1843 \"-\" \"python-requests/2.32.3\"\n198.51.100.66 - - [13/Nov/2026:12:00:59 +0000]\n    \"GET /api/products?page=10 HTTP/1.1\" 429 169 \"-\" \"python-requests/2.32.3\"\n198.51.100.66 - - [13/Nov/2026:12:01:00 +0000]\n    \"GET /api/products?page=184 HTTP/1.1\" 429 169 \"-\" \"python-requests/2.32.3\""
+        }
+      }
+    ]
+  }
+]

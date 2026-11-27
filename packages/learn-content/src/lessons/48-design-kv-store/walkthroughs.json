@@ -1,0 +1,1458 @@
+[
+  {
+    "id": "one-cart-through-the-ring",
+    "title": "One cart update and read, through the ring",
+    "level": "expert",
+    "kind": "normal",
+    "summary": "Follow one cart update from the cart service to three replicas and back, then the read that follows it: the ring, N, W and R, the coordinator, read repair and versions.",
+    "overview": {
+      "text": "The shop keeps every customer's cart in a key-value store: the key is the cart id, the value is the cart as JSON. Adding a mug must work even while a server is down, so the store follows the design of Amazon's Dynamo paper (2007). It runs on **Riak KV**, an open-source store built closely on that design.\n\nYou follow `cart:318` through it: the requirements, where the key lives, how a write is copied and acknowledged, why the read that follows must see it, and what the store does when copies disagree.",
+      "facts": [
+        [
+          "Store",
+          "Riak KV, 5 nodes, 64 partitions"
+        ],
+        [
+          "Copies of each key (N)",
+          "3"
+        ],
+        [
+          "Quorums",
+          "W = 2, R = 2"
+        ],
+        [
+          "Key followed",
+          "cart:318, homes on nodes 2, 3, 4"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Requirements: always writable, no machine special",
+        "subtitle": "Start with what the store must do, and how much",
+        "show": [
+          "app",
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "text": "**What must it do?** Store a value under a key and give it back: `put(cart:318, cart)` and `get(cart:318)`. No joins, no queries across keys. A write must be accepted even while a node, or a whole rack, is down: a customer who cannot add to the cart leaves. Capacity must grow by adding machines.\n\n**How much?** 40 million keys of about 4 KB: 160 GB, or 480 GB with three copies. At peak, 20,000 reads and 5,000 writes a second, with p99 under 10 ms.\n\nThese rules shape everything that follows. No single machine may be in charge of a key, so every key lives on several machines, and more than one of them can take its writes.",
+        "facts": [
+          [
+            "Operations",
+            "get(key), put(key, value)"
+          ],
+          [
+            "Data",
+            "40 million keys, about 4 KB each"
+          ],
+          [
+            "Peak",
+            "20,000 reads, 5,000 writes a second"
+          ],
+          [
+            "Must survive",
+            "a node or a rack going down"
+          ]
+        ],
+        "callouts": {
+          "app": "put and get by key, nothing more",
+          "n3": "any node may be down at any time"
+        },
+        "artefact": {
+          "title": "design-notes.txt",
+          "text": "MUST    get(key) and put(key, value), values up to 1 MB\nMUST    accept writes while any one node or rack is down\nMUST    grow by adding nodes, without downtime\nLATER   queries across keys, transactions\n\nkeys      40,000,000 x 4 KB    = 160 GB, 480 GB with 3 copies\npeak      20,000 reads/s, 5,000 writes/s\nlatency   p99 under 10 ms for get and put"
+        }
+      },
+      {
+        "title": "Where cart:318 lives: three nodes on the ring",
+        "subtitle": "Consistent hashing with many partitions per node, then N = 3",
+        "focus": [
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "text": "The key is hashed onto a ring that Riak cuts into **64 partitions**. Each node owns about 13 of them, spread around the ring: these are the virtual nodes from Sharding. `cart:318` lands in partition 37. Its **preference list** is that partition and the next ones clockwise, which belong to different nodes.\n\nThe first **N = 3** entries are the key's homes: nodes 2, 3 and 4. The rest, nodes 5 and 1, are **fallbacks**, used only when a home is down. Every node knows the whole ring, so any node can work out this list for any key without asking anyone.\n\nMany small partitions per node also make growth gentle. A sixth node takes about ten partitions, a couple from each node, instead of half of one node's data.",
+        "facts": [
+          [
+            "Ring",
+            "64 partitions, about 13 per node"
+          ],
+          [
+            "cart:318",
+            "partition 37"
+          ],
+          [
+            "Homes (N = 3)",
+            "nodes 2, 3 and 4"
+          ],
+          [
+            "Fallbacks",
+            "node 5, then node 1"
+          ]
+        ],
+        "callouts": {
+          "n2": "home 1 of cart:318",
+          "n3": "home 2 of cart:318",
+          "n4": "home 3 of cart:318",
+          "n5": "fallback, only if a home is down"
+        },
+        "artefact": {
+          "title": "Creating the bucket type for carts",
+          "text": "$ riak-admin bucket-type create carts \\\n    '{\"props\":{\"n_val\":3,\"allow_mult\":true}}'\ncarts created\n$ riak-admin bucket-type activate carts\ncarts has been activated"
+        }
+      },
+      {
+        "title": "The coordinator writes to all three homes",
+        "subtitle": "12:00:03.120: the customer adds a mug, W = 2",
+        "show": [
+          "coord"
+        ],
+        "focus": [
+          "app",
+          "coord",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "text": "The customer adds a mug. The cart service sends the new cart to a Riak node, which **coordinates** the request; on this stage that role is drawn as the COORDINATOR. It works out the preference list and sends the new version, v2, to **all three** homes at once.\n\nIt does not wait for all three. With **W = 2** it answers as soon as two homes say they have stored it: nodes 2 and 3, after 2.1 ms. Node 4 is busy compacting its disk and stores v2 40 ms later. It still gets it: W says how many to wait for, not how many to write to.\n\nThe cart service gets `204 No Content`. That answer means at least two copies exist.",
+        "facts": [
+          [
+            "W",
+            "2: answer after two acks"
+          ],
+          [
+            "Acks from",
+            "nodes 2 and 3, after 2.1 ms"
+          ],
+          [
+            "Node 4",
+            "stores v2 40 ms later"
+          ],
+          [
+            "Answer",
+            "204 No Content"
+          ]
+        ],
+        "callouts": {
+          "coord": "sends to three, waits for two",
+          "n4": "compacting: stores v2 40 ms late"
+        },
+        "badges": {
+          "n2": "v2",
+          "n3": "v2",
+          "n4": "v1 · v2 on its way"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "PUT cart:318 (w=2)",
+            "kind": "request",
+            "info": "Cart service → coordinator: store the cart with the mug, wait for 2 acks"
+          },
+          {
+            "path": [
+              "coord",
+              "n2"
+            ],
+            "label": "store v2",
+            "kind": "request",
+            "info": "Coordinator → node 2: store version v2 of cart:318"
+          },
+          {
+            "path": [
+              "coord",
+              "n3"
+            ],
+            "label": "store v2",
+            "kind": "request",
+            "info": "Coordinator → node 3: store version v2 of cart:318"
+          },
+          {
+            "path": [
+              "coord",
+              "n4"
+            ],
+            "label": "store v2",
+            "kind": "request",
+            "info": "Coordinator → node 4: store version v2 of cart:318"
+          },
+          {
+            "path": [
+              "n2",
+              "coord"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Node 2 → coordinator: v2 stored"
+          },
+          {
+            "path": [
+              "n3",
+              "coord"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Node 3 → coordinator: v2 stored. That makes two"
+          },
+          {
+            "path": [
+              "coord",
+              "app"
+            ],
+            "label": "204 No Content",
+            "kind": "response",
+            "info": "Coordinator → cart service: saved, with two copies"
+          }
+        ],
+        "artefact": {
+          "title": "The write, as sent   (vector clock shortened)",
+          "text": "$ curl -i -XPUT \\\n    'http://10.0.2.11:8098/types/carts/buckets/carts/keys/318?w=2' \\\n    -H 'Content-Type: application/json' \\\n    -H 'X-Riak-Vclock: a85hYGBgzGDKBVIcypz/fg...' \\\n    -d '{\"items\":[{\"sku\":\"MUG-01\",\"qty\":1}]}'\nHTTP/1.1 204 No Content"
+        }
+      },
+      {
+        "title": "The page reloads: R = 2 must meet the write",
+        "subtitle": "12:00:03.135: two of three replies, and why one is new",
+        "focus": [
+          "app",
+          "coord",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "text": "The cart page reloads and asks for `cart:318`. The coordinator asks all three homes and waits for **R = 2** replies. Node 4 answers first, with v1, the cart without the mug: the write has not reached it yet. Node 2 answers next, with v2. Its vector clock shows that v2 descends from v1, so the coordinator returns v2.\n\nThis is not luck. The write was acknowledged by two of the three homes, and the read heard from two of the three. Two sets of two, out of three, must share at least one node. That is the rule **R + W > N**: every read quorum overlaps every write quorum, so a read hears from at least one replica holding the latest acknowledged write.\n\nWith R = 1, the read would have stopped at node 4's answer.",
+        "facts": [
+          [
+            "R",
+            "2: answer after two replies"
+          ],
+          [
+            "First reply",
+            "node 4: v1, no mug"
+          ],
+          [
+            "Second reply",
+            "node 2: v2, with the mug"
+          ],
+          [
+            "R + W > N",
+            "2 + 2 > 3: the quorums overlap"
+          ]
+        ],
+        "callouts": {
+          "n4": "replies first, with the old cart",
+          "coord": "v2 descends from v1: return v2"
+        },
+        "badges": {
+          "n2": "v2",
+          "n3": "v2",
+          "n4": "v1 (behind)"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "GET cart:318 (r=2)",
+            "kind": "request",
+            "info": "Cart service → coordinator: read the cart, wait for 2 replies"
+          },
+          {
+            "path": [
+              "coord",
+              "n4"
+            ],
+            "label": "get",
+            "kind": "request",
+            "info": "Coordinator → node 4: your copy of cart:318"
+          },
+          {
+            "path": [
+              "coord",
+              "n2"
+            ],
+            "label": "get",
+            "kind": "request",
+            "info": "Coordinator → node 2: your copy of cart:318"
+          },
+          {
+            "path": [
+              "coord",
+              "n3"
+            ],
+            "label": "get",
+            "kind": "request",
+            "info": "Coordinator → node 3: your copy of cart:318"
+          },
+          {
+            "path": [
+              "n4",
+              "coord"
+            ],
+            "label": "v1 (no mug)",
+            "kind": "response",
+            "info": "Node 4 → coordinator: v1, the old cart. The first reply"
+          },
+          {
+            "path": [
+              "n2",
+              "coord"
+            ],
+            "label": "v2 (with mug)",
+            "kind": "response",
+            "info": "Node 2 → coordinator: v2. Two replies: enough"
+          },
+          {
+            "path": [
+              "coord",
+              "app"
+            ],
+            "label": "200 OK · v2",
+            "kind": "response",
+            "info": "Coordinator → cart service: v2, the newer of the two"
+          }
+        ],
+        "artefact": {
+          "title": "The read   (vector clock shortened)",
+          "text": "$ curl -i 'http://10.0.2.11:8098/types/carts/buckets/carts/keys/318?r=2'\nHTTP/1.1 200 OK\nX-Riak-Vclock: a85hYGBgzGDKBVIcypz/fgaUHjmTwZTJnMfKwN6U...\nContent-Type: application/json\n\n{\"items\":[{\"sku\":\"MUG-01\",\"qty\":1}]}"
+        }
+      },
+      {
+        "title": "Read repair, and anti-entropy for the rest",
+        "subtitle": "Node 3's late reply, and a write back to node 4",
+        "focus": [
+          "coord",
+          "n3",
+          "n4"
+        ],
+        "text": "The coordinator answered after two replies, but it keeps listening. Node 3 replies with v2. Now it has heard from all three and knows that node 4 sent an old version, so it sends v2 to node 4. This is **read repair**: a read that finds stale copies fixes them.\n\nRead repair only fixes keys that someone reads. A cart nobody opens again can stay stale on one node for weeks. For those, Riak runs **active anti-entropy** in the background. Each node keeps a **Merkle tree**, a tree of hashes over its keys, and compares it with the trees of nodes that share its partitions. Equal top hashes mean nothing to do. Where they differ, the nodes walk down the tree to the few keys that differ and repair only those.",
+        "facts": [
+          [
+            "Read repair",
+            "on reads: only keys that are read"
+          ],
+          [
+            "Anti-entropy",
+            "in the background: every key"
+          ],
+          [
+            "Riak's hash trees",
+            "on disk, updated on every write"
+          ],
+          [
+            "Trees rebuilt",
+            "every week by default"
+          ]
+        ],
+        "callouts": {
+          "coord": "heard all three: node 4 is behind",
+          "n4": "gets v2 from read repair"
+        },
+        "badges": {
+          "n4": "v2 (repaired)"
+        },
+        "packets": [
+          {
+            "path": [
+              "n3",
+              "coord"
+            ],
+            "label": "v2 (with mug)",
+            "kind": "response",
+            "info": "Node 3 → coordinator: v2. Now all three have answered"
+          },
+          {
+            "path": [
+              "coord",
+              "n4"
+            ],
+            "label": "read repair: v2",
+            "kind": "internal",
+            "info": "Coordinator → node 4: store v2, your copy is old"
+          },
+          {
+            "path": [
+              "n3",
+              "n4"
+            ],
+            "label": "Merkle tree exchange",
+            "kind": "internal",
+            "info": "Node 3 → node 4: compare hash trees for the partitions they share"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/riak/riak.conf   (excerpt)",
+          "text": "## repair out-of-sync keys in the background, with hash trees\nanti_entropy = active\n\n## throw the trees away and rebuild them from the data after\nanti_entropy.tree.expiry = 1w"
+        }
+      },
+      {
+        "title": "Two tabs, one cart: the reader gets both",
+        "subtitle": "Concurrent writes, vector clocks and siblings",
+        "focus": [
+          "app",
+          "coord",
+          "n2"
+        ],
+        "text": "The customer has the shop open on a laptop and a phone, and both loaded v2. Within one second the laptop adds a teapot and the phone removes the mug. Each write carries the vector clock of v2, so neither knows about the other.\n\nA **vector clock** holds one counter for each node that has coordinated a change to the value. Comparing two clocks says whether one version descends from the other. Here neither does: the writes are **concurrent**. With `allow_mult` on, Riak keeps both as **siblings**, and the next read answers `300 Multiple Choices`. The cart service merges them by its own rule, teapot in and mug out, and writes the result back with the clock it read.\n\nThe other choice is **last writer wins**: keep the version with the latest timestamp, as Cassandra does for each column. It is simpler, and one of the two changes is silently lost.",
+        "facts": [
+          [
+            "Write A",
+            "laptop: add teapot, clock of v2"
+          ],
+          [
+            "Write B",
+            "phone: remove mug, clock of v2"
+          ],
+          [
+            "Riak keeps",
+            "both, as siblings"
+          ],
+          [
+            "Next read",
+            "300 Multiple Choices"
+          ]
+        ],
+        "callouts": {
+          "coord": "neither clock descends: keep both",
+          "app": "merges the two carts, writes back"
+        },
+        "badges": {
+          "n2": "v3a + v3b (siblings)"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "PUT: add teapot",
+            "kind": "request",
+            "info": "Laptop's request → coordinator: the cart with a teapot added, clock of v2"
+          },
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "PUT: remove mug",
+            "kind": "request",
+            "info": "Phone's request → coordinator: the cart without the mug, clock of v2"
+          },
+          {
+            "path": [
+              "coord",
+              "n2"
+            ],
+            "label": "store both siblings",
+            "kind": "internal",
+            "info": "Coordinator → node 2: the clocks are concurrent, keep both versions"
+          },
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "GET cart:318",
+            "kind": "request",
+            "info": "Cart service → coordinator: read the cart"
+          },
+          {
+            "path": [
+              "coord",
+              "app"
+            ],
+            "label": "300 Multiple Choices",
+            "kind": "response",
+            "info": "Coordinator → cart service: two siblings, you decide"
+          },
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "PUT merged cart",
+            "kind": "request",
+            "info": "Cart service → coordinator: teapot in, mug out, with the clock it read"
+          }
+        ],
+        "artefact": {
+          "title": "Reading a cart with siblings   (vector clock shortened)",
+          "text": "$ curl -i 'http://10.0.2.11:8098/types/carts/buckets/carts/keys/318?r=2'\nHTTP/1.1 300 Multiple Choices\nX-Riak-Vclock: a85hYGBgzGDKBVIcypz/fgaUHjmTwZTJnMfKwN7G...\nContent-Type: text/plain\n\nSiblings:\n4v5xOg4bVwUYZdMkqf0d6I\n16vic4eU9ny46o4KPiDz1f"
+        }
+      },
+      {
+        "title": "The whole design, and what is still missing",
+        "subtitle": "Ring, N, W and R, coordinator, repair, versions",
+        "text": "Each part answers one requirement. The **ring** with many partitions per node lets the store grow one node at a time. **N = 3** copies on three nodes survive a node going down. **W** and **R** are set per bucket type or per request, and **R + W > N** makes a read meet the latest acknowledged write. **Any node can coordinate**, so no node is special. **Read repair** and **anti-entropy** bring stale copies back, and **vector clocks** hand the reader the conflicts the store cannot decide.\n\nTwo questions are left for the next examples. What happens when someone lowers W and R to make the store faster? And what happens when a home is down at the moment a write arrives: refuse the write, or let another node keep it for a while?",
+        "facts": [
+          [
+            "Grow",
+            "a new node takes partitions from all"
+          ],
+          [
+            "Survive",
+            "N = 3 copies on 3 nodes"
+          ],
+          [
+            "Consistency",
+            "R + W > N"
+          ],
+          [
+            "Conflicts",
+            "siblings, merged by the reader"
+          ]
+        ],
+        "callouts": {
+          "coord": "any node can coordinate",
+          "n3": "one of three copies: may be down"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "PUT cart:318 (w=2)",
+            "kind": "request",
+            "info": "Cart service → coordinator: the next update of the cart"
+          },
+          {
+            "path": [
+              "coord",
+              "n3"
+            ],
+            "label": "store v4",
+            "kind": "request",
+            "info": "Coordinator → node 3: store the new version"
+          },
+          {
+            "path": [
+              "n3",
+              "coord"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Node 3 → coordinator: stored"
+          }
+        ],
+        "artefact": {
+          "title": "riak-admin bucket-type status carts   (trimmed)",
+          "text": "carts is active\n\nactive: true\nallow_mult: true\nn_val: 3\nr: quorum\nw: quorum"
+        }
+      }
+    ]
+  },
+  {
+    "id": "w1-r1-stale-cart",
+    "title": "W=1, R=1: an item vanishes from the cart",
+    "level": "expert",
+    "kind": "failure",
+    "summary": "To cut latency before a sale, the team sets W and R to 1. The store gets faster, and starts showing customers carts without the item they have just added.",
+    "overview": {
+      "text": "Two weeks before a sale, a load test shows a p99 write latency of 9 ms. Someone notices that W = 2 means waiting for the second-fastest of three replicas, and sets **W = 1 and R = 1** on the carts bucket type. Latency drops, and no error appears anywhere.\n\nThen tickets arrive: \"I added it and it disappeared.\" You follow one of them: the write, the read that misses it, what the operator sees, why the arithmetic allows it, and the fix with its price.",
+      "facts": [
+        [
+          "Change",
+          "w: 1, r: 1 on the carts type"
+        ],
+        [
+          "Put p99",
+          "9 ms → 3 ms"
+        ],
+        [
+          "Customers saw",
+          "items missing just after adding them"
+        ],
+        [
+          "Errors logged",
+          "none"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Faster writes: wait for one replica, not two",
+        "subtitle": "Thursday 10:00: a one-line change to the bucket type",
+        "show": [
+          "app",
+          "coord",
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "text": "With W = 2 a write waits for the second-fastest of three replicas. On a busy day one of the three is often slow, compacting its disk or pausing for garbage collection, so the p99 follows the second reply. With **W = 1** the coordinator answers after the first. **R = 1** does the same for reads.\n\nThe change is one command, and it applies to every request that does not set `w` or `r` itself. The load test the next day shows what the team hoped for: p99 for puts falls from 9 ms to 3 ms, and for gets from 6 ms to 2 ms.\n\nNothing about it looks risky. Every write still goes to all three homes. Only the waiting changed.",
+        "facts": [
+          [
+            "Before",
+            "w: quorum (2), r: quorum (2)"
+          ],
+          [
+            "After",
+            "w: 1, r: 1"
+          ],
+          [
+            "Put p99",
+            "9 ms → 3 ms"
+          ],
+          [
+            "Get p99",
+            "6 ms → 2 ms"
+          ]
+        ],
+        "callouts": {
+          "coord": "now answers after the first reply"
+        },
+        "artefact": {
+          "title": "The change",
+          "text": "$ riak-admin bucket-type update carts '{\"props\":{\"w\":1,\"r\":1}}'\n$ riak-admin bucket-type status carts | grep -E '^(n_val|r|w):'\nn_val: 3\nr: 1\nw: 1"
+        }
+      },
+      {
+        "title": "The write is acknowledged by one replica",
+        "subtitle": "Saturday 12:00:03.120: a customer adds a mug",
+        "focus": [
+          "app",
+          "coord",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "text": "A customer adds a mug to `cart:318`. The coordinator sends v2 to nodes 2, 3 and 4. Node 2 answers in 0.9 ms, and the coordinator reports the cart saved at once.\n\nNode 3 is a little slower and stores v2 after 1.8 ms. Node 4 is in the middle of a compaction and stores it 45 ms later. The customer was told the cart is saved when **one** copy existed.\n\nThat alone is a durability risk: had node 2 failed in that millisecond, the mug would be gone. But what customers notice comes from the read.",
+        "facts": [
+          [
+            "Ack",
+            "node 2, after 0.9 ms"
+          ],
+          [
+            "Node 3",
+            "v2 after 1.8 ms"
+          ],
+          [
+            "Node 4",
+            "v2 after 45 ms (compacting)"
+          ],
+          [
+            "Copies when saved",
+            "1"
+          ]
+        ],
+        "callouts": {
+          "n2": "acks first: the write counts as saved",
+          "n4": "compacting: v2 arrives 45 ms late"
+        },
+        "badges": {
+          "n2": "v2",
+          "n3": "v1 → v2 after 1.8 ms",
+          "n4": "v1 for 45 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "PUT cart:318 (w=1)",
+            "kind": "request",
+            "info": "Cart service → coordinator: store the cart with the mug"
+          },
+          {
+            "path": [
+              "coord",
+              "n2"
+            ],
+            "label": "store v2",
+            "kind": "request",
+            "info": "Coordinator → node 2: store v2"
+          },
+          {
+            "path": [
+              "coord",
+              "n3"
+            ],
+            "label": "store v2",
+            "kind": "request",
+            "info": "Coordinator → node 3: store v2"
+          },
+          {
+            "path": [
+              "coord",
+              "n4"
+            ],
+            "label": "store v2",
+            "kind": "request",
+            "info": "Coordinator → node 4: store v2. It is busy compacting"
+          },
+          {
+            "path": [
+              "n2",
+              "coord"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Node 2 → coordinator: stored. With W = 1 that is enough"
+          },
+          {
+            "path": [
+              "coord",
+              "app"
+            ],
+            "label": "204 No Content",
+            "kind": "response",
+            "info": "Coordinator → cart service: saved, with one copy so far"
+          }
+        ]
+      },
+      {
+        "title": "The page reloads and reads the stale copy",
+        "subtitle": "12:00:03.131: R = 1 takes the first answer",
+        "focus": [
+          "app",
+          "coord",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "text": "The cart page reloads 11 ms after the write. The coordinator asks all three homes and, with **R = 1**, answers with the first reply. Node 4 answers first: v1, the cart without the mug.\n\nThe customer sees a cart without the mug. Some add it again, and two mugs arrive three days later. Others give up and leave.\n\nNodes 2 and 3 answer a moment later, with v2. The coordinator notices and repairs node 4, so the next reload is correct. The evidence is gone a few milliseconds after it appeared.",
+        "facts": [
+          [
+            "Read sent",
+            "11 ms after the write"
+          ],
+          [
+            "First reply",
+            "node 4: v1, no mug"
+          ],
+          [
+            "Shown to the customer",
+            "v1"
+          ],
+          [
+            "Then",
+            "read repair fixes node 4"
+          ]
+        ],
+        "callouts": {
+          "n4": "answers first, with v1",
+          "app": "the mug is gone from the cart"
+        },
+        "badges": {
+          "n2": "v2",
+          "n3": "v2",
+          "n4": "v1 (behind)"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "GET cart:318 (r=1)",
+            "kind": "request",
+            "info": "Cart service → coordinator: read the cart, the first reply will do"
+          },
+          {
+            "path": [
+              "coord",
+              "n4"
+            ],
+            "label": "get",
+            "kind": "request",
+            "info": "Coordinator → node 4: your copy of cart:318"
+          },
+          {
+            "path": [
+              "coord",
+              "n2"
+            ],
+            "label": "get",
+            "kind": "request",
+            "info": "Coordinator → node 2: your copy of cart:318"
+          },
+          {
+            "path": [
+              "n4",
+              "coord"
+            ],
+            "label": "v1 (no mug)",
+            "kind": "response",
+            "info": "Node 4 → coordinator: v1, the old cart. It is first"
+          },
+          {
+            "path": [
+              "coord",
+              "app"
+            ],
+            "label": "200 OK · v1",
+            "kind": "response",
+            "info": "Coordinator → cart service: v1. The mug is missing"
+          },
+          {
+            "path": [
+              "n2",
+              "coord"
+            ],
+            "label": "v2 (with mug)",
+            "kind": "response",
+            "info": "Node 2 → coordinator: v2, too late to be the answer"
+          },
+          {
+            "path": [
+              "coord",
+              "n4"
+            ],
+            "label": "read repair: v2",
+            "kind": "internal",
+            "info": "Coordinator → node 4: store v2"
+          }
+        ]
+      },
+      {
+        "title": "What the operator sees: fast, green and wrong",
+        "subtitle": "No errors, better latency, more read repairs",
+        "focus": [
+          "coord",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "text": "Every dashboard looks better than last week. Puts and gets are faster, and nothing returns an error. A stale answer is a `200 OK` like any other.\n\nOne number did move: **read repairs**. Riak counts the read repairs each node coordinated in the last minute, and since Thursday the count is twelve times higher. Each one is a read that found replicas disagreeing. With R = 1, many of those reads had already answered with the old side.\n\nThe tickets say \"it disappeared\", and the logs show nothing for `cart:318`. The team finds the cause only by lining up the dates of the tickets with the date of the change.",
+        "facts": [
+          [
+            "Errors",
+            "none"
+          ],
+          [
+            "Get p99",
+            "2.0 ms (1,984 µs)"
+          ],
+          [
+            "read_repairs",
+            "3,906 a minute, was about 320"
+          ],
+          [
+            "Found by",
+            "ticket dates against change dates"
+          ]
+        ],
+        "callouts": {
+          "coord": "200 OK, fast, and stale"
+        },
+        "artefact": {
+          "title": "riak-admin status on one node, Saturday 12:05",
+          "text": "$ riak-admin status | grep -E '^(read_repairs|node_(get|put)_fsm_time_99) '\nnode_get_fsm_time_99 : 1984\nnode_put_fsm_time_99 : 2911\nread_repairs : 3906"
+        }
+      },
+      {
+        "title": "Why it is allowed: R + W is not more than N",
+        "subtitle": "The two quorums need not meet",
+        "focus": [
+          "coord",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "text": "A write acknowledged by W replicas and a read that hears R replicas must share a replica only if **R + W > N**. Here 1 + 1 = 2 and N = 3: the write set {node 2} and the read set {node 4} do not meet, and nothing in the protocol makes them.\n\nW = 1 with R = 2 is still not enough. 1 + 2 = 3 is not more than 3, and a read can hear from nodes 3 and 4 while only node 2 has v2. The rule needs a strict *greater than*.\n\nHow often it bites depends on how far behind the slowest replica is, compared with how soon a read follows a write. A cart page that reloads right after \"add to cart\" is close to the worst case: the same key, read milliseconds after it was written.",
+        "facts": [
+          [
+            "W = 1, R = 1",
+            "1 + 1 = 2: may miss"
+          ],
+          [
+            "W = 1, R = 2",
+            "1 + 2 = 3: may miss"
+          ],
+          [
+            "W = 2, R = 2",
+            "2 + 2 = 4: always meet"
+          ],
+          [
+            "W = 3, R = 1",
+            "3 + 1 = 4: always meet"
+          ]
+        ],
+        "callouts": {
+          "n2": "write set: {node 2}",
+          "n4": "read set: {node 4}"
+        },
+        "badges": {
+          "n2": "v2",
+          "n3": "v1 → v2 after 1.8 ms",
+          "n4": "v1 for 45 ms"
+        },
+        "artefact": {
+          "title": "Quorums for N = 3",
+          "text": "W   R   R + W   does every read meet the last acked write?\n1   1     2     no\n1   2     3     no\n2   2     4     yes\n3   1     4     yes, but every write waits for the slowest replica\n1   3     4     yes, but every read waits for the slowest replica"
+        }
+      },
+      {
+        "title": "The fix: quorum again, and what it costs",
+        "subtitle": "W = 2 and R = 2, and a client that cannot lower them",
+        "focus": [
+          "app",
+          "coord"
+        ],
+        "text": "The team sets **W = 2, R = 2** again, and changes the cart client so that a request cannot pass a lower `w` or `r` than the bucket type's. The p99 for puts goes back to 9 ms: the price of waiting for a second copy.\n\nW = 3 with R = 1 also passes the rule, with faster reads. But every write would wait for the slowest of three replicas, and fail whenever any one of them is down: the opposite of \"always writable\". For carts, W = 2 is the balance. One replica may be slow or down, and the write still succeeds.\n\nThe guarantee has edges even so. A read that runs at the same moment as a write may or may not see it. And a write that failed, with fewer than W acks, may still have reached one replica and appear later.",
+        "facts": [
+          [
+            "Settings",
+            "w: quorum, r: quorum"
+          ],
+          [
+            "Put p99",
+            "back to 9 ms"
+          ],
+          [
+            "A read after an acked write",
+            "always sees it"
+          ],
+          [
+            "Still possible",
+            "a failed write showing up later"
+          ]
+        ],
+        "callouts": {
+          "coord": "waits for two again",
+          "app": "cannot ask for less than 2"
+        },
+        "artefact": {
+          "title": "Back to quorums",
+          "text": "$ riak-admin bucket-type update carts \\\n    '{\"props\":{\"w\":\"quorum\",\"r\":\"quorum\"}}'\n$ riak-admin bucket-type status carts | grep -E '^(n_val|r|w):'\nn_val: 3\nr: quorum\nw: quorum"
+        }
+      },
+      {
+        "title": "The same reload, with W = 2 and R = 2",
+        "subtitle": "The read meets the write on node 2",
+        "text": "Run Saturday again. Node 2 acks first and node 3 second, and the coordinator reports the cart saved after 1.8 ms, with v2 on two nodes. Node 4 is still compacting.\n\nThe page reloads. Node 4 answers first with v1, as before. But R = 2 makes the coordinator wait for a second reply, and any second reply comes from a node that has v2. The page shows the mug, and node 4 is repaired.\n\n**The rule:** choose W and R together. Lowering one is safe only if the other rises to keep R + W above N. And the cheap setting does not fail loudly: it answers `200 OK` with old data.",
+        "facts": [
+          [
+            "Write acked",
+            "after 1.8 ms, 2 copies"
+          ],
+          [
+            "First reply",
+            "node 4: v1"
+          ],
+          [
+            "Second reply",
+            "node 2: v2"
+          ],
+          [
+            "Customer sees",
+            "the mug"
+          ]
+        ],
+        "callouts": {
+          "n4": "first with v1, outvoted by v2",
+          "app": "shows the mug"
+        },
+        "badges": {
+          "n2": "v2",
+          "n3": "v1 → v2 after 1.8 ms",
+          "n4": "v1 for 45 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "GET cart:318 (r=2)",
+            "kind": "request",
+            "info": "Cart service → coordinator: read the cart, wait for 2 replies"
+          },
+          {
+            "path": [
+              "coord",
+              "n4"
+            ],
+            "label": "get",
+            "kind": "request",
+            "info": "Coordinator → node 4: your copy"
+          },
+          {
+            "path": [
+              "coord",
+              "n2"
+            ],
+            "label": "get",
+            "kind": "request",
+            "info": "Coordinator → node 2: your copy"
+          },
+          {
+            "path": [
+              "n4",
+              "coord"
+            ],
+            "label": "v1 (no mug)",
+            "kind": "response",
+            "info": "Node 4 → coordinator: v1. One reply, one more needed"
+          },
+          {
+            "path": [
+              "n2",
+              "coord"
+            ],
+            "label": "v2 (with mug)",
+            "kind": "response",
+            "info": "Node 2 → coordinator: v2. It wins"
+          },
+          {
+            "path": [
+              "coord",
+              "app"
+            ],
+            "label": "200 OK · v2",
+            "kind": "response",
+            "info": "Coordinator → cart service: v2, with the mug"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rack-down-sloppy-quorum",
+    "title": "A rack goes down: refuse writes, or hand off",
+    "level": "expert",
+    "kind": "tradeoff",
+    "summary": "Nodes 3 and 4 share a rack that loses power. A strict quorum refuses some cart updates; a sloppy quorum takes them all, and leaves data on the wrong nodes for a while.",
+    "overview": {
+      "text": "One requirement said writes must succeed while a node **or a rack** is down. The five Riak nodes sit in three racks, and nodes 3 and 4 share rack B. At 14:00 its power fails and both go down.\n\nFor `cart:318`, whose homes are nodes 2, 3 and 4, one home is left. You see what a strict quorum does, what a sloppy quorum with hinted handoff does instead, what that costs when the rack comes back, and how to choose.",
+      "facts": [
+        [
+          "Rack B",
+          "nodes 3 and 4"
+        ],
+        [
+          "cart:318",
+          "homes 2, 3, 4; fallbacks 5, 1"
+        ],
+        [
+          "Quorums",
+          "N = 3, W = 2, R = 2"
+        ],
+        [
+          "Riak's default",
+          "pw = 0: fallbacks count"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "14:00: rack B loses power",
+        "subtitle": "Two of cart:318's three homes are gone",
+        "show": [
+          "app",
+          "coord",
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "down": [
+          "n3",
+          "n4"
+        ],
+        "text": "The rack's power supply fails, and nodes 3 and 4 go dark together. The other nodes notice within seconds, when their messages to 3 and 4 get no answer.\n\nFor most keys this is easy: a key at home on nodes 1, 2 and 3 still has two homes, enough for W = 2. But every key with **both** 3 and 4 among its homes, those at home on 2, 3, 4 or on 3, 4, 5, now has a single home. That is about two keys in five.\n\nThe placement made this possible. The ring put two copies of those keys in one rack, so one power supply took out two of three.",
+        "facts": [
+          [
+            "Down",
+            "nodes 3 and 4, one rack"
+          ],
+          [
+            "Keys with one home left",
+            "about 2 in 5"
+          ],
+          [
+            "W needed",
+            "2"
+          ]
+        ],
+        "callouts": {
+          "n3": "down: rack B",
+          "n4": "down: rack B",
+          "n2": "the last home of cart:318"
+        }
+      },
+      {
+        "title": "Strict quorum: the write is refused",
+        "subtitle": "Only real homes count: pw = 2",
+        "focus": [
+          "app",
+          "coord",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "down": [
+          "n3",
+          "n4"
+        ],
+        "text": "Suppose the carts type required two **primary** replicas, real homes, for every write: `pw = 2`. The customer adds a teapot. The coordinator can reach only node 2, so it refuses the write, and the cart page says \"Something went wrong, try again\".\n\nThis is the CP choice from the CAP theorem, made one key at a time. Nothing can go out of date, because nothing is written. But it breaks the requirement: for about two keys in five, adding to the cart fails until the rack is back, which could be hours.\n\nThe refused write is stored nowhere, so there is nothing to repair later. The customer's change is lost unless they make it again.",
+        "facts": [
+          [
+            "pw",
+            "2: two homes must accept"
+          ],
+          [
+            "Homes reachable",
+            "1 (node 2)"
+          ],
+          [
+            "Result",
+            "write refused"
+          ],
+          [
+            "Keys affected",
+            "about 2 in 5"
+          ]
+        ],
+        "callouts": {
+          "coord": "one home up, two needed: refuse",
+          "app": "\"Something went wrong\""
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "PUT cart:318 (pw=2)",
+            "kind": "request",
+            "info": "Cart service → coordinator: add a teapot, two homes must accept"
+          },
+          {
+            "path": [
+              "coord",
+              "app"
+            ],
+            "label": "refused: pw not met",
+            "kind": "error",
+            "info": "Coordinator → cart service: only one home is up, the write is refused"
+          }
+        ],
+        "artefact": {
+          "title": "If the type were strict",
+          "text": "$ riak-admin bucket-type update carts '{\"props\":{\"pw\":2}}'\n$ riak-admin bucket-type status carts | grep -E '^(pw|w):'\npw: 2\nw: quorum"
+        }
+      },
+      {
+        "title": "Sloppy quorum: the next nodes on the ring take it",
+        "subtitle": "Riak's default, pw = 0: fallbacks count toward W",
+        "focus": [
+          "app",
+          "coord",
+          "n2",
+          "n5",
+          "n1"
+        ],
+        "down": [
+          "n3",
+          "n4"
+        ],
+        "text": "With Riak's default, `pw = 0`, the coordinator does not insist on homes. It walks further along cart:318's preference list, past the dead homes, to the first healthy **fallbacks**: nodes 5 and 1. It sends the write to nodes 2, 5 and 1, and W = 2 is met by node 2 and node 5.\n\nNodes 5 and 1 store the write in a fallback copy of the partition, which records whose data it really is: the **hint**. The Dynamo paper calls this a **sloppy quorum**: W replies from the first N healthy nodes, not necessarily the key's homes.\n\nThe customer notices nothing. Every cart can be written while the rack is down. The cost is that, for a while, two copies of cart:318 live on nodes that are not its homes.",
+        "facts": [
+          [
+            "pw",
+            "0 (Riak's default)"
+          ],
+          [
+            "Write sent to",
+            "node 2, and fallbacks 5 and 1"
+          ],
+          [
+            "Acks",
+            "nodes 2 and 5: W = 2 met"
+          ],
+          [
+            "Fallbacks keep",
+            "v5, marked for nodes 3 and 4"
+          ]
+        ],
+        "callouts": {
+          "coord": "dead homes skipped: use fallbacks",
+          "n5": "keeps v5 for node 3",
+          "n1": "keeps v5 for node 4"
+        },
+        "badges": {
+          "n2": "v5",
+          "n5": "v5 · hint for node 3",
+          "n1": "v5 · hint for node 4"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "PUT cart:318 (w=2)",
+            "kind": "request",
+            "info": "Cart service → coordinator: add a teapot"
+          },
+          {
+            "path": [
+              "coord",
+              "n2"
+            ],
+            "label": "store v5",
+            "kind": "request",
+            "info": "Coordinator → node 2: store v5, as a home"
+          },
+          {
+            "path": [
+              "coord",
+              "n5"
+            ],
+            "label": "store v5 (for node 3)",
+            "kind": "request",
+            "info": "Coordinator → node 5: store v5 in place of node 3"
+          },
+          {
+            "path": [
+              "coord",
+              "n1"
+            ],
+            "label": "store v5 (for node 4)",
+            "kind": "request",
+            "info": "Coordinator → node 1: store v5 in place of node 4"
+          },
+          {
+            "path": [
+              "n2",
+              "coord"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Node 2 → coordinator: stored"
+          },
+          {
+            "path": [
+              "n5",
+              "coord"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Node 5 → coordinator: stored. Two acks: W = 2 met"
+          },
+          {
+            "path": [
+              "coord",
+              "app"
+            ],
+            "label": "204 No Content",
+            "kind": "response",
+            "info": "Coordinator → cart service: saved"
+          }
+        ],
+        "artefact": {
+          "title": "riak-admin bucket-type status carts   (the real setting)",
+          "text": "$ riak-admin bucket-type status carts | grep -E '^(pr|pw|r|w):'\npr: 0\npw: 0\nr: quorum\nw: quorum"
+        }
+      },
+      {
+        "title": "The rack returns: R = 2 can miss the write",
+        "subtitle": "14:40: homes back, the hints not handed over yet",
+        "focus": [
+          "app",
+          "coord",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "text": "At 14:40 the power is back, nodes 3 and 4 rejoin, and the preference list of cart:318 is nodes 2, 3 and 4 again. Their disks still hold v4, from before the outage. The newest cart, v5, is on node 2 and on the fallbacks, nodes 5 and 1.\n\nA read with R = 2 asks the three homes. Nodes 3 and 4 answer first, both with v4, and the customer sees a cart without the teapot, although R + W = 4 is more than 3. The rule assumed that reads and writes use the same three nodes. The sloppy write used two others.\n\nNode 2's reply comes a moment later, and read repair fixes 3 and 4 for this key. Every other key written during the outage stays behind until its hint is handed back.",
+        "facts": [
+          [
+            "Homes",
+            "2, 3, 4 again"
+          ],
+          [
+            "Nodes 3 and 4",
+            "v4: missed v5"
+          ],
+          [
+            "v5 is on",
+            "node 2, and fallbacks 5 and 1"
+          ],
+          [
+            "R + W > N",
+            "no help: the write went elsewhere"
+          ]
+        ],
+        "callouts": {
+          "n3": "back, with v4",
+          "n4": "back, with v4",
+          "app": "the teapot is missing"
+        },
+        "badges": {
+          "n2": "v5",
+          "n3": "v4",
+          "n4": "v4",
+          "n5": "v5 · hint for node 3",
+          "n1": "v5 · hint for node 4"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "coord"
+            ],
+            "label": "GET cart:318 (r=2)",
+            "kind": "request",
+            "info": "Cart service → coordinator: read the cart"
+          },
+          {
+            "path": [
+              "coord",
+              "n3"
+            ],
+            "label": "get",
+            "kind": "request",
+            "info": "Coordinator → node 3: your copy, now that you are back"
+          },
+          {
+            "path": [
+              "coord",
+              "n4"
+            ],
+            "label": "get",
+            "kind": "request",
+            "info": "Coordinator → node 4: your copy"
+          },
+          {
+            "path": [
+              "n3",
+              "coord"
+            ],
+            "label": "v4",
+            "kind": "response",
+            "info": "Node 3 → coordinator: v4, from before the outage"
+          },
+          {
+            "path": [
+              "n4",
+              "coord"
+            ],
+            "label": "v4",
+            "kind": "response",
+            "info": "Node 4 → coordinator: v4. Two replies, both old"
+          },
+          {
+            "path": [
+              "coord",
+              "app"
+            ],
+            "label": "200 OK · v4 (stale)",
+            "kind": "response",
+            "info": "Coordinator → cart service: v4, without the teapot"
+          }
+        ]
+      },
+      {
+        "title": "Hinted handoff: the fallbacks give it back",
+        "subtitle": "14:41: nodes 5 and 1 push their data home",
+        "focus": [
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "text": "A node keeps checking its fallback copies. Once the home they belong to answers again, it sends the data across and then deletes its own copy. This is **hinted handoff**. Node 5 hands v5 to node 3, node 1 hands it to node 4, and cart:318 lives on its homes alone again.\n\nHandoff moves whole partitions, not single keys: everything written for nodes 3 and 4 during the 40 minutes. Riak limits how many transfers run at once (`transfer_limit`, 2 by default), so handoff does not swamp the network while the nodes also serve traffic.\n\nIf a fallback dies before it hands off, its writes survive only where the sloppy write put its other copies. **Anti-entropy** with Merkle trees is the safety net that finds such keys later.",
+        "facts": [
+          [
+            "Handoff",
+            "fallback copy → home, then deleted"
+          ],
+          [
+            "transfer_limit",
+            "2 at a time (default)"
+          ],
+          [
+            "handoff.port",
+            "8099 (default)"
+          ],
+          [
+            "Safety net",
+            "anti-entropy, Merkle trees"
+          ]
+        ],
+        "callouts": {
+          "n5": "hands v5 to node 3",
+          "n1": "hands v5 to node 4"
+        },
+        "badges": {
+          "n2": "v5",
+          "n3": "v5",
+          "n4": "v5"
+        },
+        "packets": [
+          {
+            "path": [
+              "n5",
+              "n4",
+              "n3"
+            ],
+            "label": "handoff: v5",
+            "kind": "internal",
+            "info": "Node 5 gives node 3 the data it kept for it, drawn along the ring."
+          },
+          {
+            "path": [
+              "n1",
+              "n5",
+              "n4"
+            ],
+            "label": "handoff: v5",
+            "kind": "internal",
+            "info": "Node 1 gives node 4 the data it kept for it, drawn along the ring."
+          }
+        ],
+        "artefact": {
+          "title": "/etc/riak/riak.conf   (excerpt)",
+          "text": "## node-to-node transfers at once, handoff included\ntransfer_limit = 2\n\n## TCP port for handoff between nodes\nhandoff.port = 8099"
+        }
+      },
+      {
+        "title": "Choosing: strict, sloppy, and where copies live",
+        "subtitle": "Three answers to a lost rack, and what each costs",
+        "text": "**Strict** (`pw = 2`): no write lands outside its homes, so R + W > N always holds, but while two homes are down their keys cannot be written. **Sloppy** (`pw = 0`): every write succeeds while any N nodes are up, and reads can be stale from the moment the homes return until handoff ends. Riak lets you choose per bucket type or per request. LinkedIn's Voldemort chose strict, as the Real world step shows.\n\nThe better fix is upstream: never let one rack hold two copies of a key. Cassandra, for example, can place a key's replicas on different racks (`NetworkTopologyStrategy`). With one copy per rack, a lost rack leaves two homes, and W = 2 needs no fallbacks.\n\nThe shop keeps sloppy quorums for carts: a lost \"add to cart\" costs more than a stale cart page for a few minutes.",
+        "facts": [
+          [
+            "Strict (pw = 2)",
+            "refuses; never stale after a return"
+          ],
+          [
+            "Sloppy (pw = 0)",
+            "accepts; stale until handoff ends"
+          ],
+          [
+            "Better placement",
+            "one copy per rack"
+          ],
+          [
+            "Shop's choice",
+            "sloppy, with anti-entropy"
+          ]
+        ],
+        "callouts": {
+          "coord": "pw = 0: fallbacks may count",
+          "n2": "one copy per rack: never alone"
+        },
+        "artefact": {
+          "title": "The choice, for N = 3 and W = 2",
+          "text": "setting          rack down (2 homes)     rack back, before handoff\npw = 2           writes refused          reads see the last ack\npw = 0           writes accepted         reads may be stale\nrack-aware       2 homes left: W met     nothing to hand off"
+        }
+      }
+    ]
+  }
+]

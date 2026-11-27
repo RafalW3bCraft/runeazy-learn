@@ -1,0 +1,76 @@
+/** Words that stay in capitals when a label is written in ordinary case. */
+const KEEP = new Set(['API', 'DNS', 'CDN', 'US', 'EU', 'DB', 'LB', 'TTL', 'IP', 'AWS', 'ISP', 'HTTP', 'REST', 'TV', 'ID', 'GLB', 'KV', 'OCA', 'SQL', 'ACME', 'CT', 'S3', 'SSE', 'TCP', 'TLS', 'VIP', 'ACK', 'UI', 'OK', 'SLO', 'SLI', 'CDC', 'JWT', 'OIDC', 'SSO', 'PSP', 'CPU', 'LSM', 'WAL', 'SST', 'RPC', 'P99', 'P50', 'HPA', 'CRDT', 'NTP', 'GPS', 'PID', 'CTO', 'EC2', 'FCM', 'XMPP', 'TAO', 'UDB'])
+/** Names that are not written like ordinary words. */
+const NAMES: Record<string, string> = {
+  MYSQL: 'MySQL',
+  RELEASEBOT: 'ReleaseBot',
+  SOUNDCLOUD: 'SoundCloud',
+  DBLOG: 'DBLog',
+  ETCD: 'etcd',
+  KUBECTL: 'kubectl',
+  MYROCKS: 'MyRocks',
+  CHAP: 'ChAP',
+  INNODB: 'InnoDB',
+  BIGTABLE: 'Bigtable',
+  GENSTAGE: 'GenStage',
+  OPENTELEMETRY: 'OpenTelemetry',
+  OPENSEARCH: 'OpenSearch',
+  COCKROACHDB: 'CockroachDB',
+  ROCKSDB: 'RocksDB',
+  LEVELDB: 'LevelDB',
+  PAYPAL: 'PayPal',
+  YOUTUBE: 'YouTube',
+  FOUNDATIONDB: 'FoundationDB',
+  ZOOKEEPER: 'ZooKeeper',
+  KEYCLOAK: 'Keycloak',
+  TRUETIME: 'TrueTime',
+  OAUTH: 'OAuth',
+  GRPC: 'gRPC',
+  SCYLLADB: 'ScyllaDB',
+  GITHUB: 'GitHub',
+  LINKEDIN: 'LinkedIn',
+  MCROUTER: 'mcrouter',
+  HAPROXY: 'HAProxy',
+  '(MW-WEB)': '(mw-web)',
+  MEDIAWIKI: 'MediaWiki',
+  DYNAMODB: 'DynamoDB',
+  POSTGRESQL: 'PostgreSQL',
+  WEBSOCKET: 'WebSocket',
+  WEBSOCKETS: 'WebSockets',
+  RABBITMQ: 'RabbitMQ',
+  'PUB/SUB': 'Pub/Sub',
+  PGBOUNCER: 'PgBouncer',
+  PROXYSQL: 'ProxySQL',
+  WHATSAPP: 'WhatsApp',
+  GITLAB: 'GitLab',
+  MONGODB: 'MongoDB',
+  MESSAGESTORE: 'MessageStore',
+  'WI-FI': 'Wi-Fi',
+  CURL: 'curl',
+}
+
+/**
+ * A part's label in ordinary case: "LOAD BALANCER" → "Load Balancer", "DNS RESOLVER" → "DNS Resolver", "BIT.LY" → "bit.ly".
+ * Scene files keep labels in capitals; running text in capitals is tiring to read, so the screen shows this.
+ */
+/** Whole labels that are a product's own name, written as its makers write it (GitHub's MySQL tool "orchestrator"). */
+const WHOLE: Record<string, string> = { ORCHESTRATOR: 'orchestrator' }
+
+export function plain(label: string): string {
+  if (WHOLE[label]) return WHOLE[label]
+  return label
+    .split(' ')
+    .map((word) => {
+      if (word.length <= 1 || KEEP.has(word)) return word
+      if (NAMES[word]) return NAMES[word]
+      // A host name is written small: "API.STRIPE.COM" → "api.stripe.com".
+      if (/^[A-Z0-9-]+(\.[A-Z0-9-]+)+$/.test(word)) return word.toLowerCase()
+      // A name ending such as ".ORG" is written small: ".org".
+      if (word.startsWith('.')) return word.toLowerCase()
+      // Keep a leading bracket or symbol, capitalise the first letter after it.
+      const at = word.search(/\p{L}/u)
+      if (at < 0) return word
+      return word.slice(0, at) + word[at].toUpperCase() + word.slice(at + 1).toLowerCase()
+    })
+    .join(' ')
+}

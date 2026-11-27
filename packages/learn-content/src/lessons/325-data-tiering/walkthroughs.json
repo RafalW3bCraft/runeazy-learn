@@ -1,0 +1,940 @@
+[
+  {
+    "id": "baseline",
+    "title": "Two weeks of logs, one hot",
+    "summary": "10 GiB of logs a day, 7 days on NVMe and 7 more on an object store: 70 GiB hot, 70 GiB archived.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "10 GiB of logs a day, 7 days on NVMe and 7 more on an object store: 70 GiB hot, 70 GiB archived. ClickHouse keeps the logs table on a two-volume storage policy and lets its TTL move parts to an S3 object store by age and delete them at the retention limit.",
+      "facts": [
+        [
+          "Retention days",
+          "14"
+        ],
+        [
+          "Hot window days",
+          "7"
+        ],
+        [
+          "Archived GiB",
+          "70"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The table and its TTL",
+        "subtitle": "Move at 7 days, delete at 14.",
+        "show": [
+          "server",
+          "hot",
+          "cold"
+        ],
+        "focus": [
+          "server"
+        ],
+        "text": "The **logs** table is a MergeTree partitioned by day with storage_policy **tiered**: a hot volume on local NVMe, then a cold volume on an S3 disk backed by a Ceph Object Gateway bucket. Its TTL moves rows to the cold volume at **7** days and deletes them at **14** days.",
+        "callouts": {
+          "server": "TTL 7d move, 14d delete"
+        },
+        "facts": [
+          [
+            "Hot window days",
+            "7"
+          ],
+          [
+            "Retention days",
+            "14"
+          ]
+        ],
+        "artefact": {
+          "title": "Table definition",
+          "text": "CREATE TABLE logs (ts DateTime, service String, msg String)\nENGINE = MergeTree\nPARTITION BY toDate(ts)\nORDER BY (service, ts)\nTTL ts + INTERVAL 7 DAY TO VOLUME 'cold',\n    ts + INTERVAL 14 DAY DELETE\nSETTINGS storage_policy = 'tiered', ttl_only_drop_parts = 1"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "hot"
+            ],
+            "label": "policy: hot",
+            "kind": "internal",
+            "info": "First volume in the policy."
+          },
+          {
+            "path": [
+              "server",
+              "cold"
+            ],
+            "label": "policy: cold",
+            "kind": "internal",
+            "info": "The S3 disk."
+          }
+        ]
+      },
+      {
+        "title": "Inserts land on NVMe",
+        "subtitle": "10 GiB a day.",
+        "show": [
+          "shippers"
+        ],
+        "focus": [
+          "shippers",
+          "server",
+          "hot"
+        ],
+        "text": "Log shippers insert batches all day, about **10 GiB** compressed. Each insert writes a new part in today’s partition, **20261123**, on the hot volume; background merges combine the parts. Inserts never touch the object store.",
+        "callouts": {
+          "hot": "Hot GiB: 70"
+        },
+        "facts": [
+          [
+            "Ingest",
+            "10 GiB a day"
+          ],
+          [
+            "Hot GiB",
+            "70"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shippers",
+              "server",
+              "hot"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "A batch of rows."
+          },
+          {
+            "path": [
+              "hot",
+              "server",
+              "shippers"
+            ],
+            "label": "ok",
+            "kind": "response",
+            "info": "Part written."
+          }
+        ]
+      },
+      {
+        "title": "Day 7: the move",
+        "subtitle": "A background move per part.",
+        "show": [],
+        "focus": [
+          "hot",
+          "cold"
+        ],
+        "text": "Partition **20261116** is now 7 days old. A background move thread copies its parts to the cold volume, then removes them from NVMe. The hot volume keeps **7** days, **70 GiB**; nothing about the rows changes, only the disk they are on.",
+        "callouts": {
+          "cold": "+10 GiB"
+        },
+        "facts": [
+          [
+            "Moved",
+            "10 GiB"
+          ],
+          [
+            "Days hot",
+            "7"
+          ]
+        ],
+        "artefact": {
+          "title": "system.parts",
+          "text": "SELECT partition, disk_name, sum(bytes_on_disk)\nFROM system.parts WHERE table = 'logs' AND active\nGROUP BY partition, disk_name\n-- 2026-11-17  hot\n-- 2026-11-16  cold"
+        },
+        "packets": [
+          {
+            "path": [
+              "hot",
+              "cold"
+            ],
+            "label": "part 20261116",
+            "kind": "internal",
+            "info": "Copied, then removed from hot."
+          }
+        ]
+      },
+      {
+        "title": "Day 14: the delete",
+        "subtitle": "70 GiB stays archived.",
+        "show": [],
+        "focus": [
+          "server",
+          "cold"
+        ],
+        "text": "When partition **20261109** turns 14 days old its rows are past the delete TTL. With ttl_only_drop_parts the next TTL merge drops each fully expired part whole. The object store keeps **7** days: **70 GiB** archived, steady from day to day.",
+        "callouts": {
+          "cold": "Archived GiB: 70"
+        },
+        "facts": [
+          [
+            "Archived GiB",
+            "70"
+          ],
+          [
+            "Deleted a day",
+            "10 GiB"
+          ]
+        ],
+        "artefact": {
+          "title": "Server log (excerpt)",
+          "text": "logs (20261109): dropped expired part 20261109_1_48_3\nmerge_with_ttl_timeout = 14400"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "cold"
+            ],
+            "label": "drop 20261109",
+            "kind": "retry",
+            "info": "An expired part."
+          }
+        ]
+      },
+      {
+        "title": "Queries across both tiers",
+        "subtitle": "Hot, cold, then gone.",
+        "show": [
+          "dash"
+        ],
+        "focus": [
+          "dash",
+          "server",
+          "hot",
+          "cold"
+        ],
+        "text": "The on-call dashboard reads the last 24 hours from NVMe. An incident review over 10 days also reads 3 days from the object store, slower and with S3 requests. A query for 30 days ago returns **0 rows**: retention is 14 days and those partitions are gone.",
+        "callouts": {
+          "dash": "0 rows at 30 days"
+        },
+        "facts": [
+          [
+            "Last 24h from",
+            "hot"
+          ],
+          [
+            "30 days ago",
+            "0 rows"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "dash",
+              "server",
+              "hot"
+            ],
+            "label": "last 24h",
+            "kind": "request",
+            "info": "All from NVMe."
+          },
+          {
+            "path": [
+              "dash",
+              "server",
+              "cold"
+            ],
+            "label": "last 10d",
+            "kind": "request",
+            "info": "Older days over S3."
+          },
+          {
+            "path": [
+              "server",
+              "dash"
+            ],
+            "label": "0 rows",
+            "kind": "response",
+            "info": "Past the retention."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "New on NVMe, old in the bucket.",
+        "text": "Every day 10 GiB arrives on the hot volume, one day’s parts move to the object store and one day’s parts are deleted. The NVMe holds **70 GiB**, the archive **70 GiB**, and both stay level as long as the moves and merges keep up.",
+        "callouts": {
+          "cold": "70 GiB"
+        },
+        "facts": [
+          [
+            "Hot GiB",
+            "70"
+          ],
+          [
+            "Archived GiB",
+            "70"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shippers",
+              "server",
+              "hot"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Tomorrow’s logs."
+          },
+          {
+            "path": [
+              "hot",
+              "cold"
+            ],
+            "label": "TTL move",
+            "kind": "internal",
+            "info": "The next day to age."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "longer",
+    "title": "Keeping four weeks",
+    "summary": "Compliance asks for 28 days. The archive grows to 210 GiB, but the expensive NVMe still holds only 70 GiB.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Compliance asks for 28 days. The archive grows to 210 GiB, but the expensive NVMe still holds only 70 GiB. ClickHouse keeps the logs table on a two-volume storage policy and lets its TTL move parts to an S3 object store by age and delete them at the retention limit.",
+      "facts": [
+        [
+          "Retention days",
+          "28"
+        ],
+        [
+          "Hot window days",
+          "7"
+        ],
+        [
+          "Archived GiB",
+          "210"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The table and its TTL",
+        "subtitle": "Move at 7 days, delete at 28.",
+        "show": [
+          "server",
+          "hot",
+          "cold"
+        ],
+        "focus": [
+          "server"
+        ],
+        "text": "The **logs** table is a MergeTree partitioned by day with storage_policy **tiered**: a hot volume on local NVMe, then a cold volume on an S3 disk backed by a Ceph Object Gateway bucket. Its TTL moves rows to the cold volume at **7** days and deletes them at **28** days.",
+        "callouts": {
+          "server": "TTL 7d move, 28d delete"
+        },
+        "facts": [
+          [
+            "Hot window days",
+            "7"
+          ],
+          [
+            "Retention days",
+            "28"
+          ]
+        ],
+        "artefact": {
+          "title": "Table definition",
+          "text": "CREATE TABLE logs (ts DateTime, service String, msg String)\nENGINE = MergeTree\nPARTITION BY toDate(ts)\nORDER BY (service, ts)\nTTL ts + INTERVAL 7 DAY TO VOLUME 'cold',\n    ts + INTERVAL 28 DAY DELETE\nSETTINGS storage_policy = 'tiered', ttl_only_drop_parts = 1"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "hot"
+            ],
+            "label": "policy: hot",
+            "kind": "internal",
+            "info": "First volume in the policy."
+          },
+          {
+            "path": [
+              "server",
+              "cold"
+            ],
+            "label": "policy: cold",
+            "kind": "internal",
+            "info": "The S3 disk."
+          }
+        ]
+      },
+      {
+        "title": "Inserts land on NVMe",
+        "subtitle": "10 GiB a day.",
+        "show": [
+          "shippers"
+        ],
+        "focus": [
+          "shippers",
+          "server",
+          "hot"
+        ],
+        "text": "Log shippers insert batches all day, about **10 GiB** compressed. Each insert writes a new part in today’s partition, **20261123**, on the hot volume; background merges combine the parts. Inserts never touch the object store.",
+        "callouts": {
+          "hot": "Hot GiB: 70"
+        },
+        "facts": [
+          [
+            "Ingest",
+            "10 GiB a day"
+          ],
+          [
+            "Hot GiB",
+            "70"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shippers",
+              "server",
+              "hot"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "A batch of rows."
+          },
+          {
+            "path": [
+              "hot",
+              "server",
+              "shippers"
+            ],
+            "label": "ok",
+            "kind": "response",
+            "info": "Part written."
+          }
+        ]
+      },
+      {
+        "title": "Day 7: the move",
+        "subtitle": "A background move per part.",
+        "show": [],
+        "focus": [
+          "hot",
+          "cold"
+        ],
+        "text": "Partition **20261116** is now 7 days old. A background move thread copies its parts to the cold volume, then removes them from NVMe. The hot volume keeps **7** days, **70 GiB**; nothing about the rows changes, only the disk they are on.",
+        "callouts": {
+          "cold": "+10 GiB"
+        },
+        "facts": [
+          [
+            "Moved",
+            "10 GiB"
+          ],
+          [
+            "Days hot",
+            "7"
+          ]
+        ],
+        "artefact": {
+          "title": "system.parts",
+          "text": "SELECT partition, disk_name, sum(bytes_on_disk)\nFROM system.parts WHERE table = 'logs' AND active\nGROUP BY partition, disk_name\n-- 2026-11-17  hot\n-- 2026-11-16  cold"
+        },
+        "packets": [
+          {
+            "path": [
+              "hot",
+              "cold"
+            ],
+            "label": "part 20261116",
+            "kind": "internal",
+            "info": "Copied, then removed from hot."
+          }
+        ]
+      },
+      {
+        "title": "Day 28: the delete",
+        "subtitle": "210 GiB stays archived.",
+        "show": [],
+        "focus": [
+          "server",
+          "cold"
+        ],
+        "text": "When partition **20261026** turns 28 days old its rows are past the delete TTL. With ttl_only_drop_parts the next TTL merge drops each fully expired part whole. The object store keeps **21** days: **210 GiB** archived, steady from day to day.",
+        "callouts": {
+          "cold": "Archived GiB: 210"
+        },
+        "facts": [
+          [
+            "Archived GiB",
+            "210"
+          ],
+          [
+            "Deleted a day",
+            "10 GiB"
+          ]
+        ],
+        "artefact": {
+          "title": "Server log (excerpt)",
+          "text": "logs (20261026): dropped expired part 20261026_1_48_3\nmerge_with_ttl_timeout = 14400"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "cold"
+            ],
+            "label": "drop 20261026",
+            "kind": "retry",
+            "info": "An expired part."
+          }
+        ]
+      },
+      {
+        "title": "Queries across both tiers",
+        "subtitle": "Hot, cold, then gone.",
+        "show": [
+          "dash"
+        ],
+        "focus": [
+          "dash",
+          "server",
+          "hot",
+          "cold"
+        ],
+        "text": "The on-call dashboard reads the last 24 hours from NVMe. An incident review over 10 days also reads 3 days from the object store, slower and with S3 requests. A query for 30 days ago returns **0 rows**: retention is 28 days and those partitions are gone.",
+        "callouts": {
+          "dash": "0 rows at 30 days"
+        },
+        "facts": [
+          [
+            "Last 24h from",
+            "hot"
+          ],
+          [
+            "30 days ago",
+            "0 rows"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "dash",
+              "server",
+              "hot"
+            ],
+            "label": "last 24h",
+            "kind": "request",
+            "info": "All from NVMe."
+          },
+          {
+            "path": [
+              "dash",
+              "server",
+              "cold"
+            ],
+            "label": "last 10d",
+            "kind": "request",
+            "info": "Older days over S3."
+          },
+          {
+            "path": [
+              "server",
+              "dash"
+            ],
+            "label": "0 rows",
+            "kind": "response",
+            "info": "Past the retention."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "New on NVMe, old in the bucket.",
+        "text": "Every day 10 GiB arrives on the hot volume, one day’s parts move to the object store and one day’s parts are deleted. The NVMe holds **70 GiB**, the archive **210 GiB**, and both stay level as long as the moves and merges keep up.",
+        "callouts": {
+          "cold": "210 GiB"
+        },
+        "facts": [
+          [
+            "Hot GiB",
+            "70"
+          ],
+          [
+            "Archived GiB",
+            "210"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shippers",
+              "server",
+              "hot"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Tomorrow’s logs."
+          },
+          {
+            "path": [
+              "hot",
+              "cold"
+            ],
+            "label": "TTL move",
+            "kind": "internal",
+            "info": "The next day to age."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "stalled",
+    "title": "When the cold tier is down",
+    "summary": "A 3-day hot window keeps 30 GiB on NVMe. Then the object store becomes unreachable and the moves stop, while the inserts do not.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "A 3-day hot window keeps 30 GiB on NVMe. Then the object store becomes unreachable and the moves stop, while the inserts do not. ClickHouse keeps the logs table on a two-volume storage policy and lets its TTL move parts to an S3 object store by age and delete them at the retention limit.",
+      "facts": [
+        [
+          "Retention days",
+          "14"
+        ],
+        [
+          "Hot window days",
+          "3"
+        ],
+        [
+          "Archived GiB",
+          "110"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The table and its TTL",
+        "subtitle": "Move at 3 days, delete at 14.",
+        "show": [
+          "server",
+          "hot",
+          "cold"
+        ],
+        "focus": [
+          "server"
+        ],
+        "text": "The **logs** table is a MergeTree partitioned by day with storage_policy **tiered**: a hot volume on local NVMe, then a cold volume on an S3 disk backed by a Ceph Object Gateway bucket. Its TTL moves rows to the cold volume at **3** days and deletes them at **14** days.",
+        "callouts": {
+          "server": "TTL 3d move, 14d delete"
+        },
+        "facts": [
+          [
+            "Hot window days",
+            "3"
+          ],
+          [
+            "Retention days",
+            "14"
+          ]
+        ],
+        "artefact": {
+          "title": "Table definition",
+          "text": "CREATE TABLE logs (ts DateTime, service String, msg String)\nENGINE = MergeTree\nPARTITION BY toDate(ts)\nORDER BY (service, ts)\nTTL ts + INTERVAL 3 DAY TO VOLUME 'cold',\n    ts + INTERVAL 14 DAY DELETE\nSETTINGS storage_policy = 'tiered', ttl_only_drop_parts = 1"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "hot"
+            ],
+            "label": "policy: hot",
+            "kind": "internal",
+            "info": "First volume in the policy."
+          },
+          {
+            "path": [
+              "server",
+              "cold"
+            ],
+            "label": "policy: cold",
+            "kind": "internal",
+            "info": "The S3 disk."
+          }
+        ]
+      },
+      {
+        "title": "Inserts land on NVMe",
+        "subtitle": "10 GiB a day.",
+        "show": [
+          "shippers"
+        ],
+        "focus": [
+          "shippers",
+          "server",
+          "hot"
+        ],
+        "text": "Log shippers insert batches all day, about **10 GiB** compressed. Each insert writes a new part in today’s partition, **20261123**, on the hot volume; background merges combine the parts. Inserts never touch the object store.",
+        "callouts": {
+          "hot": "Hot GiB: 30"
+        },
+        "facts": [
+          [
+            "Ingest",
+            "10 GiB a day"
+          ],
+          [
+            "Hot GiB",
+            "30"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shippers",
+              "server",
+              "hot"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "A batch of rows."
+          },
+          {
+            "path": [
+              "hot",
+              "server",
+              "shippers"
+            ],
+            "label": "ok",
+            "kind": "response",
+            "info": "Part written."
+          }
+        ]
+      },
+      {
+        "title": "Day 3: the move",
+        "subtitle": "A background move per part.",
+        "show": [],
+        "focus": [
+          "hot",
+          "cold"
+        ],
+        "text": "Partition **20261120** is now 3 days old. A background move thread copies its parts to the cold volume, then removes them from NVMe. The hot volume keeps **3** days, **30 GiB**; nothing about the rows changes, only the disk they are on.",
+        "callouts": {
+          "cold": "+10 GiB"
+        },
+        "facts": [
+          [
+            "Moved",
+            "10 GiB"
+          ],
+          [
+            "Days hot",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "system.parts",
+          "text": "SELECT partition, disk_name, sum(bytes_on_disk)\nFROM system.parts WHERE table = 'logs' AND active\nGROUP BY partition, disk_name\n-- 2026-11-21  hot\n-- 2026-11-20  cold"
+        },
+        "packets": [
+          {
+            "path": [
+              "hot",
+              "cold"
+            ],
+            "label": "part 20261120",
+            "kind": "internal",
+            "info": "Copied, then removed from hot."
+          }
+        ]
+      },
+      {
+        "title": "Day 14: the delete",
+        "subtitle": "110 GiB stays archived.",
+        "show": [],
+        "focus": [
+          "server",
+          "cold"
+        ],
+        "text": "When partition **20261109** turns 14 days old its rows are past the delete TTL. With ttl_only_drop_parts the next TTL merge drops each fully expired part whole. The object store keeps **11** days: **110 GiB** archived, steady from day to day.",
+        "callouts": {
+          "cold": "Archived GiB: 110"
+        },
+        "facts": [
+          [
+            "Archived GiB",
+            "110"
+          ],
+          [
+            "Deleted a day",
+            "10 GiB"
+          ]
+        ],
+        "artefact": {
+          "title": "Server log (excerpt)",
+          "text": "logs (20261109): dropped expired part 20261109_1_48_3\nmerge_with_ttl_timeout = 14400"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "cold"
+            ],
+            "label": "drop 20261109",
+            "kind": "retry",
+            "info": "An expired part."
+          }
+        ]
+      },
+      {
+        "title": "Queries across both tiers",
+        "subtitle": "Hot, cold, then gone.",
+        "show": [
+          "dash"
+        ],
+        "focus": [
+          "dash",
+          "server",
+          "hot",
+          "cold"
+        ],
+        "text": "The on-call dashboard reads the last 24 hours from NVMe. An incident review over 10 days also reads 7 days from the object store, slower and with S3 requests. A query for 30 days ago returns **0 rows**: retention is 14 days and those partitions are gone.",
+        "callouts": {
+          "dash": "0 rows at 30 days"
+        },
+        "facts": [
+          [
+            "Last 24h from",
+            "hot"
+          ],
+          [
+            "30 days ago",
+            "0 rows"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "dash",
+              "server",
+              "hot"
+            ],
+            "label": "last 24h",
+            "kind": "request",
+            "info": "All from NVMe."
+          },
+          {
+            "path": [
+              "dash",
+              "server",
+              "cold"
+            ],
+            "label": "last 10d",
+            "kind": "request",
+            "info": "Older days over S3."
+          },
+          {
+            "path": [
+              "server",
+              "dash"
+            ],
+            "label": "0 rows",
+            "kind": "response",
+            "info": "Past the retention."
+          }
+        ]
+      },
+      {
+        "title": "The object store stops answering",
+        "subtitle": "Moves fail, inserts continue.",
+        "show": [],
+        "focus": [
+          "hot",
+          "cold"
+        ],
+        "text": "The Ceph gateway is unreachable for a week. Every TTL move fails with an S3 error and is retried, so parts stay on NVMe while 10 GiB keeps arriving each day. The hot volume grows from 30 GiB towards its 200 GiB size; if it fills, inserts fail for lack of space. Alert on bytes on the hot disk and on failed moves, and size the hot volume for an outage of the cold tier, not for the TTL alone.",
+        "callouts": {
+          "hot": "30 GiB, then growing"
+        },
+        "facts": [
+          [
+            "Hot after 7 days",
+            "100 GiB"
+          ],
+          [
+            "Hot capacity",
+            "200 GiB"
+          ]
+        ],
+        "artefact": {
+          "title": "Server log (excerpt)",
+          "text": "Code: 499. DB::Exception: ... (S3_ERROR)\nwhile moving part to disk cold, will retry"
+        },
+        "packets": [
+          {
+            "path": [
+              "hot",
+              "cold"
+            ],
+            "label": "TTL move",
+            "kind": "internal",
+            "info": "The move is attempted."
+          },
+          {
+            "path": [
+              "cold",
+              "hot"
+            ],
+            "label": "S3 error",
+            "kind": "error",
+            "info": "The gateway does not answer."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "New on NVMe, old in the bucket.",
+        "text": "Every day 10 GiB arrives on the hot volume, one day’s parts move to the object store and one day’s parts are deleted. The NVMe holds **30 GiB**, the archive **110 GiB**, and both stay level as long as the moves and merges keep up.",
+        "callouts": {
+          "cold": "110 GiB"
+        },
+        "facts": [
+          [
+            "Hot GiB",
+            "30"
+          ],
+          [
+            "Archived GiB",
+            "110"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shippers",
+              "server",
+              "hot"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Tomorrow’s logs."
+          },
+          {
+            "path": [
+              "hot",
+              "cold"
+            ],
+            "label": "TTL move",
+            "kind": "internal",
+            "info": "The next day to age."
+          }
+        ]
+      }
+    ]
+  }
+]

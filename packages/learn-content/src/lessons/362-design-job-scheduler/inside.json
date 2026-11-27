@@ -1,0 +1,462 @@
+[
+  {
+    "id": "locks",
+    "part": "db",
+    "title": "Inside the metadata database: who gets the due rows",
+    "level": "beginner",
+    "summary": "Each scheduler loop locks the due DAG rows it can get; SKIP LOCKED hands every row to exactly one replica without anyone waiting.",
+    "boxes": [
+      {
+        "id": "loop",
+        "kind": "vars",
+        "label": "Scheduler loop"
+      },
+      {
+        "id": "dag",
+        "kind": "table",
+        "label": "dag rows due at 02:00",
+        "cols": [
+          "dag_id",
+          "locked by"
+        ]
+      }
+    ],
+    "code": {
+      "title": "airflow.cfg",
+      "lang": "ini",
+      "text": "[core]\nexecutor = CeleryExecutor\n[database]\nsql_alchemy_conn = postgresql://airflow@db/airflow\n[scheduler]\nuse_row_level_locking = True\n[celery]\nbroker_url = redis://redis:6379/0"
+    },
+    "steps": [
+      {
+        "title": "Several schedulers, one database",
+        "text": "Every replica uses the same sql_alchemy_conn. Nothing else connects them: there is no leader election.",
+        "set": {
+          "loop": [
+            {
+              "id": "n",
+              "text": "replicas",
+              "sub": "3"
+            },
+            {
+              "id": "due",
+              "text": "due rows",
+              "sub": "-"
+            }
+          ]
+        },
+        "hi": [
+          "n"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Three rows are due",
+        "text": "At 02:00 3 DAGs have next_dagrun_create_after in the past.",
+        "set": {
+          "loop": [
+            {
+              "id": "n",
+              "text": "replicas",
+              "sub": "3"
+            },
+            {
+              "id": "due",
+              "text": "due rows",
+              "sub": "3"
+            }
+          ],
+          "dag": [
+            {
+              "id": "r0",
+              "text": "nightly_report",
+              "sub": "-"
+            },
+            {
+              "id": "r1",
+              "text": "billing_export",
+              "sub": "-"
+            },
+            {
+              "id": "r2",
+              "text": "cleanup_tmp",
+              "sub": "-"
+            }
+          ]
+        },
+        "hi": [
+          "due"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Replica 1 locks them",
+        "text": "With use_row_level_locking on, the query ends FOR UPDATE SKIP LOCKED. Replica 1 gets there first and holds all three rows.",
+        "set": {
+          "dag": [
+            {
+              "id": "r0",
+              "text": "nightly_report",
+              "sub": "sched-1"
+            },
+            {
+              "id": "r1",
+              "text": "billing_export",
+              "sub": "sched-1"
+            },
+            {
+              "id": "r2",
+              "text": "cleanup_tmp",
+              "sub": "sched-1"
+            }
+          ]
+        },
+        "hi": [
+          "r0",
+          "r1",
+          "r2"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Replicas 2 and 3 skip",
+        "text": "They run the same query a moment later. Locked rows are skipped, not waited for, so they get 0 rows and go on to other work.",
+        "set": {
+          "loop": [
+            {
+              "id": "n",
+              "text": "replicas",
+              "sub": "3"
+            },
+            {
+              "id": "due",
+              "text": "sched-2 got",
+              "sub": "0 rows"
+            }
+          ]
+        },
+        "hi": [
+          "due"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Commit moves the clock",
+        "text": "Replica 1 creates the runs and sets each DAG to its next 02:00, then commits. The rows are no longer due, so nobody picks them up again.",
+        "set": {
+          "dag": [
+            {
+              "id": "r0",
+              "text": "nightly_report",
+              "sub": "next: 24 Nov"
+            },
+            {
+              "id": "r1",
+              "text": "billing_export",
+              "sub": "next: 24 Nov"
+            },
+            {
+              "id": "r2",
+              "text": "cleanup_tmp",
+              "sub": "next: 24 Nov"
+            }
+          ]
+        },
+        "hi": [
+          "r0",
+          "r1",
+          "r2"
+        ],
+        "line": 6
+      }
+    ]
+  },
+  {
+    "id": "runkey",
+    "part": "db",
+    "title": "Inside dag_run: the key that makes creation idempotent",
+    "level": "associate",
+    "summary": "A scheduled run is named after its slot, so the unique key turns any second attempt into an error instead of a second run.",
+    "boxes": [
+      {
+        "id": "ins",
+        "kind": "vars",
+        "label": "INSERT"
+      },
+      {
+        "id": "runs",
+        "kind": "list",
+        "label": "dag_run rows",
+        "ends": [
+          "first",
+          "last"
+        ]
+      }
+    ],
+    "code": {
+      "title": "dag_run (simplified)",
+      "lang": "sql",
+      "text": "CREATE TABLE dag_run (\n  id serial PRIMARY KEY,\n  dag_id varchar(250) NOT NULL,\n  run_id varchar(250) NOT NULL,\n  logical_date timestamptz,\n  state varchar(50),\n  UNIQUE (dag_id, run_id)\n);"
+    },
+    "steps": [
+      {
+        "title": "The key",
+        "text": "Two columns together identify a run: which DAG, and which run of it.",
+        "set": {
+          "ins": [
+            {
+              "id": "k",
+              "text": "key",
+              "sub": "dag_id, run_id"
+            },
+            {
+              "id": "res",
+              "text": "result",
+              "sub": "-"
+            }
+          ]
+        },
+        "hi": [
+          "k"
+        ],
+        "line": 7
+      },
+      {
+        "title": "run_id from the slot",
+        "text": "A scheduled run of the 02:00 slot gets run_id scheduled__2026-11-23T02:00:00+00:00, the same on every replica.",
+        "set": {
+          "ins": [
+            {
+              "id": "k",
+              "text": "run_id",
+              "sub": "scheduled__"
+            },
+            {
+              "id": "res",
+              "text": "result",
+              "sub": "-"
+            }
+          ]
+        },
+        "hi": [
+          "k"
+        ],
+        "line": 4
+      },
+      {
+        "title": "First insert",
+        "text": "billing_export for 02:00 is inserted. INSERT 0 1.",
+        "set": {
+          "runs": [
+            {
+              "id": "b1",
+              "text": "billing_export 02:00"
+            }
+          ],
+          "ins": [
+            {
+              "id": "k",
+              "text": "run_id",
+              "sub": "scheduled__"
+            },
+            {
+              "id": "res",
+              "text": "result",
+              "sub": "INSERT 1"
+            }
+          ]
+        },
+        "hi": [
+          "b1"
+        ],
+        "line": [
+          2,
+          4
+        ]
+      },
+      {
+        "title": "A second insert",
+        "text": "If another process tried the same slot it would get duplicate key value violates unique constraint, and the table still has one row.",
+        "set": {
+          "ins": [
+            {
+              "id": "k",
+              "text": "run_id",
+              "sub": "scheduled__"
+            },
+            {
+              "id": "res",
+              "text": "result",
+              "sub": "dup key"
+            }
+          ]
+        },
+        "bad": [
+          "res"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Random IDs instead",
+        "text": "Had each replica invented its own ID, every insert would succeed: 9 rows for 3 DAGs.",
+        "set": {
+          "runs": [
+            {
+              "id": "b1",
+              "text": "billing_export a91f"
+            },
+            {
+              "id": "b2",
+              "text": "billing_export 0c3e"
+            },
+            {
+              "id": "b3",
+              "text": "billing_export 7d22"
+            }
+          ]
+        },
+        "bad": [
+          "b2",
+          "b3"
+        ],
+        "line": 4
+      }
+    ]
+  },
+  {
+    "id": "retries",
+    "part": "workers",
+    "title": "Inside a task: retries and catchup",
+    "level": "associate",
+    "summary": "Runs are created once per slot, but tasks run at least once: a lost worker means a retry, so the task names its output after the run.",
+    "boxes": [
+      {
+        "id": "ti",
+        "kind": "vars",
+        "label": "billing_export.export"
+      }
+    ],
+    "code": {
+      "title": "dags/billing_export.py",
+      "lang": "python",
+      "text": "from airflow.sdk import dag, task\n\n@dag(schedule=\"0 2 * * *\", catchup=False,\n     default_args={\"retries\": 2})\ndef billing_export():\n    @task\n    def export(run_id=None):\n        write(f\"s3://billing/{run_id}/invoices.csv\")\n    export()\n\nbilling_export()"
+    },
+    "steps": [
+      {
+        "title": "Every night at 02:00",
+        "text": "schedule is a cron expression. catchup=False means slots missed while every scheduler was down are not created later.",
+        "set": {
+          "ti": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "scheduled"
+            },
+            {
+              "id": "try",
+              "text": "try",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "st"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Running",
+        "text": "A Celery worker runs try 1 and heartbeats while it works.",
+        "set": {
+          "ti": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "running"
+            },
+            {
+              "id": "try",
+              "text": "try",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "st"
+        ],
+        "line": [
+          6,
+          7
+        ]
+      },
+      {
+        "title": "Heartbeats stop",
+        "text": "The worker is killed. After the heartbeat timeout the try is failed.",
+        "set": {
+          "ti": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "failed"
+            },
+            {
+              "id": "try",
+              "text": "try",
+              "sub": "1"
+            }
+          ]
+        },
+        "bad": [
+          "st"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Retry",
+        "text": "retries is 2, so the task goes back to the queue as try 2 on any worker.",
+        "set": {
+          "ti": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "up_for_retry"
+            },
+            {
+              "id": "try",
+              "text": "try",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "try"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Same path, safe repeat",
+        "text": "Try 2 writes to the same path named by run_id, replacing the half-written file instead of adding a second one.",
+        "set": {
+          "ti": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "success"
+            },
+            {
+              "id": "try",
+              "text": "try",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "st"
+        ],
+        "line": 8
+      }
+    ]
+  }
+]

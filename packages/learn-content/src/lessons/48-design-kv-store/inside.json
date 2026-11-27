@@ -1,0 +1,1779 @@
+[
+  {
+    "id": "quorum-put-get",
+    "part": "coord",
+    "title": "The coordinator: quorum writes and reads",
+    "summary": "The code that sends a cart to its three homes, answers after W = 2 acks, reads back from R = 2, picks the newest version by vector clock, and repairs the stale copy.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in put and get"
+      },
+      {
+        "id": "pref",
+        "kind": "list",
+        "label": "Preference list of cart:318",
+        "ends": [
+          "first",
+          "last"
+        ]
+      },
+      {
+        "id": "copies",
+        "kind": "table",
+        "label": "Copies of cart:318 on its homes",
+        "cols": [
+          "node",
+          "version"
+        ]
+      }
+    ],
+    "code": {
+      "title": "coordinator.ts",
+      "lang": "ts",
+      "text": "const N = 3, W = 2, R = 2\n\nasync function put(key, value, context) {\n  const homes = ring.preferenceList(key).slice(0, N)\n  const clock = increment(context.clock, self)\n  const sends = homes.map((n) => n.store(key, value, clock))\n  await firstK(sends, W)          // W acks, not all N\n  return clock                    // the rest finish later\n}\n\nasync function get(key) {\n  const homes = ring.preferenceList(key).slice(0, N)\n  const asks = homes.map((n) => n.fetch(key))\n  const replies = await firstK(asks, R)\n  const newest = latest(replies)\n  allReplies(asks).then((all) => readRepair(key, all, newest))\n  return newest\n}\n\nfunction latest(replies) {\n  return replies.reduce((a, b) => {\n    if (descends(a.clock, b.clock)) return a\n    if (descends(b.clock, a.clock)) return b\n    return siblings(a, b)         // concurrent: keep both\n  })\n}\n\nfunction readRepair(key, all, newest) {\n  for (const r of all) {\n    if (!descends(r.clock, newest.clock))\n      r.node.store(key, newest.value, newest.clock)\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "The cart service saves a mug",
+        "text": "The customer adds a mug, and the cart service calls `put` for `cart:318`. The context carries the clock it read with the cart: v1, `[n2:1]`. All three homes hold v1.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "cart:318"
+            },
+            {
+              "id": "v-self",
+              "text": "self",
+              "sub": "node 2"
+            },
+            {
+              "id": "v-ctx",
+              "text": "context.clock",
+              "sub": "[n2:1]"
+            }
+          ],
+          "pref": [],
+          "copies": [
+            {
+              "id": "n2",
+              "text": "node 2",
+              "sub": "v1 [n2:1]"
+            },
+            {
+              "id": "n3",
+              "text": "node 3",
+              "sub": "v1 [n2:1]"
+            },
+            {
+              "id": "n4",
+              "text": "node 4",
+              "sub": "v1 [n2:1]"
+            }
+          ]
+        },
+        "hi": [
+          "v-ctx"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Find the three homes",
+        "text": "The key is hashed onto the ring and the walk goes clockwise. The first N = 3 nodes, 2, 3 and 4, are the homes. Nodes 5 and 1 come next, as fallbacks for when a home is down.",
+        "set": {
+          "pref": [
+            {
+              "id": "n2",
+              "text": "node 2",
+              "sub": "home"
+            },
+            {
+              "id": "n3",
+              "text": "node 3",
+              "sub": "home"
+            },
+            {
+              "id": "n4",
+              "text": "node 4",
+              "sub": "home"
+            },
+            {
+              "id": "n5",
+              "text": "node 5",
+              "sub": "fallback"
+            },
+            {
+              "id": "n1",
+              "text": "node 1",
+              "sub": "fallback"
+            }
+          ]
+        },
+        "hi": [
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Advance the vector clock",
+        "text": "Any node can coordinate; here node 2 does. The new version gets the old clock with node 2's counter one higher: `[n2:2]`. Anyone comparing it with v1 can tell v2 came after.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "cart:318"
+            },
+            {
+              "id": "v-self",
+              "text": "self",
+              "sub": "node 2"
+            },
+            {
+              "id": "v-ctx",
+              "text": "context.clock",
+              "sub": "[n2:1]"
+            },
+            {
+              "id": "v-clock",
+              "text": "clock",
+              "sub": "[n2:2]"
+            }
+          ]
+        },
+        "hi": [
+          "v-clock"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Send to all three at once",
+        "text": "The coordinator sends v2 to nodes 2, 3 and 4 in parallel, not one after another, so one slow node does not hold up the others.",
+        "hi": [
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Answer after W = 2 acks",
+        "text": "Nodes 2 and 3 store v2 and ack. Two acks meet W = 2, so the cart service hears \"saved\". Node 4 is busy compacting and has not stored v2 yet.",
+        "set": {
+          "copies": [
+            {
+              "id": "n2",
+              "text": "node 2",
+              "sub": "v2 [n2:2]"
+            },
+            {
+              "id": "n3",
+              "text": "node 3",
+              "sub": "v2 [n2:2]"
+            },
+            {
+              "id": "n4",
+              "text": "node 4",
+              "sub": "v1 [n2:1]"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "cart:318"
+            },
+            {
+              "id": "v-self",
+              "text": "self",
+              "sub": "node 2"
+            },
+            {
+              "id": "v-clock",
+              "text": "clock",
+              "sub": "[n2:2]"
+            },
+            {
+              "id": "v-acks",
+              "text": "acks",
+              "sub": "node 2, node 3"
+            }
+          ]
+        },
+        "hi": [
+          "n2",
+          "n3"
+        ],
+        "bad": [
+          "n4"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "The page reloads: ask all three",
+        "text": "The cart page reloads and calls `get`. The coordinator asks all three homes at once and will answer after R = 2 replies.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "cart:318"
+            },
+            {
+              "id": "v-self",
+              "text": "self",
+              "sub": "node 2"
+            }
+          ]
+        },
+        "hi": [
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "line": [
+          11,
+          13
+        ]
+      },
+      {
+        "title": "Node 4 answers first, with v1",
+        "text": "Node 4 answers first, with the old cart. Node 2 answers next, with v2. Since R + W = 4 is more than N = 3, any 2 replies include at least one home that acked the write.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "cart:318"
+            },
+            {
+              "id": "v-self",
+              "text": "self",
+              "sub": "node 2"
+            },
+            {
+              "id": "v-replies",
+              "text": "replies",
+              "sub": "v1 from 4, v2 from 2"
+            }
+          ]
+        },
+        "hi": [
+          "n4",
+          "n2",
+          "v-replies"
+        ],
+        "line": 14
+      },
+      {
+        "title": "The vector clock picks v2",
+        "text": "`[n2:2]` descends from `[n2:1]`: every counter in it is at least as high. So v2 is the newer version, and the cart page shows the mug.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "cart:318"
+            },
+            {
+              "id": "v-self",
+              "text": "self",
+              "sub": "node 2"
+            },
+            {
+              "id": "v-replies",
+              "text": "replies",
+              "sub": "v1 from 4, v2 from 2"
+            },
+            {
+              "id": "v-newest",
+              "text": "newest",
+              "sub": "v2 [n2:2]"
+            }
+          ]
+        },
+        "hi": [
+          "v-newest"
+        ],
+        "line": [
+          22,
+          23
+        ]
+      },
+      {
+        "title": "Repair the stale copy",
+        "text": "The coordinator keeps listening after it answers. With all three replies in, it sees that node 4's clock does not descend from v2's, and writes v2 back to node 4. This is read repair.",
+        "set": {
+          "copies": [
+            {
+              "id": "n2",
+              "text": "node 2",
+              "sub": "v2 [n2:2]"
+            },
+            {
+              "id": "n3",
+              "text": "node 3",
+              "sub": "v2 [n2:2]"
+            },
+            {
+              "id": "n4",
+              "text": "node 4",
+              "sub": "v2 [n2:2]"
+            }
+          ]
+        },
+        "hi": [
+          "n4"
+        ],
+        "line": [
+          30,
+          31
+        ]
+      },
+      {
+        "title": "Two writes at once: siblings",
+        "text": "Two tabs write from v2 at once, through nodes 2 and 5: `[n2:3]` and `[n2:2, n5:1]`. Neither clock descends from the other, so `latest` keeps both as siblings for the reader to merge.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "cart:318"
+            },
+            {
+              "id": "v-self",
+              "text": "self",
+              "sub": "node 2"
+            },
+            {
+              "id": "v-newest",
+              "text": "newest",
+              "sub": "siblings: 2 versions"
+            }
+          ]
+        },
+        "hi": [
+          "v-newest"
+        ],
+        "line": 24
+      }
+    ]
+  },
+  {
+    "id": "build-hash-ring",
+    "part": "n1",
+    "title": "Build it: a hash ring with virtual nodes",
+    "summary": "The ring every node keeps: several points per node, a key placed at the first point clockwise, and a preference list that skips a node already chosen.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "ring",
+        "kind": "ring",
+        "label": "Hash ring: positions 0 to 359, clockwise"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in preferenceList"
+      },
+      {
+        "id": "out",
+        "kind": "list",
+        "label": "out: the preference list, N = 3",
+        "ends": [
+          "first home",
+          "last"
+        ]
+      }
+    ],
+    "code": {
+      "title": "hash-ring.ts",
+      "lang": "ts",
+      "text": "class HashRing {\n  // sorted by position; hash() gives 0 to 359 here\n  points: { at: number; node: string }[] = []\n\n  addNode(node: string, vnodes: number) {\n    for (let v = 0; v < vnodes; v++)\n      this.points.push({ at: hash(`${node}#${v}`), node })\n    this.points.sort((a, b) => a.at - b.at)\n  }\n\n  firstAfter(h: number) {        // binary search in practice\n    const i = this.points.findIndex((p) => p.at >= h)\n    return i === -1 ? 0 : i      // past the top: wrap to 0\n  }\n\n  preferenceList(key: string, n: number) {\n    const out: string[] = []\n    const start = this.firstAfter(hash(key))\n    for (let s = 0; s < this.points.length; s++) {\n      const p = this.points[(start + s) % this.points.length]\n      if (!out.includes(p.node)) out.push(p.node)  // skip dup\n      if (out.length === n) break\n    }\n    return out\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "Four nodes, two points each",
+        "text": "Each node is hashed onto the ring twice, as `n1#0` and `n1#1`. These are virtual nodes: each point owns the arc that ends at it. The points are kept sorted by position.",
+        "set": {
+          "ring": [
+            {
+              "id": "n1-0",
+              "text": "n1#0",
+              "sub": "15",
+              "at": 15
+            },
+            {
+              "id": "n2-0",
+              "text": "n2#0",
+              "sub": "55",
+              "at": 55
+            },
+            {
+              "id": "n4-0",
+              "text": "n4#0",
+              "sub": "95",
+              "at": 95
+            },
+            {
+              "id": "n1-1",
+              "text": "n1#1",
+              "sub": "128",
+              "at": 128
+            },
+            {
+              "id": "n2-1",
+              "text": "n2#1",
+              "sub": "200",
+              "at": 200
+            },
+            {
+              "id": "n3-0",
+              "text": "n3#0",
+              "sub": "228",
+              "at": 228
+            },
+            {
+              "id": "n3-1",
+              "text": "n3#1",
+              "sub": "262",
+              "at": 262
+            },
+            {
+              "id": "n4-1",
+              "text": "n4#1",
+              "sub": "300",
+              "at": 300
+            }
+          ],
+          "vars": [],
+          "out": []
+        },
+        "line": [
+          5,
+          8
+        ]
+      },
+      {
+        "title": "Why more than one point",
+        "text": "With one point per node, arcs come out uneven, and one node can get twice the keys of another. More points per node even out the arcs, and a node that leaves spreads its keys over many nodes.",
+        "hi": [
+          "n1-0",
+          "n1-1"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Hash the key",
+        "text": "`hash('cart:318')` gives 152. The key is a point on the same ring as the nodes, and it belongs to the first node point clockwise from it.",
+        "set": {
+          "ring": [
+            {
+              "id": "n1-0",
+              "text": "n1#0",
+              "sub": "15",
+              "at": 15
+            },
+            {
+              "id": "n2-0",
+              "text": "n2#0",
+              "sub": "55",
+              "at": 55
+            },
+            {
+              "id": "n4-0",
+              "text": "n4#0",
+              "sub": "95",
+              "at": 95
+            },
+            {
+              "id": "n1-1",
+              "text": "n1#1",
+              "sub": "128",
+              "at": 128
+            },
+            {
+              "id": "k",
+              "text": "cart:318",
+              "sub": "152",
+              "at": 152
+            },
+            {
+              "id": "n2-1",
+              "text": "n2#1",
+              "sub": "200",
+              "at": 200
+            },
+            {
+              "id": "n3-0",
+              "text": "n3#0",
+              "sub": "228",
+              "at": 228
+            },
+            {
+              "id": "n3-1",
+              "text": "n3#1",
+              "sub": "262",
+              "at": 262
+            },
+            {
+              "id": "n4-1",
+              "text": "n4#1",
+              "sub": "300",
+              "at": 300
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-h",
+              "text": "hash(key)",
+              "sub": "152"
+            }
+          ]
+        },
+        "hi": [
+          "k"
+        ],
+        "line": 18
+      },
+      {
+        "title": "Find the first point clockwise",
+        "text": "`firstAfter(152)` finds the first point at 152 or more: `n2#1` at 200. A real store keeps the points in a sorted array and binary-searches it, so this takes O(log n) steps.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-h",
+              "text": "hash(key)",
+              "sub": "152"
+            },
+            {
+              "id": "v-start",
+              "text": "start",
+              "sub": "n2#1 at 200"
+            }
+          ]
+        },
+        "hi": [
+          "n2-1",
+          "v-start"
+        ],
+        "line": [
+          12,
+          13
+        ]
+      },
+      {
+        "title": "Node 2 is the first home",
+        "text": "The walk takes the point at `start`. Its node, n2, is not in `out` yet, so it goes in as the first home.",
+        "set": {
+          "out": [
+            {
+              "id": "o-n2",
+              "text": "node 2"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-h",
+              "text": "hash(key)",
+              "sub": "152"
+            },
+            {
+              "id": "v-start",
+              "text": "start",
+              "sub": "n2#1 at 200"
+            },
+            {
+              "id": "v-p",
+              "text": "p",
+              "sub": "n2#1 at 200"
+            }
+          ]
+        },
+        "hi": [
+          "n2-1",
+          "o-n2"
+        ],
+        "line": [
+          20,
+          21
+        ]
+      },
+      {
+        "title": "Node 3 is the second",
+        "text": "The next point clockwise is `n3#0` at 228. Node 3 is new, so it joins the list.",
+        "set": {
+          "out": [
+            {
+              "id": "o-n2",
+              "text": "node 2"
+            },
+            {
+              "id": "o-n3",
+              "text": "node 3"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-h",
+              "text": "hash(key)",
+              "sub": "152"
+            },
+            {
+              "id": "v-start",
+              "text": "start",
+              "sub": "n2#1 at 200"
+            },
+            {
+              "id": "v-p",
+              "text": "p",
+              "sub": "n3#0 at 228"
+            }
+          ]
+        },
+        "hi": [
+          "n3-0",
+          "o-n3"
+        ],
+        "line": 21
+      },
+      {
+        "title": "Skip node 3's second point",
+        "text": "`n3#1` at 262 belongs to node 3, which is already in the list. Two copies on one machine would be lost together, so the walk skips it.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-h",
+              "text": "hash(key)",
+              "sub": "152"
+            },
+            {
+              "id": "v-start",
+              "text": "start",
+              "sub": "n2#1 at 200"
+            },
+            {
+              "id": "v-p",
+              "text": "p",
+              "sub": "n3#1 at 262"
+            }
+          ]
+        },
+        "bad": [
+          "n3-1"
+        ],
+        "line": 21
+      },
+      {
+        "title": "Node 4 completes the list",
+        "text": "`n4#1` at 300 is a new node. Now `out` holds N = 3 nodes and the loop stops. `cart:318` lives on nodes 2, 3 and 4, as on the stage.",
+        "set": {
+          "out": [
+            {
+              "id": "o-n2",
+              "text": "node 2"
+            },
+            {
+              "id": "o-n3",
+              "text": "node 3"
+            },
+            {
+              "id": "o-n4",
+              "text": "node 4"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-h",
+              "text": "hash(key)",
+              "sub": "152"
+            },
+            {
+              "id": "v-start",
+              "text": "start",
+              "sub": "n2#1 at 200"
+            },
+            {
+              "id": "v-p",
+              "text": "p",
+              "sub": "n4#1 at 300"
+            }
+          ]
+        },
+        "hi": [
+          "n4-1",
+          "o-n4"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      },
+      {
+        "title": "Node 5 joins",
+        "text": "Node 5 adds points at 176 and 335. Keys between 128 and 176, like `cart:318`, and keys between 300 and 335 now meet a node 5 point first. A key whose walk passes 176 or 335 swaps one home for node 5. Every other key keeps its homes.",
+        "set": {
+          "ring": [
+            {
+              "id": "n1-0",
+              "text": "n1#0",
+              "sub": "15",
+              "at": 15
+            },
+            {
+              "id": "n2-0",
+              "text": "n2#0",
+              "sub": "55",
+              "at": 55
+            },
+            {
+              "id": "n4-0",
+              "text": "n4#0",
+              "sub": "95",
+              "at": 95
+            },
+            {
+              "id": "n1-1",
+              "text": "n1#1",
+              "sub": "128",
+              "at": 128
+            },
+            {
+              "id": "k",
+              "text": "cart:318",
+              "sub": "152",
+              "at": 152
+            },
+            {
+              "id": "n5-0",
+              "text": "n5#0",
+              "sub": "176",
+              "at": 176
+            },
+            {
+              "id": "n2-1",
+              "text": "n2#1",
+              "sub": "200",
+              "at": 200
+            },
+            {
+              "id": "n3-0",
+              "text": "n3#0",
+              "sub": "228",
+              "at": 228
+            },
+            {
+              "id": "n3-1",
+              "text": "n3#1",
+              "sub": "262",
+              "at": 262
+            },
+            {
+              "id": "n4-1",
+              "text": "n4#1",
+              "sub": "300",
+              "at": 300
+            },
+            {
+              "id": "n5-1",
+              "text": "n5#1",
+              "sub": "335",
+              "at": 335
+            }
+          ],
+          "out": [
+            {
+              "id": "o-n5",
+              "text": "node 5"
+            },
+            {
+              "id": "o-n2",
+              "text": "node 2"
+            },
+            {
+              "id": "o-n3",
+              "text": "node 3"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-h",
+              "text": "hash(key)",
+              "sub": "152"
+            },
+            {
+              "id": "v-start",
+              "text": "start",
+              "sub": "n5#0 at 176"
+            }
+          ]
+        },
+        "hi": [
+          "n5-0",
+          "n5-1",
+          "o-n5"
+        ],
+        "line": [
+          5,
+          8
+        ]
+      },
+      {
+        "title": "Only a few keys move",
+        "text": "Node 4 leaves the list of `cart:318`, so its copy moves to node 5. Only copies that node 5 takes over move, and with many points per node that is close to a fifth. With `hash % nodes`, 4 to 5 nodes would move 4 keys in 5.",
+        "hi": [
+          "n5-0",
+          "n5-1"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "riak-apl",
+    "part": "coord",
+    "title": "Inside Riak: primaries and fallbacks",
+    "summary": "How Riak's coordinator builds the list of nodes for a request, and gives a down home's partition to the next healthy node: the start of hinted handoff.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Inputs to getAplAnn"
+      },
+      {
+        "id": "pref",
+        "kind": "list",
+        "label": "preflist: partitions from the key (5 of 64)",
+        "ends": [
+          "first",
+          "later"
+        ]
+      },
+      {
+        "id": "apl",
+        "kind": "list",
+        "label": "The answer: annotated preference list"
+      }
+    ],
+    "code": {
+      "title": "riak_core_apl, in TypeScript",
+      "lang": "ts",
+      "text": "// docIdx = SHA-1 of {Bucket, Key} (chash:key_of)\nfunction getAplAnn(docIdx, n, ring, upNodes) {\n  const preflist = successors(docIdx, ring) // all 64\n  const primaries = preflist.slice(0, n)\n  const fallbacks = preflist.slice(n)\n  const up = [], pangs = []         // pangs: down primaries\n  for (const [part, node] of primaries) {   // check_up\n    if (upNodes.includes(node)) up.push([part, node, 'primary'])\n    else pangs.push(part)\n  }\n  return up.concat(findFallbacks(pangs, fallbacks, upNodes))\n}\n\nfunction findFallbacks(pangs, fallbacks, upNodes) {\n  const out = []\n  for (const [, fn] of fallbacks) {\n    if (pangs.length === 0) break\n    if (upNodes.includes(fn))       // skip a down fallback\n      out.push([pangs.shift(), fn, 'fallback'])\n  }\n  return out\n}"
+    },
+    "real": {
+      "label": "riak_core/src/riak_core_apl.erl",
+      "url": "https://github.com/basho/riak_core/blob/develop/src/riak_core_apl.erl",
+      "text": "get_apl_ann/4 splits the preflist at N. check_up/4 keeps the primaries whose node is up, and find_fallbacks/4 pairs each down primary's partition with the next up node from the rest, tagged fallback."
+    },
+    "steps": [
+      {
+        "title": "Hash bucket and key",
+        "text": "Riak hashes the bucket and key together with SHA-1 into a 160-bit number. The ring is cut into 64 equal partitions, the default `ring_size`, and the first one clockwise from `cart:318` is partition 37.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-idx",
+              "text": "docIdx",
+              "sub": "partition 37"
+            },
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "3"
+            },
+            {
+              "id": "v-up",
+              "text": "upNodes",
+              "sub": "nodes 1, 2, 3, 4, 5"
+            }
+          ],
+          "pref": [],
+          "apl": []
+        },
+        "hi": [
+          "v-idx"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Walk the ring clockwise",
+        "text": "`successors()` lists all 64 partitions in ring order, starting at 37, each with the node that owns it. Here 37, 38 and 39 are on nodes 2, 3 and 4, and 40 and 41 on nodes 5 and 1.",
+        "set": {
+          "pref": [
+            {
+              "id": "p37",
+              "text": "37 on node 2"
+            },
+            {
+              "id": "p38",
+              "text": "38 on node 3"
+            },
+            {
+              "id": "p39",
+              "text": "39 on node 4"
+            },
+            {
+              "id": "p40",
+              "text": "40 on node 5"
+            },
+            {
+              "id": "p41",
+              "text": "41 on node 1"
+            }
+          ]
+        },
+        "hi": [
+          "p37"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Split at N = 3",
+        "text": "The first 3 entries are the primaries: the real homes of the key. Everything after them is a pool of possible fallbacks, in ring order.",
+        "set": {
+          "pref": [
+            {
+              "id": "p37",
+              "text": "37 on node 2",
+              "sub": "primary"
+            },
+            {
+              "id": "p38",
+              "text": "38 on node 3",
+              "sub": "primary"
+            },
+            {
+              "id": "p39",
+              "text": "39 on node 4",
+              "sub": "primary"
+            },
+            {
+              "id": "p40",
+              "text": "40 on node 5",
+              "sub": "fallback"
+            },
+            {
+              "id": "p41",
+              "text": "41 on node 1",
+              "sub": "fallback"
+            }
+          ]
+        },
+        "hi": [
+          "p37",
+          "p38",
+          "p39"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "Node 3 is down",
+        "text": "`check_up` tests each primary against the nodes that are up. Partitions 37 and 39 are on live nodes and go straight into the answer. Partition 38 is on node 3, which is down: it goes into `pangs`.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-idx",
+              "text": "docIdx",
+              "sub": "partition 37"
+            },
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "3"
+            },
+            {
+              "id": "v-up",
+              "text": "upNodes",
+              "sub": "nodes 1, 2, 4, 5"
+            }
+          ],
+          "apl": [
+            {
+              "id": "p37",
+              "text": "37 on node 2",
+              "sub": "primary"
+            },
+            {
+              "id": "p39",
+              "text": "39 on node 4",
+              "sub": "primary"
+            }
+          ]
+        },
+        "bad": [
+          "p38"
+        ],
+        "line": [
+          7,
+          9
+        ]
+      },
+      {
+        "title": "The next live node takes 38",
+        "text": "`find_fallbacks` walks the pool in order. The first entry is partition 40 on node 5, which is up, so node 5 is paired with the down partition: 38 on node 5, tagged `fallback`.",
+        "set": {
+          "apl": [
+            {
+              "id": "p37",
+              "text": "37 on node 2",
+              "sub": "primary"
+            },
+            {
+              "id": "p39",
+              "text": "39 on node 4",
+              "sub": "primary"
+            },
+            {
+              "id": "p38",
+              "text": "38 on node 5",
+              "sub": "fallback"
+            }
+          ]
+        },
+        "hi": [
+          "p38",
+          "p40"
+        ],
+        "line": [
+          16,
+          19
+        ]
+      },
+      {
+        "title": "Node 5 keeps it as node 3's data",
+        "text": "The pair keeps partition 38, not node 5's own 40. Node 5 runs a separate vnode for partition 38, so everything written there is known to belong to node 3. That is the hint in hinted handoff.",
+        "hi": [
+          "p38"
+        ],
+        "line": 19
+      },
+      {
+        "title": "Two primaries and one fallback",
+        "text": "The coordinator sends the write to nodes 2, 4 and 5. By default Riak counts the fallback toward W = 2, so writes to `cart:318` keep working while node 3 is down.",
+        "hi": [
+          "apl"
+        ],
+        "line": 11
+      },
+      {
+        "title": "Node 3 returns",
+        "text": "When node 3 is up again, the same call returns three primaries. Node 5 hands the data of partition 38 back to node 3 and then drops its copy: the handoff.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-idx",
+              "text": "docIdx",
+              "sub": "partition 37"
+            },
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "3"
+            },
+            {
+              "id": "v-up",
+              "text": "upNodes",
+              "sub": "nodes 1, 2, 3, 4, 5"
+            }
+          ],
+          "apl": [
+            {
+              "id": "p37",
+              "text": "37 on node 2",
+              "sub": "primary"
+            },
+            {
+              "id": "p38",
+              "text": "38 on node 3",
+              "sub": "primary"
+            },
+            {
+              "id": "p39",
+              "text": "39 on node 4",
+              "sub": "primary"
+            }
+          ]
+        },
+        "hi": [
+          "p38"
+        ],
+        "line": 8
+      }
+    ]
+  },
+  {
+    "id": "build-merkle-tree",
+    "part": "n4",
+    "title": "Build it: a Merkle tree finds the one stale key",
+    "summary": "Anti-entropy between two homes of a partition: each keeps a tree of hashes over its keys, and comparing from the root down finds a stale key without comparing every key.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "t2",
+        "kind": "tree",
+        "label": "Node 2: hash tree of partition 37"
+      },
+      {
+        "id": "t4",
+        "kind": "tree",
+        "label": "Node 4: hash tree of partition 37"
+      },
+      {
+        "id": "seg",
+        "kind": "table",
+        "label": "Segment 2: keys and version hashes",
+        "cols": [
+          "key",
+          "node 2 / node 4"
+        ]
+      },
+      {
+        "id": "fix",
+        "kind": "list",
+        "label": "Keys to repair"
+      }
+    ],
+    "code": {
+      "title": "hashtree.ts",
+      "lang": "ts",
+      "text": "const SEGMENTS = 4               // Riak: 1024 * 1024\nclass HashTree {\n  segs = range(SEGMENTS).map(() => new Map<string, string>())\n  leaf = range(SEGMENTS).map(() => '')  // a hash per segment\n  inner = ['', '']                      // a hash per 2 leaves\n  root = ''\n\n  insert(key: string, versionHash: string) {\n    const s = hashInt(key) % SEGMENTS\n    this.segs[s].set(key, versionHash)\n    this.leaf[s] = hash(sorted(this.segs[s]))\n    const p = s >> 1                    // the parent: 0 or 1\n    const kids = this.leaf[2 * p] + this.leaf[2 * p + 1]\n    this.inner[p] = hash(kids)\n    this.root = hash(this.inner[0] + this.inner[1])\n  }\n}\n\nfunction exchange(a: HashTree, b: HashTree): string[] {\n  if (a.root === b.root) return []      // in sync: done\n  const keys: string[] = []\n  for (const p of [0, 1]) {\n    if (a.inner[p] === b.inner[p]) continue   // skip this half\n    for (const s of [2 * p, 2 * p + 1]) {\n      if (a.leaf[s] === b.leaf[s]) continue\n      keys.push(...differingKeys(a.segs[s], b.segs[s]))\n    }\n  }\n  return keys                           // repair only these\n}"
+    },
+    "real": {
+      "label": "riak_core/src/hashtree.erl",
+      "url": "https://github.com/basho/riak_core/blob/develop/src/hashtree.erl",
+      "text": "Riak's hashtree has 1024 * 1024 segments under levels 1024 wide, with each (segment, key, hash) kept in LevelDB. An insert sets a dirty bit; update_tree rehashes dirty segments bottom-up, and compare walks the levels down."
+    },
+    "steps": [
+      {
+        "title": "Two homes, the same keys, the same tree",
+        "text": "Nodes 2 and 4 are both homes of partition 37. Each keeps a tree of hashes over its keys: a leaf hashes the keys of one segment, and a parent hashes its two children. Same data, same hashes, all the way up.",
+        "set": {
+          "t2": [
+            {
+              "id": "n2-root",
+              "text": "root",
+              "sub": "9f3c"
+            },
+            {
+              "id": "n2-L",
+              "text": "segments 0-1",
+              "sub": "51d0",
+              "parent": "n2-root"
+            },
+            {
+              "id": "n2-R",
+              "text": "segments 2-3",
+              "sub": "a07e",
+              "parent": "n2-root"
+            },
+            {
+              "id": "n2-s0",
+              "text": "seg 0",
+              "sub": "c4e1",
+              "parent": "n2-L"
+            },
+            {
+              "id": "n2-s1",
+              "text": "seg 1",
+              "sub": "77b2",
+              "parent": "n2-L"
+            },
+            {
+              "id": "n2-s2",
+              "text": "seg 2",
+              "sub": "3d90",
+              "parent": "n2-R"
+            },
+            {
+              "id": "n2-s3",
+              "text": "seg 3",
+              "sub": "e05a",
+              "parent": "n2-R"
+            }
+          ],
+          "t4": [
+            {
+              "id": "n4-root",
+              "text": "root",
+              "sub": "9f3c"
+            },
+            {
+              "id": "n4-L",
+              "text": "segments 0-1",
+              "sub": "51d0",
+              "parent": "n4-root"
+            },
+            {
+              "id": "n4-R",
+              "text": "segments 2-3",
+              "sub": "a07e",
+              "parent": "n4-root"
+            },
+            {
+              "id": "n4-s0",
+              "text": "seg 0",
+              "sub": "c4e1",
+              "parent": "n4-L"
+            },
+            {
+              "id": "n4-s1",
+              "text": "seg 1",
+              "sub": "77b2",
+              "parent": "n4-L"
+            },
+            {
+              "id": "n4-s2",
+              "text": "seg 2",
+              "sub": "3d90",
+              "parent": "n4-R"
+            },
+            {
+              "id": "n4-s3",
+              "text": "seg 3",
+              "sub": "e05a",
+              "parent": "n4-R"
+            }
+          ],
+          "seg": [],
+          "fix": []
+        },
+        "hi": [
+          "n2-root",
+          "n4-root"
+        ],
+        "line": [
+          2,
+          6
+        ]
+      },
+      {
+        "title": "A write reaches node 2, not node 4",
+        "text": "`cart:907` gets v3. Nodes 2 and 3 ack, so W = 2 is met, but the message to node 4 is lost. On node 2, `insert` rehashes segment 2, then its parent, then the root: three hashes, not the whole tree.",
+        "set": {
+          "t2": [
+            {
+              "id": "n2-root",
+              "text": "root",
+              "sub": "d3a7"
+            },
+            {
+              "id": "n2-L",
+              "text": "segments 0-1",
+              "sub": "51d0",
+              "parent": "n2-root"
+            },
+            {
+              "id": "n2-R",
+              "text": "segments 2-3",
+              "sub": "2c14",
+              "parent": "n2-root"
+            },
+            {
+              "id": "n2-s0",
+              "text": "seg 0",
+              "sub": "c4e1",
+              "parent": "n2-L"
+            },
+            {
+              "id": "n2-s1",
+              "text": "seg 1",
+              "sub": "77b2",
+              "parent": "n2-L"
+            },
+            {
+              "id": "n2-s2",
+              "text": "seg 2",
+              "sub": "b68f",
+              "parent": "n2-R"
+            },
+            {
+              "id": "n2-s3",
+              "text": "seg 3",
+              "sub": "e05a",
+              "parent": "n2-R"
+            }
+          ]
+        },
+        "hi": [
+          "n2-s2",
+          "n2-R",
+          "n2-root"
+        ],
+        "line": [
+          9,
+          15
+        ]
+      },
+      {
+        "title": "Exchange: compare the two roots",
+        "text": "Nobody opens cart 907 again, so read repair never sees it. In the background the two nodes compare trees. First the roots: `d3a7` against `9f3c`. They differ, so some key below differs. Equal roots would end it here, after one comparison.",
+        "bad": [
+          "n2-root",
+          "n4-root"
+        ],
+        "line": 20
+      },
+      {
+        "title": "One level down: skip the left half",
+        "text": "Segments 0-1 hash the same on both nodes, so every key under them is in sync, and that half is skipped. Segments 2-3 differ. The search follows only the branch that differs.",
+        "hi": [
+          "n2-L",
+          "n4-L"
+        ],
+        "bad": [
+          "n2-R",
+          "n4-R"
+        ],
+        "line": [
+          22,
+          23
+        ]
+      },
+      {
+        "title": "Down to the leaves: segment 2",
+        "text": "Under the right branch, segment 3 matches and segment 2 does not. The stale key hashes into segment 2. So far the nodes have compared 5 pairs of hashes and not one key.",
+        "hi": [
+          "n2-s3",
+          "n4-s3"
+        ],
+        "bad": [
+          "n2-s2",
+          "n4-s2"
+        ],
+        "line": [
+          24,
+          25
+        ]
+      },
+      {
+        "title": "Compare the keys of one segment",
+        "text": "Only now do keys cross the network: the keys of segment 2, each with a hash of its version. `cart:112` matches on both nodes. `cart:907` does not.",
+        "set": {
+          "seg": [
+            {
+              "id": "k112",
+              "text": "cart:112",
+              "sub": "8a1f / 8a1f"
+            },
+            {
+              "id": "k907",
+              "text": "cart:907",
+              "sub": "e41a / 07bd"
+            }
+          ]
+        },
+        "hi": [
+          "k112"
+        ],
+        "bad": [
+          "k907"
+        ],
+        "line": 26
+      },
+      {
+        "title": "Repair only that key",
+        "text": "`cart:907` goes on the repair list. Node 2 holds v3 with the clock `[n2:3]`, which descends from the `[n2:2]` on node 4, so v3 is copied to node 4. No other key in the partition is touched.",
+        "set": {
+          "fix": [
+            {
+              "id": "k907",
+              "text": "cart:907",
+              "sub": "v3 to node 4"
+            }
+          ]
+        },
+        "hi": [
+          "k907"
+        ],
+        "line": 29
+      },
+      {
+        "title": "Node 4's tree catches up",
+        "text": "Storing v3 runs `insert` on node 4: segment 2, its parent and the root get new hashes. Both roots now read `d3a7`, and the next exchange ends at the first comparison.",
+        "set": {
+          "t4": [
+            {
+              "id": "n4-root",
+              "text": "root",
+              "sub": "d3a7"
+            },
+            {
+              "id": "n4-L",
+              "text": "segments 0-1",
+              "sub": "51d0",
+              "parent": "n4-root"
+            },
+            {
+              "id": "n4-R",
+              "text": "segments 2-3",
+              "sub": "2c14",
+              "parent": "n4-root"
+            },
+            {
+              "id": "n4-s0",
+              "text": "seg 0",
+              "sub": "c4e1",
+              "parent": "n4-L"
+            },
+            {
+              "id": "n4-s1",
+              "text": "seg 1",
+              "sub": "77b2",
+              "parent": "n4-L"
+            },
+            {
+              "id": "n4-s2",
+              "text": "seg 2",
+              "sub": "b68f",
+              "parent": "n4-R"
+            },
+            {
+              "id": "n4-s3",
+              "text": "seg 3",
+              "sub": "e05a",
+              "parent": "n4-R"
+            }
+          ],
+          "seg": [
+            {
+              "id": "k112",
+              "text": "cart:112",
+              "sub": "8a1f / 8a1f"
+            },
+            {
+              "id": "k907",
+              "text": "cart:907",
+              "sub": "e41a / e41a"
+            }
+          ],
+          "fix": []
+        },
+        "hi": [
+          "n2-root",
+          "n4-root"
+        ],
+        "line": [
+          11,
+          15
+        ]
+      },
+      {
+        "title": "What it costs, and at real size",
+        "text": "Here: 5 pairs of hashes and one segment's keys, not every key. Riak's tree has about a million segments under levels 1,024 wide, and a write only marks its segment dirty, to be rehashed later. The price: every home keeps a tree, and every write must update it.",
+        "hi": [
+          "n2-s2",
+          "n4-s2"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "hinted-handoff",
+    "part": "n5",
+    "title": "Node 5: keep a write for a dead home, hand it back",
+    "summary": "A rack is down: fallback nodes take the writes with a hint, a read after the rack returns misses them although R + W > N, and handoff sends them home.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "homes",
+        "kind": "table",
+        "label": "Homes of cart:318",
+        "cols": [
+          "node",
+          "copy"
+        ]
+      },
+      {
+        "id": "fall",
+        "kind": "table",
+        "label": "Fallbacks: copies kept for a home",
+        "cols": [
+          "node",
+          "holds"
+        ]
+      },
+      {
+        "id": "read",
+        "kind": "list",
+        "label": "Replies to GET cart:318, R = 2",
+        "ends": [
+          "first",
+          "later"
+        ]
+      },
+      {
+        "id": "kept",
+        "kind": "meter",
+        "label": "Keys node 5 keeps for node 3",
+        "max": 2400,
+        "unit": "keys"
+      }
+    ],
+    "code": {
+      "title": "fallback.ts",
+      "lang": "ts",
+      "text": "// node 5: a fallback, next on the ring after the homes\nconst kept = new Map<number, Store>()   // partition -> data\n\nfunction storeFor(part, home, key, value, clock) {\n  if (!kept.has(part)) kept.set(part, new Store(home))\n  kept.get(part).put(key, value, clock) // home is the hint\n  return 'ack'                          // counts toward W\n}\n\nasync function everyFewSeconds() {      // try to hand back\n  for (const [part, store] of kept) {\n    if (!isUp(store.home)) continue     // still down: keep\n    for (const [key, value, clock] of store.entries())\n      await send(store.home, part, key, value, clock)\n    kept.delete(part)                   // home has it: drop\n  }\n}\n\n// node 3, receiving: keep whichever version is newer\nfunction onHandoff(part, key, value, clock) {\n  const mine = local.get(part, key)\n  if (!mine || descends(clock, mine.clock))\n    return local.put(part, key, value, clock)\n  if (!descends(mine.clock, clock))     // concurrent\n    local.addSibling(part, key, value, clock)\n}"
+    },
+    "steps": [
+      {
+        "title": "cart:318 lives on nodes 2, 3 and 4",
+        "text": "All three homes hold v4 of the cart. Nodes 5 and 1 come next on the ring. They hold nothing for this key, but they are its fallbacks.",
+        "set": {
+          "homes": [
+            {
+              "id": "h2",
+              "text": "node 2",
+              "sub": "v4"
+            },
+            {
+              "id": "h3",
+              "text": "node 3",
+              "sub": "v4"
+            },
+            {
+              "id": "h4",
+              "text": "node 4",
+              "sub": "v4"
+            }
+          ],
+          "fall": [],
+          "read": [],
+          "kept": 0
+        },
+        "hi": [
+          "h2",
+          "h3",
+          "h4"
+        ],
+        "line": 1
+      },
+      {
+        "title": "14:00: rack B loses power",
+        "text": "Nodes 3 and 4 share a rack, and it goes dark. Two of the three homes are gone. Under a strict quorum W = 2 could not be met, and no cart with these homes could be saved.",
+        "set": {
+          "homes": [
+            {
+              "id": "h2",
+              "text": "node 2",
+              "sub": "v4"
+            },
+            {
+              "id": "h3",
+              "text": "node 3",
+              "sub": "down, v4 on disk"
+            },
+            {
+              "id": "h4",
+              "text": "node 4",
+              "sub": "down, v4 on disk"
+            }
+          ]
+        },
+        "bad": [
+          "h3",
+          "h4"
+        ]
+      },
+      {
+        "title": "The write goes to the fallbacks",
+        "text": "The customer adds a teapot: v5. The coordinator sends it to node 2 and to the next healthy nodes, 5 and 1. Node 5 stores it under partition 38 with the hint that its home is node 3, and acks. With the ack from node 2, W = 2 is met.",
+        "set": {
+          "homes": [
+            {
+              "id": "h2",
+              "text": "node 2",
+              "sub": "v5"
+            },
+            {
+              "id": "h3",
+              "text": "node 3",
+              "sub": "down, v4 on disk"
+            },
+            {
+              "id": "h4",
+              "text": "node 4",
+              "sub": "down, v4 on disk"
+            }
+          ],
+          "fall": [
+            {
+              "id": "f5",
+              "text": "node 5",
+              "sub": "v5, for node 3"
+            },
+            {
+              "id": "f1",
+              "text": "node 1",
+              "sub": "v5, for node 4"
+            }
+          ],
+          "kept": 1
+        },
+        "hi": [
+          "h2",
+          "f5"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "40 minutes of writes pile up",
+        "text": "Every write that has node 3 as a home gets the same treatment, about one a second. By 14:40 node 5 keeps 2,400 keys that are not its own, each stored under the partition it belongs to. The customers noticed nothing.",
+        "set": {
+          "kept": 2400
+        },
+        "hi": [
+          "kept"
+        ],
+        "line": 6
+      },
+      {
+        "title": "14:40: the rack returns, with old disks",
+        "text": "Nodes 3 and 4 are up, and they are the homes again. Their disks hold what they held at 14:00: v4. The newest cart is on node 2 and on two nodes that no read will ask.",
+        "set": {
+          "homes": [
+            {
+              "id": "h2",
+              "text": "node 2",
+              "sub": "v5"
+            },
+            {
+              "id": "h3",
+              "text": "node 3",
+              "sub": "v4"
+            },
+            {
+              "id": "h4",
+              "text": "node 4",
+              "sub": "v4"
+            }
+          ]
+        },
+        "bad": [
+          "h3",
+          "h4"
+        ]
+      },
+      {
+        "title": "A read meets two stale homes",
+        "text": "The cart page asks the three homes and takes the first R = 2 replies: nodes 3 and 4, both with v4. The teapot is missing, although R + W = 4 is more than N = 3. That rule assumes reads and writes use the same three nodes.",
+        "set": {
+          "read": [
+            {
+              "id": "h3",
+              "text": "node 3",
+              "sub": "v4"
+            },
+            {
+              "id": "h4",
+              "text": "node 4",
+              "sub": "v4"
+            }
+          ]
+        },
+        "bad": [
+          "h3",
+          "h4"
+        ]
+      },
+      {
+        "title": "Read repair mends this one key",
+        "text": "The reply from node 2 arrives a moment later with v5, and the coordinator writes v5 to nodes 3 and 4. That mends `cart:318` only. Every other key written in those 40 minutes is still on a fallback.",
+        "set": {
+          "read": [
+            {
+              "id": "h3",
+              "text": "node 3",
+              "sub": "v4"
+            },
+            {
+              "id": "h4",
+              "text": "node 4",
+              "sub": "v4"
+            },
+            {
+              "id": "h2",
+              "text": "node 2",
+              "sub": "v5"
+            }
+          ],
+          "homes": [
+            {
+              "id": "h2",
+              "text": "node 2",
+              "sub": "v5"
+            },
+            {
+              "id": "h3",
+              "text": "node 3",
+              "sub": "v5"
+            },
+            {
+              "id": "h4",
+              "text": "node 4",
+              "sub": "v5"
+            }
+          ]
+        },
+        "hi": [
+          "h2"
+        ]
+      },
+      {
+        "title": "Node 5 sees that node 3 is up",
+        "text": "Every few seconds node 5 checks the home of each partition it keeps. Node 3 answers now, so node 5 sends it everything it holds for partition 38, key by key, each with its clock.",
+        "set": {
+          "read": [],
+          "kept": 1200
+        },
+        "hi": [
+          "f5"
+        ],
+        "line": [
+          11,
+          14
+        ]
+      },
+      {
+        "title": "Node 3 keeps the newer version",
+        "text": "Node 3 compares clocks for each key. For most keys the handed version is newer, and it is stored. For `cart:318` read repair already brought v5, so the handed copy changes nothing.",
+        "set": {
+          "kept": 300
+        },
+        "hi": [
+          "h3"
+        ],
+        "line": [
+          20,
+          23
+        ]
+      },
+      {
+        "title": "Handed over, then dropped",
+        "text": "When node 3 has it all, node 5 deletes its copy of partition 38. Node 1 does the same for node 4. If a fallback dies before this, the writes it kept are gone from there, and only anti-entropy can find the gap.",
+        "set": {
+          "fall": [],
+          "kept": 0
+        },
+        "hi": [
+          "kept"
+        ],
+        "line": 15
+      }
+    ]
+  }
+]

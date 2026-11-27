@@ -1,0 +1,1375 @@
+[
+ {
+  "id": "one-payment-to-settlement",
+  "title": "One payment, from tap to settlement",
+  "level": "professional",
+  "kind": "normal",
+  "summary": "Design the shop's payment system from its requirements, then follow one 25.00 payment through the PSP, the ledger, a webhook and the next morning's reconciliation.",
+  "overview": {
+   "text": "The shop takes card payments through an outside **payment service provider** (PSP). This example designs the shop's side: the requirements first, then the parts, then one payment followed from the tap on **Pay** until the money is in the shop's bank.\n\nWatch for two ideas that run through every step. A payment is a **state machine** that only moves forward along allowed paths. And money is never a number that gets overwritten: it is a **ledger** of entries that are only ever added.",
+   "facts": [
+    [
+     "Payment",
+     "25.00 for order 6117, id pay_9001"
+    ],
+    [
+     "PSP call",
+     "POST with Idempotency-Key: pay_9001"
+    ],
+    [
+     "Ledger",
+     "2 entries per movement, never edited"
+    ],
+    [
+     "Checked",
+     "next morning, against the PSP's file"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Start with what it must never do",
+    "subtitle": "Requirements and rough numbers, before any part is drawn",
+    "show": [
+     "app",
+     "pay"
+    ],
+    "text": "A payment system is judged by what it never does: **lose money, take it twice, or move it without a record**. Those three requirements decide the design; speed and cost come after them.\n\nPut numbers on it. The shop expects 170,000 payments a day: about 2 a second on average and 20 a second at a sale's peak. That is little traffic for one PostgreSQL database. The risk is not load. It is the one payment in ten thousand that goes wrong in a way nobody notices.\n\nSay also what the shop does not do. It never sees full card numbers: the phone sends them straight to the PSP and gets back a token, `pm_...`, that stands for the card. That keeps the shop's servers out of most of the card industry's security rules.",
+    "facts": [
+     [
+      "Must never",
+      "lose, double-charge, or not record"
+     ],
+     [
+      "Volume",
+      "170,000 payments a day"
+     ],
+     [
+      "Rate",
+      "2 / s average, 20 / s at peak"
+     ],
+     [
+      "Card numbers",
+      "go to the PSP, never to the shop"
+     ]
+    ],
+    "callouts": {
+     "pay": "correct first, fast second"
+    },
+    "artefact": {
+     "title": "docs/payments/requirements.md",
+     "text": "1. Never lose a payment: every charge is recorded.\n2. Never charge twice: one purchase, one charge.\n3. Every cent explainable: who, when, why.\n\nLoad: 170,000 payments/day = ~2/s average, 20/s peak\nCard data: tokenised by the PSP, never stored by us"
+    }
+   },
+   {
+    "title": "Save the payment before touching the card",
+    "subtitle": "12:00:03: the customer taps Pay 25.00",
+    "show": [
+     "ledger"
+    ],
+    "focus": [
+     "app",
+     "pay",
+     "ledger"
+    ],
+    "text": "The payment service's first act is to **write the payment down**, in state `created`, before it asks anyone for money. If the service crashes a moment later, the row says a charge may have started.\n\nThe row's id, `pay_9001`, is also the payment's **idempotency key** towards the PSP. It is made once, here, and every call about this payment will carry it. The topic Idempotency showed the phone doing the same towards the shop; this is the same rule one hop further on.\n\nIf the database cannot take the row, the service answers `503` and charges nothing. A charge the shop has no record of is the one mistake it can never repair from its own data.",
+    "facts": [
+     [
+      "State",
+      "created"
+     ],
+     [
+      "Payment id",
+      "pay_9001, also the PSP key"
+     ],
+     [
+      "Order",
+      "6117, 25.00 USD"
+     ],
+     [
+      "Database down",
+      "503, and no charge"
+     ]
+    ],
+    "callouts": {
+     "ledger": "written before any money moves"
+    },
+    "badges": {
+     "ledger": "pay_9001 · created"
+    },
+    "packets": [
+     {
+      "path": [
+       "app",
+       "pay"
+      ],
+      "label": "POST /v1/payments",
+      "kind": "request",
+      "info": "Phone → payment service: pay 25.00 for order 6117"
+     },
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "INSERT payment created",
+      "kind": "request",
+      "info": "Payment service → database: save pay_9001 in state created"
+     },
+     {
+      "path": [
+       "ledger",
+       "pay"
+      ],
+      "label": "INSERT 0 1",
+      "kind": "response",
+      "info": "Database → payment service: one row stored"
+     }
+    ],
+    "artefact": {
+     "title": "psql payments",
+     "text": "payments=> INSERT INTO payments (id, order_id, amount_cents, state)\npayments->   VALUES ('pay_9001', 6117, 2500, 'created');\nINSERT 0 1"
+    }
+   },
+   {
+    "title": "Charge at the PSP, with the payment's id as key",
+    "subtitle": "12:00:03 to 12:00:04: one call, about a second",
+    "show": [
+     "psp"
+    ],
+    "focus": [
+     "pay",
+     "psp"
+    ],
+    "text": "The service asks the PSP to charge the card, and sends `Idempotency-Key: pay_9001`. If this call must ever be repeated, the PSP will recognise the key and answer with the first result, without charging again.\n\nThis call is the slow, unreliable part of the design. It leaves the shop's network, the PSP asks the card's bank, and the bank answers. It usually takes about a second; the service waits at most 10 seconds.\n\nToday the answer comes in 1.1 seconds: the charge is **authorised**, the bank has reserved 25.00 on the card, and **captured**, the shop has claimed it. The two can be separate steps, as for a hotel that reserves money at booking and claims it at checkout; this shop does both at once.",
+    "facts": [
+     [
+      "Key",
+      "pay_9001"
+     ],
+     [
+      "Took",
+      "1.1 s"
+     ],
+     [
+      "Service waits",
+      "at most 10 s"
+     ],
+     [
+      "Result",
+      "authorised and captured"
+     ]
+    ],
+    "callouts": {
+     "psp": "same key again = same answer, no charge"
+    },
+    "packets": [
+     {
+      "path": [
+       "pay",
+       "psp"
+      ],
+      "label": "POST /v1/charges + key",
+      "kind": "request",
+      "info": "Payment service → PSP: charge 25.00, Idempotency-Key pay_9001"
+     },
+     {
+      "path": [
+       "psp",
+       "pay"
+      ],
+      "label": "200 · captured",
+      "kind": "response",
+      "info": "PSP → payment service: 200, captured, after 1.1 s"
+     }
+    ],
+    "artefact": {
+     "title": "The request to the PSP, as sent",
+     "text": "POST /v1/charges HTTP/1.1\nHost: api.psp.example\nAuthorization: Bearer <the shop's secret key>\nIdempotency-Key: pay_9001\nContent-Type: application/json\n\n{\"amount\": 2500, \"currency\": \"usd\",\n \"payment_method\": \"pm_1Q2w3E\", \"capture\": true}"
+    }
+   },
+   {
+    "title": "Book it: a debit and an equal credit",
+    "subtitle": "One transaction moves the state and writes the ledger",
+    "focus": [
+     "app",
+     "pay",
+     "ledger"
+    ],
+    "text": "In one transaction the service moves the payment to `captured` and writes **two ledger entries**: 25.00 debited to `psp_receivable`, money the PSP now owes the shop, and 25.00 credited to `sales`. Then it tells the phone **Paid**.\n\nThis is **double-entry bookkeeping**. Every movement has two sides of the same size, so the debits and credits of every transaction add up to zero. A row that broke that rule would be a bug the database can find by itself.\n\nThe `UPDATE` carries a guard: it only moves a payment that is in a state allowed to become captured. `UPDATE 1` means the move was allowed. `UPDATE 0` would mean someone else, a webhook or a retry, got there first.",
+    "facts": [
+     [
+      "State",
+      "created → captured"
+     ],
+     [
+      "Debit",
+      "psp_receivable 25.00"
+     ],
+     [
+      "Credit",
+      "sales 25.00"
+     ],
+     [
+      "Sum of the two",
+      "0.00, always"
+     ]
+    ],
+    "callouts": {
+     "ledger": "two entries, one transaction",
+     "app": "Paid"
+    },
+    "badges": {
+     "ledger": "pay_9001 · captured"
+    },
+    "packets": [
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "BEGIN … COMMIT",
+      "kind": "request",
+      "info": "Payment service → database: move to captured, write two entries"
+     },
+     {
+      "path": [
+       "ledger",
+       "pay"
+      ],
+      "label": "COMMIT",
+      "kind": "response",
+      "info": "Database → payment service: both saved together"
+     },
+     {
+      "path": [
+       "pay",
+       "app"
+      ],
+      "label": "201 · Paid",
+      "kind": "response",
+      "info": "Payment service → phone: 201 Created, the payment is captured"
+     }
+    ],
+    "artefact": {
+     "title": "What the service sends to PostgreSQL",
+     "text": "BEGIN;\nUPDATE payments SET state = 'captured'\n WHERE id = 'pay_9001' AND state IN ('created', 'unknown');\nINSERT INTO ledger_entries (txn_id, payment_id, account, amount_cents)\nVALUES ('cap_9001', 'pay_9001', 'psp_receivable',  2500),   -- debit\n       ('cap_9001', 'pay_9001', 'sales',          -2500);   -- credit\nCOMMIT;"
+    }
+   },
+   {
+    "title": "The webhook arrives, and changes nothing",
+    "subtitle": "12:00:06: the PSP confirms by calling the shop",
+    "show": [
+     "queue",
+     "worker"
+    ],
+    "focus": [
+     "psp",
+     "queue",
+     "worker",
+     "ledger"
+    ],
+    "text": "Two seconds later the PSP reports the same result a second way: a **webhook**, an HTTP `POST` to the shop's endpoint, with an event id `evt_7Hq2` and type `payment.captured`. The endpoint checks the signature, answers `200` at once and puts the event on the queue.\n\nThe worker records the event id in a table with a unique key, so a second delivery of `evt_7Hq2` would be skipped. Then it tries the same guarded `UPDATE` to captured. The payment is already captured, so the database answers `UPDATE 0` and the worker writes nothing.\n\nThat looks like wasted work. It is the safety net: when the PSP's direct answer is lost, the webhook is how the shop still finds out. The failure example shows that case.",
+    "facts": [
+     [
+      "Event",
+      "evt_7Hq2, payment.captured"
+     ],
+     [
+      "Endpoint answers",
+      "200 at once, work happens later"
+     ],
+     [
+      "Event id",
+      "stored once, repeats skipped"
+     ],
+     [
+      "Result here",
+      "UPDATE 0: already captured"
+     ]
+    ],
+    "callouts": {
+     "worker": "already captured: nothing to do",
+     "queue": "answered 200, work queued"
+    },
+    "packets": [
+     {
+      "path": [
+       "psp",
+       "queue"
+      ],
+      "label": "webhook evt_7Hq2",
+      "kind": "request",
+      "info": "PSP → webhook endpoint: payment.captured for pay_9001, queued"
+     },
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "evt_7Hq2",
+      "kind": "internal",
+      "info": "Queue → worker: the event, delivered at least once"
+     },
+     {
+      "path": [
+       "worker",
+       "ledger"
+      ],
+      "label": "INSERT event · UPDATE",
+      "kind": "request",
+      "info": "Worker → database: store the event id, try to move pay_9001"
+     },
+     {
+      "path": [
+       "ledger",
+       "worker"
+      ],
+      "label": "UPDATE 0",
+      "kind": "response",
+      "info": "Database → worker: no row moved, pay_9001 was already captured"
+     }
+    ],
+    "artefact": {
+     "title": "The webhook, as received",
+     "text": "POST /webhooks/psp HTTP/1.1\nHost: shop.example.com\nPSP-Signature: t=1794571206,v1=5257a869e7ec...\nContent-Type: application/json\n\n{\"id\": \"evt_7Hq2\", \"type\": \"payment.captured\",\n \"data\": {\"payment\": \"pay_9001\", \"amount\": 2500}}"
+    }
+   },
+   {
+    "title": "Next morning: the settlement file is checked",
+    "subtitle": "14 Nov, 06:00: the reconciliation job runs",
+    "show": [
+     "recon"
+    ],
+    "focus": [
+     "recon",
+     "psp",
+     "ledger"
+    ],
+    "text": "At 06:00 the PSP publishes yesterday's **settlement file**: every charge and refund it made for the shop, with its fee. The reconciliation job downloads it and compares it, line by line, with the ledger.\n\nFor `pay_9001` both sides agree: captured, 25.00, on 13 November. The job matches all 170,412 lines of the day and finds **0 mismatches**.\n\nThe file is the PSP's own record, made independently of the shop's code. If a webhook was lost, a bug wrote the wrong amount, or a payment was charged that the shop thinks failed, this is where the two records disagree, and where the shop finds out before its customers do.",
+    "facts": [
+     [
+      "File",
+      "settlement_2026-11-13.csv"
+     ],
+     [
+      "Lines",
+      "170,412 charges and refunds"
+     ],
+     [
+      "Matched",
+      "170,412"
+     ],
+     [
+      "Mismatches",
+      "0"
+     ]
+    ],
+    "callouts": {
+     "recon": "PSP's record vs ours: 0 differences"
+    },
+    "packets": [
+     {
+      "path": [
+       "recon",
+       "psp"
+      ],
+      "label": "GET settlement file",
+      "kind": "request",
+      "info": "Reconciliation job → PSP: download yesterday's settlement file"
+     },
+     {
+      "path": [
+       "psp",
+       "recon"
+      ],
+      "label": "170,412 lines",
+      "kind": "response",
+      "info": "PSP → reconciliation job: the CSV file"
+     },
+     {
+      "path": [
+       "recon",
+       "ledger"
+      ],
+      "label": "SELECT 13 Nov entries",
+      "kind": "request",
+      "info": "Reconciliation job → database: the ledger for 13 November"
+     },
+     {
+      "path": [
+       "ledger",
+       "recon"
+      ],
+      "label": "170,412 rows",
+      "kind": "response",
+      "info": "Database → reconciliation job: one booking per line, all equal"
+     }
+    ],
+    "artefact": {
+     "title": "settlement_2026-11-13.csv   (first lines)",
+     "text": "payment_ref,type,amount,fee,net,captured_at\npay_9001,capture,25.00,1.03,23.97,2026-11-13T12:00:04Z\npay_9002,capture,42.50,1.53,40.97,2026-11-13T12:00:04Z\npay_9003,capture,18.00,0.82,17.18,2026-11-13T12:00:05Z"
+    }
+   },
+   {
+    "title": "Payout: the clearing account returns to zero",
+    "subtitle": "15 Nov: the money reaches the shop's bank",
+    "show": [
+     "bank"
+    ],
+    "text": "Two days later the PSP pays the day's money into the shop's bank, minus its fees. For `pay_9001` the ledger gets one more transaction: 23.97 debited to `bank`, 1.03 to `psp_fees`, and 25.00 credited to `psp_receivable`. Again the sum is zero.\n\nNow `psp_receivable` for this payment is back at **zero**. It is a **clearing account**: money passes through it and should not stay. A balance left there after the payout is a payment that was booked but never paid, or paid but never booked.\n\nThe whole design in one line: write the payment before the call, call with a key, book every movement as a debit and an equal credit, accept every confirmation more than once, and check against the PSP's own record every day.",
+    "facts": [
+     [
+      "Paid to bank",
+      "23.97"
+     ],
+     [
+      "PSP fee",
+      "1.03"
+     ],
+     [
+      "psp_receivable",
+      "back to 0.00"
+     ],
+     [
+      "Entries for pay_9001",
+      "5, none ever changed"
+     ]
+    ],
+    "callouts": {
+     "bank": "23.97 arrives",
+     "ledger": "psp_receivable back to zero",
+     "recon": "a balance left over is a bug"
+    },
+    "packets": [
+     {
+      "path": [
+       "psp",
+       "bank"
+      ],
+      "label": "payout",
+      "kind": "internal",
+      "info": "PSP → shop's bank: the day's money, less fees"
+     }
+    ],
+    "artefact": {
+     "title": "psql payments   (every entry of pay_9001)",
+     "text": "payments=> SELECT account, amount_cents FROM ledger_entries\npayments->  WHERE payment_id = 'pay_9001' ORDER BY id;\n    account     | amount_cents\n----------------+--------------\n psp_receivable |         2500\n sales          |        -2500\n bank           |         2397\n psp_fees       |          103\n psp_receivable |        -2500\n(5 rows)"
+    }
+   }
+  ]
+ },
+ {
+  "id": "timeout-charged-twice",
+  "title": "A PSP timeout that charged a customer twice",
+  "level": "professional",
+  "kind": "failure",
+  "summary": "The PSP is slow, the service gives up after 10 seconds and calls the payment failed, and the customer pays again. The first charge had gone through. Reconciliation finds it; an unknown state and a key prevent it.",
+  "overview": {
+   "text": "This is the shop's payment service as it was in October. Its rule for a PSP call that takes too long was the obvious one: after 10 seconds, mark the payment `failed` and tell the customer.\n\nOn a Friday evening the PSP slowed down. For a few minutes, answers took 12 to 20 seconds, and they were nearly all **yes**. Follow one customer through it, see how the shop found out, and the two changes that stop it.",
+   "facts": [
+    [
+     "Old rule",
+     "no answer in 10 s = failed"
+    ],
+    [
+     "PSP that evening",
+     "answers in 12 to 20 s"
+    ],
+    [
+     "Customer paid",
+     "50.00 for a 25.00 order"
+    ],
+    [
+     "Found by",
+     "the next morning's reconciliation"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Version one: no answer means failed",
+    "subtitle": "A rule that reads well and is wrong",
+    "show": [
+     "app",
+     "pay",
+     "ledger",
+     "psp"
+    ],
+    "text": "The October code calls the PSP and waits up to 10 seconds. An answer of `captured` means paid. An error, or **no answer at all**, means the payment is marked `failed` and the customer sees **Payment failed, please try again**.\n\nThe flaw is in treating silence as a no. A timeout says only that the answer did not arrive in time. The PSP may never have received the call, or it may have charged the card and be slow to say so. Those two need opposite actions.\n\nThe code did not retry the call either, and for a good reason: it sent no idempotency key, so a second call could have charged the card a second time.",
+    "facts": [
+     [
+      "Timeout",
+      "10 s"
+     ],
+     [
+      "On timeout",
+      "state = failed"
+     ],
+     [
+      "Retry",
+      "none: no key to make it safe"
+     ],
+     [
+      "Customer sees",
+      "Payment failed, please try again"
+     ]
+    ],
+    "callouts": {
+     "pay": "silence is treated as no"
+    },
+    "packets": [
+     {
+      "path": [
+       "app",
+       "pay"
+      ],
+      "label": "POST /v1/payments",
+      "kind": "request",
+      "info": "Phone → payment service: pay 25.00 for order 7240"
+     },
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "INSERT payment created",
+      "kind": "request",
+      "info": "Payment service → database: save pay_9101 in state created"
+     },
+     {
+      "path": [
+       "pay",
+       "psp"
+      ],
+      "label": "POST /v1/charges",
+      "kind": "request",
+      "info": "Payment service → PSP: charge 25.00, with no idempotency key"
+     }
+    ],
+    "artefact": {
+     "title": "src/payments/charge.js   (October)",
+     "text": "try {\n  const res = await psp.charge(payment, { timeout: 10_000 })\n  await markCaptured(payment.id, res)\n  return { status: 'paid' }\n} catch (err) {\n  // an error or a timeout: either way, it did not work\n  await markFailed(payment.id, err.message)\n  return { status: 'failed' }\n}"
+    }
+   },
+   {
+    "title": "The PSP is slow, and the service gives up",
+    "subtitle": "19:42:03 the call, 19:42:13 the timeout, 19:42:17 the yes",
+    "focus": [
+     "pay",
+     "psp"
+    ],
+    "text": "At 19:42:03 the service asks the PSP to charge 25.00 for `pay_9101`. At 19:42:13 it stops waiting and marks the payment `failed`.\n\nAt 19:42:17 the PSP finishes. The card's bank approved the charge, and 25.00 is taken from the customer's card. The PSP's answer, `captured`, arrives at a connection the service has already closed.\n\nNo error appears anywhere but the service's own log line, and that line says the opposite of what happened.",
+    "facts": [
+     [
+      "Call sent",
+      "19:42:03"
+     ],
+     [
+      "Service gave up",
+      "19:42:13, state failed"
+     ],
+     [
+      "PSP charged the card",
+      "19:42:17"
+     ],
+     [
+      "Answer",
+      "lost: nobody was waiting"
+     ]
+    ],
+    "callouts": {
+     "psp": "charged the card, after 14 s",
+     "pay": "already marked it failed"
+    },
+    "badges": {
+     "psp": "pay_9101 · captured",
+     "ledger": "pay_9101 · failed"
+    },
+    "packets": [
+     {
+      "path": [
+       "psp",
+       "pay"
+      ],
+      "label": "200 · captured (14 s)",
+      "kind": "response",
+      "info": "PSP → payment service: captured, 4 s after the service stopped waiting",
+      "drop": true
+     }
+    ],
+    "artefact": {
+     "title": "payments.log",
+     "text": "2026-11-13T19:42:13.021Z WARN charge pay_9101 failed:\n    PSP call timed out after 10000 ms; state created -> failed"
+    }
+   },
+   {
+    "title": "Told it failed, the customer pays again",
+    "subtitle": "19:42:20: a new payment, a new charge",
+    "focus": [
+     "app",
+     "pay",
+     "psp"
+    ],
+    "text": "The phone shows **Payment failed, please try again**. The customer taps **Pay** again. That is a **new payment**, `pay_9102`, and the PSP charges the card a second time. This time it answers in a second, and the phone shows **Paid**.\n\nThe customer has now paid 50.00 for a 25.00 order. The shop's database shows one failed payment and one captured one, which looks like a normal story: a card that did not work, then one that did.\n\nAn idempotency key would not have helped here by itself. The second payment has its own id and its own key. The mistake was earlier: telling the customer it failed.",
+    "facts": [
+     [
+      "pay_9101",
+      "failed here, captured at the PSP"
+     ],
+     [
+      "pay_9102",
+      "captured here and at the PSP"
+     ],
+     [
+      "Customer charged",
+      "50.00"
+     ],
+     [
+      "Shop's records show",
+      "one payment of 25.00"
+     ]
+    ],
+    "callouts": {
+     "app": "taps Pay again",
+     "psp": "second charge: 25.00 more"
+    },
+    "badges": {
+     "psp": "2 charges · 50.00"
+    },
+    "packets": [
+     {
+      "path": [
+       "pay",
+       "app"
+      ],
+      "label": "Payment failed",
+      "kind": "error",
+      "info": "Payment service → phone: failed, please try again"
+     },
+     {
+      "path": [
+       "app",
+       "pay"
+      ],
+      "label": "POST /v1/payments (again)",
+      "kind": "retry",
+      "info": "Phone → payment service: the customer pays again, a new payment"
+     },
+     {
+      "path": [
+       "pay",
+       "psp"
+      ],
+      "label": "POST /v1/charges",
+      "kind": "request",
+      "info": "Payment service → PSP: charge 25.00 for pay_9102"
+     },
+     {
+      "path": [
+       "psp",
+       "pay"
+      ],
+      "label": "200 · captured",
+      "kind": "response",
+      "info": "PSP → payment service: captured, in 1 s"
+     },
+     {
+      "path": [
+       "pay",
+       "app"
+      ],
+      "label": "201 · Paid",
+      "kind": "response",
+      "info": "Payment service → phone: Paid"
+     }
+    ]
+   },
+   {
+    "title": "The late webhook is refused",
+    "subtitle": "19:42:19: the PSP reports pay_9101 as captured",
+    "show": [
+     "queue",
+     "worker"
+    ],
+    "focus": [
+     "psp",
+     "queue",
+     "worker",
+     "ledger"
+    ],
+    "text": "The PSP also sends its webhook for `pay_9101`: `payment.captured`. It is the shop's second chance to learn the truth.\n\nThe worker tries the guarded update: move `pay_9101` to captured where its state is `created` or `unknown`. The state is `failed`, which is final, so the database answers `UPDATE 0`. The worker logs a warning and acknowledges the event.\n\nThe state machine did its job: a final state stayed final. But the design gave it no right answer to give. The money had moved, and the only record that said so was a warning in a log.",
+    "facts": [
+     [
+      "Event",
+      "payment.captured for pay_9101"
+     ],
+     [
+      "State in the database",
+      "failed, which is final"
+     ],
+     [
+      "Update",
+      "UPDATE 0: not allowed"
+     ],
+     [
+      "Booked in the ledger",
+      "nothing"
+     ]
+    ],
+    "callouts": {
+     "worker": "failed is final: refuses the event"
+    },
+    "packets": [
+     {
+      "path": [
+       "psp",
+       "queue"
+      ],
+      "label": "webhook: captured",
+      "kind": "request",
+      "info": "PSP → webhook endpoint: payment.captured for pay_9101"
+     },
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "evt_8Kd4",
+      "kind": "internal",
+      "info": "Queue → worker: the event"
+     },
+     {
+      "path": [
+       "worker",
+       "ledger"
+      ],
+      "label": "UPDATE … captured",
+      "kind": "request",
+      "info": "Worker → database: move pay_9101 to captured, if allowed"
+     },
+     {
+      "path": [
+       "ledger",
+       "worker"
+      ],
+      "label": "UPDATE 0",
+      "kind": "error",
+      "info": "Database → worker: not moved, pay_9101 is failed"
+     }
+    ],
+    "artefact": {
+     "title": "psql payments   (what the worker ran)",
+     "text": "payments=> UPDATE payments SET state = 'captured'\npayments->  WHERE id = 'pay_9101' AND state IN ('created', 'unknown');\nUPDATE 0"
+    }
+   },
+   {
+    "title": "Reconciliation finds it the next morning",
+    "subtitle": "14 Nov, 06:00: the PSP's record and the shop's disagree",
+    "show": [
+     "recon"
+    ],
+    "focus": [
+     "recon",
+     "psp",
+     "ledger"
+    ],
+    "text": "At 06:00 the reconciliation job compares the settlement file with the ledger. The file lists `pay_9101`: captured, 25.00. The ledger has no entry for it, and the payment row says `failed`. That is a **mismatch**.\n\nIt is not alone. The job reports 38 mismatches, every one between 19:40 and 19:47, the minutes when the PSP was slow. In 31 of them the same customer had paid again within a minute. The other 7 gave up, and the shop held their money without sending their order.\n\nThe repair is by hand: refund the 31 second charges, ship the 7 orders or refund them, and write to 38 customers. It took a day, and it was found because something checked.",
+    "facts": [
+     [
+      "Mismatches",
+      "38, all from 19:40 to 19:47"
+     ],
+     [
+      "Paid again",
+      "31 customers"
+     ],
+     [
+      "Paid, no order",
+      "7 customers"
+     ],
+     [
+      "Found",
+      "11 hours later, by the job"
+     ]
+    ],
+    "callouts": {
+     "recon": "38 payments the PSP has and we don't"
+    },
+    "packets": [
+     {
+      "path": [
+       "recon",
+       "psp"
+      ],
+      "label": "GET settlement file",
+      "kind": "request",
+      "info": "Reconciliation job → PSP: yesterday's settlement file"
+     },
+     {
+      "path": [
+       "psp",
+       "recon"
+      ],
+      "label": "pay_9101 captured",
+      "kind": "response",
+      "info": "PSP → reconciliation job: the file lists pay_9101, captured"
+     },
+     {
+      "path": [
+       "recon",
+       "ledger"
+      ],
+      "label": "SELECT pay_9101",
+      "kind": "request",
+      "info": "Reconciliation job → database: what do we have for pay_9101?"
+     },
+     {
+      "path": [
+       "ledger",
+       "recon"
+      ],
+      "label": "failed · no entries",
+      "kind": "error",
+      "info": "Database → reconciliation job: failed, nothing booked"
+     }
+    ],
+    "artefact": {
+     "title": "reconcile.py --date 2026-11-13",
+     "text": "settlement lines: 170,412   ledger bookings: 170,374\nMISMATCH pay_9101  psp=capture 25.00  ours=failed, no entries\nMISMATCH pay_9107  psp=capture 61.00  ours=failed, no entries\n... 36 more, all between 19:40 and 19:47\nmismatches: 38   unexplained: 1,412.50 USD"
+    }
+   },
+   {
+    "title": "The fix: unknown, a key, and the webhook",
+    "subtitle": "Silence gets its own state, and a safe way to find out",
+    "focus": [
+     "pay",
+     "psp",
+     "ledger"
+    ],
+    "text": "The fix changes what a timeout means. The payment goes to a new state, **`unknown`**, and the phone shows **Confirming your payment**, not **failed**.\n\nThen the service finds out. Every PSP call now carries `Idempotency-Key: pay_9101`, so it can safely **ask again**: after 1, 2 and 4 seconds, the same call with the same key. The PSP answers with the result of the first call and charges nothing new. The webhook may arrive first, and `unknown` → `captured` is an allowed move.\n\nOnly the PSP saying no, or a final check that finds no charge, makes a payment `failed`. The reconciliation job stays: it is how the shop learns about the cases nobody thought of.",
+    "facts": [
+     [
+      "On timeout",
+      "state = unknown"
+     ],
+     [
+      "Customer sees",
+      "Confirming your payment"
+     ],
+     [
+      "Then",
+      "same call, same key: 1 s, 2 s, 4 s"
+     ],
+     [
+      "failed only when",
+      "the PSP says no"
+     ]
+    ],
+    "callouts": {
+     "pay": "timeout = unknown, not failed",
+     "psp": "same key: the first answer again"
+    },
+    "artefact": {
+     "title": "src/payments/charge.js   (fixed)",
+     "text": "const key = payment.id                      // the same on every try\nfor (const wait of [0, 1000, 2000, 4000]) {\n  await sleep(wait)\n  try {\n    const res = await psp.charge(payment, { timeout: 10_000, key })\n    return settle(payment.id, res)           // captured, or a real no\n  } catch (err) {\n    if (!isTimeout(err)) throw err\n    await markUnknown(payment.id)            // not failed\n  }\n}\nreturn { status: 'confirming' }              // the webhook will decide"
+    }
+   },
+   {
+    "title": "The same slow evening, with the fix",
+    "subtitle": "The PSP is just as slow. Nobody pays twice",
+    "text": "The PSP slows down again. The answer for `pay_9201` misses the 10 seconds, and the payment goes to `unknown`. The phone shows **Confirming your payment**.\n\nOne second later the service asks again with the same key. The PSP has already charged, so it answers `captured` with the same charge id and takes nothing more. The service books the two ledger entries and the phone shows **Paid**. The webhook arrives a moment later and changes nothing.\n\n**The rule:** a timeout is not an answer. Give it its own state, make asking again safe with a key, accept the answer from whichever channel brings it first, and keep a daily check against the PSP's record for everything else.",
+    "facts": [
+     [
+      "Answers late",
+      "the same share as before"
+     ],
+     [
+      "Customers charged twice",
+      "0"
+     ],
+     [
+      "Customers who waited",
+      "a few seconds more"
+     ],
+     [
+      "Mismatches next morning",
+      "0"
+     ]
+    ],
+    "callouts": {
+     "pay": "unknown, then captured",
+     "app": "Confirming…, then Paid",
+     "recon": "0 mismatches"
+    },
+    "badges": {
+     "psp": "1 charge · 25.00"
+    },
+    "packets": [
+     {
+      "path": [
+       "psp",
+       "pay"
+      ],
+      "label": "200 · captured (late)",
+      "kind": "response",
+      "info": "PSP → payment service: captured, after the service stopped waiting",
+      "drop": true
+     },
+     {
+      "path": [
+       "pay",
+       "psp"
+      ],
+      "label": "POST /v1/charges + same key",
+      "kind": "retry",
+      "info": "Payment service → PSP: the same call, Idempotency-Key pay_9201"
+     },
+     {
+      "path": [
+       "psp",
+       "pay"
+      ],
+      "label": "200 · captured (same)",
+      "kind": "response",
+      "info": "PSP → payment service: the first result again, nothing new charged"
+     },
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "BEGIN … COMMIT",
+      "kind": "request",
+      "info": "Payment service → database: unknown to captured, two entries"
+     },
+     {
+      "path": [
+       "pay",
+       "app"
+      ],
+      "label": "201 · Paid",
+      "kind": "response",
+      "info": "Payment service → phone: Paid"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": "ledger-or-balance-column",
+  "title": "A ledger, or one balance column?",
+  "level": "professional",
+  "kind": "tradeoff",
+  "summary": "Shop credit kept as one number per customer is simple and fast until someone asks where the money went. See what a double-entry ledger costs in rows, reads and locks, and how teams pay that cost.",
+  "overview": {
+   "text": "The shop gives refunds as **shop credit**, which customers spend at checkout. Version one keeps it the obvious way: a `credit_cents` column on each customer, added to and taken from.\n\nThis example shows the question that column cannot answer, what a ledger gives instead, and what the ledger costs: many more rows, balances that have to be computed, and one account that every payment wants to touch.",
+   "facts": [
+    [
+     "Version one",
+     "one credit_cents number per customer"
+    ],
+    [
+     "Version two",
+     "ledger entries, balance = sum"
+    ],
+    [
+     "Ledger rows",
+     "2 or more per movement, kept for ever"
+    ],
+    [
+     "The usual answer",
+     "ledger as truth, balances derived"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Version one: one number per customer",
+    "subtitle": "Fast, small, and easy to read",
+    "show": [
+     "app",
+     "pay",
+     "ledger"
+    ],
+    "focus": [
+     "app",
+     "pay",
+     "ledger"
+    ],
+    "text": "Shop credit starts as one column per customer, changed by one `UPDATE` at a time.\n\nA refund of 25.00 as credit is `credit_cents = credit_cents + 2500`. Spending 10.00 of it at checkout is `credit_cents = credit_cents - 1000 WHERE credit_cents >= 1000`, one statement that reads, checks and writes, so two checkouts cannot both spend the same credit (see Transactions and locks).\n\nIt is fast and small: one row per customer, one index lookup, and a balance is one `SELECT`. What it throws away is every value but the current one.",
+    "facts": [
+     [
+      "Add credit",
+      "UPDATE … + 2500"
+     ],
+     [
+      "Spend credit",
+      "UPDATE … - 1000, if enough"
+     ],
+     [
+      "Read balance",
+      "one row"
+     ],
+     [
+      "History",
+      "none"
+     ]
+    ],
+    "callouts": {
+     "ledger": "one number, overwritten each time"
+    },
+    "packets": [
+     {
+      "path": [
+       "app",
+       "pay"
+      ],
+      "label": "use 10.00 credit",
+      "kind": "request",
+      "info": "Phone → payment service: pay 10.00 of order 7311 with shop credit"
+     },
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "UPDATE credit - 1000",
+      "kind": "request",
+      "info": "Payment service → database: take 10.00 off customer 318's credit"
+     },
+     {
+      "path": [
+       "ledger",
+       "pay"
+      ],
+      "label": "UPDATE 1",
+      "kind": "response",
+      "info": "Database → payment service: one row changed, there was enough"
+     }
+    ],
+    "artefact": {
+     "title": "psql shop",
+     "text": "shop=> UPDATE customers SET credit_cents = credit_cents - 1000\nshop->  WHERE id = 318 AND credit_cents >= 1000;\nUPDATE 1"
+    }
+   },
+   {
+    "title": "A customer asks: where did my credit go?",
+    "subtitle": "The column knows the answer is 15.00, and nothing else",
+    "focus": [
+     "pay",
+     "ledger"
+    ],
+    "text": "A customer writes in: two refunds of 25.00 should have left 50.00 of credit, and after one 10.00 purchase the app shows 15.00. Where did 25.00 go?\n\nSupport looks at the column and finds `1500`. That is the whole record. Was a refund never added? Was something spent twice? Did a script fix a value by hand last month? The number cannot say, because every change replaced the one before it.\n\nThe team searches application logs, which are kept for 14 days, and finds nothing older. They credit the customer 25.00 to be safe. Nobody knows whether that was right.",
+    "facts": [
+     [
+      "Customer expects",
+      "40.00"
+     ],
+     [
+      "Column says",
+      "15.00"
+     ],
+     [
+      "Missing",
+      "25.00, cause unknown"
+     ],
+     [
+      "Logs kept for",
+      "14 days"
+     ]
+    ],
+    "callouts": {
+     "ledger": "1500, and no way to say why"
+    },
+    "packets": [
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "SELECT credit_cents",
+      "kind": "request",
+      "info": "Payment service → database: what is customer 318's credit?"
+     },
+     {
+      "path": [
+       "ledger",
+       "pay"
+      ],
+      "label": "1500",
+      "kind": "response",
+      "info": "Database → payment service: 1500 cents, and nothing about how"
+     }
+    ],
+    "artefact": {
+     "title": "psql shop",
+     "text": "shop=> SELECT credit_cents FROM customers WHERE id = 318;\n credit_cents\n--------------\n         1500\n(1 row)"
+    }
+   },
+   {
+    "title": "Version two: every movement is two entries",
+    "subtitle": "A balance is no longer stored. It is added up",
+    "focus": [
+     "pay",
+     "ledger"
+    ],
+    "text": "Version two replaces the column with a **ledger**. Every movement of credit is a transaction of entries that sum to zero: a refund as credit debits `refunds` and credits `credit:318`; a purchase debits `credit:318` and credits `sales`.\n\nEntries are **append-only**: the application's database user may `INSERT` and `SELECT`, and nothing else. A mistake is not edited; it is undone by a new, opposite transaction, so the mistake and its repair both stay visible.\n\nThe customer's balance is now a query over the entries on `credit:318`. Two checks come for free. Every transaction must sum to zero, and all accounts together must sum to zero.",
+    "facts": [
+     [
+      "Refund as credit",
+      "debit refunds, credit credit:318"
+     ],
+     [
+      "Spend",
+      "debit credit:318, credit sales"
+     ],
+     [
+      "Allowed",
+      "INSERT and SELECT only"
+     ],
+     [
+      "Balance",
+      "sum of the account's entries"
+     ]
+    ],
+    "callouts": {
+     "ledger": "insert only: nothing is overwritten"
+    },
+    "artefact": {
+     "title": "migrations/0042_ledger.sql",
+     "text": "CREATE TABLE ledger_entries (\n    id           bigserial PRIMARY KEY,\n    txn_id       text        NOT NULL,  -- entries of one movement\n    account      text        NOT NULL,  -- e.g. 'credit:318'\n    amount_cents bigint      NOT NULL,  -- debit +, credit -\n    created_at   timestamptz NOT NULL DEFAULT now()\n);\nREVOKE UPDATE, DELETE ON ledger_entries FROM shop_app;"
+    }
+   },
+   {
+    "title": "The next question is answered in one query",
+    "subtitle": "A second ticket, three weeks later",
+    "focus": [
+     "pay",
+     "ledger"
+    ],
+    "text": "Three weeks later the nightly report shows customer 902 holding 25.00 more credit than support ever approved. This time support lists the entries on the account, and the story is there in order: **the same refund twice**, 40 seconds apart, then a purchase.\n\nThe cause is now plain: a refund job that timed out and was run again. The fix to the data is a **reversal**: one new transaction that takes the extra 25.00 back off, with a note that points at the bad one. The fix to the code is an idempotency key on refunds, the refund id.\n\nAnd the old question can now be asked for everyone at once: which orders were refunded twice? One `GROUP BY` answers it.",
+    "facts": [
+     [
+      "Found",
+      "the same refund, booked twice"
+     ],
+     [
+      "Cause",
+      "a job that ran again after a timeout"
+     ],
+     [
+      "Data fix",
+      "a reversing transaction, not an edit"
+     ],
+     [
+      "Code fix",
+      "the refund id as idempotency key"
+     ]
+    ],
+    "callouts": {
+     "ledger": "the double refund is right there"
+    },
+    "packets": [
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "SELECT … credit:902",
+      "kind": "request",
+      "info": "Payment service → database: every entry on customer 902's credit"
+     },
+     {
+      "path": [
+       "ledger",
+       "pay"
+      ],
+      "label": "3 rows",
+      "kind": "response",
+      "info": "Database → payment service: the account's history, in order"
+     },
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "INSERT reversal",
+      "kind": "request",
+      "info": "Payment service → database: a new transaction that undoes the extra refund"
+     }
+    ],
+    "artefact": {
+     "title": "psql shop",
+     "text": "shop=> SELECT created_at, txn_id, amount_cents FROM ledger_entries\nshop->  WHERE account = 'credit:902' ORDER BY id;\n       created_at       |     txn_id      | amount_cents\n------------------------+-----------------+--------------\n 2026-11-02 09:14:07+00 | refund:ord_6981 |        -2500\n 2026-11-02 09:14:47+00 | refund:ord_6981 |        -2500\n 2026-11-05 18:30:12+00 | order:ord_7088  |         1000\n(3 rows)"
+    }
+   },
+   {
+    "title": "The cost: more rows, and slower balances",
+    "subtitle": "Nothing is ever deleted, and every balance is a sum",
+    "show": [
+     "recon"
+    ],
+    "focus": [
+     "recon",
+     "ledger"
+    ],
+    "text": "The ledger is not free. Each movement is two rows or more, and rows are never deleted. At 170,000 payments a day that is about 340,000 rows a day, **124 million a year**, before refunds and payouts.\n\nReading a balance is now a sum. For one customer's credit that is a handful of rows and costs nothing. For `sales`, which every payment touches, it is millions of rows, far too slow to run on each checkout.\n\nThe common answer is a **snapshot**: a table of balances as of midnight, written once a day by the nightly job, and a balance read is the snapshot plus the entries since. The ledger stays the truth, and the snapshot can be thrown away and rebuilt from it at any time.",
+    "facts": [
+     [
+      "Rows per payment",
+      "2 or more"
+     ],
+     [
+      "Rows a year",
+      "about 124 million"
+     ],
+     [
+      "Customer balance",
+      "a few rows: cheap"
+     ],
+     [
+      "Shop-wide balance",
+      "snapshot + entries since"
+     ]
+    ],
+    "callouts": {
+     "recon": "the nightly job also writes the snapshot",
+     "ledger": "grows for ever, by design"
+    },
+    "packets": [
+     {
+      "path": [
+       "recon",
+       "ledger"
+      ],
+      "label": "INSERT snapshot",
+      "kind": "request",
+      "info": "Reconciliation job → database: also saves every balance as of midnight"
+     },
+     {
+      "path": [
+       "ledger",
+       "recon"
+      ],
+      "label": "INSERT 0 412",
+      "kind": "response",
+      "info": "Database → reconciliation job: 412 account balances saved"
+     }
+    ],
+    "artefact": {
+     "title": "The balance of 'sales', read fast",
+     "text": "SELECT s.balance_cents + coalesce(sum(e.amount_cents), 0)\n  FROM balance_snapshots s\n  LEFT JOIN ledger_entries e\n         ON e.account = s.account AND e.created_at >= s.as_of\n WHERE s.account = 'sales' AND s.as_of = '2026-11-13'\n GROUP BY s.balance_cents;"
+    }
+   },
+   {
+    "title": "The other cost: one account every payment touches",
+    "subtitle": "A running balance on 'sales' makes every payment queue",
+    "focus": [
+     "pay",
+     "ledger"
+    ],
+    "text": "A tempting shortcut is to keep a running balance row next to the ledger and update it in the same transaction: `UPDATE balances SET cents = cents - 2500 WHERE account = 'sales'`.\n\nFor `credit:318` that is fine: one customer rarely pays twice in the same second. For `sales` it is a **hot row**. Every payment's transaction locks the same row until it commits, so payments are written one at a time. At 20 a second, with a few milliseconds of lock each, it works; at a big sale it becomes the line every checkout waits in.\n\nSo teams keep running balances only where a decision needs them at once, such as \"has this customer enough credit?\", and add up shop-wide accounts like `sales` later, from the entries.",
+    "facts": [
+     [
+      "Customer account",
+      "running balance: fine"
+     ],
+     [
+      "sales",
+      "every payment locks one row"
+     ],
+     [
+      "Symptom",
+      "payments wait on Lock: transactionid"
+     ],
+     [
+      "Usual fix",
+      "sum shop-wide accounts later"
+     ]
+    ],
+    "callouts": {
+     "ledger": "every payment waits for the same row"
+    },
+    "badges": {
+     "ledger": "12 waiting on one row"
+    },
+    "packets": [
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "UPDATE balances 'sales'",
+      "kind": "request",
+      "info": "Payment service → database: add to the sales balance, first payment"
+     },
+     {
+      "path": [
+       "pay",
+       "ledger"
+      ],
+      "label": "UPDATE balances 'sales'",
+      "kind": "request",
+      "info": "Payment service → database: the next payment, which waits for the lock"
+     }
+    ],
+    "artefact": {
+     "title": "psql shop   (during the sale)",
+     "text": "shop=> SELECT wait_event_type, wait_event, count(*)\nshop->   FROM pg_stat_activity WHERE state = 'active'\nshop->  GROUP BY 1, 2;\n wait_event_type |  wait_event   | count\n-----------------+---------------+-------\n Lock            | transactionid |    12\n                 |               |     3\n(2 rows)"
+    }
+   },
+   {
+    "title": "Keep the ledger as truth, derive the rest",
+    "subtitle": "How teams decide where money is stored",
+    "text": "The choice is between a number that is cheap to read and a record that can explain itself. For money, teams choose the record, and then win back the speed.\n\nThe ledger, append-only, double-entry, is the **source of truth**. Balances are **derived** from it: running balances for the few accounts a decision needs at once, snapshots for everything else. Anything derived can be checked against the ledger, and rebuilt from it.\n\nThe ledger also makes reconciliation possible. A job can ask, every night, whether all entries sum to zero and whether the ledger agrees with the PSP's settlement file. A column of numbers can only be trusted.",
+    "facts": [
+     [
+      "Truth",
+      "the ledger, append-only"
+     ],
+     [
+      "Fast reads",
+      "derived balances and snapshots"
+     ],
+     [
+      "Mistakes",
+      "reversed by new entries"
+     ],
+     [
+      "Nightly check",
+      "every transaction sums to zero"
+     ]
+    ],
+    "callouts": {
+     "ledger": "the record; balances come from it",
+     "recon": "checks it every night"
+    },
+    "packets": [
+     {
+      "path": [
+       "recon",
+       "ledger"
+      ],
+      "label": "SUM per txn_id",
+      "kind": "request",
+      "info": "Reconciliation job → database: any transaction that does not sum to zero?"
+     },
+     {
+      "path": [
+       "ledger",
+       "recon"
+      ],
+      "label": "(0 rows)",
+      "kind": "response",
+      "info": "Database → reconciliation job: none, every transaction balances"
+     }
+    ],
+    "artefact": {
+     "title": "psql shop   (the nightly check)",
+     "text": "shop=> SELECT txn_id, sum(amount_cents) FROM ledger_entries\nshop->  GROUP BY txn_id HAVING sum(amount_cents) <> 0;\n txn_id | sum\n--------+-----\n(0 rows)"
+    }
+   }
+  ]
+ }
+]

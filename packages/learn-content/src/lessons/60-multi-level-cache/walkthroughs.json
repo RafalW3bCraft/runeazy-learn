@@ -1,0 +1,310 @@
+[
+  {
+    "id": "through-the-layers",
+    "title": "Product 42 through every layer",
+    "summary": "Follow the kettle's page from a cold start through the database, Redis and each server's own memory, then a price change cleared everywhere by pub/sub.",
+    "level": "associate",
+    "kind": "normal",
+    "overview": {
+      "text": "The shop runs three Node.js app servers behind the shoppers, one shared Redis and one PostgreSQL. Each server also keeps an LRU map of 20 entries in its own memory, with a 30-second TTL.\n\nYou follow product 42, the kettle on the front page, from the moment the servers start with empty caches, to the point where nearly every read of it is answered without leaving a server. Then the kettle's price changes, and you see how every copy is cleared.",
+      "facts": [
+        ["App servers", "3, Node.js, lru-cache with max 20, TTL 30 s"],
+        ["Shared cache", "Redis at 10.0.1.20, about 1 ms round trip"],
+        ["Database", "PostgreSQL, about 5 ms a product query"],
+        ["Invalidation", "Redis pub/sub channel cache:invalidate"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Cold start: both caches miss",
+        "subtitle": "The first read of product 42 goes all the way to PostgreSQL",
+        "show": ["client", "app1", "app2", "app3", "redis", "db"],
+        "focus": ["client", "app1", "redis", "db"],
+        "text": "The servers have just been deployed, so their memory is empty, and Redis has not seen product 42 today. A shopper's request lands on **app server 1**.\n\nServer 1 looks in its own LRU map: nothing. It asks Redis: nothing. It reads the row from PostgreSQL, which takes about 5 ms. The whole fetch costs about 6 ms: 1 ms for the Redis miss and 5 ms for the query.",
+        "facts": [["Local", "miss"], ["Redis", "miss, about 1 ms"], ["PostgreSQL", "about 5 ms"]],
+        "callouts": { "db": "the only read that reaches it" },
+        "packets": [
+          { "path": ["client", "app1"], "label": "GET /product/42", "kind": "request", "info": "The first read of the kettle's page today." },
+          { "path": ["app1", "redis"], "label": "GET product:42", "kind": "request", "info": "Server 1's own memory is empty, so it asks Redis." },
+          { "path": ["redis", "app1"], "label": "(nil)", "kind": "error", "info": "Redis has no copy either." },
+          { "path": ["app1", "db"], "label": "SELECT id = 42", "kind": "retry", "info": "The slow path: PostgreSQL, about 5 ms." }
+        ],
+        "artefact": {
+          "title": "PostgreSQL log",
+          "text": "LOG:  duration: 4.912 ms  statement: SELECT * FROM products\n      WHERE id = 42"
+        }
+      },
+      {
+        "title": "Fill both layers on the way back",
+        "subtitle": "One copy in Redis for everyone, one in server 1's own memory",
+        "focus": ["app1", "redis"],
+        "text": "Before answering, server 1 writes the kettle into **Redis**, with a 10-minute expiry, and into **its own LRU map**, with a 30-second TTL. Both are cache-aside fills, as in the Caching topic.\n\nNow there are two copies: the shared one in Redis, and server 1's private one. Servers 2 and 3 have nothing yet, and they do not know server 1 has it.",
+        "facts": [["Redis", "SET product:42 EX 600"], ["Server 1's memory", "local.set, TTL 30 s"]],
+        "callouts": { "app1": "now holds product:42 itself", "redis": "one copy for all three" },
+        "badges": { "app1": "1 of 20 entries" },
+        "packets": [
+          { "path": ["app1", "redis"], "label": "SET product:42 EX 600", "kind": "internal", "info": "The shared copy, for every server." },
+          { "path": ["app1", "client"], "label": "200 OK, 6 ms", "kind": "response", "info": "The shopper gets the page." }
+        ],
+        "artefact": {
+          "title": "/srv/shop/src/cache.js",
+          "text": "let value = JSON.parse(await redis.get(key)) // ~1 ms\nif (!value) {\n  value = await loadFromDb()                // ~5 ms\n  await redis.set(key, JSON.stringify(value), { EX: 600 })\n}\nlocal.set(key, value)                       // TTL 30 s"
+        }
+      },
+      {
+        "title": "Server 3: a Redis hit",
+        "subtitle": "Another server finds the shared copy and keeps its own",
+        "focus": ["client", "app3", "redis"],
+        "text": "The next shopper lands on **app server 3**. Its memory is empty, but Redis has the kettle now, so the fetch takes about 1 ms and the database is not touched.\n\nServer 3 keeps a copy in its own memory too. Soon all three servers hold product 42: three copies of the same item, which is the memory a local layer costs.",
+        "facts": [["Local", "miss"], ["Redis", "hit, about 1 ms"], ["Copies of product 42", "2 local + 1 in Redis"]],
+        "callouts": { "app3": "keeps its own copy too" },
+        "packets": [
+          { "path": ["client", "app3"], "label": "GET /product/42", "kind": "request", "info": "Another shopper, on server 3." },
+          { "path": ["app3", "redis"], "label": "GET product:42", "kind": "request", "info": "Server 3 asks the shared cache." },
+          { "path": ["redis", "app3"], "label": "product:42", "kind": "response", "info": "A Redis hit: about 1 ms." },
+          { "path": ["app3", "client"], "label": "200 OK, 1 ms", "kind": "response", "info": "The page, without touching PostgreSQL." }
+        ]
+      },
+      {
+        "title": "Warm: most reads never leave a server",
+        "subtitle": "About 100 ns for a local hit",
+        "text": "A minute later every server holds the front page's products in its own memory. Product 42 is read several times a second, and each read is a lookup in the process's own heap, about 100 nanoseconds.\n\nAcross the shop, about 60% of reads stop at a server, Redis answers most of the rest, and only a few percent reach the database. The average fetch falls well under a millisecond.",
+        "facts": [["Local hit rate", "about 60%"], ["Average fetch", "well under 1 ms"], ["Reaching the database", "a few percent"]],
+        "callouts": { "app2": "local hit: no network" },
+        "badges": { "app1": "20 of 20 entries", "app2": "20 of 20 entries", "app3": "20 of 20 entries" },
+        "packets": [
+          { "path": ["client", "app2"], "label": "GET /product/42", "kind": "request", "info": "Yet another read of the kettle." },
+          { "path": ["app2", "client"], "label": "200 OK, local hit", "kind": "response", "info": "Answered from server 2's own memory." }
+        ],
+        "artefact": {
+          "title": "curl -s http://app-1:3000/debug/cache",
+          "text": "[\n  { \"server\": \"app-1\", \"entries\": 20, \"max\": 20, \"hitRate\": 0.62 },\n  { \"server\": \"app-2\", \"entries\": 20, \"max\": 20, \"hitRate\": 0.65 },\n  { \"server\": \"app-3\", \"entries\": 20, \"max\": 20, \"hitRate\": 0.58 }\n]"
+        }
+      },
+      {
+        "title": "The price changes: DEL, then PUBLISH",
+        "subtitle": "Staff lower the kettle from 39 to 35 on server 1",
+        "focus": ["admin", "app1", "db", "redis"],
+        "show": ["admin"],
+        "text": "A member of staff lowers the kettle's price. Server 1 updates PostgreSQL, drops its own copy and **deletes product:42 from Redis** first. Only then does it **publish the key** on `cache:invalidate`.\n\nThe order matters. If it published first, server 2 could drop its copy, miss, read the old price from Redis a moment before the DEL, and cache it again for another 30 seconds.",
+        "facts": [["Step 1", "UPDATE in PostgreSQL"], ["Step 2", "DEL product:42 in Redis"], ["Step 3", "PUBLISH cache:invalidate"]],
+        "callouts": { "app1": "DEL first, then PUBLISH" },
+        "packets": [
+          { "path": ["admin", "app1"], "label": "price 42: 39 to 35", "kind": "request", "info": "The change, from the admin page." },
+          { "path": ["app1", "db"], "label": "UPDATE products", "kind": "request", "info": "The source of truth gets the new price." },
+          { "path": ["app1", "redis"], "label": "DEL product:42", "kind": "internal", "info": "The shared copy goes first." },
+          { "path": ["app1", "redis"], "label": "PUBLISH product:42", "kind": "internal", "info": "Then every listening server is told." }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.1.20 PUBSUB NUMSUB cache:invalidate",
+          "text": "1) \"cache:invalidate\"\n2) (integer) 3"
+        }
+      },
+      {
+        "title": "Every server drops its copy",
+        "subtitle": "The next read on each server fetches 35 from Redis or the database",
+        "focus": ["redis", "app2", "app3"],
+        "text": "Redis pushes the message to the three subscribers, within a millisecond or so. Servers 2 and 3 delete product 42 from their own memory; server 1 already had.\n\nThe next read of the kettle on any server misses locally, misses Redis, and reads 35 from PostgreSQL. One slow read, then the caches fill again with the new price. Nobody saw 39 after the change.",
+        "facts": [["Subscribers", "3"], ["Delivery", "within a millisecond or so"], ["Stale pages", "about 0"]],
+        "callouts": { "app2": "dropped: next read gets 35", "app3": "dropped: next read gets 35" },
+        "badges": { "app2": "product:42 dropped", "app3": "product:42 dropped" },
+        "packets": [
+          { "path": ["redis", "app2"], "label": "message product:42", "kind": "internal", "info": "Server 2's subscriber deletes the key from its LRU map." },
+          { "path": ["redis", "app3"], "label": "message product:42", "kind": "internal", "info": "Server 3 does the same." },
+          { "path": ["client", "app2"], "label": "GET /product/42", "kind": "request", "info": "The next shopper on server 2." },
+          { "path": ["app2", "db"], "label": "SELECT id = 42", "kind": "retry", "info": "A miss in both layers: the new price, 35, comes from PostgreSQL." }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "lost-message",
+    "title": "Redis blips and a price change is missed",
+    "summary": "Redis restarts for a few seconds, a price change in that moment cannot be published, and two servers serve the old price until their TTL runs out.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Pub/sub works well, but it is fire and forget: Redis does not keep messages, and a subscriber that is disconnected when a message is published never gets it.\n\nIn this example Redis is restarted during a short maintenance window, just as a member of staff changes a price. You see who still serves the old price, for how long, what limits the damage, and the small fix that closes the gap.",
+      "facts": [
+        ["Local TTL", "30 s, the safety net"],
+        ["Redis pub/sub", "at most once: no history"],
+        ["Change", "product 42 from 39 to 35"],
+        ["Fix", "clear the local cache on every reconnect"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Everything warm, pub/sub on",
+        "subtitle": "Each server holds product 42 at 39",
+        "show": ["client", "app1", "app2", "app3", "redis", "db", "admin"],
+        "text": "The shop is warm. All three servers hold the kettle at 39 in their own memory, and Redis holds a copy too. Each server has a subscriber connection open on `cache:invalidate`.\n\nAs long as those connections are up, a price change reaches every server within a millisecond or so. The question is what happens when they are not.",
+        "facts": [["Copies of product 42", "3 local + 1 in Redis"], ["Subscribers", "3"]],
+        "callouts": { "redis": "3 subscriber connections open" },
+        "badges": { "app1": "product:42 at 39", "app2": "product:42 at 39", "app3": "product:42 at 39" },
+        "packets": [
+          { "path": ["client", "app2"], "label": "GET /product/42", "kind": "request", "info": "A normal read." },
+          { "path": ["app2", "client"], "label": "kettle: 39", "kind": "response", "info": "From server 2's own memory, correct for now." }
+        ]
+      },
+      {
+        "title": "Redis restarts",
+        "subtitle": "Every subscriber connection drops",
+        "focus": ["redis", "app1", "app2", "app3"],
+        "down": ["redis"],
+        "text": "An engineer restarts Redis to apply a config change. For about 8 seconds it accepts no connections. Every server's subscriber connection drops, and the client starts reconnecting in the background.\n\nReads keep working: local hits need no Redis, and local misses go straight to PostgreSQL. That is the good side of treating Redis as a fallback, not a dependency.",
+        "facts": [["Redis down for", "about 8 s"], ["Local hits", "still served"], ["Local misses", "straight to PostgreSQL"]],
+        "callouts": { "app2": "subscriber lost, reconnecting" },
+        "packets": [
+          { "path": ["client", "app3"], "label": "GET /product/88", "kind": "request", "info": "A read that misses server 3's memory." },
+          { "path": ["app3", "db"], "label": "SELECT id = 88", "kind": "retry", "info": "With Redis down, the miss goes to the database." }
+        ],
+        "artefact": {
+          "title": "app-2 log",
+          "text": "12:04:11 ERROR [cache] Redis connection lost\n         (ECONNREFUSED 10.0.1.20:6379): local cache only\n12:04:12 INFO  [cache] reconnecting to Redis (attempt 1)"
+        }
+      },
+      {
+        "title": "The price changes while Redis is down",
+        "subtitle": "The DEL and the PUBLISH both fail",
+        "focus": ["admin", "app1", "db", "redis"],
+        "down": ["redis"],
+        "text": "At that moment staff lower the kettle to 35. Server 1 updates PostgreSQL and drops its own copy. Then it tries the DEL and the PUBLISH: both fail, because Redis is not there.\n\nThe new price is safely in the database, and the restarted Redis will come back empty. But servers 2 and 3 still hold 39 in their memory, and nothing is going to tell them.",
+        "facts": [["PostgreSQL", "35, committed"], ["Redis", "down: DEL and PUBLISH fail"], ["Servers 2 and 3", "still 39"]],
+        "callouts": { "app1": "PUBLISH failed: nobody told" },
+        "packets": [
+          { "path": ["admin", "app1"], "label": "price 42: 39 to 35", "kind": "request", "info": "The change, from the admin page." },
+          { "path": ["app1", "db"], "label": "UPDATE products", "kind": "request", "info": "Saved in the source of truth." },
+          { "path": ["app1", "redis"], "label": "PUBLISH product:42", "kind": "error", "drop": true, "info": "Redis is down: the message is never sent." }
+        ],
+        "artefact": {
+          "title": "app-1 log",
+          "text": "12:04:15 INFO  [admin] price changed: product:42 now 35\n12:04:15 ERROR [cache] DEL product:42 failed: connection closed\n12:04:15 ERROR [cache] PUBLISH cache:invalidate failed"
+        }
+      },
+      {
+        "title": "Two servers serve the old price",
+        "subtitle": "Until each copy's 30-second TTL runs out",
+        "focus": ["client", "app1", "app2", "app3"],
+        "text": "Redis comes back and the subscribers reconnect, but the message is gone: Redis pub/sub keeps no history. Shoppers on server 1 see 35. Shoppers on servers 2 and 3 see 39, from copies that still have up to 30 seconds to live.\n\nThis is where the TTL earns its place. Without one, the old price would stay until the next deploy. With 30 seconds, the damage is capped at 30 seconds.",
+        "facts": [["Server 1", "35"], ["Servers 2 and 3", "39, for up to 30 s"], ["Worst case without a TTL", "until the next restart"]],
+        "callouts": { "app2": "39: the copy has 22 s left", "app1": "35, from PostgreSQL" },
+        "packets": [
+          { "path": ["client", "app2"], "label": "GET /product/42", "kind": "request", "info": "A shopper on server 2." },
+          { "path": ["app2", "client"], "label": "kettle: 39", "kind": "error", "info": "The old price, from server 2's own memory." },
+          { "path": ["client", "app1"], "label": "GET /product/42", "kind": "request", "info": "A shopper on server 1." },
+          { "path": ["app1", "client"], "label": "kettle: 35", "kind": "response", "info": "The new price." }
+        ]
+      },
+      {
+        "title": "The fix: clear on reconnect",
+        "subtitle": "A server that may have missed messages forgets everything",
+        "text": "The gap is simple to close. When a subscriber reconnects, the server cannot know what it missed, so it **clears its whole local cache**. A burst of reads goes to Redis for a few seconds, which Redis absorbs easily, and no stale copy survives the outage.\n\nKeep the short TTL as well: it covers the cases nobody thought of, such as a write made by a script that forgets to publish.",
+        "facts": [["On reconnect", "local.clear()"], ["Cost", "a few seconds of Redis reads"], ["Still keep", "the 30 s TTL"]],
+        "callouts": { "app2": "reconnected: local cache cleared", "app3": "reconnected: local cache cleared" },
+        "badges": { "app2": "0 of 20 entries", "app3": "0 of 20 entries" },
+        "packets": [
+          { "path": ["app2", "redis"], "label": "SUBSCRIBE cache:invalidate", "kind": "internal", "info": "Server 2 listens again, and clears its memory." },
+          { "path": ["client", "app2"], "label": "GET /product/42", "kind": "request", "info": "The next read on server 2." },
+          { "path": ["app2", "db"], "label": "SELECT id = 42", "kind": "retry", "info": "Redis came back empty, so the new price comes from PostgreSQL." }
+        ],
+        "artefact": {
+          "title": "/srv/shop/src/cache.js",
+          "text": "const sub = redis.duplicate()\nsub.on('ready', () => local.clear()) // may have missed messages\nawait sub.connect()\nawait sub.subscribe('cache:invalidate', (key) => local.delete(key))"
+        }
+      }
+    ]
+  },
+  {
+    "id": "carts-in-memory",
+    "title": "Caching every cart in local memory",
+    "summary": "A team adds shoppers' carts to the local layer to save Redis reads, gets an 8% hit rate and carts that lose items, and moves carts back to Redis alone.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The local layer worked so well for product pages that a developer adds it to carts too: one line, `local.set('cart:user:' + id, cart)`. Redis traffic is the target.\n\nYou see why it does not pay: a cart is read by one shopper, whose requests are spread over three servers, so it rarely hits. Worse, a cart changes all the time, and a stale cart is not a slightly old price: it is an item the shopper added and cannot see.",
+      "facts": [
+        ["Active shoppers", "300, one cart each"],
+        ["Local cache", "20 entries per server"],
+        ["Local hit rate on carts", "under 10%"],
+        ["Fix", "carts in Redis only"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Carts join the local layer",
+        "subtitle": "One line of code, and every cart is cached in-process",
+        "show": ["client", "app1", "app2", "app3", "redis", "db"],
+        "text": "Until now, carts lived in Redis only. The developer reasons that a cart is read on every page view, so it is hot, and adds it to the local LRU map like a product.\n\nBut hot for whom? Product 42 is read by everyone. Shopper 1042's cart is read by shopper 1042 only, a few times a minute, and each of those reads can land on any of the three servers.",
+        "facts": [["Readers of product 42", "everyone"], ["Readers of cart 1042", "one shopper"], ["Servers a shopper lands on", "any of 3"]],
+        "callouts": { "app1": "local.set('cart:user:1042', cart)" },
+        "packets": [
+          { "path": ["client", "app1"], "label": "GET /cart (user 1042)", "kind": "request", "info": "Shopper 1042 opens the cart; it lands on server 1." },
+          { "path": ["app1", "redis"], "label": "GET cart:user:1042", "kind": "request", "info": "A local miss: the cart comes from Redis and is kept locally." }
+        ],
+        "artefact": {
+          "title": "the change, as a diff",
+          "text": "   const cart = await redis.get(`cart:user:${id}`)\n+  local.set(`cart:user:${id}`, cart) // save a Redis read?"
+        }
+      },
+      {
+        "title": "The hit rate stays under 10%",
+        "subtitle": "300 carts compete for 20 slots on each server",
+        "focus": ["app1", "app2", "app3"],
+        "text": "Each server holds 20 entries, and 300 shoppers are active. Before shopper 1042 comes back to the same server, dozens of other carts have pushed theirs out of the LRU map. The local hit rate on carts settles under 10%.\n\nThe product pages suffer too: carts take their slots, so the hot products are evicted more often and their hit rate falls.",
+        "facts": [["Carts per server slot", "about 15"], ["Local hit rate", "under 10%"], ["Product hit rate", "falls too"]],
+        "callouts": { "app2": "full of carts nobody asks for here" },
+        "badges": { "app1": "local: 8%", "app2": "local: 7%", "app3": "local: 9%" },
+        "packets": [
+          { "path": ["client", "app2"], "label": "GET /cart (user 1042)", "kind": "request", "info": "Shopper 1042's next page view lands on server 2." },
+          { "path": ["app2", "redis"], "label": "GET cart:user:1042", "kind": "request", "info": "Server 2 has never seen this cart: another miss." }
+        ],
+        "artefact": {
+          "title": "curl -s http://app-1:3000/debug/cache",
+          "text": "[\n  { \"server\": \"app-1\", \"entries\": 20, \"max\": 20, \"hitRate\": 0.08 },\n  { \"server\": \"app-2\", \"entries\": 20, \"max\": 20, \"hitRate\": 0.07 }\n]"
+        }
+      },
+      {
+        "title": "A stale cart loses an item",
+        "subtitle": "Server 1 still holds the cart from before the shopper added a toaster",
+        "focus": ["client", "app1", "app3"],
+        "text": "Shopper 1042 adds a toaster on server 3, which updates Redis. The next page view lands on server 1, which still holds the cart from a minute ago in its own memory, without the toaster.\n\nFor a product price, a few seconds of staleness is a small cost. For a cart, it is a bug report: the shopper sees an item disappear, adds it again, and pays for two.",
+        "facts": [["Server 3", "cart with toaster"], ["Server 1", "cart without toaster"], ["Result", "item shown missing"]],
+        "callouts": { "app1": "old cart: no toaster" },
+        "packets": [
+          { "path": ["client", "app3"], "label": "POST /cart toaster", "kind": "request", "info": "The shopper adds a toaster on server 3." },
+          { "path": ["app3", "redis"], "label": "SET cart:user:1042", "kind": "internal", "info": "Redis gets the new cart; server 1 is not told." },
+          { "path": ["client", "app1"], "label": "GET /cart (user 1042)", "kind": "request", "info": "The next page view lands on server 1." },
+          { "path": ["app1", "client"], "label": "cart: 2 items", "kind": "error", "info": "Server 1's own copy, without the toaster." }
+        ]
+      },
+      {
+        "title": "Pub/sub for carts? Too much traffic",
+        "subtitle": "Every add to cart would be a message to every server",
+        "focus": ["redis", "app1", "app2", "app3"],
+        "text": "Publishing every cart change would fix the staleness, but every add, remove and quantity change would become a message to every server, to clear copies that are almost never read again there. The cost grows with the number of servers, and the benefit is close to nothing.\n\nThe local layer is the wrong tool for this data. It pays for data that is hot for everyone, small and rarely changing.",
+        "facts": [["Messages per cart change", "1 per server"], ["Local hits saved", "under 10%"]],
+        "callouts": { "redis": "a message per change, per server" },
+        "packets": [
+          { "path": ["redis", "app1"], "label": "message cart:user:1042", "kind": "internal", "info": "Server 1 drops a cart it would probably never have read again." },
+          { "path": ["redis", "app2"], "label": "message cart:user:1042", "kind": "internal", "info": "So does server 2, for the same reason." }
+        ]
+      },
+      {
+        "title": "The fix: carts in Redis only",
+        "subtitle": "One shared copy, always current, about 1 ms away",
+        "text": "The line is reverted. Carts live in **Redis only**: one copy, updated in place, read in about 1 ms from any server. The local layer goes back to what it is good at: the front page's products, categories and the shop's settings.\n\nThe local hit rate on the servers climbs back to about 60%, and the stale-cart bug reports stop.",
+        "facts": [["Carts", "Redis only, about 1 ms"], ["Local layer", "products, categories, settings"], ["Local hit rate", "back to about 60%"]],
+        "callouts": { "redis": "the one cart copy", "app1": "local: products and settings only" },
+        "packets": [
+          { "path": ["client", "app1"], "label": "GET /cart (user 1042)", "kind": "request", "info": "Any server can serve the cart." },
+          { "path": ["app1", "redis"], "label": "GET cart:user:1042", "kind": "request", "info": "Always from Redis: always current." },
+          { "path": ["redis", "app1"], "label": "cart: 3 items", "kind": "response", "info": "The toaster is there." }
+        ],
+        "artefact": {
+          "title": "/srv/shop/src/cache.js",
+          "text": "// Local layer: hot for everyone, small, rarely changing.\nconst LOCAL = /^(product|category|settings):/\nexport const cacheLocally = (key) => LOCAL.test(key)"
+        }
+      }
+    ]
+  }
+]

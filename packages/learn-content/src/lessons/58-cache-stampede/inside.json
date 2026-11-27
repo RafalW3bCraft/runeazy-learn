@@ -1,0 +1,805 @@
+[
+ {
+  "id": "single-flight-map",
+  "part": "app1",
+  "title": "Single-flight: one promise per key",
+  "summary": "Three requests for product 42 miss at once on app server 1; watch the map of in-flight promises turn three queries into one.",
+  "level": "associate",
+  "boxes": [
+   {
+    "id": "reqs",
+    "kind": "list",
+    "label": "Requests that missed, in order",
+    "ends": [
+     "first",
+     "last"
+    ]
+   },
+   {
+    "id": "map",
+    "kind": "table",
+    "label": "inFlight: key to promise",
+    "cols": [
+     "key",
+     "promise"
+    ]
+   },
+   {
+    "id": "db",
+    "kind": "vars",
+    "label": "Sent to the database"
+   }
+  ],
+  "code": {
+   "title": "productCache.js, single-flight",
+   "lang": "javascript",
+   "text": "const inFlight = new Map()   // key -> promise\n\nasync function productPage(id) {\n  const key = `v1:product:${id}`\n  const hit = await redis.get(key)\n  if (hit) return hit\n  let p = inFlight.get(key)\n  if (!p) {\n    p = buildPage(id)          // the one query\n      .then(async (page) => {\n        await redis.set(key, page, 'EX', 15)\n        return page\n      })\n      .finally(() => inFlight.delete(key))\n    inFlight.set(key, p)\n  }\n  return p                     // everyone awaits it\n}"
+  },
+  "real": {
+   "label": "pkg.go.dev: golang.org/x/sync/singleflight",
+   "url": "https://pkg.go.dev/golang.org/x/sync/singleflight",
+   "text": "Go's version of the same map: Group.Do runs the function once per key, and callers that arrive while it runs wait and get the same result, with shared set to true."
+  },
+  "steps": [
+   {
+    "title": "Request A misses",
+    "text": "Product 42 has just expired. Request A reads Redis and gets nothing back.",
+    "set": {
+     "reqs": [
+      {
+       "id": "a",
+       "text": "A: GET product 42"
+      }
+     ],
+     "db": [
+      {
+       "id": "q",
+       "text": "queries",
+       "sub": "0"
+      }
+     ]
+    },
+    "hi": [
+     "a"
+    ],
+    "line": [
+     5,
+     6
+    ]
+   },
+   {
+    "title": "A finds no promise",
+    "text": "The map has no entry for v1:product:42, so nobody is fetching it yet. A will be the one.",
+    "set": {
+     "map": []
+    },
+    "hi": [
+     "a"
+    ],
+    "line": [
+     7,
+     8
+    ]
+   },
+   {
+    "title": "A starts the fetch",
+    "text": "A calls buildPage, which sends the query, and stores the promise in the map under the key before it awaits anything.",
+    "set": {
+     "map": [
+      {
+       "id": "k",
+       "text": "v1:product:42",
+       "sub": "pending"
+      }
+     ],
+     "db": [
+      {
+       "id": "q",
+       "text": "queries",
+       "sub": "1"
+      }
+     ]
+    },
+    "hi": [
+     "k",
+     "q"
+    ],
+    "line": [
+     9,
+     14
+    ]
+   },
+   {
+    "title": "B and C miss too",
+    "text": "While the query runs, requests B and C miss in Redis as well. This time the map has an entry.",
+    "set": {
+     "reqs": [
+      {
+       "id": "a",
+       "text": "A: GET product 42"
+      },
+      {
+       "id": "b",
+       "text": "B: GET product 42"
+      },
+      {
+       "id": "c",
+       "text": "C: GET product 42"
+      }
+     ]
+    },
+    "hi": [
+     "b",
+     "c",
+     "k"
+    ],
+    "line": 7
+   },
+   {
+    "title": "They await A's promise",
+    "text": "B and C skip the fetch and return the same promise. The database still has one query for product 42.",
+    "hi": [
+     "b",
+     "c",
+     "k",
+     "q"
+    ],
+    "line": 16
+   },
+   {
+    "title": "The page arrives",
+    "text": "The query returns after 1.2 s. The page is written to Redis and the promise resolves for A, B and C at once.",
+    "set": {
+     "map": [
+      {
+       "id": "k",
+       "text": "v1:product:42",
+       "sub": "resolved: page"
+      }
+     ]
+    },
+    "hi": [
+     "a",
+     "b",
+     "c"
+    ],
+    "line": [
+     10,
+     12
+    ]
+   },
+   {
+    "title": "The entry is removed",
+    "text": "finally deletes the key from the map, so the next miss, 15 s from now, starts a fresh fetch rather than reusing an old answer.",
+    "set": {
+     "map": [],
+     "reqs": []
+    },
+    "line": 13
+   },
+   {
+    "title": "Only in this process",
+    "text": "App servers 2 and 3 have maps of their own. If their shoppers missed too, each sent one query: three for the shop, not one.",
+    "set": {
+     "db": [
+      {
+       "id": "q",
+       "text": "queries",
+       "sub": "1"
+      },
+      {
+       "id": "q2",
+       "text": "app server 2",
+       "sub": "1"
+      },
+      {
+       "id": "q3",
+       "text": "app server 3",
+       "sub": "1"
+      }
+     ]
+    },
+    "bad": [
+     "q2",
+     "q3"
+    ],
+    "line": 1
+   }
+  ]
+ },
+ {
+  "id": "redis-lock",
+  "part": "r2",
+  "title": "A rebuild lock in Redis, with an expiry",
+  "summary": "Two app servers miss product 42 together; SET NX PX lets one rebuild, the other polls, and the expiry saves the day when a holder dies.",
+  "level": "professional",
+  "boxes": [
+   {
+    "id": "keys",
+    "kind": "table",
+    "label": "Keys on REDIS 2",
+    "cols": [
+     "key",
+     "value, TTL"
+    ]
+   },
+   {
+    "id": "who",
+    "kind": "vars",
+    "label": "What each app server is doing"
+   }
+  ],
+  "code": {
+   "title": "productCache.js, rebuild under a lock",
+   "lang": "javascript",
+   "text": "async function productPage(id) {\n  const key = `v1:product:${id}`\n  for (let i = 0; i < 100; i++) {\n    const hit = await redis.get(key)\n    if (hit) return hit\n    const ok = await redis.set('lock:' + key, me,\n      'NX', 'PX', 5000)       // only if absent\n    if (ok) {\n      const page = await buildPage(id)\n      await redis.set(key, page, 'EX', 15)\n      await redis.del('lock:' + key) // if still ours\n      return page\n    }\n    await sleep(50)            // someone else is on it\n  }\n  throw new Error('gave up waiting')\n}"
+  },
+  "real": {
+   "label": "redis.io: SET command (NX and PX options)",
+   "url": "https://redis.io/docs/latest/commands/set/",
+   "text": "SET with NX sets the key only if it does not already exist, and PX gives it an expiry in milliseconds, in one atomic command: the basis of a simple lock."
+  },
+  "steps": [
+   {
+    "title": "The page has expired",
+    "text": "REDIS 2 no longer has v1:product:42. App servers 1 and 2 both read it within a millisecond and both miss.",
+    "set": {
+     "keys": [],
+     "who": [
+      {
+       "id": "w1",
+       "text": "app server 1",
+       "sub": "miss"
+      },
+      {
+       "id": "w2",
+       "text": "app server 2",
+       "sub": "miss"
+      }
+     ]
+    },
+    "hi": [
+     "w1",
+     "w2"
+    ],
+    "line": [
+     4,
+     5
+    ]
+   },
+   {
+    "title": "Both try SET NX",
+    "text": "Both send SET lock:v1:product:42 with NX. Redis runs commands one at a time, so one of them comes first.",
+    "hi": [
+     "w1",
+     "w2"
+    ],
+    "line": [
+     6,
+     7
+    ]
+   },
+   {
+    "title": "App server 2 wins",
+    "text": "Its SET arrives first and returns OK. The lock key now exists, with a 5 s expiry.",
+    "set": {
+     "keys": [
+      {
+       "id": "l",
+       "text": "lock:v1:product:42",
+       "sub": "app2, 5 s"
+      }
+     ],
+     "who": [
+      {
+       "id": "w1",
+       "text": "app server 1",
+       "sub": "miss"
+      },
+      {
+       "id": "w2",
+       "text": "app server 2",
+       "sub": "holds lock"
+      }
+     ]
+    },
+    "hi": [
+     "l",
+     "w2"
+    ],
+    "line": 8
+   },
+   {
+    "title": "App server 1 gets nil",
+    "text": "Its SET finds the key already there and returns nil. It does not query; it sleeps 50 ms and reads the page again.",
+    "set": {
+     "who": [
+      {
+       "id": "w1",
+       "text": "app server 1",
+       "sub": "polling"
+      },
+      {
+       "id": "w2",
+       "text": "app server 2",
+       "sub": "querying"
+      }
+     ]
+    },
+    "hi": [
+     "w1"
+    ],
+    "line": 14
+   },
+   {
+    "title": "The rebuild lands",
+    "text": "App server 2 writes the page with a 15 s TTL and deletes the lock. App server 1's next read is a hit.",
+    "set": {
+     "keys": [
+      {
+       "id": "p",
+       "text": "v1:product:42",
+       "sub": "page, 15 s"
+      }
+     ],
+     "who": [
+      {
+       "id": "w1",
+       "text": "app server 1",
+       "sub": "hit"
+      },
+      {
+       "id": "w2",
+       "text": "app server 2",
+       "sub": "done"
+      }
+     ]
+    },
+    "hi": [
+     "p",
+     "w1"
+    ],
+    "line": [
+     10,
+     11
+    ]
+   },
+   {
+    "title": "Another time: the holder dies",
+    "text": "Fifteen seconds later app server 3 takes the lock, then crashes mid-query. The lock stays, and everyone else keeps polling.",
+    "set": {
+     "keys": [
+      {
+       "id": "l3",
+       "text": "lock:v1:product:42",
+       "sub": "app3, 5 s"
+      }
+     ],
+     "who": [
+      {
+       "id": "w1",
+       "text": "app server 1",
+       "sub": "polling"
+      },
+      {
+       "id": "w3",
+       "text": "app server 3",
+       "sub": "crashed"
+      }
+     ]
+    },
+    "bad": [
+     "w3",
+     "l3"
+    ],
+    "line": [
+     9,
+     9
+    ]
+   },
+   {
+    "title": "The expiry frees it",
+    "text": "After 5 s Redis deletes the lock by itself. App server 1's next SET NX succeeds and it rebuilds the page. Without PX, nobody would ever rebuild it.",
+    "set": {
+     "keys": [
+      {
+       "id": "l1",
+       "text": "lock:v1:product:42",
+       "sub": "app1, 5 s"
+      }
+     ],
+     "who": [
+      {
+       "id": "w1",
+       "text": "app server 1",
+       "sub": "holds lock"
+      },
+      {
+       "id": "w3",
+       "text": "app server 3",
+       "sub": "crashed"
+      }
+     ]
+    },
+    "hi": [
+     "l1",
+     "w1"
+    ],
+    "line": [
+     6,
+     8
+    ]
+   },
+   {
+    "title": "The catch of a timed lock",
+    "text": "If a holder is only slow, past 5 s, its lock expires and a second rebuild starts. Pick an expiry well above the normal rebuild time, and delete only your own lock.",
+    "hi": [
+     "l1"
+    ],
+    "line": 11
+   }
+  ]
+ },
+ {
+  "id": "hot-key-copies",
+  "part": "r2",
+  "title": "Spreading one hot key over three nodes",
+  "summary": "Count the kettle's reads per Redis node before and after it is stored as three copies with different names.",
+  "level": "professional",
+  "boxes": [
+   {
+    "id": "slots",
+    "kind": "table",
+    "label": "Key to node, by hash slot",
+    "cols": [
+     "key",
+     "node"
+    ]
+   },
+   {
+    "id": "load",
+    "kind": "table",
+    "label": "Kettle reads a second, per node",
+    "cols": [
+     "node",
+     "reads / s"
+    ]
+   },
+   {
+    "id": "cpu",
+    "kind": "meter",
+    "label": "REDIS 2 CPU",
+    "max": 200,
+    "unit": "%"
+   }
+  ],
+  "code": {
+   "title": "productCache.js, hot key copies",
+   "lang": "javascript",
+   "text": "const HOT = new Set([42])\nconst COPIES = 3\n\nfunction keyFor(id) {\n  if (!HOT.has(id)) return `v1:product:${id}`\n  const n = 1 + Math.floor(Math.random() * COPIES)\n  return `v1:product:${id}#${n}`   // a copy\n}\n\nasync function writePage(id, page) {\n  if (!HOT.has(id)) return redis.set(keyFor(id), page)\n  for (let n = 1; n <= COPIES; n++)\n    await redis.set(`v1:product:${id}#${n}`, page)\n}"
+  },
+  "steps": [
+   {
+    "title": "One key, one slot",
+    "text": "The kettle's page is one key. Its hash slot belongs to REDIS 2, so every one of its reads goes there.",
+    "set": {
+     "slots": [
+      {
+       "id": "k",
+       "text": "v1:product:42",
+       "sub": "REDIS 2"
+      }
+     ],
+     "load": [
+      {
+       "id": "n1",
+       "text": "REDIS 1",
+       "sub": "0"
+      },
+      {
+       "id": "n2",
+       "text": "REDIS 2",
+       "sub": "3,200"
+      },
+      {
+       "id": "n3",
+       "text": "REDIS 3",
+       "sub": "0"
+      }
+     ],
+     "cpu": 180
+    },
+    "hi": [
+     "k",
+     "n2"
+    ],
+    "bad": [
+     "n2"
+    ],
+    "line": 5
+   },
+   {
+    "title": "Three names for one page",
+    "text": "Mark product 42 as hot and store it under three names, #1 to #3, chosen so each hashes to a slot on a different node.",
+    "set": {
+     "slots": [
+      {
+       "id": "c1",
+       "text": "v1:product:42#1",
+       "sub": "REDIS 2"
+      },
+      {
+       "id": "c2",
+       "text": "v1:product:42#2",
+       "sub": "REDIS 3"
+      },
+      {
+       "id": "c3",
+       "text": "v1:product:42#3",
+       "sub": "REDIS 1"
+      }
+     ]
+    },
+    "hi": [
+     "c1",
+     "c2",
+     "c3"
+    ],
+    "line": [
+     1,
+     2
+    ]
+   },
+   {
+    "title": "Writes go to all three",
+    "text": "A rebuild writes the page to every copy. Three writes instead of one, once every 15 s: cheap next to thousands of reads.",
+    "hi": [
+     "c1",
+     "c2",
+     "c3"
+    ],
+    "line": [
+     11,
+     13
+    ]
+   },
+   {
+    "title": "Each read picks one",
+    "text": "A read picks a copy at random. Over many reads each copy gets about a third.",
+    "hi": [
+     "c1",
+     "c2",
+     "c3"
+    ],
+    "line": [
+     6,
+     7
+    ]
+   },
+   {
+    "title": "The load spreads",
+    "text": "Each node now serves about 1,070 kettle reads a second. REDIS 2 drops from past its limit to well under it.",
+    "set": {
+     "load": [
+      {
+       "id": "n1",
+       "text": "REDIS 1",
+       "sub": "about 1,070"
+      },
+      {
+       "id": "n2",
+       "text": "REDIS 2",
+       "sub": "about 1,070"
+      },
+      {
+       "id": "n3",
+       "text": "REDIS 3",
+       "sub": "about 1,070"
+      }
+     ],
+     "cpu": 70
+    },
+    "hi": [
+     "n1",
+     "n2",
+     "n3"
+    ],
+    "line": 6
+   },
+   {
+    "title": "The cost: copies drift",
+    "text": "A price change written to #1 a moment before #3 means two shoppers can briefly see different prices. For a few hot keys that is usually acceptable; for every key it is not.",
+    "bad": [
+     "c1",
+     "c3"
+    ],
+    "line": 13
+   }
+  ]
+ },
+ {
+  "id": "xfetch-roll",
+  "part": "app2",
+  "title": "XFetch: the roll that refreshes early",
+  "summary": "Work the XFetch formula by hand for three reads of product 42, and see how the chance of an early refresh grows towards the expiry.",
+  "level": "expert",
+  "boxes": [
+   {
+    "id": "entry",
+    "kind": "vars",
+    "label": "What is stored with the page"
+   },
+   {
+    "id": "roll",
+    "kind": "table",
+    "label": "Each read's roll",
+    "cols": [
+     "read at",
+     "now + gap"
+    ]
+   }
+  ],
+  "code": {
+   "title": "productCache.js, XFetch",
+   "lang": "javascript",
+   "text": "const BETA = 2      // above 1: refresh earlier\n\nasync function productPage(id) {\n  const key = `v1:product:${id}`\n  const e = await redis.get(key) // { page, delta, expiry }\n  if (e) {\n    const gap = -e.delta * BETA * Math.log(Math.random())\n    if (Date.now() / 1000 + gap < e.expiry) return e.page\n  }\n  const t0 = Date.now() / 1000\n  const page = await buildPage(id)\n  const delta = Date.now() / 1000 - t0\n  await redis.set(key, { page, delta,\n    expiry: Date.now() / 1000 + 15 })\n  return page\n}"
+  },
+  "real": {
+   "label": "Vattani, Chierichetti, Lowenstein: Optimal Probabilistic Cache Stampede Prevention (VLDB 2015)",
+   "url": "https://www.vldb.org/pvldb/vol8/p886-vattani.pdf",
+   "text": "The paper behind XFetch: refresh early by a random, exponentially distributed head start scaled by the rebuild time delta and by beta. It proves this optimal under its model."
+  },
+  "steps": [
+   {
+    "title": "What the entry holds",
+    "text": "With the page, the app stores delta, the 1.2 s the last rebuild took, and the expiry: 15 s after it was written, at t = 15.",
+    "set": {
+     "entry": [
+      {
+       "id": "d",
+       "text": "delta",
+       "sub": "1.2 s"
+      },
+      {
+       "id": "b",
+       "text": "beta",
+       "sub": "2"
+      },
+      {
+       "id": "x",
+       "text": "expiry",
+       "sub": "t = 15.0"
+      }
+     ]
+    },
+    "hi": [
+     "d",
+     "x"
+    ],
+    "line": [
+     13,
+     14
+    ]
+   },
+   {
+    "title": "A read at t = 5",
+    "text": "The roll: rand() gives 0.5, ln(0.5) is -0.69, so the gap is 1.2 x 2 x 0.69 = 1.66 s. 5 + 1.66 is 6.66, far before 15: serve the page.",
+    "set": {
+     "roll": [
+      {
+       "id": "r1",
+       "text": "t = 5.0, rand 0.5",
+       "sub": "6.66: serve"
+      }
+     ]
+    },
+    "hi": [
+     "r1"
+    ],
+    "line": [
+     7,
+     8
+    ]
+   },
+   {
+    "title": "Why far reads almost never win",
+    "text": "To pass t = 15 from t = 5, the gap must be 10 s: rand() below e^(-10/2.4), about 1.5%. Each read is a long shot, but thousands of reads are not.",
+    "hi": [
+     "r1"
+    ],
+    "line": 7
+   },
+   {
+    "title": "A read at t = 12",
+    "text": "rand() gives 0.2, ln(0.2) is -1.61, gap 3.86 s. 12 + 3.86 is 15.86, past the expiry: this read refreshes, 3 s early.",
+    "set": {
+     "roll": [
+      {
+       "id": "r1",
+       "text": "t = 5.0, rand 0.5",
+       "sub": "6.66: serve"
+      },
+      {
+       "id": "r2",
+       "text": "t = 12.0, rand 0.2",
+       "sub": "15.86: refresh"
+      }
+     ]
+    },
+    "hi": [
+     "r2"
+    ],
+    "line": [
+     10,
+     11
+    ]
+   },
+   {
+    "title": "Everyone else keeps reading",
+    "text": "The page is still fresh, so other reads at t = 12.5 get it as usual. Many systems also skip the roll while a refresh is running, as this shop does.",
+    "set": {
+     "roll": [
+      {
+       "id": "r1",
+       "text": "t = 5.0, rand 0.5",
+       "sub": "6.66: serve"
+      },
+      {
+       "id": "r2",
+       "text": "t = 12.0, rand 0.2",
+       "sub": "15.86: refresh"
+      },
+      {
+       "id": "r3",
+       "text": "t = 12.5, rand 0.6",
+       "sub": "13.73: serve"
+      }
+     ]
+    },
+    "hi": [
+     "r3"
+    ],
+    "line": 8
+   },
+   {
+    "title": "The new page, a new expiry",
+    "text": "The rebuild finishes at t = 13.2 and stores a new delta and expiry, t = 28.2. Product 42 never expired: nobody missed.",
+    "set": {
+     "entry": [
+      {
+       "id": "d",
+       "text": "delta",
+       "sub": "1.2 s"
+      },
+      {
+       "id": "b",
+       "text": "beta",
+       "sub": "2"
+      },
+      {
+       "id": "x",
+       "text": "expiry",
+       "sub": "t = 28.2"
+      }
+     ]
+    },
+    "hi": [
+     "x"
+    ],
+    "line": [
+     12,
+     14
+    ]
+   },
+   {
+    "title": "Why delta and beta",
+    "text": "A slower rebuild needs a longer head start, so the gap scales with delta. Beta above 1 starts earlier still. And a key that is already gone gets no roll at all: XFetch does not help a cold key.",
+    "hi": [
+     "d",
+     "b"
+    ],
+    "line": 1
+   }
+  ]
+ }
+]

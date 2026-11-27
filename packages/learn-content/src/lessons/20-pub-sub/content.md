@@ -1,0 +1,31 @@
+## Overview
+
+In Message Queues a web server put a job in a queue, and one worker took it. **Publish and subscribe**, pub/sub for short, is the other pattern. A service **publishes** an **event**, a small message that says something happened ("order 1042 was placed"), to a named stream called a **topic**. Every service that **subscribes** to the topic gets its own copy.
+
+The publisher does not know who is listening. The order service announces the order once. The email service sends the confirmation, the inventory service takes the items out of stock, and the analytics service counts the sale. A fourth listener can be added later without touching the order service.
+
+This is also how a design survives a failing part. A subscriber that is slow or down falls behind on its own and catches up later, while orders keep flowing. In this lesson the topic lives in **Apache Kafka**.
+
+## How it works
+
+- **Topic and event:** a topic is a named stream of events, kept in the order they arrived. Kafka splits a topic into **partitions**, and every event gets a number in its partition, its **offset**.
+- **Fan-out:** one event in, one copy out for every subscriber. A queue does the opposite: it hands each message to one worker.
+- **Decoupling:** the publisher writes to the topic and moves on, without waiting for any subscriber. A slow or broken subscriber cannot slow or fail the order, and a new subscriber needs no change in the publisher.
+- **Its own position:** each subscriber, a **consumer group** in Kafka, stores how far it has read. After an outage it continues from there. The events it has not handled yet are its **lag**. It must return before the topic's **retention** period ends, seven days by default in Kafka, because older events are deleted. The stored position of a group with no members also expires, after seven days by default, and the group then starts from `auto.offset.reset`, which is the newest event unless set otherwise.
+- **Queue against topic:** workers on a queue compete for messages. Subscribers each get everything. A consumer group gives both: several copies of one service in the same group share that group's events, and every other group still gets its own full copy. Each partition goes to one copy of a group at a time, so a group never usefully has more copies than the topic has partitions.
+- **At least once, and order:** an event can be delivered twice, for example when a subscriber crashes before it stores its new position, so handlers must be safe to repeat (see Idempotency). Kafka keeps order only inside one partition, so events that belong together are given the same key, which puts them in the same partition. Adding partitions later moves keys, so choose the count with room to grow.
+- **What it costs:** the publisher gets no immediate answer from the subscribers, so checkout cannot say "your email was sent". One request is harder to follow through the system. A subscriber that falls behind builds up lag that somebody has to watch. And saving the order and publishing the event are two separate writes: a crash between them loses the event, which is what the topic Outbox and change data capture solves.
+
+## Real world
+
+Apache Kafka, Google Cloud Pub/Sub, Amazon SNS and RabbitMQ's fanout exchanges all offer publish and subscribe. They differ most in how long they keep an event. Kafka keeps every event for a set time, read or not, so a new subscriber can also read older events. Amazon SNS pushes each event to its subscribers at once and, for standard topics, does not keep it for later, so teams usually give every subscriber its own SQS queue to hold events while it is down.
+
+Typical events are facts that many teams care about: an order was placed, a user signed up, a payment arrived, a file was uploaded. A useful rule: make a direct call when you need the answer to carry on ("is this card valid?"), and publish an event when others only need to know that something happened.
+
+## Try it
+
+1. Press play and watch. A yellow **Order** goes from the **CUSTOMERS** to the **ORDER SERVICE**, a green **Order accepted** comes straight back, and a pink **Event published** travels on to the **ORDERS TOPIC (KAFKA)**. From there a blue **Copy for a subscriber** goes to each of the three services. **Published / s** on the topic reads 2 and **Delivered / s** reads 6: one event in, three copies out. **Lag (events behind)** stays at 0 or 1 on every subscriber.
+2. Click the **EMAIL SERVICE** and press **Simulate failure**. Orders keep flowing: **Orders taken / s** on the **ORDER SERVICE** stays at 2 and **Failed / s** stays at 0. The other two subscribers still get their copies. Only **Lag (events behind)** on the **EMAIL SERVICE** climbs, by about 2 a second. Press **Bring back online**: its **Handled / s** jumps to 5 until the lag is back to 0. It missed nothing.
+3. Drag **Time to send one email** to 1000 ms. The email service now handles 1 event a second while 2 arrive: **Handled / s** on the **EMAIL SERVICE** reads 1 and its **Lag (events behind)** grows by about 1 a second. **Order time** on the **ORDER SERVICE** stays near 25 ms, and the other two subscribers stay at a lag of 0 or 1. A slow subscriber is slow for itself only. Set it back to 200 ms and drag **Orders per second** to 8: the same happens, because the email service handles only 5 a second.
+4. Drag **Orders per second** back to 2 and turn off **Publish to a topic**. The order service now calls the three services itself: orange **Direct call** packets go out and come back before the customer gets a green answer. **Published / s** on the topic falls to 0 and **Order time** on the **ORDER SERVICE** rises from about 25 ms to about 220 ms, because every order now waits for the slowest service. Now drag **Time to send one email** to 1000 ms: **Order time** climbs past 1,500 ms and **Failed / s** shows about 1. The email service can answer only one call a second, and the order service gives up on a call that would take longer than 2 seconds. Set it back to 200 ms.
+5. With **Publish to a topic** off, click the **EMAIL SERVICE** and press **Simulate failure**. Every call to it flashes red, **Orders taken / s** on the **ORDER SERVICE** falls to 0 and **Failed / s** shows 2: no email, so no order. In item 2 the same failure cost only lag. Press **Bring back online**.

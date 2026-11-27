@@ -1,0 +1,233 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Two transactions overlap in PostgreSQL",
+        "subtitle": "A report is reading while a checkout commits in the middle of it.",
+        "callouts": { "db": "no level asked for: read committed" },
+        "packets": [
+          { "path": ["report", "db"], "label": "BEGIN", "kind": "request", "info": "The report job opens a transaction and names no isolation level." },
+          { "path": ["customers", "app"], "label": "POST /checkout", "kind": "request", "info": "At the same moment a customer checks out, 60.00." },
+          { "path": ["app", "db"], "label": "INSERT order 6131", "kind": "request", "info": "The checkout inserts order 6131 and commits." },
+          { "path": ["db", "app"], "label": "COMMIT", "kind": "response", "info": "Order 6131 is saved while the report is still running." }
+        ]
+      },
+      {
+        "title": "The level decides what the report sees",
+        "subtitle": "It began with 52 orders. Now 53 are committed.",
+        "focus": ["report", "db"],
+        "callouts": { "report": "does my next read include 6131?" },
+        "badges": { "db": "53 orders committed" },
+        "packets": [
+          { "path": ["report", "db"], "label": "SELECT the orders", "kind": "request", "info": "The report reads again, inside the same transaction." },
+          { "path": ["db", "report"], "label": "52 rows, or 53?", "kind": "response", "info": "The isolation level decides which answer comes back." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Read committed (the default)",
+    "steps": [
+      {
+        "title": "First read: 52 orders, 3,120.00",
+        "subtitle": "Then a checkout commits before the report's second read.",
+        "callouts": { "report": "header: 52 orders, 3,120.00" },
+        "packets": [
+          { "path": ["report", "db"], "label": "SELECT count, sum", "kind": "request", "info": "The report counts and adds up today's orders." },
+          { "path": ["db", "report"], "label": "52 · 3,120.00", "kind": "response", "info": "52 orders, 3,120.00 in total." },
+          { "path": ["app", "db"], "label": "INSERT order 6131", "kind": "request", "info": "A checkout inserts order 6131, 60.00, and commits." },
+          { "path": ["db", "app"], "label": "COMMIT", "kind": "response", "info": "Order 6131 is committed." }
+        ]
+      },
+      {
+        "title": "Second read: 53 rows, not 52",
+        "subtitle": "Each statement takes a fresh snapshot, so two reads can disagree.",
+        "focus": ["report", "db"],
+        "callouts": { "report": "52 in the header, 53 in the list" },
+        "badges": { "report": "header ≠ lines" },
+        "packets": [
+          { "path": ["report", "db"], "label": "SELECT the orders", "kind": "request", "info": "The report lists today's orders, in the same transaction." },
+          { "path": ["db", "report"], "label": "53 rows", "kind": "error", "info": "Order 6131 is a phantom: a row the first read did not find." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Repeatable read",
+    "steps": [
+      {
+        "title": "One snapshot for the whole transaction",
+        "subtitle": "The checkout still commits in between, and both reads say 52.",
+        "callouts": { "report": "two reads, one snapshot: they agree" },
+        "packets": [
+          { "path": ["report", "db"], "label": "BEGIN … REPEATABLE READ", "kind": "request", "info": "The report asks for repeatable read." },
+          { "path": ["report", "db", "report"], "label": "52 · 3,120.00", "kind": "response", "info": "First read. The snapshot is taken here." },
+          { "path": ["app", "db"], "label": "INSERT order 6131", "kind": "request", "info": "A checkout commits order 6131 between the two reads." },
+          { "path": ["report", "db", "report"], "label": "52 rows", "kind": "response", "info": "Second read, from the same snapshot: no order 6131." }
+        ]
+      },
+      {
+        "title": "A write to a changed row is refused",
+        "subtitle": "The row was changed and committed after the snapshot.",
+        "focus": ["app", "db"],
+        "callouts": { "db": "row changed since your snapshot: 40001" },
+        "packets": [
+          { "path": ["app", "db"], "label": "UPDATE order 6102", "kind": "request", "info": "A repeatable read transaction updates order 6102, changed since its snapshot." },
+          { "path": ["db", "app"], "label": "ERROR 40001", "kind": "error", "info": "It fails: could not serialize access due to concurrent update." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Write skew",
+    "steps": [
+      {
+        "title": "Two checkouts both count 4 of 5",
+        "subtitle": "Slot 88 has one place left, and each sees it free.",
+        "focus": ["customers", "app", "db"],
+        "callouts": { "db": "both counts see 4 of 5" },
+        "badges": { "db": "slot 88: 4 of 5" },
+        "packets": [
+          { "path": ["customers", "app"], "label": "POST /checkout (318)", "kind": "request", "info": "Customer 318 books slot 88." },
+          { "path": ["customers", "app"], "label": "POST /checkout (552)", "kind": "request", "info": "Customer 552 books slot 88, 32 ms later." },
+          { "path": ["app", "db"], "label": "count slot 88 (318)", "kind": "request", "info": "The first transaction counts the orders in slot 88." },
+          { "path": ["app", "db"], "label": "count slot 88 (552)", "kind": "request", "info": "The second counts before the first has saved anything." },
+          { "path": ["db", "app"], "label": "count: 4", "kind": "response", "info": "Both are told 4, so both decide there is room." }
+        ]
+      },
+      {
+        "title": "Two different rows, so both commit",
+        "subtitle": "Neither write touches the other's. The rule of 5 is broken.",
+        "focus": ["customers", "app", "db"],
+        "callouts": { "db": "no row written twice: no error" },
+        "badges": { "db": "slot 88: 6 of 5" },
+        "packets": [
+          { "path": ["app", "db"], "label": "INSERT order 6140", "kind": "request", "info": "Customer 318's order goes into slot 88." },
+          { "path": ["app", "db"], "label": "INSERT order 6141", "kind": "request", "info": "Customer 552's order goes into slot 88 too. It is a different row." },
+          { "path": ["db", "app"], "label": "COMMIT · COMMIT", "kind": "response", "info": "Repeatable read lets both commit." },
+          { "path": ["app", "customers"], "label": "201 Created × 2", "kind": "response", "info": "Both customers are booked for 18:00. Slot 88 now holds 6." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Serializable",
+    "steps": [
+      {
+        "title": "PostgreSQL tracks what each one read",
+        "subtitle": "Both checkouts count slot 88. No lock is taken, so nobody waits.",
+        "focus": ["app", "db"],
+        "callouts": { "db": "remembers: both read slot 88" },
+        "badges": { "db": "slot 88: 4 of 5" },
+        "packets": [
+          { "path": ["app", "db"], "label": "BEGIN … SERIALIZABLE", "kind": "request", "info": "Both checkouts now run at the serializable level." },
+          { "path": ["app", "db", "app"], "label": "count (318): 4", "kind": "response", "info": "Customer 318's transaction counts 4 orders in slot 88." },
+          { "path": ["app", "db", "app"], "label": "count (552): 4", "kind": "response", "info": "Customer 552's transaction counts 4 as well, without waiting." }
+        ]
+      },
+      {
+        "title": "No one-at-a-time order fits: one goes",
+        "subtitle": "Run one after the other, the second would have counted 5.",
+        "focus": ["app", "db"],
+        "callouts": { "db": "one of the two must go: 40001" },
+        "badges": { "db": "slot 88: 5 of 5" },
+        "packets": [
+          { "path": ["app", "db"], "label": "INSERT 6140, COMMIT", "kind": "request", "info": "Customer 318's transaction inserts its order and commits." },
+          { "path": ["db", "app"], "label": "COMMIT", "kind": "response", "info": "The first commit goes through." },
+          { "path": ["app", "db"], "label": "INSERT 6141, COMMIT", "kind": "request", "info": "Customer 552's transaction tries the same." },
+          { "path": ["db", "app"], "label": "ERROR 40001", "kind": "error", "info": "PostgreSQL rolls it back: serialization_failure." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Retry the whole transaction",
+    "steps": [
+      {
+        "title": "After 40001, start again from BEGIN",
+        "subtitle": "The count is read again, and this time the decision changes.",
+        "callouts": { "app": "runs the whole transaction again" },
+        "badges": { "db": "slot 88: 5 of 5" },
+        "packets": [
+          { "path": ["db", "app"], "label": "ERROR 40001", "kind": "error", "info": "Customer 552's checkout is rolled back." },
+          { "path": ["app", "db"], "label": "BEGIN … count again", "kind": "retry", "info": "The app runs it all again, the read included. PostgreSQL will not do this for it." },
+          { "path": ["db", "app"], "label": "count: 5", "kind": "response", "info": "Now the count is 5. The slot is full." },
+          { "path": ["app", "customers"], "label": "409 slot full", "kind": "error", "info": "Customer 552 is asked to pick another slot." }
+        ]
+      },
+      {
+        "title": "Aborted with room left: retry anyway",
+        "subtitle": "Serializable also aborts harmless overlaps, so retries are normal load.",
+        "callouts": { "db": "aborts overlaps, even with room left" },
+        "badges": { "db": "slot 91: 12 of 40" },
+        "packets": [
+          { "path": ["customers", "app"], "label": "POST /checkout", "kind": "request", "info": "A sale starts. Most checkouts want slot 91." },
+          { "path": ["app", "db"], "label": "count, INSERT, COMMIT", "kind": "request", "info": "The checkout transaction, at serializable." },
+          { "path": ["db", "app"], "label": "ERROR 40001", "kind": "error", "info": "It overlapped another checkout, so it is rolled back. The slot was not full." },
+          { "path": ["app", "db"], "label": "the same checkout, try 2", "kind": "retry", "info": "The whole transaction runs again." },
+          { "path": ["db", "app"], "label": "COMMIT", "kind": "response", "info": "It commits at the second try." },
+          { "path": ["app", "customers"], "label": "201 Created", "kind": "response", "info": "Booked, a little later than usual." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Explicit locks instead",
+    "steps": [
+      {
+        "title": "Lock the slot's row, then count",
+        "subtitle": "Checkouts for one slot take turns, at read committed.",
+        "focus": ["app", "db"],
+        "callouts": { "db": "one checkout per slot at a time" },
+        "badges": { "db": "1 holds the lock · 3 wait" },
+        "packets": [
+          { "path": ["app", "db"], "label": "slot 91 FOR UPDATE", "kind": "request", "info": "The first checkout locks the slot's own row, then counts and inserts." },
+          { "path": ["app", "db"], "label": "slot 91 FOR UPDATE (waits)", "kind": "request", "info": "A second checkout asks for the same row and has to wait." },
+          { "path": ["db", "app"], "label": "COMMIT", "kind": "response", "info": "The first checkout commits. The lock is free." },
+          { "path": ["db", "app"], "label": "count: one more order", "kind": "response", "info": "The second one counts now, and sees the first one's order." }
+        ]
+      },
+      {
+        "title": "Nothing is aborted, but they queue",
+        "subtitle": "At peak the price is waiting, and every booking path must lock.",
+        "callouts": { "db": "checkouts queue at the slot's row", "app": "every path that books must lock" },
+        "badges": { "db": "slot 91: 1 locked · 9 wait" },
+        "packets": [
+          { "path": ["customers", "app"], "label": "POST /checkout", "kind": "request", "info": "The sale again: one more checkout for slot 91." },
+          { "path": ["app", "db"], "label": "slot FOR UPDATE, waits", "kind": "request", "info": "It waits its turn behind 9 others." },
+          { "path": ["db", "app"], "label": "COMMIT", "kind": "response", "info": "It commits after the wait. No error, no retry." },
+          { "path": ["app", "customers"], "label": "201 Created", "kind": "response", "info": "Booked: slower at peak, never overbooked." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Other databases",
+    "steps": [
+      {
+        "title": "PostgreSQL: no level named, read committed",
+        "subtitle": "The default here is the weakest of its three levels.",
+        "focus": ["app", "db"],
+        "badges": { "db": "default: read committed" },
+        "packets": [
+          { "path": ["app", "db"], "label": "BEGIN", "kind": "request", "info": "The checkout opens a transaction and names no level." },
+          { "path": ["db", "app"], "label": "read committed", "kind": "response", "info": "PostgreSQL runs it at read committed." }
+        ]
+      },
+      {
+        "title": "The same BEGIN on another database",
+        "subtitle": "Same names, different behaviour. Check before you rely on a level.",
+        "focus": ["app", "db"],
+        "callouts": { "db": "imagine another database here" },
+        "badges": { "db": "default: it depends" },
+        "packets": [
+          { "path": ["app", "db"], "label": "BEGIN (MySQL InnoDB)", "kind": "request", "info": "The same code against MySQL's InnoDB." },
+          { "path": ["db", "app"], "label": "REPEATABLE READ", "kind": "response", "info": "Its default. Its locking reads can also lock a range of an index." },
+          { "path": ["app", "db"], "label": "BEGIN (CockroachDB)", "kind": "request", "info": "The same code against CockroachDB." },
+          { "path": ["db", "app"], "label": "SERIALIZABLE", "kind": "response", "info": "It runs everything at serializable unless told otherwise." }
+        ]
+      }
+    ]
+  }
+]

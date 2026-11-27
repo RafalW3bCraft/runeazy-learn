@@ -1,0 +1,1377 @@
+[
+  {
+    "id": "evening-rise",
+    "title": "Sizing the pool, then following an evening",
+    "level": "professional",
+    "kind": "normal",
+    "summary": "Plan the pool from a load test and the expected peak, then follow one evening as the HPA adds a pod on the way up and waits before removing it.",
+    "overview": {
+      "text": "Before anything can scale, someone has to decide what one pod is worth, how much room to keep, and how far the pool may grow. That is the **capacity plan**. Then a **Horizontal Pod Autoscaler** (HPA) moves the pool inside those limits as traffic changes.\n\nYou follow both: the load test and the arithmetic, then one ordinary evening at the shop, from 18:00 to 22:05. Watch the formula at each check, and the lag between a decision and a pod that answers.",
+      "facts": [
+        [
+          "One pod",
+          "50 req/s before latency climbs"
+        ],
+        [
+          "Evening peak",
+          "90 req/s"
+        ],
+        [
+          "HPA",
+          "CPU target 60%, 2 to 4 pods"
+        ],
+        [
+          "Check",
+          "every 15 s"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Measure one pod before you count pods",
+        "subtitle": "A load test finds the most one pod can answer",
+        "show": [
+          "client",
+          "lb",
+          "app1"
+        ],
+        "focus": [
+          "lb",
+          "app1"
+        ],
+        "text": "Capacity planning starts with one number: how many requests a second **one pod** answers before it gets slow. That is its **throughput**, and only a load test can tell you.\n\nThe team sends rising traffic at a single pod of the shop's Node.js app. The pod has 1 CPU core reserved (its CPU request) and may not use more (its limit). Up to 50 requests a second the p99 latency, the time 99 requests in 100 beat, stays under 250 ms. At 60 it jumps to almost 2 seconds: requests arrive faster than the pod clears them, and a line grows.\n\nSo one pod is worth **50 requests a second**. CPU follows traffic closely: 30 requests a second use about 60% of the core.",
+        "facts": [
+          [
+            "Throughput",
+            "50 req/s per pod"
+          ],
+          [
+            "p99 at 50 req/s",
+            "240 ms"
+          ],
+          [
+            "p99 at 60 req/s",
+            "1.9 s: past the knee"
+          ],
+          [
+            "CPU at 30 req/s",
+            "about 60% of 1 core"
+          ]
+        ],
+        "callouts": {
+          "app1": "one pod under a load test"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "app1"
+            ],
+            "label": "GET /products",
+            "kind": "request",
+            "info": "Test traffic → load balancer → pod 1: one of 50 requests this second"
+          },
+          {
+            "path": [
+              "app1",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK (240 ms)",
+            "kind": "response",
+            "info": "Pod 1 → load balancer → test client: 200 OK, still under 250 ms"
+          }
+        ],
+        "artefact": {
+          "title": "capacity-plan.txt   (the load test, one pod)",
+          "text": "pod: 1 CPU core (request = limit), 5 minutes per step\nreq/s    CPU     p99\n  10     20%     80 ms\n  30     60%    110 ms\n  50     98%    240 ms   <- throughput: the most before the knee\n  60    100%   1900 ms   <- past the knee: requests pile up"
+        }
+      },
+      {
+        "title": "Plan for the peak, then add a spare",
+        "subtitle": "Divide the peak by what a pod should carry, then add one",
+        "show": [
+          "app2",
+          "app3",
+          "app4"
+        ],
+        "focus": [
+          "app1",
+          "app2",
+          "app3",
+          "app4"
+        ],
+        "text": "The busiest evening of the last eight weeks peaked at 86 requests a second, so the team plans for **90**. Pods run at 100% would leave nothing for a jump or a slow request, so the plan uses a **target of 60%**: 30 requests a second per pod. 90 ÷ 30 = **3 pods** at the peak.\n\nThen a spare. With 3 pods, losing one at the peak leaves 2 to carry 90 requests, 45 each, close to their limit. One more pod is **N+1**: any one pod can fail and the rest stay near 60%. Teams that also deploy at peak time, taking a pod out on purpose, plan **N+2**.\n\nAt night traffic is 30 a second: one pod at 60%, plus a spare, makes 2. So the pool should be **2 pods at night, and up to 4 in the evening**.",
+        "facts": [
+          [
+            "Peak to plan for",
+            "90 req/s"
+          ],
+          [
+            "Per pod at 60%",
+            "30 req/s"
+          ],
+          [
+            "Pods for the peak",
+            "3, plus 1 spare (N+1)"
+          ],
+          [
+            "Night",
+            "2 pods"
+          ]
+        ],
+        "callouts": {
+          "app3": "needed only in the evening",
+          "app4": "the spare: N+1"
+        },
+        "artefact": {
+          "title": "capacity-plan.txt   (the arithmetic)",
+          "text": "peak to plan for     90 req/s   (highest of 8 weeks: 86)\nper pod at 60%       50 x 0.6 = 30 req/s\npods for the peak    ceil(90 / 30) = 3\nspare (N+1)          3 + 1 = 4            -> maxReplicas\nnight: 30 req/s      ceil(30 / 30) + 1 = 2 -> minReplicas"
+        }
+      },
+      {
+        "title": "An autoscaler that follows a target",
+        "subtitle": "18:00: the HPA checks every 15 seconds",
+        "show": [
+          "hpa",
+          "metrics"
+        ],
+        "focus": [
+          "hpa",
+          "metrics",
+          "app1",
+          "app2"
+        ],
+        "text": "Rather than run 4 pods all day, the team lets an **HPA** move between 2 and 4 to keep average CPU near **60%**. The minimum and maximum come from the plan, and the target is the plan's headroom.\n\nEvery 15 seconds the HPA asks the metrics API for the CPU of each `web` pod. **metrics-server**, behind that API, collects it from every node every 15 seconds. The HPA then computes `ceil(currentReplicas × current / target)`.\n\nAt 18:00 traffic is 40 requests a second on 2 pods, 40% CPU each: `ceil(2 × 40 / 60) = ceil(1.33) = 2`, the minimum, so nothing changes. And while current ÷ target stays between 0.9 and 1.1, the HPA leaves the count alone, so small wobbles never move it.",
+        "facts": [
+          [
+            "Check interval",
+            "15 s (HPA default)"
+          ],
+          [
+            "Metrics collected",
+            "every 15 s (metrics-server)"
+          ],
+          [
+            "Tolerance",
+            "0.1: no change from 0.9 to 1.1"
+          ],
+          [
+            "18:00",
+            "2 pods at 40% CPU"
+          ]
+        ],
+        "callouts": {
+          "hpa": "ceil(2 × 40 / 60) = 2: no change",
+          "metrics": "CPU of every pod, every 15 s"
+        },
+        "packets": [
+          {
+            "path": [
+              "metrics",
+              "app1"
+            ],
+            "label": "CPU use?",
+            "kind": "internal",
+            "info": "metrics-server → pod 1's node: how much CPU does the pod use?"
+          },
+          {
+            "path": [
+              "app1",
+              "metrics"
+            ],
+            "label": "400m of 1000m",
+            "kind": "response",
+            "info": "Pod 1's node → metrics-server: 400 millicores, 40% of its request"
+          },
+          {
+            "path": [
+              "hpa",
+              "metrics"
+            ],
+            "label": "CPU of web pods?",
+            "kind": "request",
+            "info": "Autoscaler → metrics API: the CPU of every pod of the web Deployment"
+          },
+          {
+            "path": [
+              "metrics",
+              "hpa"
+            ],
+            "label": "average 40%",
+            "kind": "response",
+            "info": "Metrics API → autoscaler: 40% on average, against a target of 60%"
+          }
+        ],
+        "artefact": {
+          "title": "web-hpa.yaml   (autoscaling/v2, the spec)",
+          "text": "spec:\n  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: web}\n  minReplicas: 2\n  maxReplicas: 4\n  metrics:\n  - type: Resource\n    resource:\n      name: cpu\n      target: {type: Utilization, averageUtilization: 60}"
+        }
+      },
+      {
+        "title": "19:10: the evening rise crosses the target",
+        "subtitle": "75 requests a second, and the formula asks for a third pod",
+        "focus": [
+          "hpa",
+          "app1",
+          "app2",
+          "app3"
+        ],
+        "text": "By 19:10 people are home and traffic is **75 requests a second**: 37.5 per pod, **75% CPU**. The ratio 75 ÷ 60 = 1.25 is outside the tolerance, so the HPA acts: `ceil(2 × 75 / 60) = ceil(2.5) = 3`.\n\nThe HPA changes only one number: the `replicas` field of the `web` Deployment, from 2 to 3. Kubernetes does the rest. It creates a pod, the scheduler finds a node with a free core, and that node starts the container.\n\nNothing has failed and no customer has noticed. The two old pods are busier, but each still has a quarter of its core left.",
+        "facts": [
+          [
+            "Traffic",
+            "75 req/s"
+          ],
+          [
+            "CPU per pod",
+            "75% (target 60%)"
+          ],
+          [
+            "Formula",
+            "ceil(2 × 75 / 60) = 3"
+          ],
+          [
+            "What the HPA changes",
+            "Deployment replicas: 2 → 3"
+          ]
+        ],
+        "callouts": {
+          "hpa": "75% against 60%: replicas 2 → 3"
+        },
+        "badges": {
+          "app1": "75% CPU",
+          "app2": "75% CPU",
+          "app3": "starting"
+        },
+        "packets": [
+          {
+            "path": [
+              "hpa",
+              "metrics"
+            ],
+            "label": "CPU of web pods?",
+            "kind": "request",
+            "info": "Autoscaler → metrics API: the CPU of every web pod"
+          },
+          {
+            "path": [
+              "metrics",
+              "hpa"
+            ],
+            "label": "average 75%",
+            "kind": "response",
+            "info": "Metrics API → autoscaler: 75% on average, above the 60% target"
+          },
+          {
+            "path": [
+              "hpa",
+              "app3"
+            ],
+            "label": "replicas: 3",
+            "kind": "internal",
+            "info": "Autoscaler → pod 3: the Deployment is set to 3 replicas, so a third pod is created"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl describe hpa web   (trimmed)",
+          "text": "Metrics:                                               ( current / target )\n  resource cpu on pods  (as a percentage of request):  75% (750m) / 60%\nMin replicas:                                          2\nMax replicas:                                          4\nDeployment pods:                                       2 current / 3 desired"
+        }
+      },
+      {
+        "title": "About 40 seconds until the new pod answers",
+        "subtitle": "The lag: metrics, the next check, start-up, readiness",
+        "focus": [
+          "lb",
+          "app1",
+          "app2",
+          "app3"
+        ],
+        "text": "A new pod is not useful the moment the HPA decides. Count the delays. The rise passed the target at about 19:09:35, and the HPA acted at 19:10:00: up to 30 seconds of **metric delay**, one collection plus one check. The image is already on the node and Node.js starts in 6 seconds. Then the **readiness probe**, `GET /healthz` every 5 seconds, passes at 19:10:12, and only now does the load balancer send the pod requests.\n\nAbout 40 seconds from the rise to the first answer. Meanwhile traffic climbed to 80 requests a second, and the two old pods carried it at 80% CPU. That is what the 60% target is for: room to absorb a rise while the lag runs.\n\nWith 3 pods each one carries about 27 requests a second, 53% CPU, and the HPA is content.",
+        "facts": [
+          [
+            "Metric delay",
+            "up to 30 s"
+          ],
+          [
+            "Container start",
+            "6 s (image already on the node)"
+          ],
+          [
+            "Readiness probe",
+            "GET /healthz every 5 s"
+          ],
+          [
+            "Old pods meanwhile",
+            "80% CPU, no errors"
+          ]
+        ],
+        "callouts": {
+          "app3": "ready: now gets requests",
+          "lb": "sends only to pods that are ready"
+        },
+        "badges": {
+          "app1": "53% CPU",
+          "app2": "53% CPU",
+          "app3": "53% CPU"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → load balancer: GET /cart"
+          },
+          {
+            "path": [
+              "lb",
+              "app3"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Load balancer → pod 3: its first request, now that it is ready"
+          },
+          {
+            "path": [
+              "app3",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Pod 3 → load balancer: 200 OK"
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Load balancer → customer: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl describe hpa web   (events)",
+          "text": "Events:\n  Type    Reason             Age   From                       Message\n  ----    ------             ----  ----                       -------\n  Normal  SuccessfulRescale  41s   horizontal-pod-autoscaler  New size: 3;\n      reason: cpu resource utilization (percentage of request) above target"
+        }
+      },
+      {
+        "title": "22:00: the HPA waits five minutes to scale down",
+        "subtitle": "The stabilisation window keeps the pool from flapping",
+        "focus": [
+          "hpa",
+          "app3"
+        ],
+        "text": "At 22:00 traffic falls to 30 requests a second: 3 pods at 20% CPU. The formula now says `ceil(3 × 20 / 60) = 1`, and the minimum makes it 2.\n\nThe HPA does not act on that at once. Before it scales **down**, it looks at every recommendation from the last **300 seconds**, the **stabilisation window**, and takes the highest. Until 22:05 that includes the 3 from before the drop, so the pool stays at 3. Had traffic bounced back at 22:03, nothing would have been removed, and nothing would have had to start again.\n\nAt 22:05 every recommendation in the window says 2, and the third pod is removed. Scaling **up** has no window by default: more pods are never held back.",
+        "facts": [
+          [
+            "22:00",
+            "3 pods at 20% CPU"
+          ],
+          [
+            "Formula",
+            "1, raised to the minimum: 2"
+          ],
+          [
+            "Scale-down window",
+            "300 s (default)"
+          ],
+          [
+            "Pod removed",
+            "22:05"
+          ]
+        ],
+        "callouts": {
+          "hpa": "takes the highest wish of 5 minutes"
+        },
+        "badges": {
+          "app3": "removed at 22:05"
+        },
+        "packets": [
+          {
+            "path": [
+              "hpa",
+              "app3"
+            ],
+            "label": "replicas: 2",
+            "kind": "internal",
+            "info": "Autoscaler → pod 3: at 22:05 the Deployment goes back to 2 replicas, and this pod stops"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl describe hpa web   (22:02, conditions)",
+          "text": "Conditions:\n  Type         Status  Reason               Message\n  ----         ------  ------               -------\n  AbleToScale  True    ScaleDownStabilized  recent recommendations were\n      higher than current one, applying the highest recent recommendation"
+        }
+      },
+      {
+        "title": "Two decisions: the plan, and the loop inside it",
+        "subtitle": "People set the bounds and the headroom. The HPA follows",
+        "text": "Two different things sized this pool. The **capacity plan** was made by people, from a load test and the last eight weeks: 50 requests a second per pod, a 60% target, 2 pods at night and 4 at most. The **HPA** works inside those numbers every 15 seconds, without anyone watching.\n\nThe target does two jobs. It keeps every pod fast, and it holds the room the old pods use while a new one starts. Tonight that room absorbed a rise from 40 to 80 requests a second during a lag of about 40 seconds.\n\nIt worked because the rise was gradual and a pod started in seconds. The next example has neither.",
+        "facts": [
+          [
+            "Plan",
+            "50 req/s per pod, 2 to 4 pods"
+          ],
+          [
+            "Target",
+            "60% CPU"
+          ],
+          [
+            "Lag tonight",
+            "about 40 s"
+          ],
+          [
+            "Errors",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "hpa": "follows the target inside 2 to 4",
+          "app4": "the spare: not needed tonight"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "app2"
+            ],
+            "label": "GET /products",
+            "kind": "request",
+            "info": "Customer → load balancer → pod 2: an ordinary evening request"
+          },
+          {
+            "path": [
+              "app2",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Pod 2 → load balancer → customer: 200 OK at 53% CPU"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "flash-sale-outruns-scaling",
+    "title": "A flash sale outruns a slow scale-up",
+    "level": "professional",
+    "kind": "failure",
+    "summary": "A push notification triples traffic in under a minute. The HPA reacts correctly, but new pods need a new node first, and customers get 503s for three minutes.",
+    "overview": {
+      "text": "On Friday at noon the marketing team sends a push notification to 400,000 app users: a one-hour flash sale, starting now. Nobody told the platform team. Traffic triples in under a minute.\n\nThe HPA from the first example does exactly what it is set up to do, and customers still get errors for three minutes. Follow where those minutes go, what customers and the on-call engineer see, and what the team changes before the next push.",
+      "facts": [
+        [
+          "Before the push",
+          "40 req/s on 2 pods"
+        ],
+        [
+          "After",
+          "120 req/s within 40 s"
+        ],
+        [
+          "What 2 pods can answer",
+          "100 req/s"
+        ],
+        [
+          "Failed requests",
+          "about 3,500 in 3 minutes"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Noon: two pods, and nodes with no room to spare",
+        "subtitle": "12:00:00: a quiet Friday, sized for a quiet Friday",
+        "show": [
+          "client",
+          "lb",
+          "hpa",
+          "app1",
+          "app2"
+        ],
+        "text": "At noon the shop gets **40 requests a second**. The HPA keeps its minimum of 2 pods, at 40% CPU each. Together they can answer 100 a second, so the pool can absorb a rise of 2.5 times. That sounds like plenty.\n\nOne thing is not in the HPA's numbers. To save money the cluster's nodes are packed: every core is reserved by some pod. A new `web` pod needs a free core, and there is none. When a pod cannot be placed, the **Cluster Autoscaler** asks the cloud for one more node, and that takes minutes, not seconds.\n\nAt 12:00:10 the push notification lands on 400,000 phones.",
+        "facts": [
+          [
+            "Traffic",
+            "40 req/s"
+          ],
+          [
+            "Pods",
+            "2 (the minimum), 40% CPU"
+          ],
+          [
+            "Most 2 pods can answer",
+            "100 req/s"
+          ],
+          [
+            "Free cores on the nodes",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "hpa": "min 2, max 4, target 60%",
+          "app2": "40% CPU: room for 2.5 times"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "app1"
+            ],
+            "label": "GET /products",
+            "kind": "request",
+            "info": "Customer → load balancer → pod 1: GET /products"
+          },
+          {
+            "path": [
+              "app1",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Pod 1 → load balancer → customer: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl get hpa web",
+          "text": "NAME   REFERENCE        TARGETS        MINPODS   MAXPODS   REPLICAS   AGE\nweb    Deployment/web   cpu: 40%/60%   2         4         2          41d"
+        }
+      },
+      {
+        "title": "12:00:10: the push lands, and traffic triples",
+        "subtitle": "120 requests a second for a pool that can answer 100",
+        "focus": [
+          "client",
+          "lb",
+          "app1",
+          "app2"
+        ],
+        "text": "Thousands of people tap the notification at once. Within 40 seconds traffic is **120 requests a second**, 60 per pod, and a pod answers 50. Each pod keeps a limit on requests in flight, and when it is full it answers **503** at once rather than let a line grow without end.\n\nSo about **20 requests a second fail**. One customer in six sees \"Something went wrong\" on the sale page and presses reload, which adds a request. The other five get their pages, more slowly: every pod is at its limit.\n\nAt 12:01 the on-call engineer is paged: more than 5% of requests have failed for a minute.",
+        "facts": [
+          [
+            "Traffic",
+            "120 req/s, 60 per pod"
+          ],
+          [
+            "One pod answers",
+            "50 req/s"
+          ],
+          [
+            "Failing",
+            "about 20 req/s, as 503"
+          ],
+          [
+            "Alert",
+            "5xx above 5% for 1 minute"
+          ]
+        ],
+        "callouts": {
+          "app1": "60 arrive, 50 answered: 503",
+          "client": "1 request in 6 fails"
+        },
+        "badges": {
+          "app1": "100% CPU · 503s",
+          "app2": "100% CPU · 503s"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /sale",
+            "kind": "request",
+            "info": "Customer → load balancer: GET /sale, from the notification"
+          },
+          {
+            "path": [
+              "lb",
+              "app1"
+            ],
+            "label": "GET /sale",
+            "kind": "request",
+            "info": "Load balancer → pod 1: forwarded"
+          },
+          {
+            "path": [
+              "app1",
+              "lb"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "Pod 1 → load balancer: 503, its limit of requests in flight is full"
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "Load balancer → customer: 503 Service Unavailable"
+          },
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /sale (reload)",
+            "kind": "retry",
+            "info": "Customer → load balancer: presses reload, one more request"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log",
+          "text": "198.51.100.31 - - [13/Nov/2026:12:00:41 +0000] \"GET /sale HTTP/1.1\" 503\n    rt=0.004 urt=0.003 upstream=10.0.1.11:3000\n198.51.100.47 - - [13/Nov/2026:12:00:41 +0000] \"GET /sale HTTP/1.1\" 200\n    rt=0.611 urt=0.610 upstream=10.0.1.12:3000"
+        }
+      },
+      {
+        "title": "12:00:30: the HPA reads 100%, not 240%",
+        "subtitle": "CPU cannot show how far past full the pods are",
+        "show": [
+          "metrics"
+        ],
+        "focus": [
+          "hpa",
+          "metrics",
+          "app1",
+          "app2"
+        ],
+        "text": "The HPA's next check is at 12:00:30, with CPU that metrics-server collected a few seconds earlier. Both pods read **100%**: each uses its whole core.\n\nThe real demand is 120 requests a second, **240%** of what two pods can answer. But CPU utilisation is usage divided by the CPU request, and these pods' limit equals their request, so the reading stops at 100%. The HPA computes `ceil(2 × 100 / 60) = 4` and sets the Deployment to 4 replicas, its maximum.\n\nFour pods can answer 200 a second, so one round is enough today. Had the push brought 5 times the traffic, 4 pods would also have read 100%. The HPA would then ask for `ceil(4 × 100 / 60) = 7`: one more round, one more lag, and a maximum of 4 that refuses it anyway.",
+        "facts": [
+          [
+            "CPU reading",
+            "100% per pod"
+          ],
+          [
+            "Real demand",
+            "240% of 2 pods"
+          ],
+          [
+            "Formula",
+            "ceil(2 × 100 / 60) = 4"
+          ],
+          [
+            "Replicas",
+            "2 → 4 (the maximum)"
+          ]
+        ],
+        "callouts": {
+          "metrics": "100%: the most CPU can show",
+          "hpa": "replicas 2 → 4"
+        },
+        "badges": {
+          "app1": "100% CPU · 503s",
+          "app2": "100% CPU · 503s"
+        },
+        "packets": [
+          {
+            "path": [
+              "metrics",
+              "app1"
+            ],
+            "label": "CPU use?",
+            "kind": "internal",
+            "info": "metrics-server → pod 1's node: how much CPU does the pod use?"
+          },
+          {
+            "path": [
+              "app1",
+              "metrics"
+            ],
+            "label": "1000m of 1000m",
+            "kind": "response",
+            "info": "Pod 1's node → metrics-server: its whole core, 100% of the request"
+          },
+          {
+            "path": [
+              "hpa",
+              "metrics"
+            ],
+            "label": "CPU of web pods?",
+            "kind": "request",
+            "info": "Autoscaler → metrics API: the CPU of every web pod"
+          },
+          {
+            "path": [
+              "metrics",
+              "hpa"
+            ],
+            "label": "average 100%",
+            "kind": "response",
+            "info": "Metrics API → autoscaler: 100%, the highest a capped pod can read"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl get hpa web --watch",
+          "text": "NAME   REFERENCE        TARGETS         MINPODS   MAXPODS   REPLICAS   AGE\nweb    Deployment/web   cpu: 40%/60%    2         4         2          41d\nweb    Deployment/web   cpu: 100%/60%   2         4         2          41d\nweb    Deployment/web   cpu: 100%/60%   2         4         4          41d"
+        }
+      },
+      {
+        "title": "Two new pods wait for a node that is not there",
+        "subtitle": "12:00:31: Pending, and the Cluster Autoscaler asks for a node",
+        "show": [
+          "app3",
+          "app4"
+        ],
+        "focus": [
+          "hpa",
+          "app3",
+          "app4"
+        ],
+        "text": "Kubernetes creates the two pods at once. The scheduler looks for a node with a free core for each, finds none, and both stay **Pending** with the reason `Insufficient cpu`.\n\nThe **Cluster Autoscaler** notices pods that cannot be placed and asks the cloud for one more node. The cloud starts a virtual machine, it boots, joins the cluster and reports Ready. On this cluster that takes a little over 2 minutes.\n\nThe HPA has done its part. Its status says 4 replicas, because it counts pods that exist, not pods that answer. Only 2 of them are answering.",
+        "facts": [
+          [
+            "New pods",
+            "2, Pending"
+          ],
+          [
+            "Reason",
+            "0/3 nodes: Insufficient cpu"
+          ],
+          [
+            "New node",
+            "about 2 min to Ready"
+          ],
+          [
+            "Pods answering",
+            "still 2"
+          ]
+        ],
+        "callouts": {
+          "app3": "Pending: no node has a free core",
+          "hpa": "asked for 4, counts 4"
+        },
+        "badges": {
+          "app1": "100% CPU · 503s",
+          "app2": "100% CPU · 503s",
+          "app3": "Pending",
+          "app4": "Pending"
+        },
+        "packets": [
+          {
+            "path": [
+              "hpa",
+              "app3"
+            ],
+            "label": "replicas: 4",
+            "kind": "internal",
+            "info": "Autoscaler → pod 3: created, but no node has room for it"
+          },
+          {
+            "path": [
+              "hpa",
+              "app4"
+            ],
+            "label": "replicas: 4",
+            "kind": "internal",
+            "info": "Autoscaler → pod 4: created, and Pending as well"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl get pods -l app=web",
+          "text": "NAME                  READY   STATUS    RESTARTS   AGE\nweb-7d4b9c6f8-2xkqp   1/1     Running   0          6d2h\nweb-7d4b9c6f8-9hztm   1/1     Running   0          6d2h\nweb-7d4b9c6f8-lq7wd   0/1     Pending   0          84s\nweb-7d4b9c6f8-v5r2n   0/1     Pending   0          84s"
+        }
+      },
+      {
+        "title": "Three minutes of 503s",
+        "subtitle": "12:03:20: the new pods finally answer",
+        "focus": [
+          "lb",
+          "app3",
+          "app4"
+        ],
+        "text": "The node is Ready at 12:02:40. It is new, so it has never pulled the shop's image: 25 seconds to download it. Node.js starts, the readiness probe passes, and at **12:03:20** the load balancer sends the two new pods their first requests. Four pods share 120 a second at 60% CPU, and the 503s stop.\n\nThe pods were full from about 12:00:25. For almost three minutes about 20 requests a second failed: some **3,500 requests**, most of them from people who had just tapped a notification to buy something.\n\nAdd up the lag: about 20 seconds before the HPA saw it, 2 minutes for a node, 25 seconds for the image, 15 seconds to start and pass readiness. The HPA's own part was the smallest.",
+        "facts": [
+          [
+            "Node Ready",
+            "12:02:40"
+          ],
+          [
+            "Image pull",
+            "25 s (new node, no cache)"
+          ],
+          [
+            "New pods answer",
+            "12:03:20"
+          ],
+          [
+            "Failed requests",
+            "about 3,500"
+          ]
+        ],
+        "callouts": {
+          "app3": "first request at 12:03:20",
+          "lb": "503s stop: 4 pods at 60%"
+        },
+        "badges": {
+          "app1": "60% CPU",
+          "app2": "60% CPU",
+          "app3": "60% CPU",
+          "app4": "60% CPU"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app3"
+            ],
+            "label": "GET /sale",
+            "kind": "request",
+            "info": "Load balancer → pod 3: its first request, at 12:03:20"
+          },
+          {
+            "path": [
+              "app3",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Pod 3 → load balancer: 200 OK"
+          },
+          {
+            "path": [
+              "lb",
+              "app4"
+            ],
+            "label": "GET /sale",
+            "kind": "request",
+            "info": "Load balancer → pod 4: its first request"
+          },
+          {
+            "path": [
+              "app4",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Pod 4 → load balancer: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "incident timeline   (from the postmortem)",
+          "text": "12:00:10  push lands: 40 -> 120 req/s within 40 s\n12:00:25  2 pods full: about 20 req/s get 503\n12:00:30  HPA reads 100%: replicas 2 -> 4\n12:00:31  2 pods Pending: 0/3 nodes are available: 3 Insufficient cpu\n12:00:45  Cluster Autoscaler asks the cloud for a 4th node\n12:02:40  node Ready, image pull starts (25 s)\n12:03:20  new pods Ready, the load balancer sends them requests"
+        }
+      },
+      {
+        "title": "The fix: be ready before the push",
+        "subtitle": "Start known peaks early, keep room for pods, see demand sooner",
+        "focus": [
+          "hpa",
+          "app3",
+          "app4"
+        ],
+        "text": "The postmortem found no bug. The HPA, the scheduler and the Cluster Autoscaler all worked. The pool was sized for a quiet Friday, and every way to grow it took minutes. Three changes followed.\n\n**A calendar.** Marketing books planned pushes with the platform team, and 15 minutes before one, a job raises the HPA's minimum to 4 and its maximum to 8. The pods are running and warm when the push lands.\n\n**Room for pods.** A few low-priority placeholder pods hold free cores. A real pod pushes one out and starts in seconds, and the Cluster Autoscaler adds a node for the placeholder in the background.\n\n**A better signal.** The HPA scales on requests in flight per pod, through Prometheus Adapter. That number keeps rising past full, where CPU stops at 100%. What still does not fit should be refused quickly: the topic *Load shedding* covers that.",
+        "facts": [
+          [
+            "Planned push",
+            "minimum 4 from 15 min before"
+          ],
+          [
+            "Placeholder pods",
+            "free cores, given up in seconds"
+          ],
+          [
+            "Signal",
+            "requests in flight, not CPU"
+          ],
+          [
+            "Unplanned surges",
+            "headroom, then load shedding"
+          ]
+        ],
+        "callouts": {
+          "hpa": "minimum raised to 4 before the push",
+          "app3": "starts in seconds: room was kept"
+        },
+        "packets": [
+          {
+            "path": [
+              "hpa",
+              "app3"
+            ],
+            "label": "replicas: 4 at 11:45",
+            "kind": "internal",
+            "info": "Autoscaler → pod 3: started at 11:45, on a core a placeholder pod held"
+          },
+          {
+            "path": [
+              "hpa",
+              "app4"
+            ],
+            "label": "replicas: 4 at 11:45",
+            "kind": "internal",
+            "info": "Autoscaler → pod 4: started at 11:45 as well"
+          }
+        ],
+        "artefact": {
+          "title": "release-calendar job, 11:45 on the day of a push",
+          "text": "$ kubectl patch hpa web -p '{\"spec\":{\"minReplicas\":4,\"maxReplicas\":8}}'\nhorizontalpodautoscaler.autoscaling/web patched\n$ kubectl get hpa web          # a minute later\nNAME   REFERENCE        TARGETS        MINPODS   MAXPODS   REPLICAS   AGE\nweb    Deployment/web   cpu: 20%/60%   4         8         4          48d"
+        }
+      },
+      {
+        "title": "The next push, at four pods",
+        "subtitle": "A week later: the same push, and no errors",
+        "text": "A week later marketing sends the same push, booked in the calendar. At 11:45 the minimum goes to 4. Two pods start on cores the placeholder pods were holding, and are ready in 15 seconds. At noon 4 pods run at 20% CPU.\n\nThe push brings 120 requests a second again: 30 per pod, 60% CPU. Nothing is refused. If the crowd had been bigger, the HPA could go to 8, and requests in flight would have told it the moment pods filled up.\n\nThe price is 2 extra pods for the 15 minutes before the push and the hour of the sale, plus the cores the placeholders hold: a few dollars a sale. Against 3,500 failed requests from people about to buy, the team took it.",
+        "facts": [
+          [
+            "11:45",
+            "minimum 4, pods ready in 15 s"
+          ],
+          [
+            "12:00",
+            "120 req/s on 4 pods, 60% CPU"
+          ],
+          [
+            "503s",
+            "0"
+          ],
+          [
+            "Extra cost",
+            "2 pods for about 75 minutes"
+          ]
+        ],
+        "callouts": {
+          "lb": "120 req/s, nothing refused",
+          "hpa": "room to go to 8 if needed"
+        },
+        "badges": {
+          "app1": "60% CPU",
+          "app2": "60% CPU",
+          "app3": "60% CPU",
+          "app4": "60% CPU"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /sale",
+            "kind": "request",
+            "info": "Customer → load balancer: GET /sale, from the notification"
+          },
+          {
+            "path": [
+              "lb",
+              "app4"
+            ],
+            "label": "GET /sale",
+            "kind": "request",
+            "info": "Load balancer → pod 4: forwarded"
+          },
+          {
+            "path": [
+              "app4",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Pod 4 → load balancer: 200 OK at 60% CPU"
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Load balancer → customer: 200 OK, the sale page"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "headroom-costs",
+    "title": "Headroom, flapping and scaling ahead",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "Finance wants a smaller bill. A higher target and a faster scale-down both save a little and cost errors. Scheduling and forecasting buy the same safety for less.",
+    "overview": {
+      "text": "Every pod kept for safety costs money every hour. Every pod not kept is a bet that the lag will be short and the next jump small. Finance has asked the team to cut the cluster bill.\n\nThis example tries the two obvious savings, a higher target and a faster scale-down, and shows what each one risks. Then it looks at cheaper ways to buy the same safety: scaling down slowly, scaling on a schedule, and predicting the peak.",
+      "facts": [
+        [
+          "One pod",
+          "1 core, say $35 a month"
+        ],
+        [
+          "Today",
+          "2 to 4 pods, target 60%"
+        ],
+        [
+          "Fixed pool for the peak",
+          "4 pods: $140 a month"
+        ],
+        [
+          "The ask",
+          "a smaller bill, same errors"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "What the target buys",
+        "subtitle": "Headroom is the jump the old pods absorb during the lag",
+        "show": [
+          "client",
+          "lb",
+          "hpa",
+          "app1",
+          "app2",
+          "app3",
+          "app4"
+        ],
+        "text": "A target is a promise about the lag. A pod running at a 60% target can take **1 ÷ 0.6 = 1.67 times** its load before it is full. So traffic can rise by two thirds while new pods start, and nobody gets an error.\n\nRaise the target and the pool gets smaller and cheaper, but the jump it can absorb shrinks fast. At 80% a rise of a quarter fills every pod. At 50% the pool survives traffic doubling. Notice also that at the evening peak 60% and 80% both need 3 pods: a higher target saves pods in the hours between, not at the top.\n\nSo the right target depends on two things you can measure: how fast your traffic can jump, and how long a new pod takes to answer.",
+        "facts": [
+          [
+            "Target 50%",
+            "absorbs a doubling"
+          ],
+          [
+            "Target 60%",
+            "absorbs +67%"
+          ],
+          [
+            "Target 80%",
+            "absorbs +25%"
+          ],
+          [
+            "Peak pods at 60% and 80%",
+            "3 either way"
+          ]
+        ],
+        "callouts": {
+          "hpa": "the target sets the headroom",
+          "app1": "at 60%: room for +67%"
+        },
+        "artefact": {
+          "title": "headroom.txt",
+          "text": "target   full at    jump absorbed   pods for a 90 req/s peak\n 50%     2.0 x        +100%         ceil(90 / 25) = 4\n 60%     1.67 x        +67%         ceil(90 / 30) = 3\n 70%     1.43 x        +43%         ceil(90 / 35) = 3\n 80%     1.25 x        +25%         ceil(90 / 40) = 3"
+        }
+      },
+      {
+        "title": "At 80%, a jump of a third fills every pod",
+        "subtitle": "Thursday 20:30: a TV mention, and a lag of 40 seconds",
+        "focus": [
+          "lb",
+          "app1",
+          "app2",
+          "app3"
+        ],
+        "text": "The team tries an 80% target for a week. On Thursday evening traffic sits at 80 requests a second, and 80% lets **2 pods** carry it, 40 each, where the 60% target ran 3. One pod-hour saved for every hour like this.\n\nAt 20:30 a TV show mentions the shop and traffic rises by 30%, to **104 requests a second**, in 20 seconds. That is 52 per pod, and a pod answers 50. For the 40 seconds until a third pod answers, about 4 requests a second get a 503: some 150 failed requests. With the 60% target, the same jump would have left 3 pods at about 70% CPU.\n\nThe saving was real, and so was the cost. It arrives as errors on the busiest evenings instead of on the bill.",
+        "facts": [
+          [
+            "80% target",
+            "2 pods for 80 req/s"
+          ],
+          [
+            "60% target",
+            "3 pods for 80 req/s"
+          ],
+          [
+            "Jump",
+            "+30% in 20 s"
+          ],
+          [
+            "Failed at 80%",
+            "about 150 requests"
+          ]
+        ],
+        "callouts": {
+          "app1": "52 arrive, 50 answered",
+          "lb": "about 4 req/s get 503 for 40 s"
+        },
+        "badges": {
+          "app1": "100% CPU",
+          "app2": "100% CPU",
+          "app3": "starting"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /products",
+            "kind": "request",
+            "info": "Customer → load balancer: GET /products, after the TV mention"
+          },
+          {
+            "path": [
+              "lb",
+              "app1"
+            ],
+            "label": "GET /products",
+            "kind": "request",
+            "info": "Load balancer → pod 1: forwarded"
+          },
+          {
+            "path": [
+              "app1",
+              "lb"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "Pod 1 → load balancer: 503, its limit of requests in flight is full"
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "Load balancer → customer: 503 Service Unavailable"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl get hpa web --watch   (target 80%)",
+          "text": "NAME   REFERENCE        TARGETS         MINPODS   MAXPODS   REPLICAS   AGE\nweb    Deployment/web   cpu: 80%/80%    2         4         2          48d\nweb    Deployment/web   cpu: 100%/80%   2         4         2          48d\nweb    Deployment/web   cpu: 100%/80%   2         4         3          48d\nweb    Deployment/web   cpu: 69%/80%    2         4         3          48d"
+        }
+      },
+      {
+        "title": "Scaling down at every dip: the pool flaps",
+        "subtitle": "Someone sets the scale-down window to 0",
+        "focus": [
+          "hpa",
+          "app3"
+        ],
+        "text": "The second saving: pods stay 5 minutes after every peak, because of the stabilisation window. Someone sets `stabilizationWindowSeconds: 0` for scale-down, so the HPA removes a pod as soon as one reading allows it.\n\nThe shop's evening traffic is not smooth: it wobbles between about 60 and 85 requests a second every few minutes. Now each dip removes the third pod and each rise asks for it back. The events show the count going 3, 2, 3, 2. Every returning pod pays the lag again while the two old pods run hot, and a fresh Node.js process answers its first requests slowly, before its code is optimised and its caches are full.\n\nThe pool **flaps**. The bill barely moves, because the pod is gone only a few minutes at a time, and the evening gets more slow and failed requests than before.",
+        "facts": [
+          [
+            "Scale-down window",
+            "0 s instead of 300 s"
+          ],
+          [
+            "Traffic",
+            "wobbles between 60 and 85 req/s"
+          ],
+          [
+            "Pod count",
+            "3, 2, 3, 2 every few minutes"
+          ],
+          [
+            "Saved",
+            "a few pod-minutes a night"
+          ]
+        ],
+        "callouts": {
+          "hpa": "removes a pod at every dip",
+          "app3": "stopped, started, stopped again"
+        },
+        "badges": {
+          "app3": "started 3 times tonight"
+        },
+        "packets": [
+          {
+            "path": [
+              "hpa",
+              "app3"
+            ],
+            "label": "replicas: 2",
+            "kind": "internal",
+            "info": "Autoscaler → pod 3: a dip to 60 req/s, so the pod is stopped at once"
+          },
+          {
+            "path": [
+              "hpa",
+              "app3"
+            ],
+            "label": "replicas: 3",
+            "kind": "internal",
+            "info": "Autoscaler → pod 3: two minutes later, back to 85 req/s, so a new pod starts"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl describe hpa web   (events, trimmed)",
+          "text": "  Reason             Age   Message\n  SuccessfulRescale  14m   New size: 3; reason: cpu resource ... above target\n  SuccessfulRescale  12m   New size: 2; reason: All metrics below target\n  SuccessfulRescale  10m   New size: 3; reason: cpu resource ... above target\n  SuccessfulRescale  7m    New size: 2; reason: All metrics below target\n  SuccessfulRescale  5m    New size: 3; reason: cpu resource ... above target"
+        }
+      },
+      {
+        "title": "Go down slowly: a window and a rate limit",
+        "subtitle": "A few pod-minutes buy a steady pool",
+        "focus": [
+          "hpa"
+        ],
+        "text": "The fix is to put the default back, and to go one step further. The scale-down **window of 300 seconds** removes a pod only when every recommendation for 5 minutes agreed. A **policy** then limits how fast the pool shrinks: at most 1 pod a minute, so a sudden quiet spell does not halve it at once.\n\nScale-up stays as it is: no window, and by default the HPA may double the pods, or add 4, every 15 seconds, whichever is more. Growing late costs errors. Shrinking late costs a few pod-minutes.\n\nThat asymmetry holds for every autoscaler, not only Kubernetes: **scale up fast, scale down slowly**.",
+        "facts": [
+          [
+            "Scale-down window",
+            "300 s"
+          ],
+          [
+            "Scale-down rate",
+            "at most 1 pod per 60 s"
+          ],
+          [
+            "Scale-up (default)",
+            "+100% or +4 pods per 15 s"
+          ],
+          [
+            "Cost",
+            "a few pod-minutes after each peak"
+          ]
+        ],
+        "callouts": {
+          "hpa": "up fast, down slowly"
+        },
+        "artefact": {
+          "title": "web-hpa.yaml   (spec.behavior)",
+          "text": "behavior:\n  scaleDown:\n    stabilizationWindowSeconds: 300   # highest wish of the last 5 min\n    policies:\n    - type: Pods\n      value: 1\n      periodSeconds: 60               # remove at most 1 pod a minute"
+        }
+      },
+      {
+        "title": "Peaks you know about: scale on a schedule",
+        "subtitle": "The evening peak comes every day at the same time",
+        "focus": [
+          "hpa",
+          "app3"
+        ],
+        "text": "Some peaks are no surprise. Every day the shop goes past 60 requests a second at about 19:00 and drops below it after 22:00. Waiting for CPU to notice means every evening starts with a lag.\n\nA **schedule** removes it. With KEDA, a cron trigger asks for 3 pods from 18:45 to 22:15, and a CPU trigger next to it keeps the usual target tracking. KEDA runs both through one HPA, which takes the higher of the two. The evening starts with 3 warm pods, and a busy evening can still grow to 4.\n\nThe cost is a third pod for 3.5 hours a day, including some quiet minutes at each end. The same idea covers known events: a sale, a launch, a push notification in the calendar.",
+        "facts": [
+          [
+            "Scheduled",
+            "3 pods, 18:45 to 22:15"
+          ],
+          [
+            "CPU trigger",
+            "still 60%, up to the max"
+          ],
+          [
+            "The HPA takes",
+            "the higher of the two"
+          ],
+          [
+            "Extra cost",
+            "1 pod for 3.5 hours a day"
+          ]
+        ],
+        "callouts": {
+          "hpa": "3 pods from 18:45, whatever CPU says",
+          "app3": "warm before the evening starts"
+        },
+        "packets": [
+          {
+            "path": [
+              "hpa",
+              "app3"
+            ],
+            "label": "replicas: 3 at 18:45",
+            "kind": "internal",
+            "info": "Autoscaler → pod 3: started at 18:45 by the schedule, before the rise"
+          }
+        ],
+        "artefact": {
+          "title": "keda-scaledobject.yaml   (the triggers)",
+          "text": "  triggers:\n  - type: cron\n    metadata:\n      timezone: Etc/UTC\n      start: 45 18 * * *\n      end: 15 22 * * *\n      desiredReplicas: \"3\"\n  - type: cpu\n    metricType: Utilization\n    metadata: {value: \"60\"}"
+        }
+      },
+      {
+        "title": "Peaks that repeat: predict them",
+        "subtitle": "Forecast from weeks of history, and scale ahead by the lag",
+        "focus": [
+          "hpa",
+          "lb"
+        ],
+        "text": "A schedule is written by hand, and it goes stale as the shop grows. **Predictive scaling** learns it instead. It reads weeks of history, forecasts the coming hours, and asks for capacity early enough to cover the lag: if a pod takes 40 seconds to answer, it is asked for a minute before it is needed.\n\nThe forecast should be made on **requests per second**, not on CPU. CPU depends on how many pods are running, so it changes with the very scaling it is meant to predict. Traffic does not.\n\nAWS EC2 Auto Scaling has predictive scaling built in. Netflix built its own in 2013, called Scryer: it is this topic's Real world step. In both, reactive scaling stays on, because a forecast cannot see a TV mention coming.",
+        "facts": [
+          [
+            "Forecast from",
+            "weeks of requests per second"
+          ],
+          [
+            "Scale ahead by",
+            "the lag, plus a margin"
+          ],
+          [
+            "Built in",
+            "AWS EC2 Auto Scaling"
+          ],
+          [
+            "Still needed",
+            "reactive scaling, for surprises"
+          ]
+        ],
+        "callouts": {
+          "lb": "requests per second: what to forecast",
+          "hpa": "pods asked for before the rise"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /products",
+            "kind": "request",
+            "info": "Customer → load balancer: one of the requests the forecast counts"
+          },
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /products",
+            "kind": "request",
+            "info": "Load balancer → pod 2: forwarded"
+          },
+          {
+            "path": [
+              "app2",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Pod 2 → load balancer: 200 OK"
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Load balancer → customer: 200 OK"
+          }
+        ]
+      },
+      {
+        "title": "Buy the cheapest safety for each kind of peak",
+        "subtitle": "Schedule what you know, predict what repeats, keep room for the rest",
+        "text": "Headroom is the most expensive way to be safe: you pay for it every hour, to cover a jump that comes a few times a month. So spend it last.\n\nPeaks you **know** about get a schedule. Peaks that **repeat** get a forecast. Scaling **down** waits, so the pool does not flap. What is left is the true surprise, and for that the target keeps some room, sized from how fast your traffic can jump and how long a new pod takes to answer. Shorten that lag, with faster starts and spare room on the nodes, and you can afford a higher target.\n\nWhat no amount of room covers, the pods should refuse quickly rather than fall over.",
+        "facts": [
+          [
+            "Known peaks",
+            "a schedule"
+          ],
+          [
+            "Repeating peaks",
+            "a forecast"
+          ],
+          [
+            "Surprises",
+            "the target's headroom"
+          ],
+          [
+            "Beyond that",
+            "refuse fast (load shedding)"
+          ]
+        ],
+        "callouts": {
+          "hpa": "schedule, forecast, then target",
+          "app4": "kept for surprises only"
+        }
+      }
+    ]
+  }
+]

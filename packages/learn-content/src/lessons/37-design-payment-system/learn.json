@@ -1,0 +1,247 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "An outside company charges the card",
+        "subtitle": "The shop saves the payment, then asks the PSP. It answers in about a second.",
+        "focus": ["app", "pay", "psp", "ledger"],
+        "callouts": { "psp": "an outside company, across a network" },
+        "packets": [
+          { "path": ["app", "pay"], "label": "POST /v1/payments", "kind": "request", "info": "A customer taps Pay: 25.00 for order 6117." },
+          { "path": ["pay", "ledger"], "label": "INSERT payment created", "kind": "request", "info": "The payment is saved before any money moves." },
+          { "path": ["pay", "psp"], "label": "POST /v1/charges + key", "kind": "request", "info": "The payment service asks the PSP to charge the card." },
+          { "path": ["psp", "pay"], "label": "200 · captured", "kind": "response", "info": "The PSP answers after 1.1 s: the card is charged." },
+          { "path": ["pay", "app"], "label": "201 · Paid", "kind": "response", "info": "The phone shows Paid." }
+        ]
+      },
+      {
+        "title": "Sometimes the answer comes too late",
+        "subtitle": "A timeout does not mean not charged. It means: I do not know.",
+        "focus": ["app", "pay", "psp"],
+        "callouts": { "pay": "stopped waiting after 10 s", "psp": "charged the card, after 14 s" },
+        "packets": [
+          { "path": ["pay", "psp"], "label": "POST /v1/charges + key", "kind": "request", "info": "The same call on a slow evening." },
+          { "path": ["psp", "pay"], "label": "200 · captured (14 s)", "kind": "response", "drop": true, "info": "The yes arrives 4 s after the service stopped waiting. Nobody hears it." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Requirements and numbers",
+    "steps": [
+      {
+        "title": "Three things it must never do",
+        "subtitle": "Lose a payment, charge twice, or leave a cent unexplained.",
+        "callouts": { "ledger": "never lost: saved before the charge", "psp": "never twice: one purchase, one charge", "recon": "every cent can be explained" },
+        "packets": [
+          { "path": ["app", "pay", "ledger"], "label": "pay_9001 · created", "kind": "request", "info": "Every payment is recorded before the card is touched." },
+          { "path": ["pay", "psp", "pay"], "label": "1 charge · 25.00", "kind": "response", "info": "One purchase is one charge, however often a request is repeated." },
+          { "path": ["recon", "ledger", "recon"], "label": "0 mismatches", "kind": "internal", "info": "Every movement is checked against the PSP's own record." }
+        ]
+      },
+      {
+        "title": "170,000 payments a day is only 2 a second",
+        "subtitle": "The volume is small. The cost of one mistake is large.",
+        "badges": { "app": "170,000 payments a day", "pay": "2 / s · 20 / s at peak" },
+        "callouts": { "pay": "correct first, fast second" },
+        "packets": [
+          { "path": ["app", "pay"], "label": "POST /v1/payments", "kind": "request", "info": "One payment this second." },
+          { "path": ["app", "pay"], "label": "POST /v1/payments", "kind": "request", "info": "And a second one. One server handles this load with ease." },
+          { "path": ["pay", "app"], "label": "201 · Paid", "kind": "response", "info": "So the design spends its effort on being right, not on being fast." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "State machine",
+    "steps": [
+      {
+        "title": "A payment is a row with a state",
+        "subtitle": "It starts as created, before the card is touched.",
+        "focus": ["app", "pay", "ledger"],
+        "badges": { "ledger": "pay_9001 · created" },
+        "packets": [
+          { "path": ["app", "pay"], "label": "POST /v1/payments", "kind": "request", "info": "The customer taps Pay 25.00." },
+          { "path": ["pay", "ledger"], "label": "INSERT payment created", "kind": "request", "info": "The service saves pay_9001 in state created." },
+          { "path": ["ledger", "pay"], "label": "INSERT 0 1", "kind": "response", "info": "One row stored." }
+        ]
+      },
+      {
+        "title": "Allowed: created → authorised → captured",
+        "subtitle": "The issuer reserves the money, then the shop asks for it.",
+        "focus": ["pay", "psp", "ledger"],
+        "badges": { "ledger": "pay_9001 · captured" },
+        "callouts": { "ledger": "UPDATE 1: the move was allowed" },
+        "packets": [
+          { "path": ["pay", "psp", "pay"], "label": "200 · captured", "kind": "response", "info": "The PSP authorises and captures the charge." },
+          { "path": ["pay", "ledger"], "label": "UPDATE … captured", "kind": "request", "info": "Move pay_9001 to captured, if its state is created or unknown." },
+          { "path": ["ledger", "pay"], "label": "UPDATE 1", "kind": "response", "info": "The state was created, so the row moves." }
+        ]
+      },
+      {
+        "title": "Refused: failed never changes again",
+        "subtitle": "A late webhook cannot move a payment out of a final state.",
+        "focus": ["psp", "queue", "worker", "ledger"],
+        "badges": { "ledger": "pay_9101 · failed" },
+        "callouts": { "worker": "failed is final: refuses the event" },
+        "packets": [
+          { "path": ["psp", "queue", "worker"], "label": "webhook: captured", "kind": "request", "info": "A webhook says pay_9101 was captured. The shop has it as failed." },
+          { "path": ["worker", "ledger"], "label": "UPDATE … captured", "kind": "request", "info": "The worker tries the same guarded move." },
+          { "path": ["ledger", "worker"], "label": "UPDATE 0", "kind": "error", "info": "No row moved: failed to captured is not an allowed move." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "The unknown state",
+    "steps": [
+      {
+        "title": "No answer in 10 s: unknown, not failed",
+        "subtitle": "The customer is told the truth: we are confirming your payment.",
+        "focus": ["app", "pay", "psp", "ledger"],
+        "badges": { "ledger": "pay_9201 · unknown" },
+        "callouts": { "pay": "timeout = unknown, not failed", "app": "Confirming your payment" },
+        "packets": [
+          { "path": ["pay", "psp"], "label": "POST /v1/charges + key", "kind": "request", "info": "The service asks the PSP to charge 25.00 for pay_9201." },
+          { "path": ["psp", "pay"], "label": "200 · captured (late)", "kind": "response", "drop": true, "info": "The answer misses the 10 seconds. The service cannot know what happened." },
+          { "path": ["pay", "ledger"], "label": "UPDATE … unknown", "kind": "internal", "info": "It does not guess. The payment goes to unknown." },
+          { "path": ["pay", "app"], "label": "Confirming your payment", "kind": "response", "info": "The phone does not say failed, so the customer does not pay again." }
+        ]
+      },
+      {
+        "title": "Then the service finds out",
+        "subtitle": "It asks again, or the webhook brings the answer: captured.",
+        "focus": ["pay", "psp", "queue", "worker", "ledger"],
+        "badges": { "ledger": "pay_9201 · captured" },
+        "callouts": { "app": "Confirming…, then Paid", "worker": "unknown → captured: allowed" },
+        "packets": [
+          { "path": ["psp", "queue"], "label": "webhook: captured", "kind": "request", "info": "The PSP reports the result a second way: it calls the shop." },
+          { "path": ["queue", "worker"], "label": "payment.captured", "kind": "internal", "info": "The event reaches the worker." },
+          { "path": ["worker", "ledger"], "label": "UPDATE … captured", "kind": "request", "info": "The worker moves pay_9201 from unknown to captured and books it." },
+          { "path": ["ledger", "worker"], "label": "UPDATE 1", "kind": "response", "info": "Now the shop knows: the card was charged once, and it is recorded." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Idempotency key to the PSP",
+    "steps": [
+      {
+        "title": "Without a key, asking again charges again",
+        "subtitle": "The PSP cannot tell a repeat from a new purchase.",
+        "focus": ["pay", "psp"],
+        "badges": { "psp": "2 charges · 50.00" },
+        "callouts": { "psp": "second charge: 25.00 more" },
+        "packets": [
+          { "path": ["pay", "psp"], "label": "POST /v1/charges", "kind": "request", "info": "Charge 25.00, with no idempotency key." },
+          { "path": ["psp", "pay"], "label": "200 · captured (late)", "kind": "response", "drop": true, "info": "The PSP charged the card, but the answer came too late." },
+          { "path": ["pay", "psp"], "label": "POST /v1/charges (again)", "kind": "retry", "info": "The same call again. To the PSP it looks like a new charge." },
+          { "path": ["psp", "pay"], "label": "200 · captured", "kind": "response", "info": "The card is charged a second time." }
+        ]
+      },
+      {
+        "title": "With the same key: the first answer again",
+        "subtitle": "The key is the payment's own id, so asking again is safe.",
+        "focus": ["app", "pay", "psp", "ledger"],
+        "badges": { "psp": "1 charge · 25.00" },
+        "callouts": { "psp": "same key again = same answer, no charge" },
+        "packets": [
+          { "path": ["pay", "psp"], "label": "POST /v1/charges + key", "kind": "request", "info": "Charge 25.00, with Idempotency-Key pay_9201." },
+          { "path": ["psp", "pay"], "label": "200 · captured (late)", "kind": "response", "drop": true, "info": "Again the answer comes too late." },
+          { "path": ["pay", "psp"], "label": "POST /v1/charges + same key", "kind": "retry", "info": "One second later the service asks again, with the same key." },
+          { "path": ["psp", "pay"], "label": "200 · captured (same)", "kind": "response", "info": "The PSP returns the first result and charges nothing new." },
+          { "path": ["pay", "ledger"], "label": "BEGIN … COMMIT", "kind": "request", "info": "The service books the payment as captured." },
+          { "path": ["pay", "app"], "label": "201 · Paid", "kind": "response", "info": "The customer waited a little longer and paid once." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Webhooks",
+    "steps": [
+      {
+        "title": "The PSP calls the shop: 200 at once",
+        "subtitle": "The endpoint only queues the event. The work happens later.",
+        "focus": ["psp", "queue", "worker", "ledger"],
+        "callouts": { "queue": "answered 200, work queued", "worker": "evt_7Hq2 is new: handle it" },
+        "packets": [
+          { "path": ["psp", "queue"], "label": "webhook evt_7Hq2", "kind": "request", "info": "An HTTP POST from the PSP: payment.captured for pay_9001." },
+          { "path": ["queue", "psp"], "label": "200", "kind": "response", "info": "The endpoint answers at once and puts the event in the queue." },
+          { "path": ["queue", "worker"], "label": "evt_7Hq2", "kind": "internal", "info": "The queue delivers the event to the worker." },
+          { "path": ["worker", "ledger"], "label": "INSERT event evt_7Hq2", "kind": "request", "info": "The worker records the event id, then applies the event." },
+          { "path": ["ledger", "worker"], "label": "INSERT 0 1", "kind": "response", "info": "The id is new, so it is stored." }
+        ]
+      },
+      {
+        "title": "The same webhook again: skipped",
+        "subtitle": "Webhooks may arrive late, twice or out of order.",
+        "focus": ["psp", "queue", "worker", "ledger"],
+        "badges": { "worker": "1 duplicate skipped" },
+        "callouts": { "worker": "seen evt_7Hq2 already: skip" },
+        "packets": [
+          { "path": ["psp", "queue", "worker"], "label": "webhook evt_7Hq2", "kind": "retry", "info": "The PSP delivers the same event a second time." },
+          { "path": ["worker", "ledger"], "label": "INSERT event evt_7Hq2", "kind": "request", "info": "The worker tries to record the event id again." },
+          { "path": ["ledger", "worker"], "label": "already stored", "kind": "error", "info": "The id has a unique key, so the repeat is found and nothing is booked twice." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Double-entry ledger",
+    "steps": [
+      {
+        "title": "One payment, two entries, one transaction",
+        "subtitle": "A debit and an equal credit: together they sum to zero.",
+        "focus": ["pay", "ledger"],
+        "callouts": { "ledger": "two entries, one transaction" },
+        "packets": [
+          { "path": ["pay", "ledger"], "label": "debit psp_receivable 25.00", "kind": "internal", "info": "Money the PSP now owes the shop." },
+          { "path": ["pay", "ledger"], "label": "credit sales 25.00", "kind": "internal", "info": "The same amount, credited to sales." },
+          { "path": ["ledger", "pay"], "label": "COMMIT", "kind": "response", "info": "Both entries are saved together, or neither is." }
+        ]
+      },
+      {
+        "title": "A mistake is reversed, never edited",
+        "subtitle": "Entries are only added, so every balance can be explained line by line.",
+        "focus": ["pay", "ledger"],
+        "callouts": { "ledger": "insert only: nothing is overwritten" },
+        "packets": [
+          { "path": ["pay", "ledger"], "label": "SELECT … credit:902", "kind": "request", "info": "Customer 902 has 25.00 too much credit. List every entry on the account." },
+          { "path": ["ledger", "pay"], "label": "3 rows", "kind": "response", "info": "The history shows it: the same refund was booked twice." },
+          { "path": ["pay", "ledger"], "label": "INSERT reversal", "kind": "request", "info": "A new transaction takes the extra 25.00 back. The mistake stays visible." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Reconciliation",
+    "steps": [
+      {
+        "title": "Every morning: the PSP's file against ours",
+        "subtitle": "The settlement file is compared with the ledger, line by line.",
+        "focus": ["recon", "psp", "ledger"],
+        "callouts": { "recon": "PSP's record vs ours: 0 differences" },
+        "packets": [
+          { "path": ["recon", "psp"], "label": "GET settlement file", "kind": "request", "info": "06:00: the job downloads yesterday's settlement file." },
+          { "path": ["psp", "recon"], "label": "170,412 lines", "kind": "response", "info": "Every charge and refund the PSP made for the shop." },
+          { "path": ["recon", "ledger"], "label": "SELECT 13 Nov entries", "kind": "request", "info": "The job reads the ledger for the same day." },
+          { "path": ["ledger", "recon"], "label": "170,412 rows", "kind": "response", "info": "One booking for every line, all equal: 0 mismatches." }
+        ]
+      },
+      {
+        "title": "A mismatch: charged there, not booked here",
+        "subtitle": "Found by the job the next morning, before the customer finds it.",
+        "focus": ["recon", "psp", "ledger"],
+        "badges": { "psp": "pay_9101 · captured", "ledger": "pay_9101 · failed" },
+        "callouts": { "recon": "38 payments the PSP has and we don't" },
+        "packets": [
+          { "path": ["psp", "recon"], "label": "pay_9101 captured", "kind": "response", "info": "The file lists pay_9101: captured, 25.00." },
+          { "path": ["recon", "ledger"], "label": "SELECT pay_9101", "kind": "request", "info": "What does the shop have for pay_9101?" },
+          { "path": ["ledger", "recon"], "label": "failed · no entries", "kind": "error", "info": "Failed, and nothing booked: a lost charge." },
+          { "path": ["recon", "psp"], "label": "refund pay_9101", "kind": "internal", "info": "The customer had paid again, so this charge is refunded." }
+        ]
+      }
+    ]
+  }
+]

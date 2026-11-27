@@ -1,0 +1,782 @@
+[
+  {
+    "id": "defaults",
+    "title": "A rollout with no preStop",
+    "summary": "SIGTERM comes at once while Envoy still routes to the pod for 2 s, and the grace period is shorter than the slowest request: 3 failures.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "SIGTERM comes at once while Envoy still routes to the pod for 2 s, and the grace period is shorter than the slowest request: 3 failures. One pod of a Go orders API is deleted behind Envoy while four requests are in flight and new ones arrive every second.",
+      "facts": [
+        [
+          "Grace period",
+          "5 s"
+        ],
+        [
+          "preStop sleep",
+          "0 s"
+        ],
+        [
+          "Failed requests",
+          "3"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The pod is deleted",
+        "subtitle": "A rollout replaces it.",
+        "show": [
+          "users",
+          "envoy",
+          "control",
+          "old",
+          "new"
+        ],
+        "focus": [
+          "control",
+          "old"
+        ],
+        "text": "A rollout of the orders Deployment deletes pod **orders-7f9c4-x2kq9**. Kubernetes marks it Terminating, starts the 5 s grace period and begins removing it from the EndpointSlice. At that moment four requests are in flight on it, with 1, 2, 4 and 8 seconds of work left; the 8 s one is a CSV export.",
+        "callouts": {
+          "old": "Terminating"
+        },
+        "facts": [
+          [
+            "Grace period",
+            "5 s"
+          ],
+          [
+            "In flight",
+            "4"
+          ]
+        ],
+        "artefact": {
+          "title": "kubectl get pods",
+          "text": "NAME                  READY  STATUS\norders-7f9c4-x2kq9    1/1    Terminating\norders-7f9c4-p8z2m    1/1    Running"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "old"
+            ],
+            "label": "SIGTERM",
+            "kind": "internal",
+            "info": "Termination starts."
+          }
+        ]
+      },
+      {
+        "title": "SIGTERM at once",
+        "subtitle": "SIGTERM at 0 s.",
+        "show": [],
+        "focus": [
+          "control",
+          "old"
+        ],
+        "text": "There is no preStop hook, so the kubelet sends SIGTERM straight away. The Go server catches it and calls `srv.Shutdown`, which closes its listener at **0 s**: from now on, new connections to this pod are refused, while requests already running carry on.",
+        "callouts": {
+          "old": "SIGTERM at 0 s"
+        },
+        "facts": [
+          [
+            "preStop sleep",
+            "0 s"
+          ],
+          [
+            "SIGTERM at",
+            "0 s"
+          ]
+        ],
+        "artefact": {
+          "title": "Pod log",
+          "text": "0s: SIGTERM received\n0s: shutting down, listener closed"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "old"
+            ],
+            "label": "SIGTERM",
+            "kind": "internal",
+            "info": "Signal delivered to the container."
+          }
+        ]
+      },
+      {
+        "title": "Envoy catches up",
+        "subtitle": "After 2 s.",
+        "show": [],
+        "focus": [
+          "envoy",
+          "old",
+          "new"
+        ],
+        "text": "The EndpointSlice change reaches Envoy after **2 s**. Until then it sends new requests to the old pod: the one at 1 s is refused (503 UF), the one at 2 s is refused (503 UF). After that, all new traffic goes to the new pod.",
+        "callouts": {
+          "envoy": "updated at 2 s"
+        },
+        "facts": [
+          [
+            "Late requests",
+            "2"
+          ],
+          [
+            "Refused",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Envoy access log",
+          "text": "[+1s] \"GET /orders HTTP/1.1\" 503 UF\n[+2s] \"GET /orders HTTP/1.1\" 503 UF"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "envoy"
+            ],
+            "label": "EndpointSlice",
+            "kind": "internal",
+            "info": "The old pod is removed from the list."
+          },
+          {
+            "path": [
+              "users",
+              "envoy",
+              "new"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "New traffic goes to the new pod."
+          }
+        ]
+      },
+      {
+        "title": "Draining",
+        "subtitle": "3 requests complete.",
+        "show": [],
+        "focus": [
+          "old"
+        ],
+        "text": "Inside the old pod, `Shutdown` has closed the listener and now waits for the requests it already accepted, without interrupting them. in-flight 1 finishes at 1 s, in-flight 2 finishes at 2 s, in-flight 3 finishes at 4 s. The export needs until 8 s.",
+        "callouts": {
+          "old": "Completed requests: 3"
+        },
+        "facts": [
+          [
+            "Completed",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "main.go",
+          "text": "ctx, cancel := context.WithTimeout(\n    context.Background(), grace-time.Second)\ndefer cancel()\nsrv.Shutdown(ctx)"
+        },
+        "packets": [
+          {
+            "path": [
+              "old",
+              "envoy",
+              "users"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "A request in flight completes."
+          }
+        ]
+      },
+      {
+        "title": "SIGKILL",
+        "subtitle": "1 cut off.",
+        "show": [],
+        "focus": [
+          "control",
+          "old",
+          "users"
+        ],
+        "text": "At **5 s** the grace period is over. The kubelet sends SIGKILL, which cannot be caught, and 1 request still running is cut off. Envoy logs the export as a 503 with the UC flag, upstream connection termination, and the user has to start it again.",
+        "callouts": {
+          "control": "SIGKILL at 5 s"
+        },
+        "facts": [
+          [
+            "Killed",
+            "1"
+          ],
+          [
+            "Refused",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Events",
+          "text": "Normal  Killing  Stopping container orders\n5s: SIGKILL, 1 cut off"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "old"
+            ],
+            "label": "SIGKILL",
+            "kind": "error",
+            "info": "The deadline has passed."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "3 failed requests.",
+        "text": "The pod got SIGTERM at 0 s, Envoy stopped routing to it at 2 s and the deadline was 5 s. Requests that arrived after SIGTERM were refused (2); requests still running at the deadline were killed (1). A clean shutdown needs SIGTERM after the routes move and a deadline after the slowest request. Result: **3 failed requests**.",
+        "callouts": {
+          "users": "Failed requests: 3"
+        },
+        "facts": [
+          [
+            "Failed requests",
+            "3"
+          ],
+          [
+            "Grace, preStop",
+            "5 s, 0 s"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "users",
+              "envoy",
+              "new"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "Traffic carries on on the new pod."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "prestop",
+    "title": "A preStop sleep covers the gap",
+    "summary": "The pod sleeps 3 s before SIGTERM, so the late requests are served. The 8 s export still meets the 5 s deadline: 1 failure.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The pod sleeps 3 s before SIGTERM, so the late requests are served. The 8 s export still meets the 5 s deadline: 1 failure. One pod of a Go orders API is deleted behind Envoy while four requests are in flight and new ones arrive every second.",
+      "facts": [
+        [
+          "Grace period",
+          "5 s"
+        ],
+        [
+          "preStop sleep",
+          "3 s"
+        ],
+        [
+          "Failed requests",
+          "1"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The pod is deleted",
+        "subtitle": "A rollout replaces it.",
+        "show": [
+          "users",
+          "envoy",
+          "control",
+          "old",
+          "new"
+        ],
+        "focus": [
+          "control",
+          "old"
+        ],
+        "text": "A rollout of the orders Deployment deletes pod **orders-7f9c4-x2kq9**. Kubernetes marks it Terminating, starts the 5 s grace period and begins removing it from the EndpointSlice. At that moment four requests are in flight on it, with 1, 2, 4 and 8 seconds of work left; the 8 s one is a CSV export.",
+        "callouts": {
+          "old": "Terminating"
+        },
+        "facts": [
+          [
+            "Grace period",
+            "5 s"
+          ],
+          [
+            "In flight",
+            "4"
+          ]
+        ],
+        "artefact": {
+          "title": "kubectl get pods",
+          "text": "NAME                  READY  STATUS\norders-7f9c4-x2kq9    1/1    Terminating\norders-7f9c4-p8z2m    1/1    Running"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "old"
+            ],
+            "label": "preStop",
+            "kind": "internal",
+            "info": "Termination starts."
+          }
+        ]
+      },
+      {
+        "title": "preStop, then SIGTERM",
+        "subtitle": "SIGTERM at 3 s.",
+        "show": [],
+        "focus": [
+          "control",
+          "old"
+        ],
+        "text": "The pod has a preStop hook that sleeps 3 s. During the sleep nothing changes for the application: it keeps accepting and serving requests. Only when the hook returns, at **3 s**, does the kubelet send SIGTERM and the Go server call `srv.Shutdown`, closing its listener.",
+        "callouts": {
+          "old": "SIGTERM at 3 s"
+        },
+        "facts": [
+          [
+            "preStop sleep",
+            "3 s"
+          ],
+          [
+            "SIGTERM at",
+            "3 s"
+          ]
+        ],
+        "artefact": {
+          "title": "Pod log",
+          "text": "3s: SIGTERM received\n3s: shutting down, listener closed"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "old"
+            ],
+            "label": "SIGTERM",
+            "kind": "internal",
+            "info": "Signal delivered to the container."
+          }
+        ]
+      },
+      {
+        "title": "Envoy catches up",
+        "subtitle": "After 2 s.",
+        "show": [],
+        "focus": [
+          "envoy",
+          "old",
+          "new"
+        ],
+        "text": "The EndpointSlice change reaches Envoy after **2 s**. Until then it sends new requests to the old pod: the one at 1 s is served, the one at 2 s is served. After that, all new traffic goes to the new pod.",
+        "callouts": {
+          "envoy": "updated at 2 s"
+        },
+        "facts": [
+          [
+            "Late requests",
+            "2"
+          ],
+          [
+            "Refused",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Envoy access log",
+          "text": "[+1s] \"GET /orders HTTP/1.1\" 200 -\n[+2s] \"GET /orders HTTP/1.1\" 200 -"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "envoy"
+            ],
+            "label": "EndpointSlice",
+            "kind": "internal",
+            "info": "The old pod is removed from the list."
+          },
+          {
+            "path": [
+              "users",
+              "envoy",
+              "new"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "New traffic goes to the new pod."
+          }
+        ]
+      },
+      {
+        "title": "Draining",
+        "subtitle": "5 requests complete.",
+        "show": [],
+        "focus": [
+          "old"
+        ],
+        "text": "Inside the old pod, `Shutdown` has closed the listener and now waits for the requests it already accepted, without interrupting them. in-flight 1 finishes at 1 s, in-flight 2 finishes at 2 s, in-flight 3 finishes at 4 s, new at 1 s finishes at 3 s, new at 2 s finishes at 4 s. The export needs until 8 s.",
+        "callouts": {
+          "old": "Completed requests: 5"
+        },
+        "facts": [
+          [
+            "Completed",
+            "5"
+          ]
+        ],
+        "artefact": {
+          "title": "main.go",
+          "text": "ctx, cancel := context.WithTimeout(\n    context.Background(), grace-time.Second)\ndefer cancel()\nsrv.Shutdown(ctx)"
+        },
+        "packets": [
+          {
+            "path": [
+              "old",
+              "envoy",
+              "users"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "A request in flight completes."
+          }
+        ]
+      },
+      {
+        "title": "SIGKILL",
+        "subtitle": "1 cut off.",
+        "show": [],
+        "focus": [
+          "control",
+          "old",
+          "users"
+        ],
+        "text": "At **5 s** the grace period is over. The kubelet sends SIGKILL, which cannot be caught, and 1 request still running is cut off. Envoy logs the export as a 503 with the UC flag, upstream connection termination, and the user has to start it again.",
+        "callouts": {
+          "control": "SIGKILL at 5 s"
+        },
+        "facts": [
+          [
+            "Killed",
+            "1"
+          ],
+          [
+            "Refused",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Events",
+          "text": "Normal  Killing  Stopping container orders\n5s: SIGKILL, 1 cut off"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "old"
+            ],
+            "label": "SIGKILL",
+            "kind": "error",
+            "info": "The deadline has passed."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "1 failed requests.",
+        "text": "The pod got SIGTERM at 3 s, Envoy stopped routing to it at 2 s and the deadline was 5 s. Requests that arrived after SIGTERM were refused (0); requests still running at the deadline were killed (1). A clean shutdown needs SIGTERM after the routes move and a deadline after the slowest request. Result: **1 failed requests**.",
+        "callouts": {
+          "users": "Failed requests: 1"
+        },
+        "facts": [
+          [
+            "Failed requests",
+            "1"
+          ],
+          [
+            "Grace, preStop",
+            "5 s, 3 s"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "users",
+              "envoy",
+              "new"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "Traffic carries on on the new pod."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "clean",
+    "title": "A clean shutdown",
+    "summary": "preStop 3 s and a 10 s grace period: nothing is refused, everything finishes, the process exits 0. 0 failures.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "preStop 3 s and a 10 s grace period: nothing is refused, everything finishes, the process exits 0. 0 failures. One pod of a Go orders API is deleted behind Envoy while four requests are in flight and new ones arrive every second.",
+      "facts": [
+        [
+          "Grace period",
+          "10 s"
+        ],
+        [
+          "preStop sleep",
+          "3 s"
+        ],
+        [
+          "Failed requests",
+          "0"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The pod is deleted",
+        "subtitle": "A rollout replaces it.",
+        "show": [
+          "users",
+          "envoy",
+          "control",
+          "old",
+          "new"
+        ],
+        "focus": [
+          "control",
+          "old"
+        ],
+        "text": "A rollout of the orders Deployment deletes pod **orders-7f9c4-x2kq9**. Kubernetes marks it Terminating, starts the 10 s grace period and begins removing it from the EndpointSlice. At that moment four requests are in flight on it, with 1, 2, 4 and 8 seconds of work left; the 8 s one is a CSV export.",
+        "callouts": {
+          "old": "Terminating"
+        },
+        "facts": [
+          [
+            "Grace period",
+            "10 s"
+          ],
+          [
+            "In flight",
+            "4"
+          ]
+        ],
+        "artefact": {
+          "title": "kubectl get pods",
+          "text": "NAME                  READY  STATUS\norders-7f9c4-x2kq9    1/1    Terminating\norders-7f9c4-p8z2m    1/1    Running"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "old"
+            ],
+            "label": "preStop",
+            "kind": "internal",
+            "info": "Termination starts."
+          }
+        ]
+      },
+      {
+        "title": "preStop, then SIGTERM",
+        "subtitle": "SIGTERM at 3 s.",
+        "show": [],
+        "focus": [
+          "control",
+          "old"
+        ],
+        "text": "The pod has a preStop hook that sleeps 3 s. During the sleep nothing changes for the application: it keeps accepting and serving requests. Only when the hook returns, at **3 s**, does the kubelet send SIGTERM and the Go server call `srv.Shutdown`, closing its listener.",
+        "callouts": {
+          "old": "SIGTERM at 3 s"
+        },
+        "facts": [
+          [
+            "preStop sleep",
+            "3 s"
+          ],
+          [
+            "SIGTERM at",
+            "3 s"
+          ]
+        ],
+        "artefact": {
+          "title": "Pod log",
+          "text": "3s: SIGTERM received\n3s: shutting down, listener closed"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "old"
+            ],
+            "label": "SIGTERM",
+            "kind": "internal",
+            "info": "Signal delivered to the container."
+          }
+        ]
+      },
+      {
+        "title": "Envoy catches up",
+        "subtitle": "After 2 s.",
+        "show": [],
+        "focus": [
+          "envoy",
+          "old",
+          "new"
+        ],
+        "text": "The EndpointSlice change reaches Envoy after **2 s**. Until then it sends new requests to the old pod: the one at 1 s is served, the one at 2 s is served. After that, all new traffic goes to the new pod.",
+        "callouts": {
+          "envoy": "updated at 2 s"
+        },
+        "facts": [
+          [
+            "Late requests",
+            "2"
+          ],
+          [
+            "Refused",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Envoy access log",
+          "text": "[+1s] \"GET /orders HTTP/1.1\" 200 -\n[+2s] \"GET /orders HTTP/1.1\" 200 -"
+        },
+        "packets": [
+          {
+            "path": [
+              "control",
+              "envoy"
+            ],
+            "label": "EndpointSlice",
+            "kind": "internal",
+            "info": "The old pod is removed from the list."
+          },
+          {
+            "path": [
+              "users",
+              "envoy",
+              "new"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "New traffic goes to the new pod."
+          }
+        ]
+      },
+      {
+        "title": "Draining",
+        "subtitle": "6 requests complete.",
+        "show": [],
+        "focus": [
+          "old"
+        ],
+        "text": "Inside the old pod, `Shutdown` has closed the listener and now waits for the requests it already accepted, without interrupting them. in-flight 1 finishes at 1 s, in-flight 2 finishes at 2 s, in-flight 3 finishes at 4 s, in-flight 4 finishes at 8 s, new at 1 s finishes at 3 s, new at 2 s finishes at 4 s. Even the 8 s export finishes in time.",
+        "callouts": {
+          "old": "Completed requests: 6"
+        },
+        "facts": [
+          [
+            "Completed",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "main.go",
+          "text": "ctx, cancel := context.WithTimeout(\n    context.Background(), grace-time.Second)\ndefer cancel()\nsrv.Shutdown(ctx)"
+        },
+        "packets": [
+          {
+            "path": [
+              "old",
+              "envoy",
+              "users"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "A request in flight completes."
+          }
+        ]
+      },
+      {
+        "title": "Exit 0",
+        "subtitle": "Before the deadline.",
+        "show": [],
+        "focus": [
+          "control",
+          "old",
+          "users"
+        ],
+        "text": "Every accepted request has finished before 10 s, so `Shutdown` returns, the process logs \"all requests finished\" and exits 0. The kubelet never needs SIGKILL, and the pod object is removed.",
+        "callouts": {
+          "control": "exit 0"
+        },
+        "facts": [
+          [
+            "Killed",
+            "0"
+          ],
+          [
+            "Refused",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Events",
+          "text": "Normal  Killing  Stopping container orders\ncontainer exited with code 0"
+        },
+        "packets": [
+          {
+            "path": [
+              "old",
+              "control"
+            ],
+            "label": "exit 0",
+            "kind": "response",
+            "info": "The process ends cleanly."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "0 failed requests.",
+        "text": "The pod got SIGTERM at 3 s, Envoy stopped routing to it at 2 s and the deadline was 10 s. Requests that arrived after SIGTERM were refused (0); requests still running at the deadline were killed (0). A clean shutdown needs SIGTERM after the routes move and a deadline after the slowest request. Result: **0 failed requests**.",
+        "callouts": {
+          "users": "Failed requests: 0"
+        },
+        "facts": [
+          [
+            "Failed requests",
+            "0"
+          ],
+          [
+            "Grace, preStop",
+            "10 s, 3 s"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "users",
+              "envoy",
+              "new"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "Traffic carries on on the new pod."
+          }
+        ]
+      }
+    ]
+  }
+]

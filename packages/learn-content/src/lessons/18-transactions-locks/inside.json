@@ -1,0 +1,1714 @@
+[
+  {
+    "id": "pay-for-update",
+    "part": "app",
+    "title": "The app server: a payment that locks its row",
+    "summary": "Two requests pay from the same account at once. FOR UPDATE makes the second one wait, so it reads the balance the first one left.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "a",
+        "kind": "vars",
+        "label": "Request A: browser, pays 60.00"
+      },
+      {
+        "id": "b",
+        "kind": "vars",
+        "label": "Request B: phone, pays 50.00"
+      },
+      {
+        "id": "accounts",
+        "kind": "table",
+        "label": "PostgreSQL: accounts table",
+        "cols": [
+          "id",
+          "balance"
+        ]
+      },
+      {
+        "id": "locks",
+        "kind": "table",
+        "label": "Row locks",
+        "cols": [
+          "row",
+          "held by, waiting"
+        ]
+      }
+    ],
+    "code": {
+      "title": "pay.ts",
+      "lang": "ts",
+      "text": "async function pay(accountId, amount) {\n  const tx = await pool.connect()\n  try {\n    await tx.query('BEGIN')\n    const { rows } = await tx.query(\n      'SELECT balance FROM accounts WHERE id = $1' +\n      ' FOR UPDATE', [accountId])       // lock the row\n    const balance = Number(rows[0].balance)\n    if (balance < amount) throw new Error('not enough')\n    await tx.query(\n      'UPDATE accounts SET balance = $1 WHERE id = $2',\n      [balance - amount, accountId])\n    await tx.query('COMMIT')           // lock released\n  } catch (err) {\n    await tx.query('ROLLBACK')         // lock released\n    throw err\n  } finally {\n    tx.release()                       // back to the pool\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "Two payments from one account",
+        "text": "At 12:00:04 Ada's browser pays 60.00 and her phone pays 50.00, both from account 7, which holds 100.00. Each request runs `pay()` on its own connection, so each has its own transaction.",
+        "set": {
+          "a": [
+            {
+              "id": "a-amt",
+              "text": "amount",
+              "sub": "60.00"
+            }
+          ],
+          "b": [
+            {
+              "id": "b-amt",
+              "text": "amount",
+              "sub": "50.00"
+            }
+          ],
+          "accounts": [
+            {
+              "id": "acc7",
+              "text": "7 (Ada)",
+              "sub": "100.00"
+            },
+            {
+              "id": "acc9",
+              "text": "9 (Ben)",
+              "sub": "20.00"
+            }
+          ],
+          "locks": []
+        },
+        "hi": [
+          "acc7"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "A: BEGIN, then lock row 7",
+        "text": "Request A opens a transaction and reads the balance with `FOR UPDATE`. PostgreSQL locks row 7 for A until its transaction ends.",
+        "set": {
+          "a": [
+            {
+              "id": "a-amt",
+              "text": "amount",
+              "sub": "60.00"
+            },
+            {
+              "id": "a-bal",
+              "text": "balance",
+              "sub": "100.00"
+            }
+          ],
+          "locks": [
+            {
+              "id": "lk7",
+              "text": "row 7",
+              "sub": "held by A"
+            }
+          ]
+        },
+        "hi": [
+          "lk7",
+          "a-bal"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "B asks for the same row",
+        "text": "A moment later request B runs the same `SELECT ... FOR UPDATE`. Row 7 is locked, so B's query does not return: it waits. B has read nothing yet.",
+        "set": {
+          "b": [
+            {
+              "id": "b-amt",
+              "text": "amount",
+              "sub": "50.00"
+            },
+            {
+              "id": "b-state",
+              "text": "state",
+              "sub": "waiting for row 7"
+            }
+          ],
+          "locks": [
+            {
+              "id": "lk7",
+              "text": "row 7",
+              "sub": "held by A; B waits"
+            }
+          ]
+        },
+        "bad": [
+          "b-state"
+        ],
+        "line": [
+          5,
+          7
+        ]
+      },
+      {
+        "title": "A checks, then writes 40.00",
+        "text": "100.00 covers 60.00, so A writes 100.00 minus 60.00. Until A commits, only A can see the new 40.00. Everyone else still sees 100.00.",
+        "set": {
+          "accounts": [
+            {
+              "id": "acc7",
+              "text": "7 (Ada)",
+              "sub": "40.00, not committed"
+            },
+            {
+              "id": "acc9",
+              "text": "9 (Ben)",
+              "sub": "20.00"
+            }
+          ]
+        },
+        "hi": [
+          "acc7"
+        ],
+        "line": [
+          8,
+          12
+        ]
+      },
+      {
+        "title": "A commits: the lock is free",
+        "text": "`COMMIT` makes 40.00 real and releases A's lock. B is next in line, so row 7 is now B's.",
+        "set": {
+          "accounts": [
+            {
+              "id": "acc7",
+              "text": "7 (Ada)",
+              "sub": "40.00"
+            },
+            {
+              "id": "acc9",
+              "text": "9 (Ben)",
+              "sub": "20.00"
+            }
+          ],
+          "locks": [
+            {
+              "id": "lk7",
+              "text": "row 7",
+              "sub": "held by B"
+            }
+          ],
+          "b": [
+            {
+              "id": "b-amt",
+              "text": "amount",
+              "sub": "50.00"
+            },
+            {
+              "id": "b-state",
+              "text": "state",
+              "sub": "lock granted"
+            }
+          ]
+        },
+        "hi": [
+          "lk7",
+          "acc7"
+        ],
+        "line": 13
+      },
+      {
+        "title": "B reads 40.00, not 100.00",
+        "text": "B's query returns at last, with the row as A left it: 40.00. Without the lock, B would have read 100.00 before A wrote anything.",
+        "set": {
+          "b": [
+            {
+              "id": "b-amt",
+              "text": "amount",
+              "sub": "50.00"
+            },
+            {
+              "id": "b-state",
+              "text": "state",
+              "sub": "lock granted"
+            },
+            {
+              "id": "b-bal",
+              "text": "balance",
+              "sub": "40.00"
+            }
+          ]
+        },
+        "hi": [
+          "b-bal"
+        ],
+        "line": 8
+      },
+      {
+        "title": "40.00 does not cover 50.00",
+        "text": "B checks the balance it was given. 40.00 is less than 50.00, so it throws before writing anything.",
+        "bad": [
+          "b-bal"
+        ],
+        "line": 9
+      },
+      {
+        "title": "ROLLBACK frees row 7",
+        "text": "The catch block rolls back, which releases B's lock. The phone shows \"not enough credit\". The books are right: one order paid, 40.00 left.",
+        "set": {
+          "b": [
+            {
+              "id": "b-amt",
+              "text": "amount",
+              "sub": "50.00"
+            },
+            {
+              "id": "b-bal",
+              "text": "balance",
+              "sub": "40.00"
+            },
+            {
+              "id": "b-state",
+              "text": "state",
+              "sub": "failed: not enough"
+            }
+          ],
+          "locks": []
+        },
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "Without FOR UPDATE",
+        "text": "Drop `FOR UPDATE` and B's read returns 100.00 at once. Both requests pass the check, both write, and the second write wipes out the first: a lost update.",
+        "hi": [
+          "acc7"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-deadlock-check",
+    "part": "db",
+    "title": "Build it: a lock table that finds deadlocks",
+    "summary": "Two maps are enough: which transaction holds each row, and which transaction each waiter waits for. A deadlock is a chain of waits that comes back to its start.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "holder",
+        "kind": "table",
+        "label": "holder: row to transaction",
+        "cols": [
+          "row",
+          "held by"
+        ]
+      },
+      {
+        "id": "waits",
+        "kind": "table",
+        "label": "waitsFor: who waits for whom",
+        "cols": [
+          "waiting",
+          "for"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in lock"
+      }
+    ],
+    "code": {
+      "title": "locks.ts",
+      "lang": "ts",
+      "text": "const holder = new Map<string, Tx>()  // row -> tx\nconst waitsFor = new Map<Tx, Tx>()    // tx -> tx\n\nfunction lock(tx: Tx, row: string) {\n  const owner = holder.get(row)\n  if (!owner || owner === tx) {\n    holder.set(row, tx)               // free: take it\n    waitsFor.delete(tx)\n    return 'granted'\n  }\n  waitsFor.set(tx, owner)             // wait for owner\n  let t: Tx | undefined = owner\n  while (t) {                         // follow the chain\n    if (t === tx) {                   // back to the start\n      waitsFor.delete(tx)\n      return 'deadlock'               // caller rolls back\n    }\n    t = waitsFor.get(t)\n  }\n  return 'wait'                       // retry when woken\n}\n\nfunction releaseAll(tx: Tx) {          // COMMIT or ROLLBACK\n  for (const [row, t] of holder)\n    if (t === tx) holder.delete(row)\n  for (const [w, t] of waitsFor)\n    if (t === tx) waitsFor.delete(w)  // wake them up\n}"
+    },
+    "steps": [
+      {
+        "title": "Two transfers, opposite ways",
+        "text": "T1 moves credit from Ada (row 7) to Ben (row 9). T2 moves credit from Ben to Ada. Each must lock both rows, and each starts with the account it takes money from.",
+        "set": {
+          "holder": [],
+          "waits": [],
+          "vars": []
+        },
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "T1 locks row 7",
+        "text": "`lock(T1, 7)`: nobody holds row 7, so T1 takes it and the call returns `granted`.",
+        "set": {
+          "holder": [
+            {
+              "id": "h7",
+              "text": "row 7",
+              "sub": "T1, Ada pays Ben"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-tx",
+              "text": "tx",
+              "sub": "T1"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "7"
+            },
+            {
+              "id": "v-owner",
+              "text": "owner",
+              "sub": "none"
+            },
+            {
+              "id": "v-res",
+              "text": "returns",
+              "sub": "granted"
+            }
+          ]
+        },
+        "hi": [
+          "h7"
+        ],
+        "line": [
+          5,
+          9
+        ]
+      },
+      {
+        "title": "T2 locks row 9",
+        "text": "`lock(T2, 9)`: row 9 is free too. Each transfer now holds its first row.",
+        "set": {
+          "holder": [
+            {
+              "id": "h7",
+              "text": "row 7",
+              "sub": "T1, Ada pays Ben"
+            },
+            {
+              "id": "h9",
+              "text": "row 9",
+              "sub": "T2, Ben pays Ada"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-tx",
+              "text": "tx",
+              "sub": "T2"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "9"
+            },
+            {
+              "id": "v-owner",
+              "text": "owner",
+              "sub": "none"
+            },
+            {
+              "id": "v-res",
+              "text": "returns",
+              "sub": "granted"
+            }
+          ]
+        },
+        "hi": [
+          "h9"
+        ],
+        "line": [
+          5,
+          9
+        ]
+      },
+      {
+        "title": "T1 wants row 9: wait",
+        "text": "Row 9 belongs to T2, so the edge T1 waits for T2 goes in. The chain from T2 leads nowhere, because T2 waits for no one. No deadlock: T1 waits.",
+        "set": {
+          "waits": [
+            {
+              "id": "w1",
+              "text": "T1",
+              "sub": "waits for T2"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-tx",
+              "text": "tx",
+              "sub": "T1"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "9"
+            },
+            {
+              "id": "v-owner",
+              "text": "owner",
+              "sub": "T2"
+            },
+            {
+              "id": "v-res",
+              "text": "returns",
+              "sub": "wait"
+            }
+          ]
+        },
+        "hi": [
+          "w1",
+          "h9"
+        ],
+        "line": [
+          11,
+          13
+        ]
+      },
+      {
+        "title": "T2 wants row 7",
+        "text": "Row 7 belongs to T1. T2 adds the edge T2 waits for T1, then follows the chain from T1 to see where it leads.",
+        "set": {
+          "waits": [
+            {
+              "id": "w1",
+              "text": "T1",
+              "sub": "waits for T2"
+            },
+            {
+              "id": "w2",
+              "text": "T2",
+              "sub": "waits for T1"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-tx",
+              "text": "tx",
+              "sub": "T2"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "7"
+            },
+            {
+              "id": "v-owner",
+              "text": "owner",
+              "sub": "T1"
+            },
+            {
+              "id": "v-res",
+              "text": "returns",
+              "sub": "..."
+            }
+          ]
+        },
+        "hi": [
+          "w2",
+          "h7"
+        ],
+        "line": [
+          11,
+          12
+        ]
+      },
+      {
+        "title": "The chain comes back: deadlock",
+        "text": "From T1 the chain leads to T2, the one asking. Each waits for the other, for ever. `lock` removes T2's edge and answers `deadlock`.",
+        "set": {
+          "waits": [
+            {
+              "id": "w1",
+              "text": "T1",
+              "sub": "waits for T2"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-tx",
+              "text": "tx",
+              "sub": "T2"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "7"
+            },
+            {
+              "id": "v-owner",
+              "text": "owner",
+              "sub": "T1"
+            },
+            {
+              "id": "v-res",
+              "text": "returns",
+              "sub": "deadlock"
+            }
+          ]
+        },
+        "bad": [
+          "w1",
+          "w2"
+        ],
+        "line": [
+          13,
+          16
+        ]
+      },
+      {
+        "title": "T2 rolls back, T1 is woken",
+        "text": "T2's caller runs `ROLLBACK`, and `releaseAll(T2)` frees row 9. T1 was waiting for T2, so its edge goes too, and T1 asks again.",
+        "set": {
+          "holder": [
+            {
+              "id": "h7",
+              "text": "row 7",
+              "sub": "T1, Ada pays Ben"
+            }
+          ],
+          "waits": []
+        },
+        "line": [
+          23,
+          27
+        ]
+      },
+      {
+        "title": "T1 gets row 9 and commits",
+        "text": "`lock(T1, 9)` finds row 9 free and returns `granted`. T1 finishes the transfer and commits. The app then runs T2 again from the start.",
+        "set": {
+          "holder": [
+            {
+              "id": "h7",
+              "text": "row 7",
+              "sub": "T1, Ada pays Ben"
+            },
+            {
+              "id": "h9",
+              "text": "row 9",
+              "sub": "T1, Ada pays Ben"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-tx",
+              "text": "tx",
+              "sub": "T1"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "9"
+            },
+            {
+              "id": "v-owner",
+              "text": "owner",
+              "sub": "none"
+            },
+            {
+              "id": "v-res",
+              "text": "returns",
+              "sub": "granted"
+            }
+          ]
+        },
+        "hi": [
+          "h9"
+        ],
+        "line": [
+          5,
+          9
+        ]
+      },
+      {
+        "title": "Lock in one order: no cycle",
+        "text": "If every transfer locks the lower row number first, T2 asks for row 7 first and simply waits behind T1. A chain can then never lead back to its start.",
+        "hi": [
+          "h7"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "version-check-retry",
+    "part": "app",
+    "title": "The app server: a version check, and try again",
+    "summary": "Optimistic locking in code: read the row with its version, write only if the version is still the same, and start again when it is not.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "a",
+        "kind": "vars",
+        "label": "Request A: Ada pays 60.00"
+      },
+      {
+        "id": "b",
+        "kind": "vars",
+        "label": "Request B: Ben sends Ada 20.00"
+      },
+      {
+        "id": "accounts",
+        "kind": "table",
+        "label": "PostgreSQL: accounts table",
+        "cols": [
+          "id",
+          "balance, version"
+        ]
+      },
+      {
+        "id": "tries",
+        "kind": "meter",
+        "label": "A's attempts",
+        "max": 4,
+        "unit": "tries"
+      }
+    ],
+    "code": {
+      "title": "pay-optimistic.ts",
+      "lang": "ts",
+      "text": "async function pay(accountId, amount) {\n  for (let attempt = 1; attempt <= 4; attempt++) {\n    const { rows } = await db.query(\n      'SELECT balance, version FROM accounts' +\n      ' WHERE id = $1', [accountId])     // no lock\n    const balance = Number(rows[0].balance)\n    const version = rows[0].version\n    if (balance < amount) throw new Error('not enough')\n\n    const res = await db.query(\n      'UPDATE accounts' +\n      ' SET balance = $1, version = version + 1' +\n      ' WHERE id = $2 AND version = $3',\n      [balance - amount, accountId, version])\n    if (res.rowCount === 1) return       // nobody got in\n    await sleep(Math.random() * 20 * attempt)  // then retry\n  }\n  throw new Error('too busy: try again later')\n}"
+    },
+    "real": {
+      "label": "PostgreSQL docs: Read Committed isolation",
+      "url": "https://www.postgresql.org/docs/current/transaction-iso.html",
+      "text": "An UPDATE that finds its row changed by a concurrent transaction waits for that transaction to commit or roll back. After a commit, its WHERE clause is re-evaluated against the updated version of the row, so a stale version number matches nothing."
+    },
+    "steps": [
+      {
+        "title": "Two requests, one row, no lock",
+        "text": "Ada pays 60.00 for a teapot from account 7, which holds 70.00. At the same moment Ben sends her 20.00. Every row has a `version` number that goes up by one with each change. Nobody takes a lock.",
+        "set": {
+          "a": [
+            {
+              "id": "a-amt",
+              "text": "amount",
+              "sub": "60.00"
+            }
+          ],
+          "b": [
+            {
+              "id": "b-amt",
+              "text": "amount",
+              "sub": "20.00 to Ada"
+            }
+          ],
+          "accounts": [
+            {
+              "id": "acc7",
+              "text": "7 (Ada)",
+              "sub": "70.00, version 7"
+            },
+            {
+              "id": "acc9",
+              "text": "9 (Ben)",
+              "sub": "50.00, version 3"
+            }
+          ],
+          "tries": 0
+        },
+        "hi": [
+          "acc7"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "A reads 70.00, version 7",
+        "text": "A plain `SELECT`: nothing is locked and nobody waits. A remembers the version it saw, 7, and checks that 70.00 covers 60.00.",
+        "set": {
+          "a": [
+            {
+              "id": "a-amt",
+              "text": "amount",
+              "sub": "60.00"
+            },
+            {
+              "id": "a-try",
+              "text": "attempt",
+              "sub": "1"
+            },
+            {
+              "id": "a-bal",
+              "text": "balance",
+              "sub": "70.00"
+            },
+            {
+              "id": "a-ver",
+              "text": "version",
+              "sub": "7"
+            }
+          ],
+          "tries": 1
+        },
+        "hi": [
+          "acc7",
+          "a-ver"
+        ],
+        "line": [
+          3,
+          8
+        ]
+      },
+      {
+        "title": "B reads the same 70.00",
+        "text": "Request B reads the row before A has written: 70.00, version 7 as well. With no check at the write, this is exactly how an update gets lost.",
+        "set": {
+          "b": [
+            {
+              "id": "b-amt",
+              "text": "amount",
+              "sub": "20.00 to Ada"
+            },
+            {
+              "id": "b-bal",
+              "text": "balance",
+              "sub": "70.00"
+            },
+            {
+              "id": "b-ver",
+              "text": "version",
+              "sub": "7"
+            }
+          ]
+        },
+        "hi": [
+          "acc7",
+          "b-ver"
+        ],
+        "line": [
+          3,
+          7
+        ]
+      },
+      {
+        "title": "B writes first: version 8",
+        "text": "B's `UPDATE` asks for version 7 and finds it. Ada's row becomes 90.00, version 8, and PostgreSQL reports 1 row changed. Ben's own row changes in the same transaction. B is done.",
+        "set": {
+          "accounts": [
+            {
+              "id": "acc7",
+              "text": "7 (Ada)",
+              "sub": "90.00, version 8"
+            },
+            {
+              "id": "acc9",
+              "text": "9 (Ben)",
+              "sub": "30.00, version 4"
+            }
+          ],
+          "b": [
+            {
+              "id": "b-amt",
+              "text": "amount",
+              "sub": "20.00 to Ada"
+            },
+            {
+              "id": "b-bal",
+              "text": "balance",
+              "sub": "70.00"
+            },
+            {
+              "id": "b-ver",
+              "text": "version",
+              "sub": "7"
+            },
+            {
+              "id": "b-res",
+              "text": "result",
+              "sub": "UPDATE 1"
+            }
+          ]
+        },
+        "hi": [
+          "acc7",
+          "b-res"
+        ],
+        "line": [
+          10,
+          15
+        ]
+      },
+      {
+        "title": "A's write matches no row",
+        "text": "A sends `SET balance = 10.00 ... WHERE id = 7 AND version = 7`. The row is at version 8 now, so the `WHERE` matches nothing. PostgreSQL changes nothing and reports `UPDATE 0`. That is not an error, and B's 20.00 is safe.",
+        "set": {
+          "a": [
+            {
+              "id": "a-amt",
+              "text": "amount",
+              "sub": "60.00"
+            },
+            {
+              "id": "a-try",
+              "text": "attempt",
+              "sub": "1"
+            },
+            {
+              "id": "a-bal",
+              "text": "balance",
+              "sub": "70.00"
+            },
+            {
+              "id": "a-ver",
+              "text": "version",
+              "sub": "7"
+            },
+            {
+              "id": "a-res",
+              "text": "result",
+              "sub": "UPDATE 0"
+            }
+          ]
+        },
+        "bad": [
+          "a-res",
+          "a-ver"
+        ],
+        "line": [
+          10,
+          14
+        ]
+      },
+      {
+        "title": "Zero rows: wait a little, go round",
+        "text": "`rowCount` is 0, so A must not tell Ada it worked. It drops its old numbers, sleeps a few random milliseconds so that two losers do not clash again in step, and starts the loop again.",
+        "set": {
+          "a": [
+            {
+              "id": "a-amt",
+              "text": "amount",
+              "sub": "60.00"
+            },
+            {
+              "id": "a-try",
+              "text": "attempt",
+              "sub": "2"
+            }
+          ],
+          "tries": 2
+        },
+        "hi": [
+          "a-try",
+          "tries"
+        ],
+        "line": [
+          15,
+          16
+        ]
+      },
+      {
+        "title": "A reads again: 90.00, version 8",
+        "text": "The second read sees what B left. The check runs again on fresh numbers: 90.00 covers 60.00.",
+        "set": {
+          "a": [
+            {
+              "id": "a-amt",
+              "text": "amount",
+              "sub": "60.00"
+            },
+            {
+              "id": "a-try",
+              "text": "attempt",
+              "sub": "2"
+            },
+            {
+              "id": "a-bal",
+              "text": "balance",
+              "sub": "90.00"
+            },
+            {
+              "id": "a-ver",
+              "text": "version",
+              "sub": "8"
+            }
+          ]
+        },
+        "hi": [
+          "acc7",
+          "a-ver"
+        ],
+        "line": [
+          3,
+          8
+        ]
+      },
+      {
+        "title": "This time the version matches",
+        "text": "`WHERE version = 8` finds the row. It becomes 30.00, version 9. Both changes are in: 70.00 + 20.00 - 60.00 = 30.00, and no request ever waited for a lock.",
+        "set": {
+          "accounts": [
+            {
+              "id": "acc7",
+              "text": "7 (Ada)",
+              "sub": "30.00, version 9"
+            },
+            {
+              "id": "acc9",
+              "text": "9 (Ben)",
+              "sub": "30.00, version 4"
+            }
+          ],
+          "a": [
+            {
+              "id": "a-amt",
+              "text": "amount",
+              "sub": "60.00"
+            },
+            {
+              "id": "a-try",
+              "text": "attempt",
+              "sub": "2"
+            },
+            {
+              "id": "a-bal",
+              "text": "balance",
+              "sub": "90.00"
+            },
+            {
+              "id": "a-ver",
+              "text": "version",
+              "sub": "8"
+            },
+            {
+              "id": "a-res",
+              "text": "result",
+              "sub": "UPDATE 1"
+            }
+          ]
+        },
+        "hi": [
+          "acc7",
+          "a-res"
+        ],
+        "line": [
+          10,
+          15
+        ]
+      },
+      {
+        "title": "What if both writes land together?",
+        "text": "Then PostgreSQL makes the second `UPDATE` wait until the first one commits, and checks its `WHERE` again against the new version of the row. Version 7 is gone, so it reports `UPDATE 0` all the same. The check cannot be raced.",
+        "hi": [
+          "acc7"
+        ],
+        "line": 13
+      },
+      {
+        "title": "A busy row: four losses, then give up",
+        "text": "On a busier day, with 12 transfers a second on four rows, a request can lose round after round. After 4 tries `pay` stops and reports an error. Retries are the price of taking no lock: when clashes are common, a lock is the better tool.",
+        "set": {
+          "a": [
+            {
+              "id": "a-amt",
+              "text": "amount",
+              "sub": "60.00"
+            },
+            {
+              "id": "a-try",
+              "text": "attempt",
+              "sub": "4"
+            },
+            {
+              "id": "a-res",
+              "text": "result",
+              "sub": "error: too busy"
+            }
+          ],
+          "tries": 4
+        },
+        "bad": [
+          "a-res"
+        ],
+        "line": [
+          17,
+          18
+        ]
+      }
+    ]
+  },
+  {
+    "id": "postgres-row-lock",
+    "part": "db",
+    "title": "Inside PostgreSQL: the row lock is in the row",
+    "summary": "PostgreSQL keeps no table of locked rows. FOR UPDATE writes the locker into the row header, and a waiter waits for the locker's whole transaction to end.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "tuples",
+        "kind": "table",
+        "label": "Row 7 on its page: versions and headers",
+        "cols": [
+          "version",
+          "header"
+        ]
+      },
+      {
+        "id": "pglocks",
+        "kind": "table",
+        "label": "pg_locks: locks in shared memory",
+        "cols": [
+          "lock",
+          "who, mode, state"
+        ]
+      },
+      {
+        "id": "wait",
+        "kind": "meter",
+        "label": "B's wait, against deadlock_timeout",
+        "max": 1000,
+        "unit": "ms"
+      }
+    ],
+    "code": {
+      "title": "row lock, in short",
+      "lang": "ts",
+      "text": "// SELECT ... FOR UPDATE on one row\nfunction lockRow(me, tuple) {\n  const locker = tuple.xmax\n  if (locker && isRunning(locker)) {\n    lockTuple(tuple)               // first in line for it\n    xactLockTableWait(locker)      // ShareLock on its xid\n  }\n  const row = latestVersion(tuple) // READ COMMITTED\n  row.xmax = me.xid                // the lock is in the row\n  row.infomask |= HEAP_XMAX_LOCK_ONLY | HEAP_XMAX_EXCL_LOCK\n  if (locker) unlockTuple(tuple)\n}"
+    },
+    "real": {
+      "label": "postgres/src/backend/access/heap/README.tuplock",
+      "url": "https://github.com/postgres/postgres/blob/master/src/backend/access/heap/README.tuplock",
+      "text": "A tuple is locked by putting the locker's XID in its XMAX, with infomask bits such as HEAP_XMAX_LOCK_ONLY. A waiter runs LockTuple, then XactLockTableWait on the locker's XID, marks the tuple locked, then UnlockTuple."
+    },
+    "steps": [
+      {
+        "title": "Every row version has a header",
+        "text": "Row 7 holds 100.00. Its header says who wrote it (`xmin`) and who deleted or locked it (`xmax`). Request A is transaction 1001. Request B wants the same row.",
+        "set": {
+          "tuples": [
+            {
+              "id": "v1",
+              "text": "balance 100.00",
+              "sub": "xmin 990, xmax none"
+            }
+          ],
+          "pglocks": [],
+          "wait": 0
+        },
+        "hi": [
+          "v1"
+        ],
+        "line": 2
+      },
+      {
+        "title": "A locks: a write into the row",
+        "text": "Row 7 is free, so A puts its own xid in `xmax`, with lock-only bits. Nothing about row 7 goes into shared memory, so any number of rows can be locked. A holds a lock on its own xid.",
+        "set": {
+          "tuples": [
+            {
+              "id": "v1",
+              "text": "balance 100.00",
+              "sub": "xmin 990, xmax 1001 lock"
+            }
+          ],
+          "pglocks": [
+            {
+              "id": "xA",
+              "text": "xid 1001",
+              "sub": "A: ExclusiveLock, held"
+            }
+          ]
+        },
+        "hi": [
+          "v1",
+          "xA"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "B finds xmax 1001 running",
+        "text": "B reads the header. `xmax` is 1001 and transaction 1001 is still running, so the row is taken.",
+        "hi": [
+          "v1"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "B waits on A, not on the row",
+        "text": "B takes the tuple lock to be first in line, then asks for a share lock on xid 1001. That is granted only when A ends. So `pg_locks` shows B waiting for A's transaction ID.",
+        "set": {
+          "pglocks": [
+            {
+              "id": "xA",
+              "text": "xid 1001",
+              "sub": "A: ExclusiveLock, held"
+            },
+            {
+              "id": "tB",
+              "text": "tuple (0,7)",
+              "sub": "B: held"
+            },
+            {
+              "id": "xB",
+              "text": "xid 1001",
+              "sub": "B: ShareLock, waiting"
+            }
+          ],
+          "wait": 100
+        },
+        "bad": [
+          "xB"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "A updates: a new version",
+        "text": "A runs its `UPDATE`. PostgreSQL writes a new version with `xmin` 1001 and the new balance, and the old version keeps `xmax` 1001. B keeps waiting.",
+        "set": {
+          "tuples": [
+            {
+              "id": "v1",
+              "text": "balance 100.00",
+              "sub": "xmin 990, xmax 1001"
+            },
+            {
+              "id": "v2",
+              "text": "balance 40.00",
+              "sub": "xmin 1001, xmax none"
+            }
+          ],
+          "wait": 400
+        },
+        "hi": [
+          "v2"
+        ]
+      },
+      {
+        "title": "One second: look for a deadlock",
+        "text": "A is slow today. B has waited `deadlock_timeout`, 1 s by default, so only now does it check the graph of who waits for whom. B waits for A, A waits for nobody: no cycle.",
+        "set": {
+          "wait": 1000
+        },
+        "hi": [
+          "wait",
+          "xB"
+        ],
+        "line": 6
+      },
+      {
+        "title": "A commits: B wakes up",
+        "text": "`COMMIT` ends transaction 1001 and releases its locks. B's share lock on xid 1001 can now be granted, and that is all B was waiting for.",
+        "set": {
+          "pglocks": [
+            {
+              "id": "tB",
+              "text": "tuple (0,7)",
+              "sub": "B: held"
+            }
+          ]
+        },
+        "line": 6
+      },
+      {
+        "title": "B locks the newest version",
+        "text": "Under READ COMMITTED, B moves on to the version A left: 40.00. It writes its own xid, 1002, into that header and lets go of the tuple lock.",
+        "set": {
+          "tuples": [
+            {
+              "id": "v1",
+              "text": "balance 100.00",
+              "sub": "xmin 990, xmax 1001"
+            },
+            {
+              "id": "v2",
+              "text": "balance 40.00",
+              "sub": "xmin 1001, xmax 1002 lock"
+            }
+          ],
+          "pglocks": [
+            {
+              "id": "xB2",
+              "text": "xid 1002",
+              "sub": "B: ExclusiveLock, held"
+            }
+          ],
+          "wait": 0
+        },
+        "hi": [
+          "v2"
+        ],
+        "line": [
+          8,
+          11
+        ]
+      }
+    ]
+  },
+  {
+    "id": "postgres-abort-commit-log",
+    "part": "db",
+    "title": "Inside PostgreSQL: a rollback puts nothing back",
+    "summary": "PostgreSQL does not undo a failed transfer row by row: two bits in the commit log say whether transaction 1001 happened, and every reader checks them.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "heap",
+        "kind": "table",
+        "label": "accounts table: row versions on the page",
+        "cols": [
+          "version",
+          "header"
+        ]
+      },
+      {
+        "id": "xact",
+        "kind": "table",
+        "label": "pg_xact: commit log, 2 bits per transaction",
+        "cols": [
+          "xid",
+          "status"
+        ]
+      },
+      {
+        "id": "wal",
+        "kind": "list",
+        "label": "WAL: the write-ahead log",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "seen",
+        "kind": "vars",
+        "label": "What any other request reads"
+      }
+    ],
+    "code": {
+      "title": "commit, abort and visibility, in short",
+      "lang": "ts",
+      "text": "// may a reader see this row version?  (much simplified)\nfunction visible(tuple, snapshot) {\n  if (!committed(tuple.xmin, snapshot)) return false\n  if (!tuple.xmax) return true          // never replaced\n  return !committed(tuple.xmax, snapshot)\n}\n\nfunction committed(xid, snapshot) {\n  if (snapshot.stillRunning(xid)) return false\n  return pgXact.status(xid) === COMMITTED\n  // anything else: it must have aborted or crashed\n}\n\nfunction commit(xid) {\n  wal.append({ type: 'COMMIT', xid })\n  wal.flush()                        // on disk first\n  pgXact.set(xid, COMMITTED)         // then flip 2 bits\n}\n\nfunction abort(xid) {\n  wal.append({ type: 'ABORT', xid }) // no flush needed\n  pgXact.set(xid, ABORTED)           // no row is touched\n}"
+    },
+    "real": {
+      "label": "postgres/src/backend/access/transam/xact.c",
+      "url": "https://github.com/postgres/postgres/blob/master/src/backend/access/transam/xact.c",
+      "text": "RecordTransactionCommit() flushes the commit record with XLogFlush(), then marks the xid committed in pg_xact, which holds 2 bits per transaction. RecordTransactionAbort() does not flush: after a crash the transaction is assumed to have aborted anyway."
+    },
+    "steps": [
+      {
+        "title": "Every row version names its writer",
+        "text": "Each version of a row carries the id of the transaction that wrote it, `xmin`, and of the one that replaced it, `xmax`. The commit log `pg_xact` keeps 2 bits per transaction: in progress, committed or aborted.",
+        "set": {
+          "heap": [
+            {
+              "id": "a1",
+              "text": "Ada 70.00",
+              "sub": "xmin 990, xmax none"
+            },
+            {
+              "id": "b1",
+              "text": "Ben 50.00",
+              "sub": "xmin 985, xmax none"
+            }
+          ],
+          "xact": [
+            {
+              "id": "x985",
+              "text": "xid 985",
+              "sub": "committed"
+            },
+            {
+              "id": "x990",
+              "text": "xid 990",
+              "sub": "committed"
+            }
+          ],
+          "wal": [],
+          "seen": []
+        },
+        "hi": [
+          "a1",
+          "x990"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "The first UPDATE, as transaction 1001",
+        "text": "The app takes 20.00 from Ada. PostgreSQL does not overwrite 70.00. It adds a new version, 50.00, stamped `xmin` 1001, and stamps the old one `xmax` 1001. The change goes into the WAL. In `pg_xact`, 1001 is in progress.",
+        "set": {
+          "heap": [
+            {
+              "id": "a1",
+              "text": "Ada 70.00",
+              "sub": "xmin 990, xmax 1001"
+            },
+            {
+              "id": "b1",
+              "text": "Ben 50.00",
+              "sub": "xmin 985, xmax none"
+            },
+            {
+              "id": "a2",
+              "text": "Ada 50.00",
+              "sub": "xmin 1001, xmax none"
+            }
+          ],
+          "xact": [
+            {
+              "id": "x985",
+              "text": "xid 985",
+              "sub": "committed"
+            },
+            {
+              "id": "x990",
+              "text": "xid 990",
+              "sub": "committed"
+            },
+            {
+              "id": "x1001",
+              "text": "xid 1001",
+              "sub": "in progress"
+            }
+          ],
+          "wal": [
+            {
+              "id": "w1",
+              "text": "UPDATE row 7",
+              "sub": "xid 1001"
+            }
+          ]
+        },
+        "hi": [
+          "a2",
+          "x1001"
+        ]
+      },
+      {
+        "title": "Everyone else still reads 70.00",
+        "text": "A reader meets both versions of row 7. 1001 is still running, so the 50.00 version does not count for anyone else, and neither does the `xmax` on the old version. Ada still has 70.00.",
+        "set": {
+          "seen": [
+            {
+              "id": "s-ada",
+              "text": "Ada",
+              "sub": "70.00"
+            },
+            {
+              "id": "s-ben",
+              "text": "Ben",
+              "sub": "50.00"
+            }
+          ]
+        },
+        "hi": [
+          "a1"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      },
+      {
+        "title": "The app server dies halfway",
+        "text": "The second `UPDATE` and the `COMMIT` never arrive. The operating system closes the dead process's connection. PostgreSQL finds a transaction still open on it and aborts 1001 by itself.",
+        "bad": [
+          "a2",
+          "x1001"
+        ]
+      },
+      {
+        "title": "Abort: one log record and 2 bits",
+        "text": "Rolling back writes an abort record, without forcing it to disk, and sets 1001 to aborted in the commit log. Nothing else happens. No row is put back: the 50.00 version is still on the page.",
+        "set": {
+          "xact": [
+            {
+              "id": "x985",
+              "text": "xid 985",
+              "sub": "committed"
+            },
+            {
+              "id": "x990",
+              "text": "xid 990",
+              "sub": "committed"
+            },
+            {
+              "id": "x1001",
+              "text": "xid 1001",
+              "sub": "aborted"
+            }
+          ],
+          "wal": [
+            {
+              "id": "w1",
+              "text": "UPDATE row 7",
+              "sub": "xid 1001"
+            },
+            {
+              "id": "w2",
+              "text": "ABORT",
+              "sub": "xid 1001"
+            }
+          ]
+        },
+        "hi": [
+          "x1001",
+          "w2"
+        ],
+        "line": [
+          20,
+          23
+        ]
+      },
+      {
+        "title": "Readers skip what 1001 wrote",
+        "text": "The next reader looks 1001 up: aborted. It skips the 50.00 version and leaves a hint bit on it, so nobody needs to look 1001 up again. The old version's `xmax` is void for the same reason. 70.00 is the live row.",
+        "set": {
+          "heap": [
+            {
+              "id": "a1",
+              "text": "Ada 70.00",
+              "sub": "xmin 990, xmax 1001 void"
+            },
+            {
+              "id": "b1",
+              "text": "Ben 50.00",
+              "sub": "xmin 985, xmax none"
+            },
+            {
+              "id": "a2",
+              "text": "Ada 50.00",
+              "sub": "xmin 1001, hint: invalid"
+            }
+          ]
+        },
+        "hi": [
+          "a1"
+        ],
+        "bad": [
+          "a2"
+        ],
+        "line": [
+          8,
+          11
+        ]
+      },
+      {
+        "title": "VACUUM sweeps up later",
+        "text": "The dead version takes up space until `VACUUM` removes it. That is the price of a rollback that costs almost nothing at the moment it happens: the cleaning is done later, in the background.",
+        "set": {
+          "heap": [
+            {
+              "id": "a1",
+              "text": "Ada 70.00",
+              "sub": "xmin 990, xmax 1001 void"
+            },
+            {
+              "id": "b1",
+              "text": "Ben 50.00",
+              "sub": "xmin 985, xmax none"
+            }
+          ]
+        }
+      },
+      {
+        "title": "The retry commits as 1002",
+        "text": "Ada presses Send again. Both updates run as transaction 1002. Then `COMMIT` writes one commit record, flushes the WAL to disk and sets 1002 to committed. With that one change both new versions count, together. That is the all or nothing.",
+        "set": {
+          "heap": [
+            {
+              "id": "a1",
+              "text": "Ada 70.00",
+              "sub": "xmin 990, xmax 1002"
+            },
+            {
+              "id": "b1",
+              "text": "Ben 50.00",
+              "sub": "xmin 985, xmax 1002"
+            },
+            {
+              "id": "a3",
+              "text": "Ada 50.00",
+              "sub": "xmin 1002, xmax none"
+            },
+            {
+              "id": "b2",
+              "text": "Ben 70.00",
+              "sub": "xmin 1002, xmax none"
+            }
+          ],
+          "xact": [
+            {
+              "id": "x985",
+              "text": "xid 985",
+              "sub": "committed"
+            },
+            {
+              "id": "x990",
+              "text": "xid 990",
+              "sub": "committed"
+            },
+            {
+              "id": "x1001",
+              "text": "xid 1001",
+              "sub": "aborted"
+            },
+            {
+              "id": "x1002",
+              "text": "xid 1002",
+              "sub": "committed"
+            }
+          ],
+          "wal": [
+            {
+              "id": "w1",
+              "text": "UPDATE row 7",
+              "sub": "xid 1001"
+            },
+            {
+              "id": "w2",
+              "text": "ABORT",
+              "sub": "xid 1001"
+            },
+            {
+              "id": "w3",
+              "text": "2 UPDATEs",
+              "sub": "xid 1002"
+            },
+            {
+              "id": "w4",
+              "text": "COMMIT",
+              "sub": "xid 1002"
+            }
+          ],
+          "seen": [
+            {
+              "id": "s-ada",
+              "text": "Ada",
+              "sub": "50.00"
+            },
+            {
+              "id": "s-ben",
+              "text": "Ben",
+              "sub": "70.00"
+            }
+          ]
+        },
+        "hi": [
+          "w4",
+          "x1002",
+          "s-ada",
+          "s-ben"
+        ],
+        "line": [
+          14,
+          18
+        ]
+      },
+      {
+        "title": "A power cut: the same rule",
+        "text": "Ada starts a third transfer, 1003, and the database server loses power after its first `UPDATE`. After the restart `pg_xact` still says in progress, but nothing is running. Readers conclude, in the words of the source: it must have aborted or crashed. 1002 has its commit record in the WAL, so it stays.",
+        "set": {
+          "heap": [
+            {
+              "id": "a1",
+              "text": "Ada 70.00",
+              "sub": "xmin 990, xmax 1002"
+            },
+            {
+              "id": "b1",
+              "text": "Ben 50.00",
+              "sub": "xmin 985, xmax 1002"
+            },
+            {
+              "id": "a3",
+              "text": "Ada 50.00",
+              "sub": "xmin 1002, xmax 1003"
+            },
+            {
+              "id": "b2",
+              "text": "Ben 70.00",
+              "sub": "xmin 1002, xmax none"
+            },
+            {
+              "id": "a4",
+              "text": "Ada 45.00",
+              "sub": "xmin 1003, xmax none"
+            }
+          ],
+          "xact": [
+            {
+              "id": "x985",
+              "text": "xid 985",
+              "sub": "committed"
+            },
+            {
+              "id": "x990",
+              "text": "xid 990",
+              "sub": "committed"
+            },
+            {
+              "id": "x1001",
+              "text": "xid 1001",
+              "sub": "aborted"
+            },
+            {
+              "id": "x1002",
+              "text": "xid 1002",
+              "sub": "committed"
+            },
+            {
+              "id": "x1003",
+              "text": "xid 1003",
+              "sub": "in progress"
+            }
+          ],
+          "wal": [
+            {
+              "id": "w1",
+              "text": "UPDATE row 7",
+              "sub": "xid 1001"
+            },
+            {
+              "id": "w2",
+              "text": "ABORT",
+              "sub": "xid 1001"
+            },
+            {
+              "id": "w3",
+              "text": "2 UPDATEs",
+              "sub": "xid 1002"
+            },
+            {
+              "id": "w4",
+              "text": "COMMIT",
+              "sub": "xid 1002"
+            },
+            {
+              "id": "w5",
+              "text": "UPDATE row 7",
+              "sub": "xid 1003"
+            }
+          ]
+        },
+        "hi": [
+          "w4",
+          "s-ada"
+        ],
+        "bad": [
+          "a4",
+          "x1003"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      }
+    ]
+  }
+]

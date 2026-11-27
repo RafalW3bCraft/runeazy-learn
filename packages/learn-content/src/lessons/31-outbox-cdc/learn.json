@@ -1,0 +1,237 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Two writes, and no transaction covers both",
+        "subtitle": "The order goes to PostgreSQL, then its event goes to Kafka.",
+        "callouts": { "orders": "commits, then publishes" },
+        "packets": [
+          { "path": ["shoppers", "orders"], "label": "POST /orders", "kind": "request", "info": "A shopper places order 9119." },
+          { "path": ["orders", "db"], "label": "BEGIN … COMMIT", "kind": "request", "info": "Write 1: the order is saved in PostgreSQL." },
+          { "path": ["orders", "kafka"], "label": "OrderPlaced 9119", "kind": "request", "info": "Write 2: the event is published to Kafka. A crash before this loses it." },
+          { "path": ["kafka", "search"], "label": "OrderPlaced 9119", "kind": "request", "info": "The search indexer hears of the order." },
+          { "path": ["kafka", "email"], "label": "OrderPlaced 9119", "kind": "request", "info": "So does the email sender." }
+        ]
+      },
+      {
+        "title": "Outbox: the event is a row in the commit",
+        "subtitle": "A separate process copies it to Kafka, at least once.",
+        "callouts": { "db": "order and event: both rows or neither", "relay": "publishes whatever is committed" },
+        "packets": [
+          { "path": ["orders", "db"], "label": "order + outbox row", "kind": "request", "info": "One transaction saves the order and its event together." },
+          { "path": ["db", "relay"], "label": "outbox row 7731", "kind": "internal", "info": "The relay or CDC connector picks up the committed row." },
+          { "path": ["relay", "kafka"], "label": "OrderPlaced 7731", "kind": "request", "info": "It publishes the event. The order service never talks to Kafka." },
+          { "path": ["kafka", "search"], "label": "OrderPlaced 7731", "kind": "request", "info": "The search indexer gets its copy." },
+          { "path": ["kafka", "email"], "label": "OrderPlaced 7731", "kind": "request", "info": "The email sender gets its copy." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Dual write",
+    "steps": [
+      {
+        "title": "A crash between COMMIT and send",
+        "subtitle": "The order is saved and paid. Its event is never published.",
+        "down": ["orders"],
+        "callouts": { "orders": "exits between COMMIT and send", "kafka": "never hears of 9120" },
+        "badges": { "search": "9120 missing", "email": "no email for 9120" },
+        "packets": [
+          { "path": ["shoppers", "orders"], "label": "POST /orders", "kind": "request", "info": "A shopper places order 9120 during a deploy." },
+          { "path": ["orders", "db"], "label": "BEGIN … COMMIT", "kind": "request", "info": "The order service saves order 9120." },
+          { "path": ["db", "orders"], "label": "COMMIT", "kind": "response", "drop": true, "info": "Committed. The process exits before it can publish, and nothing retries." }
+        ]
+      },
+      {
+        "title": "Send first: an event for no order",
+        "subtitle": "Swap the two writes and the failure turns around.",
+        "focus": ["orders", "db", "kafka", "email"],
+        "callouts": { "kafka": "OrderPlaced 9121 is already out", "db": "9121 rolled back" },
+        "packets": [
+          { "path": ["orders", "kafka"], "label": "OrderPlaced 9121", "kind": "request", "info": "The event is sent before the commit." },
+          { "path": ["orders", "db"], "label": "COMMIT", "kind": "request", "drop": true, "info": "The transaction is rolled back. Order 9121 does not exist." },
+          { "path": ["kafka", "email"], "label": "OrderPlaced 9121", "kind": "error", "info": "A confirmation email goes out for an order that was never saved." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Outbox table",
+    "steps": [
+      {
+        "title": "One extra INSERT in the same transaction",
+        "subtitle": "The event exists exactly when the order does.",
+        "focus": ["shoppers", "orders", "db"],
+        "callouts": { "orders": "writes the event as a row, not to Kafka", "db": "order and event: both rows or neither" },
+        "packets": [
+          { "path": ["shoppers", "orders"], "label": "POST /orders", "kind": "request", "info": "A shopper orders one kettle, 42.00." },
+          { "path": ["orders", "db"], "label": "BEGIN … 2 INSERTs … COMMIT", "kind": "request", "info": "One transaction: the order row and the outbox row." },
+          { "path": ["db", "orders"], "label": "COMMIT", "kind": "response", "info": "Both rows are saved." },
+          { "path": ["orders", "shoppers"], "label": "201 Created · 7731", "kind": "response", "info": "The shopper gets order 7731." }
+        ]
+      },
+      {
+        "title": "Kafka is down, and orders still succeed",
+        "subtitle": "The request path no longer talks to Kafka at all.",
+        "down": ["kafka"],
+        "badges": { "db": "outbox: 1 row waiting", "kafka": "down" },
+        "packets": [
+          { "path": ["shoppers", "orders"], "label": "POST /orders", "kind": "request", "info": "Another order arrives while Kafka is down." },
+          { "path": ["orders", "db"], "label": "BEGIN … 2 INSERTs … COMMIT", "kind": "request", "info": "The order and its outbox row are saved as before." },
+          { "path": ["db", "orders", "shoppers"], "label": "201 Created", "kind": "response", "info": "The shopper gets an answer. The event waits in the outbox table." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Polling relay",
+    "steps": [
+      {
+        "title": "Ask for unsent rows, publish, mark sent",
+        "subtitle": "Plain SQL, so it works on any SQL database.",
+        "focus": ["db", "relay", "kafka"],
+        "callouts": { "relay": "asks every 500 ms: anything new?" },
+        "packets": [
+          { "path": ["relay", "db"], "label": "SELECT … sent_at IS NULL", "kind": "request", "info": "The relay queries the outbox table for rows not yet sent." },
+          { "path": ["db", "relay"], "label": "3 rows", "kind": "response", "info": "Three unsent rows come back." },
+          { "path": ["relay", "kafka"], "label": "3 events", "kind": "request", "info": "The relay publishes them, keyed by order id." },
+          { "path": ["kafka", "relay"], "label": "ack", "kind": "response", "info": "Kafka confirms it has stored them." },
+          { "path": ["relay", "db"], "label": "UPDATE … sent_at", "kind": "internal", "info": "Only now does the relay mark the three rows sent." }
+        ]
+      },
+      {
+        "title": "The cost: a query on every poll",
+        "subtitle": "It asks even when nothing is new, and a new row waits for the next poll.",
+        "focus": ["db", "relay"],
+        "badges": { "db": "queried every 500 ms" },
+        "callouts": { "db": "a row saved now waits up to 500 ms" },
+        "packets": [
+          { "path": ["relay", "db"], "label": "SELECT … sent_at IS NULL", "kind": "request", "info": "The next poll, 500 ms later." },
+          { "path": ["db", "relay"], "label": "0 rows", "kind": "response", "info": "Nothing new. The query ran anyway." },
+          { "path": ["relay", "db"], "label": "SELECT … sent_at IS NULL", "kind": "request", "info": "And again, 500 ms after that." },
+          { "path": ["db", "relay"], "label": "0 rows", "kind": "response", "info": "Still nothing. The polling never stops." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Log-based CDC",
+    "steps": [
+      {
+        "title": "Every commit lands in the WAL first",
+        "subtitle": "PostgreSQL's own log of changes, in commit order.",
+        "focus": ["orders", "db"],
+        "callouts": { "db": "commit order is kept in the WAL" },
+        "badges": { "db": "WAL · LSN 0/1A3F2C8" },
+        "packets": [
+          { "path": ["orders", "db"], "label": "order + outbox row", "kind": "request", "info": "The order service commits order 7731 and its outbox row." },
+          { "path": ["db", "orders"], "label": "COMMIT", "kind": "response", "info": "The change is in the WAL before the commit returns." }
+        ]
+      },
+      {
+        "title": "Debezium reads the slot: no query at all",
+        "subtitle": "Each change arrives by itself, milliseconds after the commit.",
+        "focus": ["db", "relay", "kafka"],
+        "callouts": { "relay": "reads the WAL: never queries the table", "db": "the slot remembers how far it has read" },
+        "packets": [
+          { "path": ["db", "relay"], "label": "outbox row · 0/1A3F2C8", "kind": "internal", "info": "The new outbox row, decoded from the WAL through the replication slot." },
+          { "path": ["relay", "kafka"], "label": "OrderPlaced · key 7731", "kind": "request", "info": "Debezium turns the row into a clean Kafka message." },
+          { "path": ["kafka", "relay"], "label": "ack", "kind": "response", "info": "Stored. The WAL position can now be recorded." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "At least once",
+    "steps": [
+      {
+        "title": "Published, but progress not yet recorded",
+        "subtitle": "The event is out. The connector has not noted that it sent it.",
+        "focus": ["relay", "kafka", "search", "email"],
+        "callouts": { "relay": "sent 7731, position not recorded yet" },
+        "packets": [
+          { "path": ["relay", "kafka"], "label": "OrderPlaced 7731", "kind": "request", "info": "The connector publishes the event for order 7731." },
+          { "path": ["kafka", "search"], "label": "OrderPlaced 7731", "kind": "request", "info": "The search indexer writes order 7731 into the index." },
+          { "path": ["kafka", "email"], "label": "OrderPlaced 7731", "kind": "request", "info": "The email sender sends the confirmation." }
+        ]
+      },
+      {
+        "title": "The connector crashes right there",
+        "subtitle": "It will restart from the last position it recorded.",
+        "focus": ["db", "relay", "kafka"],
+        "down": ["relay"],
+        "callouts": { "relay": "crashed before recording its progress" }
+      },
+      {
+        "title": "It sends 7731 again, and consumers cope",
+        "subtitle": "Never zero times, sometimes twice. A repeat must be safe.",
+        "callouts": { "email": "id seen before: no second email", "search": "same id, same document: no change" },
+        "packets": [
+          { "path": ["relay", "kafka"], "label": "OrderPlaced 7731 (again)", "kind": "retry", "info": "Back up, the connector publishes the same event a second time." },
+          { "path": ["kafka", "email"], "label": "OrderPlaced 7731 (again)", "kind": "retry", "info": "The email sender knows this event id and skips it." },
+          { "path": ["kafka", "search"], "label": "OrderPlaced 7731 (again)", "kind": "retry", "info": "The indexer writes order 7731 by its id again. Nothing changes." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Order per key",
+    "steps": [
+      {
+        "title": "Same key, same partition, same order",
+        "subtitle": "Both events of order 7731 carry the key 7731.",
+        "focus": ["relay", "kafka", "search"],
+        "callouts": { "kafka": "same key, same partition, same order" },
+        "badges": { "search": "7731: cancelled (right)" },
+        "packets": [
+          { "path": ["relay", "kafka"], "label": "OrderPlaced · key 7731", "kind": "request", "info": "The first event of order 7731." },
+          { "path": ["relay", "kafka"], "label": "OrderCancelled · key 7731", "kind": "request", "info": "The second event, same key, so the same partition." },
+          { "path": ["kafka", "search"], "label": "placed, then cancelled", "kind": "request", "info": "The indexer reads them in the order they were written." }
+        ]
+      },
+      {
+        "title": "Two relays, and 7731 arrives backwards",
+        "subtitle": "Each takes one row of the same table. The slower one holds placed.",
+        "show": ["relay2"],
+        "focus": ["db", "relay", "relay2", "kafka", "search"],
+        "callouts": { "relay2": "publishes the cancel first", "kafka": "partition 4: cancelled, then placed" },
+        "badges": { "search": "7731: placed (wrong)" },
+        "packets": [
+          { "path": ["relay", "db"], "label": "SELECT … (gets placed)", "kind": "request", "info": "Relay A polls and takes the row for OrderPlaced 7731." },
+          { "path": ["relay2", "db"], "label": "SELECT … (gets cancelled)", "kind": "request", "info": "Relay B polls the same table and takes OrderCancelled 7731." },
+          { "path": ["relay2", "kafka"], "label": "OrderCancelled 7731", "kind": "request", "info": "Relay B publishes first." },
+          { "path": ["relay", "kafka"], "label": "OrderPlaced 7731", "kind": "request", "info": "Relay A publishes second." },
+          { "path": ["kafka", "search"], "label": "cancelled, then placed", "kind": "error", "info": "The key cannot help now. The order shows as placed." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "What to watch",
+    "steps": [
+      {
+        "title": "Healthy: little waiting, little lag",
+        "subtitle": "Two numbers to watch: what waits to be published, and consumer lag.",
+        "badges": { "db": "waiting to publish: 3", "search": "lag 2.3 s", "email": "lag 2.3 s" },
+        "packets": [
+          { "path": ["db", "relay", "kafka"], "label": "OrderPlaced 7731", "kind": "request", "info": "Events leave the database almost as fast as they are committed." },
+          { "path": ["kafka", "search"], "label": "OrderPlaced 7731", "kind": "request", "info": "The search indexer keeps up." },
+          { "path": ["kafka", "email"], "label": "OrderPlaced 7731", "kind": "request", "info": "So does the email sender." }
+        ]
+      },
+      {
+        "title": "The connector stays down, the WAL grows",
+        "subtitle": "A slot keeps every WAL file its reader has not confirmed.",
+        "focus": ["orders", "db", "relay"],
+        "down": ["relay"],
+        "callouts": { "db": "keeps every WAL file for the slot", "relay": "down: confirms nothing" },
+        "badges": { "db": "61 GB of WAL kept" },
+        "packets": [
+          { "path": ["orders", "db"], "label": "order + outbox row", "kind": "request", "info": "Orders keep committing, and each one adds to the WAL." },
+          { "path": ["db", "relay"], "label": "outbox row · WAL", "kind": "internal", "drop": true, "info": "Nobody reads it. Left long enough, the kept WAL fills the database's disk." }
+        ]
+      }
+    ]
+  }
+]

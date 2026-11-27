@@ -1,0 +1,967 @@
+[
+  {
+    "id": "baseline",
+    "title": "Twelve records, twelve data keys",
+    "summary": "A customer saves bank details. 12 records are written, each under its own data key: 12 calls to Vault, and nothing readable in the database or its backups.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "A customer saves bank details. 12 records are written, each under its own data key: 12 calls to Vault, and nothing readable in the database or its backups. Envoy terminates TLS 1.3, the records API encrypts each record with a data key from Vault Transit, and PostgreSQL and its backups hold only ciphertext and wrapped keys.",
+      "facts": [
+        [
+          "Records written",
+          "12"
+        ],
+        [
+          "Records per data key",
+          "1"
+        ],
+        [
+          "Data keys",
+          "12"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "TLS 1.3 into Envoy",
+        "subtitle": "One round trip, forward secrecy.",
+        "show": [
+          "browser",
+          "edge",
+          "app"
+        ],
+        "focus": [
+          "browser",
+          "edge"
+        ],
+        "text": "The browser opens **TLS 1.3** to **Envoy** with an X25519 key share in its ClientHello. Envoy answers, and everything after ServerHello, the certificate included, is encrypted. The negotiated suite is TLS_AES_128_GCM_SHA256. Envoy then opens its own TLS connection to the records API, so no hop carries plaintext.",
+        "callouts": {
+          "edge": "TLSv1.3"
+        },
+        "facts": [
+          [
+            "Protocol",
+            "TLS 1.3"
+          ],
+          [
+            "Round trips",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Envoy access log",
+          "text": "\"POST /v1/records HTTP/2\" 201 tls=TLSv1.3\ncipher=TLS_AES_128_GCM_SHA256 sni=records.example.com"
+        },
+        "packets": [
+          {
+            "path": [
+              "browser",
+              "edge"
+            ],
+            "label": "ClientHello",
+            "kind": "request",
+            "info": "Key share included."
+          },
+          {
+            "path": [
+              "edge",
+              "app"
+            ],
+            "label": "POST /records",
+            "kind": "request",
+            "info": "Over a second TLS connection."
+          }
+        ]
+      },
+      {
+        "title": "A data key from Transit",
+        "subtitle": "12 data keys for 12 records.",
+        "show": [
+          "kms"
+        ],
+        "focus": [
+          "app",
+          "kms"
+        ],
+        "text": "For every record the records API calls **transit/datakey/plaintext/records**. Vault generates a 256-bit key and returns it twice: in plaintext, and wrapped by version 4 of the records key. 12 records with 1 per key need **12** data keys, so 12 calls reach Vault.",
+        "callouts": {
+          "kms": "Data keys: 12"
+        },
+        "facts": [
+          [
+            "Records written",
+            "12"
+          ],
+          [
+            "Data keys",
+            "12"
+          ]
+        ],
+        "artefact": {
+          "title": "vault write",
+          "text": "$ vault write -f transit/datakey/plaintext/records\nKey            Value\nciphertext     vault:v4:Xp1h...\nkey_version    4\nplaintext      q2Zr..."
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "datakey",
+            "kind": "request",
+            "info": "A fresh AES-256 key."
+          },
+          {
+            "path": [
+              "kms",
+              "app"
+            ],
+            "label": "vault:v4",
+            "kind": "response",
+            "info": "Plaintext and wrapped."
+          }
+        ]
+      },
+      {
+        "title": "Encrypt in the API, store the envelope",
+        "subtitle": "Ciphertext beside the wrapped key.",
+        "show": [
+          "db"
+        ],
+        "focus": [
+          "app",
+          "db"
+        ],
+        "text": "The API encrypts each record with **AES-256-GCM**: a random 12-byte nonce, the ciphertext and a 16-byte tag. A 33-byte record is stored as 61 bytes. The row also holds the wrapped data key. The plaintext data key is dropped from memory; PostgreSQL never sees it.",
+        "callouts": {
+          "db": "Rows: 12"
+        },
+        "facts": [
+          [
+            "Stored bytes",
+            "plaintext + 28"
+          ],
+          [
+            "Plaintext keys stored",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "records row",
+          "text": "id          rec-1001\nciphertext  \\x9f3c...  (61 bytes)\nwrapped_dek vault:v4:Xp1h..."
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Ciphertext and wrapped key."
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "The row is stored."
+          }
+        ]
+      },
+      {
+        "title": "Backups hold ciphertext",
+        "subtitle": "Readable rows without Vault: 0.",
+        "show": [
+          "backup"
+        ],
+        "focus": [
+          "db",
+          "backup"
+        ],
+        "text": "pgBackRest copies the database files to **MinIO** every night. The rows are copied as they are, so the backup holds ciphertext and wrapped keys only. Anyone who obtains it still needs Vault to unwrap a data key, and Vault’s policy and audit log decide and record who may.",
+        "callouts": {
+          "backup": "Readable rows: 0"
+        },
+        "facts": [
+          [
+            "Readable rows",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "pgbackrest",
+          "text": "$ pgbackrest --stanza=records --type=incr backup\nINFO: backup command end: completed successfully"
+        },
+        "packets": [
+          {
+            "path": [
+              "db",
+              "backup"
+            ],
+            "label": "backup",
+            "kind": "internal",
+            "info": "Ciphertext only."
+          }
+        ]
+      },
+      {
+        "title": "Rotation is a rewrap",
+        "subtitle": "v3 to v4, records untouched.",
+        "show": [],
+        "focus": [
+          "app",
+          "kms"
+        ],
+        "text": "After **vault write -f transit/keys/records/rotate**, new data keys are wrapped with version 4. A job sends each wrapped key still at v3 to **transit/rewrap/records** and stores the result: 12 calls for 12 data keys. The ciphertext of every record is unchanged, because the data keys themselves did not change.",
+        "callouts": {
+          "kms": "v3 to v4"
+        },
+        "facts": [
+          [
+            "Rewrap calls",
+            "12"
+          ],
+          [
+            "Records re-encrypted",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "rewrap",
+          "text": "$ vault write transit/rewrap/records \\\n    ciphertext=vault:v3:8Qd2...\nciphertext     vault:v4:Lw0a...\nkey_version    4"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "rewrap v3",
+            "kind": "request",
+            "info": "An old wrapped key."
+          },
+          {
+            "path": [
+              "kms",
+              "app"
+            ],
+            "label": "v4",
+            "kind": "response",
+            "info": "Same key, new wrapping."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Encrypted in transit and at rest.",
+        "text": "TLS 1.3 protected every hop, from the browser to PostgreSQL. 12 records were stored as ciphertext under **12 data keys**, each wrapped by a records key that never leaves Vault. Backups are unreadable on their own, and rotating the key cost 12 rewraps, not a re-encryption of the table.",
+        "callouts": {
+          "kms": "12 data keys"
+        },
+        "facts": [
+          [
+            "Data keys",
+            "12"
+          ],
+          [
+            "Key version",
+            "4"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "browser",
+              "edge"
+            ],
+            "label": "TLS 1.3",
+            "kind": "internal",
+            "info": "The next customer."
+          },
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "datakey",
+            "kind": "request",
+            "info": "The next record."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "shared-keys",
+    "title": "Four records per data key",
+    "summary": "Vault latency shows up in every write, so the team caches each data key for 4 records. Calls drop to 3, and each key now unlocks 4 records.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Vault latency shows up in every write, so the team caches each data key for 4 records. Calls drop to 3, and each key now unlocks 4 records. Envoy terminates TLS 1.3, the records API encrypts each record with a data key from Vault Transit, and PostgreSQL and its backups hold only ciphertext and wrapped keys.",
+      "facts": [
+        [
+          "Records written",
+          "12"
+        ],
+        [
+          "Records per data key",
+          "4"
+        ],
+        [
+          "Data keys",
+          "3"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "TLS 1.3 into Envoy",
+        "subtitle": "One round trip, forward secrecy.",
+        "show": [
+          "browser",
+          "edge",
+          "app"
+        ],
+        "focus": [
+          "browser",
+          "edge"
+        ],
+        "text": "The browser opens **TLS 1.3** to **Envoy** with an X25519 key share in its ClientHello. Envoy answers, and everything after ServerHello, the certificate included, is encrypted. The negotiated suite is TLS_AES_128_GCM_SHA256. Envoy then opens its own TLS connection to the records API, so no hop carries plaintext.",
+        "callouts": {
+          "edge": "TLSv1.3"
+        },
+        "facts": [
+          [
+            "Protocol",
+            "TLS 1.3"
+          ],
+          [
+            "Round trips",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Envoy access log",
+          "text": "\"POST /v1/records HTTP/2\" 201 tls=TLSv1.3\ncipher=TLS_AES_128_GCM_SHA256 sni=records.example.com"
+        },
+        "packets": [
+          {
+            "path": [
+              "browser",
+              "edge"
+            ],
+            "label": "ClientHello",
+            "kind": "request",
+            "info": "Key share included."
+          },
+          {
+            "path": [
+              "edge",
+              "app"
+            ],
+            "label": "POST /records",
+            "kind": "request",
+            "info": "Over a second TLS connection."
+          }
+        ]
+      },
+      {
+        "title": "A data key from Transit",
+        "subtitle": "3 data keys for 12 records.",
+        "show": [
+          "kms"
+        ],
+        "focus": [
+          "app",
+          "kms"
+        ],
+        "text": "For every 4 records the records API calls **transit/datakey/plaintext/records**. Vault generates a 256-bit key and returns it twice: in plaintext, and wrapped by version 4 of the records key. 12 records with 4 per key need **3** data keys, so 3 calls reach Vault.",
+        "callouts": {
+          "kms": "Data keys: 3"
+        },
+        "facts": [
+          [
+            "Records written",
+            "12"
+          ],
+          [
+            "Data keys",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "vault write",
+          "text": "$ vault write -f transit/datakey/plaintext/records\nKey            Value\nciphertext     vault:v4:Xp1h...\nkey_version    4\nplaintext      q2Zr..."
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "datakey",
+            "kind": "request",
+            "info": "A fresh AES-256 key."
+          },
+          {
+            "path": [
+              "kms",
+              "app"
+            ],
+            "label": "vault:v4",
+            "kind": "response",
+            "info": "Plaintext and wrapped."
+          }
+        ]
+      },
+      {
+        "title": "Encrypt in the API, store the envelope",
+        "subtitle": "Ciphertext beside the wrapped key.",
+        "show": [
+          "db"
+        ],
+        "focus": [
+          "app",
+          "db"
+        ],
+        "text": "The API encrypts each record with **AES-256-GCM**: a random 12-byte nonce, the ciphertext and a 16-byte tag. A 33-byte record is stored as 61 bytes. The row also holds the wrapped data key. The plaintext data key is dropped from memory; PostgreSQL never sees it.",
+        "callouts": {
+          "db": "Rows: 12"
+        },
+        "facts": [
+          [
+            "Stored bytes",
+            "plaintext + 28"
+          ],
+          [
+            "Plaintext keys stored",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "records row",
+          "text": "id          rec-1001\nciphertext  \\x9f3c...  (61 bytes)\nwrapped_dek vault:v4:Xp1h..."
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Ciphertext and wrapped key."
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "The row is stored."
+          }
+        ]
+      },
+      {
+        "title": "Backups hold ciphertext",
+        "subtitle": "Readable rows without Vault: 0.",
+        "show": [
+          "backup"
+        ],
+        "focus": [
+          "db",
+          "backup"
+        ],
+        "text": "pgBackRest copies the database files to **MinIO** every night. The rows are copied as they are, so the backup holds ciphertext and wrapped keys only. Anyone who obtains it still needs Vault to unwrap a data key, and Vault’s policy and audit log decide and record who may.",
+        "callouts": {
+          "backup": "Readable rows: 0"
+        },
+        "facts": [
+          [
+            "Readable rows",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "pgbackrest",
+          "text": "$ pgbackrest --stanza=records --type=incr backup\nINFO: backup command end: completed successfully"
+        },
+        "packets": [
+          {
+            "path": [
+              "db",
+              "backup"
+            ],
+            "label": "backup",
+            "kind": "internal",
+            "info": "Ciphertext only."
+          }
+        ]
+      },
+      {
+        "title": "Rotation is a rewrap",
+        "subtitle": "v3 to v4, records untouched.",
+        "show": [],
+        "focus": [
+          "app",
+          "kms"
+        ],
+        "text": "After **vault write -f transit/keys/records/rotate**, new data keys are wrapped with version 4. A job sends each wrapped key still at v3 to **transit/rewrap/records** and stores the result: 3 calls for 3 data keys. The ciphertext of every record is unchanged, because the data keys themselves did not change.",
+        "callouts": {
+          "kms": "v3 to v4"
+        },
+        "facts": [
+          [
+            "Rewrap calls",
+            "3"
+          ],
+          [
+            "Records re-encrypted",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "rewrap",
+          "text": "$ vault write transit/rewrap/records \\\n    ciphertext=vault:v3:8Qd2...\nciphertext     vault:v4:Lw0a...\nkey_version    4"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "rewrap v3",
+            "kind": "request",
+            "info": "An old wrapped key."
+          },
+          {
+            "path": [
+              "kms",
+              "app"
+            ],
+            "label": "v4",
+            "kind": "response",
+            "info": "Same key, new wrapping."
+          }
+        ]
+      },
+      {
+        "title": "What sharing a key costs",
+        "subtitle": "Fewer calls, more records per key.",
+        "show": [],
+        "focus": [
+          "app",
+          "kms"
+        ],
+        "text": "Caching a data key in the API saves a Vault round trip on most writes, which is how the AWS Encryption SDK’s data key caching works too. The price: a key leaked from the API’s memory now exposes 4 records, and with random 96-bit GCM nonces NIST SP 800-38D limits one key to 2^32 encryptions, so caches need a limit on uses and on age.",
+        "callouts": {
+          "app": "cache: 4 uses"
+        },
+        "facts": [
+          [
+            "Records per key",
+            "4"
+          ],
+          [
+            "GCM random-nonce limit",
+            "2^32 per key"
+          ]
+        ],
+        "artefact": {
+          "title": "records-api config",
+          "text": "data_key_cache:\n  max_uses: 4        # records per data key\n  max_age: 5m       # then fetch a new one"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "datakey",
+            "kind": "request",
+            "info": "Once per 4 records."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Encrypted in transit and at rest.",
+        "text": "TLS 1.3 protected every hop, from the browser to PostgreSQL. 12 records were stored as ciphertext under **3 data keys**, each wrapped by a records key that never leaves Vault. Backups are unreadable on their own, and rotating the key cost 3 rewraps, not a re-encryption of the table.",
+        "callouts": {
+          "kms": "3 data keys"
+        },
+        "facts": [
+          [
+            "Data keys",
+            "3"
+          ],
+          [
+            "Key version",
+            "4"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "browser",
+              "edge"
+            ],
+            "label": "TLS 1.3",
+            "kind": "internal",
+            "info": "The next customer."
+          },
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "datakey",
+            "kind": "request",
+            "info": "The next record."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "retired-too-early",
+    "title": "Retiring a key version too early",
+    "summary": "An operator raises min_decryption_version before the rewrap job has finished. Reads of every record whose data key is still wrapped with the old version start failing.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "An operator raises min_decryption_version before the rewrap job has finished. Reads of every record whose data key is still wrapped with the old version start failing. Envoy terminates TLS 1.3, the records API encrypts each record with a data key from Vault Transit, and PostgreSQL and its backups hold only ciphertext and wrapped keys.",
+      "facts": [
+        [
+          "Records written",
+          "12"
+        ],
+        [
+          "Records per data key",
+          "1"
+        ],
+        [
+          "Data keys",
+          "12"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "TLS 1.3 into Envoy",
+        "subtitle": "One round trip, forward secrecy.",
+        "show": [
+          "browser",
+          "edge",
+          "app"
+        ],
+        "focus": [
+          "browser",
+          "edge"
+        ],
+        "text": "The browser opens **TLS 1.3** to **Envoy** with an X25519 key share in its ClientHello. Envoy answers, and everything after ServerHello, the certificate included, is encrypted. The negotiated suite is TLS_AES_128_GCM_SHA256. Envoy then opens its own TLS connection to the records API, so no hop carries plaintext.",
+        "callouts": {
+          "edge": "TLSv1.3"
+        },
+        "facts": [
+          [
+            "Protocol",
+            "TLS 1.3"
+          ],
+          [
+            "Round trips",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Envoy access log",
+          "text": "\"POST /v1/records HTTP/2\" 201 tls=TLSv1.3\ncipher=TLS_AES_128_GCM_SHA256 sni=records.example.com"
+        },
+        "packets": [
+          {
+            "path": [
+              "browser",
+              "edge"
+            ],
+            "label": "ClientHello",
+            "kind": "request",
+            "info": "Key share included."
+          },
+          {
+            "path": [
+              "edge",
+              "app"
+            ],
+            "label": "POST /records",
+            "kind": "request",
+            "info": "Over a second TLS connection."
+          }
+        ]
+      },
+      {
+        "title": "A data key from Transit",
+        "subtitle": "12 data keys for 12 records.",
+        "show": [
+          "kms"
+        ],
+        "focus": [
+          "app",
+          "kms"
+        ],
+        "text": "For every record the records API calls **transit/datakey/plaintext/records**. Vault generates a 256-bit key and returns it twice: in plaintext, and wrapped by version 4 of the records key. 12 records with 1 per key need **12** data keys, so 12 calls reach Vault.",
+        "callouts": {
+          "kms": "Data keys: 12"
+        },
+        "facts": [
+          [
+            "Records written",
+            "12"
+          ],
+          [
+            "Data keys",
+            "12"
+          ]
+        ],
+        "artefact": {
+          "title": "vault write",
+          "text": "$ vault write -f transit/datakey/plaintext/records\nKey            Value\nciphertext     vault:v4:Xp1h...\nkey_version    4\nplaintext      q2Zr..."
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "datakey",
+            "kind": "request",
+            "info": "A fresh AES-256 key."
+          },
+          {
+            "path": [
+              "kms",
+              "app"
+            ],
+            "label": "vault:v4",
+            "kind": "response",
+            "info": "Plaintext and wrapped."
+          }
+        ]
+      },
+      {
+        "title": "Encrypt in the API, store the envelope",
+        "subtitle": "Ciphertext beside the wrapped key.",
+        "show": [
+          "db"
+        ],
+        "focus": [
+          "app",
+          "db"
+        ],
+        "text": "The API encrypts each record with **AES-256-GCM**: a random 12-byte nonce, the ciphertext and a 16-byte tag. A 33-byte record is stored as 61 bytes. The row also holds the wrapped data key. The plaintext data key is dropped from memory; PostgreSQL never sees it.",
+        "callouts": {
+          "db": "Rows: 12"
+        },
+        "facts": [
+          [
+            "Stored bytes",
+            "plaintext + 28"
+          ],
+          [
+            "Plaintext keys stored",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "records row",
+          "text": "id          rec-1001\nciphertext  \\x9f3c...  (61 bytes)\nwrapped_dek vault:v4:Xp1h..."
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Ciphertext and wrapped key."
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "The row is stored."
+          }
+        ]
+      },
+      {
+        "title": "Backups hold ciphertext",
+        "subtitle": "Readable rows without Vault: 0.",
+        "show": [
+          "backup"
+        ],
+        "focus": [
+          "db",
+          "backup"
+        ],
+        "text": "pgBackRest copies the database files to **MinIO** every night. The rows are copied as they are, so the backup holds ciphertext and wrapped keys only. Anyone who obtains it still needs Vault to unwrap a data key, and Vault’s policy and audit log decide and record who may.",
+        "callouts": {
+          "backup": "Readable rows: 0"
+        },
+        "facts": [
+          [
+            "Readable rows",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "pgbackrest",
+          "text": "$ pgbackrest --stanza=records --type=incr backup\nINFO: backup command end: completed successfully"
+        },
+        "packets": [
+          {
+            "path": [
+              "db",
+              "backup"
+            ],
+            "label": "backup",
+            "kind": "internal",
+            "info": "Ciphertext only."
+          }
+        ]
+      },
+      {
+        "title": "Rotation is a rewrap",
+        "subtitle": "v3 to v4, records untouched.",
+        "show": [],
+        "focus": [
+          "app",
+          "kms"
+        ],
+        "text": "After **vault write -f transit/keys/records/rotate**, new data keys are wrapped with version 4. A job sends each wrapped key still at v3 to **transit/rewrap/records** and stores the result: 12 calls for 12 data keys. The ciphertext of every record is unchanged, because the data keys themselves did not change.",
+        "callouts": {
+          "kms": "v3 to v4"
+        },
+        "facts": [
+          [
+            "Rewrap calls",
+            "12"
+          ],
+          [
+            "Records re-encrypted",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "rewrap",
+          "text": "$ vault write transit/rewrap/records \\\n    ciphertext=vault:v3:8Qd2...\nciphertext     vault:v4:Lw0a...\nkey_version    4"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "rewrap v3",
+            "kind": "request",
+            "info": "An old wrapped key."
+          },
+          {
+            "path": [
+              "kms",
+              "app"
+            ],
+            "label": "v4",
+            "kind": "response",
+            "info": "Same key, new wrapping."
+          }
+        ]
+      },
+      {
+        "title": "min_decryption_version raised too soon",
+        "subtitle": "v3 keys can no longer be unwrapped.",
+        "show": [],
+        "focus": [
+          "app",
+          "kms",
+          "db"
+        ],
+        "text": "The rewrap job had reached 9 of 12 rows when min_decryption_version was set to 4. Reads of the other 3 now get an error from Vault and the API returns 500. Fix: set min_decryption_version back to 3 (the version still exists unless min_available_version trimmed it), let the job finish, count rows still at v3, and only then raise it again.",
+        "callouts": {
+          "kms": "too old"
+        },
+        "facts": [
+          [
+            "Rows rewrapped",
+            "9"
+          ],
+          [
+            "Rows failing",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "Vault error and the check",
+          "text": "* ciphertext or signature version is disallowed by policy (too old)\n\nSELECT count(*) FROM records\n WHERE wrapped_dek LIKE 'vault:v3:%';  -- must be 0"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "decrypt v3",
+            "kind": "error",
+            "info": "Refused: below the minimum version."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Encrypted in transit and at rest.",
+        "text": "TLS 1.3 protected every hop, from the browser to PostgreSQL. 12 records were stored as ciphertext under **12 data keys**, each wrapped by a records key that never leaves Vault. Backups are unreadable on their own, and rotating the key cost 12 rewraps, not a re-encryption of the table.",
+        "callouts": {
+          "kms": "12 data keys"
+        },
+        "facts": [
+          [
+            "Data keys",
+            "12"
+          ],
+          [
+            "Key version",
+            "4"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "browser",
+              "edge"
+            ],
+            "label": "TLS 1.3",
+            "kind": "internal",
+            "info": "The next customer."
+          },
+          {
+            "path": [
+              "app",
+              "kms"
+            ],
+            "label": "datakey",
+            "kind": "request",
+            "info": "The next record."
+          }
+        ]
+      }
+    ]
+  }
+]

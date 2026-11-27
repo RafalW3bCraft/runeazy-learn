@@ -1,0 +1,232 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Ana types, and Ben's phone shows it",
+        "subtitle": "The server stores the message, then speaks first: Ben never asks.",
+        "callouts": { "chat1": "holds Ana's open connection", "chat2": "holds Ben's open connection", "db": "stored before it is delivered" },
+        "packets": [
+          { "path": ["ana", "lb", "chat1"], "label": "send · Any mugs left?", "kind": "request", "info": "Ana's message goes up the connection her phone keeps open." },
+          { "path": ["chat1", "db"], "label": "INSERT · seq 1050", "kind": "request", "info": "The chat server has it stored first, as number 1050." },
+          { "path": ["chat1", "redis", "chat2"], "label": "PUBLISH user:ben", "kind": "internal", "info": "Redis carries it to the server that holds Ben's connection." },
+          { "path": ["chat2", "lb", "ben"], "label": "message · seq 1050", "kind": "response", "info": "That server pushes it down to Ben's phone, a moment after Ana pressed send." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Requirements",
+    "steps": [
+      {
+        "title": "Must do: in order, and never lost",
+        "subtitle": "Both phones show the same messages in the same order.",
+        "callouts": { "ana": "sees 1050, then 1051", "ben": "sees 1050, then 1051" },
+        "badges": { "db": "every message kept" },
+        "packets": [
+          { "path": ["ana", "lb", "chat1", "db"], "label": "send · Any mugs left?", "kind": "request", "info": "Ana's question is stored as number 1050." },
+          { "path": ["chat1", "redis", "chat2", "lb", "ben"], "label": "message · seq 1050", "kind": "response", "info": "It reaches Ben's phone." },
+          { "path": ["ben", "lb", "chat2", "db"], "label": "send · Yes, two left", "kind": "request", "info": "Ben's reply is stored as number 1051." },
+          { "path": ["chat2", "redis", "chat1", "lb", "ana"], "label": "message · seq 1051", "kind": "response", "info": "It reaches Ana's phone, below her own message." }
+        ]
+      },
+      {
+        "title": "Also: online status and receipts",
+        "subtitle": "Not yet: photos and video, search, end-to-end encryption.",
+        "callouts": { "ben": "sees: read", "redis": "presence:ben says Ben is online" },
+        "badges": { "ben": "online" },
+        "packets": [
+          { "path": ["chat2", "redis"], "label": "SET presence:ben EX 60", "kind": "internal", "info": "Ben's server notes that he is online, for the next 60 seconds." },
+          { "path": ["ana", "lb", "chat1"], "label": "read · seq 1051", "kind": "request", "info": "Ana opens the conversation: she has read up to 1051." },
+          { "path": ["chat1", "redis", "chat2", "lb", "ben"], "label": "receipt · read 1051", "kind": "response", "info": "The receipt travels to Ben's phone like any message." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Rough numbers",
+    "steps": [
+      {
+        "title": "4,630 messages a second, 14,000 at peak",
+        "subtitle": "10 million users send 40 messages a day, 300 bytes each.",
+        "badges": { "lb": "400 million messages a day", "db": "120 GB a day, 44 TB a year" },
+        "packets": [
+          { "path": ["ana", "lb", "chat1"], "label": "send · 300 bytes", "kind": "request", "info": "One of about 4,630 messages this second." },
+          { "path": ["chat1", "db"], "label": "INSERT · 300 bytes", "kind": "request", "info": "Each message adds about 300 bytes to the store." },
+          { "path": ["ben", "lb", "chat2"], "label": "send · 300 bytes", "kind": "request", "info": "At a peak there are about 14,000 a second, three times the average." },
+          { "path": ["chat2", "db"], "label": "INSERT · 300 bytes", "kind": "request", "info": "400 million of these a day is 120 GB." }
+        ]
+      },
+      {
+        "title": "5 million connections, 100 chat servers",
+        "subtitle": "Half of the users are connected at the busiest moment.",
+        "callouts": { "chat1": "one of 100 servers like this" },
+        "badges": { "lb": "5 million connections", "chat1": "50,000 connections", "chat2": "50,000 connections" },
+        "packets": [
+          { "path": ["ana", "lb", "chat1"], "label": "ping", "kind": "internal", "info": "Ana's phone keeps its one connection to chat server 1 open." },
+          { "path": ["ben", "lb", "chat2"], "label": "ping", "kind": "internal", "info": "Ben's phone does the same on chat server 2, with 49,999 other phones." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Transport",
+    "steps": [
+      {
+        "title": "Polling: keep asking, mostly for nothing",
+        "subtitle": "5 million phones asking every 5 seconds is 1 million requests a second.",
+        "focus": ["ben", "lb", "chat2"],
+        "callouts": { "ben": "asks every 5 seconds" },
+        "badges": { "lb": "1 million requests / s" },
+        "packets": [
+          { "path": ["ben", "lb", "chat2"], "label": "anything new?", "kind": "request", "info": "Ben's phone asks whether a message has come." },
+          { "path": ["chat2", "lb", "ben"], "label": "nothing new", "kind": "response", "info": "Nearly every answer is this one." },
+          { "path": ["ben", "lb", "chat2"], "label": "anything new?", "kind": "retry", "info": "Five seconds later it asks again." },
+          { "path": ["chat2", "lb", "ben"], "label": "nothing new", "kind": "response", "info": "Nothing again." }
+        ]
+      },
+      {
+        "title": "WebSocket: one open line, the server pushes",
+        "subtitle": "A message goes down the moment it arrives. Nobody has to ask.",
+        "focus": ["ben", "lb", "chat2"],
+        "callouts": { "chat2": "holds Ben's WebSocket open", "lb": "picks a server once per connection" },
+        "packets": [
+          { "path": ["ben", "lb", "chat2"], "label": "GET /ws · Upgrade", "kind": "request", "info": "Ben's phone asks once to upgrade to a WebSocket." },
+          { "path": ["chat2", "lb", "ben"], "label": "101 Switching Protocols", "kind": "response", "info": "The WebSocket is open, and stays open." },
+          { "path": ["chat2", "lb", "ben"], "label": "message · seq 1042", "kind": "response", "info": "Later a message for Ben arrives, and the server pushes it down at once." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "The path of a message",
+    "steps": [
+      {
+        "title": "Each server subscribes for the users it holds",
+        "subtitle": "That is how a message will find the one server that holds Ben.",
+        "focus": ["chat1", "chat2", "redis"],
+        "callouts": { "redis": "user:ben leads to chat server 2", "chat2": "subscribes for Ben" },
+        "packets": [
+          { "path": ["chat1", "redis"], "label": "SUBSCRIBE user:ana", "kind": "internal", "info": "Chat server 1: send me whatever is published for Ana." },
+          { "path": ["chat2", "redis"], "label": "SUBSCRIBE user:ben", "kind": "internal", "info": "Chat server 2: send me whatever is published for Ben." }
+        ]
+      },
+      {
+        "title": "Stored, acknowledged, then published",
+        "subtitle": "Ana is told it is safe before anyone tries to deliver it.",
+        "callouts": { "chat1": "stores first, answers after", "redis": "1 subscriber: chat server 2" },
+        "packets": [
+          { "path": ["ana", "lb", "chat1"], "label": "send · c81d4e2e", "kind": "request", "info": "Ana sends a message for Ben in conversation 7." },
+          { "path": ["chat1", "db"], "label": "INSERT · seq 1042", "kind": "request", "info": "Her chat server has it stored as number 1042." },
+          { "path": ["chat1", "lb", "ana"], "label": "ack · seq 1042", "kind": "response", "info": "Ana is told: your message is stored. One tick." },
+          { "path": ["chat1", "redis"], "label": "PUBLISH user:ben", "kind": "request", "info": "Only now does the server publish it to Ben's channel." },
+          { "path": ["redis", "chat2"], "label": "message · user:ben", "kind": "internal", "info": "Redis passes it to the one server subscribed to user:ben." },
+          { "path": ["chat2", "lb", "ben"], "label": "message · seq 1042", "kind": "response", "info": "Chat server 2 pushes it down Ben's WebSocket." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Order and ids",
+    "steps": [
+      {
+        "title": "Two messages cross: the server numbers them",
+        "subtitle": "Every device sorts by that number, never by a phone's clock.",
+        "callouts": { "db": "hands out 1043, then 1044", "ana": "shows 1043 above 1044", "ben": "shows 1043 above 1044" },
+        "packets": [
+          { "path": ["ana", "lb", "chat1"], "label": "send · Shall we cancel?", "kind": "request", "info": "Ana presses send." },
+          { "path": ["ben", "lb", "chat2"], "label": "send · Shall we go ahead?", "kind": "request", "info": "Ben presses send within the same second." },
+          { "path": ["chat2", "db"], "label": "INSERT · next number", "kind": "request", "info": "Ben's message reaches the store first." },
+          { "path": ["db", "chat2"], "label": "seq 1043", "kind": "response", "info": "It gets the next number of conversation 7: 1043." },
+          { "path": ["chat1", "db"], "label": "INSERT · next number", "kind": "request", "info": "Ana's message is stored next." },
+          { "path": ["db", "chat1"], "label": "seq 1044", "kind": "response", "info": "It gets 1044, so both phones show it second." }
+        ]
+      },
+      {
+        "title": "The phone's own id stops a double",
+        "subtitle": "A message sent twice after a lost answer is stored once.",
+        "focus": ["ana", "lb", "chat1", "db"],
+        "callouts": { "ana": "no ack: sends it again", "db": "same id: refuses the copy" },
+        "packets": [
+          { "path": ["ana", "lb", "chat1"], "label": "send · 5b0e7c1a", "kind": "request", "info": "Ana sends Go ahead, with an id her phone made up: 5b0e7c1a…" },
+          { "path": ["chat1", "db"], "label": "INSERT · seq 1045", "kind": "request", "info": "It is stored as number 1045." },
+          { "path": ["chat1", "lb", "ana"], "label": "ack · seq 1045", "kind": "response", "drop": true, "info": "The ack is lost when the connection drops." },
+          { "path": ["ana", "lb", "chat1"], "label": "send · 5b0e7c1a (again)", "kind": "retry", "info": "No ack came, so the phone sends the message again with the same id." },
+          { "path": ["chat1", "db"], "label": "INSERT … ON CONFLICT", "kind": "request", "info": "Store it, unless conversation 7 already has that id." },
+          { "path": ["db", "chat1"], "label": "INSERT 0 0", "kind": "response", "info": "No row added: it is already there as number 1045." },
+          { "path": ["chat1", "lb", "ana"], "label": "ack · seq 1045", "kind": "response", "info": "Ana gets her ack. Ben sees Go ahead once." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Offline users and receipts",
+    "steps": [
+      {
+        "title": "Ben is offline: the message waits",
+        "subtitle": "Store first, deliver later. Nobody is listening on user:ben.",
+        "cut": [["ben", "lb"]],
+        "callouts": { "redis": "nobody is subscribed to user:ben", "db": "1043 waits here" },
+        "badges": { "ben": "offline" },
+        "packets": [
+          { "path": ["ana", "lb", "chat1"], "label": "send · to Ben", "kind": "request", "info": "Ana sends Ben a message while his phone is in a tunnel." },
+          { "path": ["chat1", "db"], "label": "INSERT · seq 1043", "kind": "request", "info": "It is stored as number 1043." },
+          { "path": ["chat1", "redis"], "label": "PUBLISH user:ben", "kind": "request", "drop": true, "info": "Redis answers 0: no server holds Ben, and Redis keeps no copy." }
+        ]
+      },
+      {
+        "title": "Ben reconnects and asks what he missed",
+        "subtitle": "One question: everything after the last number I have.",
+        "focus": ["ben", "lb", "chat2", "db"],
+        "callouts": { "ben": "my last number is 1042", "db": "one newer message: 1043" },
+        "packets": [
+          { "path": ["ben", "lb", "chat2"], "label": "sync · after 1042", "kind": "request", "info": "On a new WebSocket, Ben's phone asks for everything after 1042." },
+          { "path": ["chat2", "db"], "label": "SELECT … seq > 1042", "kind": "request", "info": "The messages of conversation 7 with a number above 1042." },
+          { "path": ["db", "chat2"], "label": "1 row: seq 1043", "kind": "response", "info": "One row: the message that waited." },
+          { "path": ["chat2", "lb", "ben"], "label": "message · seq 1043", "kind": "response", "info": "Ben's phone shows the message he missed." }
+        ]
+      },
+      {
+        "title": "Receipts go back the other way",
+        "subtitle": "Delivered and read are kept as one number per person.",
+        "callouts": { "ana": "one tick becomes two" },
+        "badges": { "db": "Ben: delivered up to 1043" },
+        "packets": [
+          { "path": ["ben", "lb", "chat2"], "label": "delivered · seq 1043", "kind": "request", "info": "Ben's phone says: I have everything up to 1043." },
+          { "path": ["chat2", "db"], "label": "UPDATE delivered = 1043", "kind": "internal", "info": "The store keeps one number: Ben has received up to 1043." },
+          { "path": ["chat2", "redis", "chat1"], "label": "PUBLISH user:ana", "kind": "request", "info": "The receipt is published to Ana's channel." },
+          { "path": ["chat1", "lb", "ana"], "label": "receipt · delivered 1043", "kind": "response", "info": "Ana's phone shows two ticks." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Storage",
+    "steps": [
+      {
+        "title": "Written once, under conversation and number",
+        "subtitle": "The key of a row says where it belongs and where it sorts.",
+        "focus": ["chat1", "db"],
+        "callouts": { "db": "key: conversation 7, number 1042" },
+        "badges": { "db": "written once, not changed" },
+        "packets": [
+          { "path": ["chat1", "db"], "label": "INSERT (7, 1042, …)", "kind": "request", "info": "A message is stored under its conversation id and its number." },
+          { "path": ["db", "chat1"], "label": "INSERT 0 1", "kind": "response", "info": "One row stored. It will almost never be changed." }
+        ]
+      },
+      {
+        "title": "Read one conversation: one shard",
+        "subtitle": "Shards are split by conversation id, so no read needs a second one.",
+        "focus": ["ana", "lb", "chat1", "db"],
+        "callouts": { "db": "all of conversation 7 lives on one shard" },
+        "badges": { "db": "split by conversation id" },
+        "packets": [
+          { "path": ["ana", "lb", "chat1"], "label": "open conversation 7", "kind": "request", "info": "Ana opens her conversation with Ben." },
+          { "path": ["chat1", "db"], "label": "SELECT … conversation = 7", "kind": "request", "info": "The newest messages of conversation 7, by number, newest first." },
+          { "path": ["db", "chat1"], "label": "rows 1042, 1041, 1040 …", "kind": "response", "info": "They sit next to each other on one shard, already in order." },
+          { "path": ["chat1", "lb", "ana"], "label": "messages, newest first", "kind": "response", "info": "Ana sees the latest messages after one read from one shard." }
+        ]
+      }
+    ]
+  }
+]

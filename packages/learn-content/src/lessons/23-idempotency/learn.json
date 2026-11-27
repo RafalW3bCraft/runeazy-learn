@@ -1,0 +1,257 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "The answer is lost. Was the card charged?",
+        "subtitle": "The charge is done, but the phone hears nothing and cannot know.",
+        "cut": [["phone", "api"]],
+        "callouts": { "phone": "no answer: was I charged?" },
+        "badges": { "bank": "1 charge · 25.00" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "POST /v1/payments", "kind": "request", "info": "The customer taps Pay: 25.00 for order 6117." },
+          { "path": ["api", "bank"], "label": "charge 25.00", "kind": "request", "info": "The API asks the payment provider to charge the card." },
+          { "path": ["bank", "api"], "label": "approved", "kind": "response", "info": "The card is charged 25.00." },
+          { "path": ["api", "phone"], "label": "201 Created · 9001", "kind": "response", "drop": true, "info": "The connection drops, so the answer never reaches the phone." }
+        ]
+      },
+      {
+        "title": "Sent again as it is: charged twice",
+        "subtitle": "To the server the second request is a new payment.",
+        "callouts": { "bank": "charges the card 25.00 again" },
+        "badges": { "bank": "2 charges · 50.00" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "POST /v1/payments (again)", "kind": "retry", "info": "The app sends the same request a second time." },
+          { "path": ["api", "bank"], "label": "charge 25.00", "kind": "request", "info": "Nothing tells the API it is a repeat, so it charges the card again." },
+          { "path": ["bank", "api", "phone"], "label": "201 Created · 9002", "kind": "response", "info": "The app shows Paid once. The card was charged twice." }
+        ]
+      },
+      {
+        "title": "Sent again with a key: charged once",
+        "subtitle": "The payment has a name, and the server refuses to do it twice.",
+        "callouts": { "db": "key already there: a repeat" },
+        "badges": { "bank": "1 charge · 25.00" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "POST /v1/payments + same key", "kind": "retry", "info": "This time every try carries the same idempotency key." },
+          { "path": ["api", "db", "api"], "label": "key seen before", "kind": "response", "info": "The database already holds that key, so the API does not charge." },
+          { "path": ["api", "phone"], "label": "201 Created · 9001", "kind": "response", "info": "The phone gets the answer it missed. One charge in all." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Idempotent",
+    "steps": [
+      {
+        "title": "A GET twice changes nothing",
+        "subtitle": "A read is idempotent: the phone may repeat it at any time.",
+        "focus": ["phone", "api", "db"],
+        "callouts": { "phone": "may repeat a GET at any time" },
+        "badges": { "db": "order 6117: unchanged" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "GET /v1/orders/6117", "kind": "request", "info": "The phone reads order 6117." },
+          { "path": ["api", "phone"], "label": "200 OK", "kind": "response", "info": "The API sends the order." },
+          { "path": ["phone", "api"], "label": "GET /v1/orders/6117 (again)", "kind": "retry", "info": "The same GET a second time. Nothing changes on the server." },
+          { "path": ["api", "phone"], "label": "200 OK", "kind": "response", "info": "The same order comes back." }
+        ]
+      },
+      {
+        "title": "A POST twice creates two things",
+        "subtitle": "A POST that creates is not idempotent: each one makes a new payment.",
+        "focus": ["phone", "api", "db"],
+        "callouts": { "api": "a POST makes a new payment each time", "db": "two payments for order 6117" },
+        "badges": { "db": "payments 9001 and 9002" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "POST /v1/payments", "kind": "request", "info": "The phone pays 25.00 for order 6117." },
+          { "path": ["api", "db"], "label": "INSERT payment 9001", "kind": "request", "info": "The API saves payment 9001." },
+          { "path": ["phone", "api"], "label": "POST /v1/payments (again)", "kind": "retry", "info": "The same POST a second time, byte for byte." },
+          { "path": ["api", "db"], "label": "INSERT payment 9002", "kind": "error", "info": "The API saves a second payment, 9002, for the same order." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Idempotency key",
+    "steps": [
+      {
+        "title": "The phone makes up a key before the first try",
+        "subtitle": "A random UUID names this one payment.",
+        "focus": ["phone", "api"],
+        "callouts": { "phone": "key 3f6c1c8e…, made up here" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "POST /v1/payments + key", "kind": "request", "info": "The POST carries the header Idempotency-Key: 3f6c1c8e…" },
+          { "path": ["api", "phone"], "label": "201 Created · 9001", "kind": "response", "drop": true, "info": "The answer is lost on the way back. The app times out after 10 seconds." }
+        ]
+      },
+      {
+        "title": "Every retry repeats the same key",
+        "subtitle": "Same key, same payment. A new key would mean a new payment.",
+        "focus": ["phone", "api"],
+        "callouts": { "phone": "one payment, one key, on every try", "api": "same key: the same payment" },
+        "badges": { "bank": "not asked" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "POST /v1/payments + same key", "kind": "retry", "info": "The retry carries the same Idempotency-Key 3f6c1c8e…" },
+          { "path": ["api", "phone"], "label": "201 Created · 9001", "kind": "response", "info": "The API knows the key and answers for payment 9001. No new payment." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Stored result",
+    "steps": [
+      {
+        "title": "The answer is stored next to the key",
+        "subtitle": "The server keeps what it sent, in case it is asked again.",
+        "focus": ["api", "db", "bank"],
+        "callouts": { "db": "key 3f6c1c8e… with its answer: 201" },
+        "badges": { "bank": "1 charge · 25.00" },
+        "packets": [
+          { "path": ["api", "bank"], "label": "charge 25.00 + key", "kind": "request", "info": "The API charges the card 25.00." },
+          { "path": ["bank", "api"], "label": "approved", "kind": "response", "info": "The provider says yes." },
+          { "path": ["api", "db"], "label": "store 201 with the key", "kind": "internal", "info": "The API stores the answer, 201 and its body, in the row of the key." }
+        ]
+      },
+      {
+        "title": "Same key again: no work, the stored answer",
+        "subtitle": "The client gets the 201 it missed, and the card is left alone.",
+        "callouts": { "phone": "gets the answer it missed" },
+        "badges": { "bank": "not asked" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "POST /v1/payments + same key", "kind": "retry", "info": "The same payment arrives again, with the same key." },
+          { "path": ["api", "db"], "label": "SELECT status_code, body", "kind": "request", "info": "The API reads the stored answer for this key." },
+          { "path": ["db", "api"], "label": "201 + the stored body", "kind": "response", "info": "Status 201 and the body that was sent the first time." },
+          { "path": ["api", "phone"], "label": "201 Created · 9001", "kind": "response", "info": "The stored answer goes to the phone. The provider is not asked." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "One winner",
+    "steps": [
+      {
+        "title": "Check first in the app: both copies pass",
+        "subtitle": "Two copies ask at the same moment, and both hear \"not seen\".",
+        "focus": ["api", "db", "bank"],
+        "callouts": { "db": "asked twice, said \"not seen\" twice", "bank": "charges the card twice" },
+        "badges": { "api": "2 copies in progress", "bank": "2 charges · 50.00" },
+        "packets": [
+          { "path": ["api", "db"], "label": "SELECT … WHERE key = …", "kind": "request", "info": "Copy 1 asks: have I seen this key?" },
+          { "path": ["db", "api"], "label": "0 rows", "kind": "response", "info": "Not seen. Copy 1 goes on." },
+          { "path": ["api", "db"], "label": "SELECT … WHERE key = …", "kind": "request", "info": "Copy 2 asks the same, before copy 1 has stored anything." },
+          { "path": ["db", "api"], "label": "0 rows", "kind": "response", "info": "Not seen again. Copy 2 goes on too." },
+          { "path": ["api", "bank"], "label": "charge 25.00 (copy 1)", "kind": "request", "info": "Copy 1 charges the card." },
+          { "path": ["api", "bank"], "label": "charge 25.00 (copy 2)", "kind": "error", "info": "Copy 2 charges it a second time." }
+        ]
+      },
+      {
+        "title": "One INSERT: the database lets one in",
+        "subtitle": "The unique key is stored before any work, so only one copy may charge.",
+        "focus": ["api", "db", "bank"],
+        "callouts": { "api": "inserts first, charges second", "db": "one winner per key, whatever the timing" },
+        "badges": { "bank": "1 charge · 25.00" },
+        "packets": [
+          { "path": ["api", "db"], "label": "INSERT key … (copy 1)", "kind": "request", "info": "Copy 1 inserts the key, ON CONFLICT DO NOTHING." },
+          { "path": ["db", "api"], "label": "INSERT 0 1", "kind": "response", "info": "One row stored. Copy 1 has the key and may charge." },
+          { "path": ["api", "db"], "label": "INSERT key … (copy 2)", "kind": "request", "info": "Copy 2 inserts the same key." },
+          { "path": ["db", "api"], "label": "INSERT 0 0", "kind": "error", "info": "No row stored. The key is taken, so copy 2 must not charge." },
+          { "path": ["api", "bank"], "label": "charge 25.00", "kind": "request", "info": "Only copy 1 charges the card." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Rules for a key",
+    "steps": [
+      {
+        "title": "Same key, different body: 422",
+        "subtitle": "A key belongs to one request, so nothing is done.",
+        "focus": ["phone", "api", "db"],
+        "callouts": { "db": "this key was stored for 25.00", "api": "same key, other body: refused" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "POST 40.00 + same key", "kind": "request", "info": "The key 3f6c1c8e… comes back, but the body now says 40.00, not 25.00." },
+          { "path": ["api", "phone"], "label": "422", "kind": "error", "info": "The API answers 422 and charges nothing." }
+        ]
+      },
+      {
+        "title": "Retry while the first try runs: 409",
+        "subtitle": "The early retry is told to wait, and the card is charged once.",
+        "callouts": { "bank": "slow today: 12 s for a charge", "db": "key is there, answer not yet" },
+        "badges": { "bank": "1 charge · 25.00" },
+        "packets": [
+          { "path": ["phone", "api"], "label": "POST /v1/payments + key", "kind": "request", "info": "The first try arrives at 12:00:03." },
+          { "path": ["api", "bank"], "label": "charge 25.00", "kind": "request", "info": "The charge takes 12 seconds today." },
+          { "path": ["phone", "api"], "label": "POST /v1/payments + same key", "kind": "retry", "info": "The app times out after 10 seconds and sends the payment again." },
+          { "path": ["api", "phone"], "label": "409 Conflict", "kind": "error", "info": "This payment is still in progress. Ask again in a moment." },
+          { "path": ["phone", "api"], "label": "POST /v1/payments + same key", "kind": "retry", "info": "Two seconds later the phone asks a third time." },
+          { "path": ["api", "phone"], "label": "201 Created · 9001", "kind": "response", "info": "The first try has finished, so the stored 201 comes back." }
+        ]
+      },
+      {
+        "title": "Keys are deleted after 24 hours",
+        "subtitle": "Otherwise the table of keys grows for ever.",
+        "focus": ["api", "db"],
+        "callouts": { "db": "keys older than 24 hours are deleted" },
+        "badges": { "db": "keys: the last 24 hours" },
+        "packets": [
+          { "path": ["api", "db"], "label": "DELETE keys older than 24 h", "kind": "internal", "info": "A nightly clean-up job deletes the keys that are more than 24 hours old." },
+          { "path": ["db", "api"], "label": "DELETE 5184", "kind": "response", "info": "That many old keys are gone." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Messages",
+    "steps": [
+      {
+        "title": "A queue delivers at least once",
+        "subtitle": "So the worker stores the id of every message it handles.",
+        "show": ["queue", "worker"],
+        "focus": ["api", "queue", "worker", "db"],
+        "callouts": { "worker": "25 points for payment 9001", "db": "one row per message id" },
+        "packets": [
+          { "path": ["api", "queue"], "label": "payment.succeeded 9001", "kind": "internal", "info": "The API puts one message on the queue: payment 9001 succeeded, 25.00." },
+          { "path": ["queue", "worker"], "label": "payment.succeeded 9001", "kind": "request", "info": "The queue delivers it to the points worker." },
+          { "path": ["worker", "db"], "label": "INSERT id + add 25 points", "kind": "request", "info": "One transaction stores the message id and adds 25 points." }
+        ]
+      },
+      {
+        "title": "The same message again: skipped",
+        "subtitle": "The id is already stored, so the points are added once.",
+        "focus": ["queue", "worker", "db"],
+        "callouts": { "queue": "delivers the same message twice", "worker": "same id: skips the second copy" },
+        "badges": { "db": "points added: 25, once" },
+        "packets": [
+          { "path": ["queue", "worker"], "label": "payment.succeeded (again)", "kind": "retry", "info": "The queue delivers the same message a second time." },
+          { "path": ["worker", "db"], "label": "INSERT id … DO NOTHING", "kind": "request", "info": "The worker inserts the message id, ON CONFLICT DO NOTHING." },
+          { "path": ["db", "worker"], "label": "INSERT 0 0", "kind": "response", "info": "No row stored: this message was handled before. The worker skips it." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Natural idempotency",
+    "steps": [
+      {
+        "title": "\"Set to shipped\" twice: still shipped",
+        "subtitle": "A write that says \"set to\" needs no key.",
+        "focus": ["api", "db"],
+        "callouts": { "db": "status: shipped, however often" },
+        "packets": [
+          { "path": ["api", "db"], "label": "SET status = 'shipped'", "kind": "request", "info": "The API sets the status of order 6117 to shipped." },
+          { "path": ["api", "db"], "label": "SET status = 'shipped'", "kind": "retry", "info": "The same write again. The order is still shipped, and nothing else changed." }
+        ]
+      },
+      {
+        "title": "\"Add 1 to the stock\" twice: one too many",
+        "subtitle": "A write that says \"add\" counts every repeat.",
+        "focus": ["api", "db"],
+        "callouts": { "db": "stock: 10, then 11, then 12" },
+        "badges": { "db": "stock off by 1" },
+        "packets": [
+          { "path": ["api", "db"], "label": "SET stock = stock + 1", "kind": "request", "info": "One mug comes back: the stock goes from 10 to 11." },
+          { "path": ["api", "db"], "label": "SET stock = stock + 1", "kind": "error", "info": "The same write again. The stock says 12, and only one mug came back." }
+        ]
+      }
+    ]
+  }
+]

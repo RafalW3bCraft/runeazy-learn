@@ -1,0 +1,1277 @@
+[
+  {
+    "id": "g-counter-merge",
+    "title": "Two regions count one like button",
+    "level": "expert",
+    "kind": "normal",
+    "summary": "Follow two likes made at the same moment in two regions, and see why a G-counter, merged by taking the larger count per region, adds them up in any order, however often states arrive.",
+    "overview": {
+      "text": "The shop runs in two regions, each with its own replica of the database, and **both accept writes**. A shopper in Berlin and one in Boston can like product 42 at the same moment, and neither waits for the other or for the ocean in between. That is multi-leader replication (see Replication), the AP side of CAP.\n\nIt leaves one question: when the two copies swap notes, what is the right answer? You follow one like on each side, the state each replica keeps, the merge, and why the merge can be repeated and reordered without harm.",
+      "facts": [
+        [
+          "Product",
+          "42, a mug"
+        ],
+        [
+          "Replicas",
+          "EU 10.0.1.20, US 10.0.2.20"
+        ],
+        [
+          "Data type",
+          "G-counter: one count per replica"
+        ],
+        [
+          "Merge",
+          "larger count per replica; value = sum"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two replicas, and both take writes",
+        "subtitle": "12:00:00: product 42 has 78 likes, and both replicas agree",
+        "show": [
+          "clientEU",
+          "dbEU",
+          "clientUS",
+          "dbUS"
+        ],
+        "text": "Each region writes to its own replica and answers at once. The replicas copy their changes to each other in the background, so a like never waits for a link across the Atlantic.\n\nThe price is that two replicas can change the same thing at the same moment. Neither is wrong, and there is no leader to ask. So the data itself must say how two versions combine.\n\nThe replicas do not store the count as one number. They store **one count per replica**: how many likes the EU replica has taken, and how many the US replica has. The value shown on the page is the sum. This shape is called a **G-counter**, a grow-only counter.",
+        "facts": [
+          [
+            "Writes accepted by",
+            "both replicas, alone"
+          ],
+          [
+            "Stored",
+            "{eu: 41, us: 37}"
+          ],
+          [
+            "Value shown",
+            "41 + 37 = 78"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "takes writes without asking the US",
+          "dbUS": "takes writes without asking the EU"
+        },
+        "packets": [
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "state {eu: 41, us: 37}",
+            "kind": "internal",
+            "info": "EU replica → US replica: its whole state, sent after its last change"
+          },
+          {
+            "path": [
+              "dbUS",
+              "dbEU"
+            ],
+            "label": "state {eu: 41, us: 37}",
+            "kind": "internal",
+            "info": "US replica → EU replica: its whole state. The two are equal"
+          }
+        ],
+        "artefact": {
+          "title": "The key likes:product:42 on each replica",
+          "text": "replica  state               value\nEU       {\"eu\": 41, \"us\": 37}   78\nUS       {\"eu\": 41, \"us\": 37}   78"
+        }
+      },
+      {
+        "title": "A like in Berlin: the EU adds 1 to its own entry",
+        "subtitle": "12:00:03.100: a shopper taps the heart on product 42",
+        "focus": [
+          "clientEU",
+          "dbEU"
+        ],
+        "text": "A shopper in Berlin likes the mug. The EU replica adds 1 to **its own entry**, `eu`, and answers. It now holds `{eu: 42, us: 37}`, a value of 79.\n\nThe one rule of a G-counter: **a replica only ever increases its own entry**. The EU never writes to `us`. That is why the entries cannot conflict: each has exactly one writer, so the replicas can only disagree about how far each writer has got, never about what it wrote.\n\nriak_dt, the Erlang library behind Riak KV's data types, describes its G-counter the same way: each entry is an actor and its count, an actor may only update its own entry, and the value is the sum of all entries.",
+        "facts": [
+          [
+            "EU replica now",
+            "{eu: 42, us: 37} = 79"
+          ],
+          [
+            "Entry changed",
+            "eu, by the EU replica only"
+          ],
+          [
+            "Waited for the US",
+            "no"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "adds 1 to its own entry: eu 41 → 42"
+        },
+        "badges": {
+          "dbEU": "{eu: 42, us: 37} = 79",
+          "dbUS": "{eu: 41, us: 37} = 78"
+        },
+        "packets": [
+          {
+            "path": [
+              "clientEU",
+              "dbEU"
+            ],
+            "label": "POST like · product 42",
+            "kind": "request",
+            "info": "EU shoppers → EU replica: one like for product 42"
+          },
+          {
+            "path": [
+              "dbEU",
+              "clientEU"
+            ],
+            "label": "200 · 79 likes",
+            "kind": "response",
+            "info": "EU replica → EU shoppers: counted, the page now shows 79"
+          }
+        ],
+        "artefact": {
+          "title": "gcounter.ts   (what both replicas run)",
+          "text": "// One count per replica. A replica only ever adds to its own entry.\ntype GCounter = Record<string, number>   // {\"eu\": 42, \"us\": 37}\n\nfunction increment(c: GCounter, me: string): GCounter {\n  return { ...c, [me]: (c[me] ?? 0) + 1 }\n}\n\nconst value = (c: GCounter) =>\n  Object.values(c).reduce((sum, n) => sum + n, 0)"
+        }
+      },
+      {
+        "title": "At the same moment, a like in Boston",
+        "subtitle": "12:00:03.140: 40 ms later, before any state has crossed",
+        "focus": [
+          "clientUS",
+          "dbUS"
+        ],
+        "text": "A shopper in Boston likes the same mug 40 ms later. The EU's change has not arrived yet, so the US replica adds 1 to **its** entry: `{eu: 41, us: 38}`, also 79.\n\nBoth replicas say 79, and both are missing a like. The two updates are **concurrent**: neither replica had seen the other's when it made its own.\n\nIf each replica kept one plain number, this is where a like would die. Both turned 78 into 79, and whichever 79 is kept, the other like is gone. With one entry per replica, the two 79s are different states, `{42, 37}` and `{41, 38}`, and together they still hold both likes. The state is a vector clock in disguise: comparing it entry by entry shows what each side has and has not seen (see Clocks and event ordering).",
+        "facts": [
+          [
+            "US replica now",
+            "{eu: 41, us: 38} = 79"
+          ],
+          [
+            "EU replica now",
+            "{eu: 42, us: 37} = 79"
+          ],
+          [
+            "The two updates are",
+            "concurrent"
+          ],
+          [
+            "A plain number would hold",
+            "79 and 79: one like lost"
+          ]
+        ],
+        "callouts": {
+          "dbUS": "adds 1 to its own entry: us 37 → 38",
+          "dbEU": "same value, different likes"
+        },
+        "badges": {
+          "dbEU": "{eu: 42, us: 37} = 79",
+          "dbUS": "{eu: 41, us: 38} = 79"
+        },
+        "packets": [
+          {
+            "path": [
+              "clientUS",
+              "dbUS"
+            ],
+            "label": "POST like · product 42",
+            "kind": "request",
+            "info": "US shoppers → US replica: one like for product 42"
+          },
+          {
+            "path": [
+              "dbUS",
+              "clientUS"
+            ],
+            "label": "200 · 79 likes",
+            "kind": "response",
+            "info": "US replica → US shoppers: counted, the page shows 79"
+          }
+        ]
+      },
+      {
+        "title": "The states cross, and each takes the larger count",
+        "subtitle": "12:00:03.2: merge = the maximum of each entry",
+        "focus": [
+          "dbEU",
+          "dbUS"
+        ],
+        "text": "After a change, each replica sends its **whole state** to the other. Merging two states is one rule: for every entry, keep the **larger** count.\n\nThe US gets `{eu: 42, us: 37}` and holds `{eu: 41, us: 38}`. It keeps `eu: 42` and `us: 38`: the value is 80. The EU gets `{eu: 41, us: 38}`, applies the same rule, and also lands on `{eu: 42, us: 38}`. Both replicas now show 80, and both likes are counted.\n\nWhy the maximum? Each entry only ever grows, and only its owner writes it. The larger number is simply the more recent news about that owner, so taking it never throws away a like.",
+        "facts": [
+          [
+            "US had",
+            "{eu: 41, us: 38}"
+          ],
+          [
+            "US received",
+            "{eu: 42, us: 37}"
+          ],
+          [
+            "Merge",
+            "{max(41,42), max(38,37)}"
+          ],
+          [
+            "Both replicas now",
+            "{eu: 42, us: 38} = 80"
+          ]
+        ],
+        "callouts": {
+          "dbUS": "eu: max(41, 42) = 42, us: max(38, 37) = 38",
+          "dbEU": "lands on the same state: 80"
+        },
+        "badges": {
+          "dbEU": "{eu: 42, us: 38} = 80",
+          "dbUS": "{eu: 42, us: 38} = 80"
+        },
+        "packets": [
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "state {eu: 42, us: 37}",
+            "kind": "internal",
+            "info": "EU replica → US replica: its whole state after the Berlin like"
+          },
+          {
+            "path": [
+              "dbUS",
+              "dbEU"
+            ],
+            "label": "state {eu: 41, us: 38}",
+            "kind": "internal",
+            "info": "US replica → EU replica: its whole state after the Boston like"
+          }
+        ],
+        "artefact": {
+          "title": "gcounter.ts   (the merge)",
+          "text": "function merge(a: GCounter, b: GCounter): GCounter {\n  const out: GCounter = { ...a }\n  for (const [replica, n] of Object.entries(b)) {\n    out[replica] = Math.max(out[replica] ?? 0, n)\n  }\n  return out\n}\n\nmerge({ eu: 41, us: 38 }, { eu: 42, us: 37 })   // { eu: 42, us: 38 } = 80"
+        }
+      },
+      {
+        "title": "Late, twice or out of order: nothing changes",
+        "subtitle": "12:00:04: an old state is delivered again",
+        "focus": [
+          "dbEU",
+          "dbUS"
+        ],
+        "text": "Networks deliver late, out of order and more than once. At 12:00:04 a copy of the EU state from 12:00:01, `{eu: 40, us: 37}`, finally reaches the US, and a retry delivers it a second time. The US merges both: every entry is already at least as large, so its state stays `{eu: 42, us: 38}`.\n\nThis works because the merge has three properties. It is **commutative**: merging a with b equals b with a, so order does not matter. **Associative**: how merges are grouped does not matter. **Idempotent**: merging a state you already have changes nothing.\n\nShapiro and his co-authors (2011) call a type built this way a state-based CRDT, and prove the guarantee it gives: **strong eventual consistency**. Any two replicas that have received the same updates hold the same state, whatever the order and however often each arrived. No consensus round, no leader.",
+        "facts": [
+          [
+            "Commutative",
+            "order does not matter"
+          ],
+          [
+            "Associative",
+            "grouping does not matter"
+          ],
+          [
+            "Idempotent",
+            "repeats do not matter"
+          ],
+          [
+            "Guarantee",
+            "strong eventual consistency"
+          ]
+        ],
+        "callouts": {
+          "dbUS": "old state, twice: no change"
+        },
+        "badges": {
+          "dbUS": "{eu: 42, us: 38} = 80"
+        },
+        "packets": [
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "state {eu: 40, us: 37} (old)",
+            "kind": "retry",
+            "info": "EU replica → US replica: a state from 12:00:01, delivered late"
+          },
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "the same old state, again",
+            "kind": "retry",
+            "info": "EU replica → US replica: the same late state, delivered a second time"
+          }
+        ],
+        "artefact": {
+          "title": "The three laws, checked on the US replica",
+          "text": "merge(a, b) = merge(b, a)                    commutative: order\nmerge(a, merge(b, c)) = merge(merge(a, b), c)  associative: grouping\nmerge(a, a) = a                                idempotent: repeats\n\nUS state                {eu: 42, us: 38}   80\n+ late {eu: 40, us: 37}  {eu: 42, us: 38}   80   no change\n+ the same, again        {eu: 42, us: 38}   80   no change"
+        }
+      },
+      {
+        "title": "Taking a like back needs a second counter",
+        "subtitle": "12:00:09: the shopper in Berlin taps the heart again",
+        "focus": [
+          "clientEU",
+          "dbEU",
+          "dbUS"
+        ],
+        "text": "The Berlin shopper changes their mind. The EU cannot lower its `eu` entry from 42 to 41: the US still holds `eu: 42`, and the next merge takes the maximum, 42. The unlike would quietly come back.\n\nSo a counter that goes both ways is **two G-counters**: `P` counts increments and `N` counts decrements, each with one entry per replica, each merged by maximum. The value is `sum(P) - sum(N)`. This is a **PN-counter**. The unlike adds 1 to the EU's entry in `N`, and both replicas end on 79.\n\nRiak KV's counter data type accepts increments and decrements in exactly this way. The commands below create a bucket type for counters and take back one like.",
+        "facts": [
+          [
+            "P (likes)",
+            "{eu: 42, us: 38} = 80"
+          ],
+          [
+            "N (unlikes)",
+            "{eu: 1, us: 0} = 1"
+          ],
+          [
+            "Value",
+            "80 - 1 = 79"
+          ],
+          [
+            "Lowering an entry instead",
+            "undone by the next merge"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "adds 1 to N.eu; P is untouched"
+        },
+        "badges": {
+          "dbEU": "P 80 · N 1 = 79",
+          "dbUS": "P 80 · N 1 = 79"
+        },
+        "packets": [
+          {
+            "path": [
+              "clientEU",
+              "dbEU"
+            ],
+            "label": "DELETE like · product 42",
+            "kind": "request",
+            "info": "EU shoppers → EU replica: take back the like on product 42"
+          },
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "state P {42, 38} N {1, 0}",
+            "kind": "internal",
+            "info": "EU replica → US replica: both counters, merged by maximum per entry"
+          },
+          {
+            "path": [
+              "dbEU",
+              "clientEU"
+            ],
+            "label": "200 · 79 likes",
+            "kind": "response",
+            "info": "EU replica → EU shoppers: the page shows 79"
+          }
+        ],
+        "artefact": {
+          "title": "Riak KV: a counter that goes both ways",
+          "text": "$ riak-admin bucket-type create counters '{\"props\":{\"datatype\":\"counter\"}}'\n$ riak-admin bucket-type activate counters\n$ curl -XPOST localhost:8098/types/counters/buckets/likes/datatypes/p42 \\\n    -H \"Content-Type: application/json\" -d '{\"decrement\": 1}'\n$ curl localhost:8098/types/counters/buckets/likes/datatypes/p42\n{\"type\":\"counter\",\"value\":79}"
+        }
+      },
+      {
+        "title": "Every like counted, at a price per replica",
+        "subtitle": "What the G-counter gives, and what it costs",
+        "text": "Two likes were made at the same moment, about 6,000 km apart, and neither replica waited. After one exchange of states both replicas showed 80, and an old state delivered twice changed nothing. **The data type does the conflict resolution**, so the replication underneath can be as sloppy as networks are.\n\nThe guarantee is about the end, not the middle. Between merges a reader may see 79 in Berlin and 80 in Boston. That is fine for likes and views, and wrong for anything a reader must not see stale.\n\nThe cost is **metadata**: one entry per replica that has ever written. Use stable replica ids, such as regions. A counter whose ids are app servers or client devices grows an entry for every one of them, and keeps it after the server is gone.",
+        "facts": [
+          [
+            "Likes lost",
+            "0"
+          ],
+          [
+            "Coordination needed",
+            "none"
+          ],
+          [
+            "Reads between merges",
+            "may be behind"
+          ],
+          [
+            "Size",
+            "one entry per writer, kept for ever"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "{eu: 42, us: 38}: both likes",
+          "dbUS": "{eu: 42, us: 38}: both likes"
+        },
+        "badges": {
+          "dbEU": "P 80 · N 1 = 79",
+          "dbUS": "P 80 · N 1 = 79"
+        }
+      }
+    ]
+  },
+  {
+    "id": "split-cart-lww",
+    "title": "A split erases half of a shared cart",
+    "level": "expert",
+    "kind": "failure",
+    "summary": "A team in Dublin and Boston fill one cart while the regions are cut off. Last writer wins keeps Boston's version and drops 20 mugs without an error. The fix is an observed-remove set.",
+    "overview": {
+      "text": "An office supplies customer has one shared cart, cart 7710, used by a team in Dublin and a team in Boston. Each team's requests go to its own region, and both replicas accept writes. The cart is stored as **one document**, and when two versions meet, the one with the later `updated_at` wins.\n\nFor six minutes the link between the regions fails. Both teams keep shopping. When the link returns, one team's work disappears, and no log line says so. You follow how it happens, what the customer and the operator see, and the data type that fixes it.",
+      "facts": [
+        [
+          "Cart",
+          "7710, shared by Dublin and Boston"
+        ],
+        [
+          "Stored as",
+          "one JSON document"
+        ],
+        [
+          "Conflict rule",
+          "later updated_at wins"
+        ],
+        [
+          "Split",
+          "12:00 to 12:06"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One cart, stored as one document",
+        "subtitle": "11:58: both replicas hold the same version",
+        "show": [
+          "clientEU",
+          "dbEU",
+          "clientUS",
+          "dbUS"
+        ],
+        "text": "Cart 7710 holds one line: 10 packs of printer paper. Each replica keeps the whole cart as one JSON document with a timestamp, `updated_at`, and copies it to the other region after every change.\n\nWhen two versions of the document meet, the replicator keeps the one with the later timestamp: **last writer wins** (LWW). It is the default conflict rule of many stores that replicate across regions, because it is simple and always produces an answer.\n\nAn answer, not a correct one. LWW picks a whole version. Whatever the other version had that this one lacks is dropped.",
+        "facts": [
+          [
+            "Cart lines",
+            "paper ×10"
+          ],
+          [
+            "updated_at",
+            "11:58:20 on both"
+          ],
+          [
+            "Conflict rule",
+            "later updated_at wins, whole cart"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "the cart is one value with a timestamp"
+        },
+        "packets": [
+          {
+            "path": [
+              "clientEU",
+              "dbEU"
+            ],
+            "label": "PUT /carts/7710",
+            "kind": "request",
+            "info": "Dublin → EU replica: the cart with paper ×10"
+          },
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "cart 7710 @ 11:58:20",
+            "kind": "internal",
+            "info": "EU replica → US replica: the whole cart document, with its timestamp"
+          }
+        ],
+        "artefact": {
+          "title": "cart:7710 on both replicas",
+          "text": "{\n  \"cart_id\": 7710,\n  \"lines\": [{\"sku\": \"paper-a4\", \"qty\": 10}],\n  \"updated_at\": \"2026-11-13T11:58:20.412Z\"\n}"
+        }
+      },
+      {
+        "title": "12:00: the link between regions fails",
+        "subtitle": "Both replicas stay up, and both keep taking writes",
+        "focus": [
+          "dbEU",
+          "dbUS"
+        ],
+        "cut": [
+          [
+            "dbEU",
+            "dbUS"
+          ]
+        ],
+        "text": "At 12:00 the link between the two regions fails. Each replica is healthy and reachable from its own shoppers. Only the copying between them stops.\n\nThe shop chose availability (see CAP): each region keeps taking writes during a split rather than refusing them. The replicator keeps every change in a queue and retries every 5 seconds.\n\nFrom here on the two replicas have separate histories of cart 7710. They will have to be merged, and the merge rule decides what survives.",
+        "facts": [
+          [
+            "Link down",
+            "12:00:00 to 12:06:10"
+          ],
+          [
+            "EU and US replicas",
+            "up, taking writes"
+          ],
+          [
+            "Replicator",
+            "retrying every 5 s"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "cannot reach the US: keeps writing",
+          "dbUS": "cannot reach the EU: keeps writing"
+        },
+        "badges": {
+          "dbEU": "paper ×10",
+          "dbUS": "paper ×10"
+        },
+        "packets": [
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "replicate cart 7710",
+            "kind": "error",
+            "info": "EU replica → US replica: the copy does not get through the failed link",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "replicator.log   (EU region)",
+          "text": "2026-11-13T12:00:07Z repl eu->us ERROR dial tcp 10.0.2.20:7000:\n    i/o timeout, retry in 5s, queued=1\n2026-11-13T12:00:12Z repl eu->us ERROR dial tcp 10.0.2.20:7000:\n    i/o timeout, retry in 5s, queued=1"
+        }
+      },
+      {
+        "title": "Dublin adds 20 mugs, Boston adds 5 notebooks",
+        "subtitle": "12:02:30 and 12:04:10, each team on its own replica",
+        "focus": [
+          "clientEU",
+          "dbEU",
+          "clientUS",
+          "dbUS"
+        ],
+        "cut": [
+          [
+            "dbEU",
+            "dbUS"
+          ]
+        ],
+        "text": "At 12:02:30 Dublin adds **20 mugs**. The EU replica writes a new version of the cart: paper and mugs, `updated_at` 12:02:30. The page shows both lines.\n\nAt 12:04:10 Boston adds **5 notebooks**. The US replica has never seen the mugs. Its new version is paper and notebooks, `updated_at` 12:04:10.\n\nEach team sees a correct cart for what it did. Neither change conflicts with the other: they touch different lines. But each version is a whole cart, and each is missing the other team's line.",
+        "facts": [
+          [
+            "EU version",
+            "paper, mugs ×20 @ 12:02:30"
+          ],
+          [
+            "US version",
+            "paper, notebooks ×5 @ 12:04:10"
+          ],
+          [
+            "Lines that really conflict",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "paper + 20 mugs, 12:02:30",
+          "dbUS": "paper + 5 notebooks, 12:04:10"
+        },
+        "badges": {
+          "dbEU": "paper, mugs ×20",
+          "dbUS": "paper, notebooks ×5"
+        },
+        "packets": [
+          {
+            "path": [
+              "clientEU",
+              "dbEU"
+            ],
+            "label": "PUT cart: + mugs ×20",
+            "kind": "request",
+            "info": "Dublin → EU replica: the cart with 20 mugs added"
+          },
+          {
+            "path": [
+              "dbEU",
+              "clientEU"
+            ],
+            "label": "200 · 2 lines",
+            "kind": "response",
+            "info": "EU replica → Dublin: saved, paper and mugs"
+          },
+          {
+            "path": [
+              "clientUS",
+              "dbUS"
+            ],
+            "label": "PUT cart: + notebooks ×5",
+            "kind": "request",
+            "info": "Boston → US replica: the cart with 5 notebooks added"
+          },
+          {
+            "path": [
+              "dbUS",
+              "clientUS"
+            ],
+            "label": "200 · 2 lines",
+            "kind": "response",
+            "info": "US replica → Boston: saved, paper and notebooks"
+          }
+        ],
+        "artefact": {
+          "title": "cart:7710, the two versions during the split",
+          "text": "EU  {\"lines\": [{\"sku\": \"paper-a4\", \"qty\": 10},\n             {\"sku\": \"mug-white\", \"qty\": 20}],\n     \"updated_at\": \"2026-11-13T12:02:30.118Z\"}\nUS  {\"lines\": [{\"sku\": \"paper-a4\", \"qty\": 10},\n             {\"sku\": \"notebook-a5\", \"qty\": 5}],\n     \"updated_at\": \"2026-11-13T12:04:10.604Z\"}"
+        }
+      },
+      {
+        "title": "The link returns, and the newer cart wins",
+        "subtitle": "12:06:10: one version replaces the other on both sides",
+        "focus": [
+          "dbEU",
+          "dbUS"
+        ],
+        "text": "At 12:06:10 the link is back and the queued copies go across. The US replica receives the EU version from 12:02:30, compares timestamps, and keeps its own from 12:04:10. The EU replica receives the US version, finds it newer, and **replaces** its cart with it.\n\nThe replicas now agree, as LWW promises: paper and 5 notebooks. The 20 mugs are gone from both. Nothing failed. Every step did what the rule says, so nothing is logged as an error.\n\nThe rule did not merge two histories. It **chose one**, by a clock, and a later write is not a better one.",
+        "facts": [
+          [
+            "Kept",
+            "the US version, 12:04:10"
+          ],
+          [
+            "Dropped",
+            "the EU version, 12:02:30"
+          ],
+          [
+            "Lost",
+            "mugs ×20"
+          ],
+          [
+            "Errors logged",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "replaced: the mugs are gone",
+          "dbUS": "keeps its own, newer version"
+        },
+        "badges": {
+          "dbEU": "paper, notebooks ×5",
+          "dbUS": "paper, notebooks ×5"
+        },
+        "packets": [
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "cart @ 12:02:30",
+            "kind": "internal",
+            "info": "EU replica → US replica: the queued EU version. Older, so it is ignored"
+          },
+          {
+            "path": [
+              "dbUS",
+              "dbEU"
+            ],
+            "label": "cart @ 12:04:10",
+            "kind": "internal",
+            "info": "US replica → EU replica: the US version. Newer, so it replaces the EU cart"
+          }
+        ],
+        "artefact": {
+          "title": "replicator.log   (EU region)",
+          "text": "2026-11-13T12:06:10Z repl eu->us connected, sending queued=1\n2026-11-13T12:06:10Z repl us->eu cart:7710 conflict: local 12:02:30.118,\n    remote 12:04:10.604, kept remote (last writer wins)"
+        }
+      },
+      {
+        "title": "What the customer and the operator see",
+        "subtitle": "12:20: Dublin opens the cart, and the mugs are not there",
+        "focus": [
+          "clientEU",
+          "dbEU"
+        ],
+        "text": "At 12:20 the Dublin buyer opens the cart to check out. There are no mugs. The page showed them at 12:02, and nobody removed them. The buyer either adds them again, if they notice, or the order ships without them and the customer writes to support.\n\nThe operator has little to go on. Error rates were normal: both regions answered every request. The only trace is a line marked *conflict* in the replicator's log, and on a busy day there are thousands, almost all of them harmless.\n\nThis is the shape of LWW failures: **silent, delayed and found by customers**. Any data that several writers add to, such as carts, likes, lists and tags, is at risk.",
+        "facts": [
+          [
+            "Customer saw",
+            "mugs added, then gone"
+          ],
+          [
+            "Error rate",
+            "normal"
+          ],
+          [
+            "Trace",
+            "one conflict line in a busy log"
+          ],
+          [
+            "At risk",
+            "data that several writers add to"
+          ]
+        ],
+        "callouts": {
+          "clientEU": "we added 20 mugs: where are they?"
+        },
+        "packets": [
+          {
+            "path": [
+              "clientEU",
+              "dbEU"
+            ],
+            "label": "GET /carts/7710",
+            "kind": "request",
+            "info": "Dublin → EU replica: open the cart to check out"
+          },
+          {
+            "path": [
+              "dbEU",
+              "clientEU"
+            ],
+            "label": "paper, notebooks ×5",
+            "kind": "response",
+            "info": "EU replica → Dublin: the cart without the mugs"
+          }
+        ]
+      },
+      {
+        "title": "The fix: a cart that is a set of tagged adds",
+        "subtitle": "An observed-remove set keeps both teams' lines",
+        "focus": [
+          "dbEU",
+          "dbUS"
+        ],
+        "text": "Store the cart as a **set of lines** that merges by itself, an **observed-remove set** (OR-set). Each add gives the line a unique **tag**: the replica's name and a number, such as `eu:118`. A remove does not name the line. It names the **tags it has seen** for that line.\n\nThe merge takes the union of all adds and the union of all removes. A line is in the cart if it has at least one tag that no remove covers.\n\nReplay the split. Dublin's add is `eu:118`, Boston's is `us:64`. Neither was removed, so after the merge both replicas hold paper, mugs and notebooks. The union keeps everything both teams did.",
+        "facts": [
+          [
+            "Each add",
+            "a new unique tag"
+          ],
+          [
+            "Each remove",
+            "the tags it has seen"
+          ],
+          [
+            "Merge",
+            "union of adds, union of removes"
+          ],
+          [
+            "Cart after the split",
+            "paper, mugs ×20, notebooks ×5"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "adds eu:118 and us:64: both lines",
+          "dbUS": "the same union: both lines"
+        },
+        "badges": {
+          "dbEU": "paper, mugs, notebooks",
+          "dbUS": "paper, mugs, notebooks"
+        },
+        "packets": [
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "adds {eu:118 mugs}",
+            "kind": "internal",
+            "info": "EU replica → US replica: its adds and removes, merged by union"
+          },
+          {
+            "path": [
+              "dbUS",
+              "dbEU"
+            ],
+            "label": "adds {us:64 notebooks}",
+            "kind": "internal",
+            "info": "US replica → EU replica: its adds and removes, merged by union"
+          }
+        ],
+        "artefact": {
+          "title": "cart:7710 as an OR-set, after the merge",
+          "text": "adds     paper-a4 ×10     {eu:117}\n         mug-white ×20    {eu:118}\n         notebook-a5 ×5   {us:64}\nremoves  (none)\n\nin the cart = lines with a tag that no remove covers\n            = paper ×10, mugs ×20, notebooks ×5"
+        }
+      },
+      {
+        "title": "Add wins: a remove only covers what it saw",
+        "subtitle": "And why a timestamp is the wrong judge",
+        "text": "The hard case is one line changed on both sides. During another split, Dublin removes the notebooks at 12:31:05. Its remove covers the tag it has seen, `us:64`. At 12:31:01 Boston, unaware, adds notebooks again with a new tag, `us:71`.\n\nAfter the merge `us:71` is uncovered, so the notebooks **stay**. The OR-set is also called the **add-wins set**: a remove cannot cancel an add it never saw. A *last-writer-wins element set* would compare times instead and drop them, because 12:31:05 is later. With a clock 300 ms fast in one region, it could just as well decide the other way.\n\nThe price is metadata: tags for every add, and remove records kept until every replica has seen them. The third example counts it.",
+        "facts": [
+          [
+            "Remove covers",
+            "us:64 only"
+          ],
+          [
+            "Concurrent add",
+            "us:71, uncovered"
+          ],
+          [
+            "OR-set result",
+            "notebooks stay (add wins)"
+          ],
+          [
+            "LWW element set",
+            "the later clock decides"
+          ]
+        ],
+        "callouts": {
+          "clientEU": "removed the notebooks it could see",
+          "clientUS": "added notebooks again: a new tag",
+          "dbEU": "us:71 uncovered: notebooks stay"
+        },
+        "packets": [
+          {
+            "path": [
+              "clientEU",
+              "dbEU"
+            ],
+            "label": "remove notebooks {us:64}",
+            "kind": "request",
+            "info": "Dublin → EU replica: remove the notebooks, covering tag us:64"
+          },
+          {
+            "path": [
+              "clientUS",
+              "dbUS"
+            ],
+            "label": "add notebooks {us:71}",
+            "kind": "request",
+            "info": "Boston → US replica: add notebooks again, with new tag us:71"
+          },
+          {
+            "path": [
+              "dbUS",
+              "dbEU"
+            ],
+            "label": "adds {us:71}",
+            "kind": "internal",
+            "info": "US replica → EU replica: the new add, which no remove covers"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "stock-below-zero",
+    "title": "The rule a merge cannot keep",
+    "level": "expert",
+    "kind": "tradeoff",
+    "summary": "Three limited mugs, stock kept in a PN-counter in two regions, and a split: six orders and a stock of minus three. What CRDTs cannot express, how teams coordinate instead, and what the metadata costs.",
+    "overview": {
+      "text": "The shop sells a limited mug, `mug-77`, and 3 are left. The stock is a PN-counter, replicated like the likes in the first example, and each region checks \"at least 1 left?\" on its own replica before it sells.\n\nDuring a split both regions sell the last three. The merge is perfect and the stock ends at minus three. You see why no merge function can prevent this, the two ways teams handle such rules, and the other bill CRDTs bring: metadata that grows.",
+      "facts": [
+        [
+          "Product",
+          "mug-77, 3 left"
+        ],
+        [
+          "Stock stored as",
+          "PN-counter, both regions"
+        ],
+        [
+          "Rule",
+          "never sell below zero"
+        ],
+        [
+          "Orders during the split",
+          "6, for 3 mugs"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Three mugs left, counted in two regions",
+        "subtitle": "12:00: P = {eu: 3, us: 0}, N = {eu: 0, us: 0}",
+        "show": [
+          "clientEU",
+          "dbEU",
+          "clientUS",
+          "dbUS"
+        ],
+        "text": "The warehouse loaded 3 mugs through the EU, so `P = {eu: 3}`. Each sale adds 1 to the selling region's entry in `N`. The value, `sum(P) - sum(N)`, is the stock.\n\nCheckout runs in both regions. It reads the stock **from the local replica**, refuses with `409` if nothing is left, and otherwise takes one. That keeps checkout fast and available in each region, which was the point of the design.\n\nThe check and the decrement are both local. Nothing asks the other region what it has sold.",
+        "facts": [
+          [
+            "P",
+            "{eu: 3, us: 0}"
+          ],
+          [
+            "N",
+            "{eu: 0, us: 0}"
+          ],
+          [
+            "Stock",
+            "3"
+          ],
+          [
+            "Checked against",
+            "the local replica only"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "stock 3, read locally",
+          "dbUS": "stock 3, read locally"
+        },
+        "badges": {
+          "dbEU": "stock 3",
+          "dbUS": "stock 3"
+        },
+        "artefact": {
+          "title": "checkout.ts   (runs in both regions)",
+          "text": "const left = await stock.value(\"mug-77\")      // the local replica\nif (left < 1) {\n  return res.status(409).json({ error: \"sold out\" })\n}\nawait stock.decrement(\"mug-77\", 1)          // N[myRegion] += 1\nawait orders.create({ sku: \"mug-77\", qty: 1 })"
+        }
+      },
+      {
+        "title": "The link fails, and both regions sell three",
+        "subtitle": "12:00 to 12:05: each region sees the full stock",
+        "focus": [
+          "clientEU",
+          "dbEU",
+          "clientUS",
+          "dbUS"
+        ],
+        "cut": [
+          [
+            "dbEU",
+            "dbUS"
+          ]
+        ],
+        "text": "The link between the regions fails at 12:00. Each side still sees 3 mugs, because it cannot see the other's sales.\n\nIn five minutes Dublin sells three: its local stock goes 3, 2, 1, 0, and the next buyer gets `409 sold out`. Boston does exactly the same. Every check passed. Every customer got a `201` and an order number.\n\nEach replica is right about its own history. The rule \"stock never below zero\" is about **both histories together**, and neither replica can see both.",
+        "facts": [
+          [
+            "EU sold",
+            "3: N.eu = 3"
+          ],
+          [
+            "US sold",
+            "3: N.us = 3"
+          ],
+          [
+            "Each region saw",
+            "stock 3, then 0"
+          ],
+          [
+            "Orders confirmed",
+            "6"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "sold 3, local stock 0",
+          "dbUS": "sold 3, local stock 0"
+        },
+        "badges": {
+          "dbEU": "N {eu: 3, us: 0}",
+          "dbUS": "N {eu: 0, us: 3}"
+        },
+        "packets": [
+          {
+            "path": [
+              "clientEU",
+              "dbEU"
+            ],
+            "label": "POST /checkout mug-77",
+            "kind": "request",
+            "info": "Dublin buyer → EU replica: buy one mug-77"
+          },
+          {
+            "path": [
+              "dbEU",
+              "clientEU"
+            ],
+            "label": "201 · order 88101",
+            "kind": "response",
+            "info": "EU replica → Dublin buyer: order confirmed, local stock now 2"
+          },
+          {
+            "path": [
+              "clientUS",
+              "dbUS"
+            ],
+            "label": "POST /checkout mug-77",
+            "kind": "request",
+            "info": "Boston buyer → US replica: buy one mug-77"
+          },
+          {
+            "path": [
+              "dbUS",
+              "clientUS"
+            ],
+            "label": "201 · order 88102",
+            "kind": "response",
+            "info": "US replica → Boston buyer: order confirmed, local stock now 2"
+          }
+        ],
+        "artefact": {
+          "title": "orders.log   (both regions, merged by time)",
+          "text": "12:01:12 eu order=88101 sku=mug-77 qty=1 stock_left=2\n12:01:40 us order=88102 sku=mug-77 qty=1 stock_left=2\n12:02:05 eu order=88103 sku=mug-77 qty=1 stock_left=1\n12:02:51 us order=88104 sku=mug-77 qty=1 stock_left=1\n12:03:30 eu order=88105 sku=mug-77 qty=1 stock_left=0\n12:04:02 us order=88106 sku=mug-77 qty=1 stock_left=0"
+        }
+      },
+      {
+        "title": "The merge is correct, and the stock is minus three",
+        "subtitle": "12:05:30: the link returns and the counters merge",
+        "focus": [
+          "dbEU",
+          "dbUS"
+        ],
+        "text": "The link comes back and the states cross. The merge takes the maximum per entry: `N = {eu: 3, us: 3}`. Stock is `3 - 6 = -3`, on both replicas.\n\nThe CRDT did exactly its job. Every sale on either side is counted, none twice, and both replicas agree. Converging was never the problem. The problem is that six customers were promised a mug and there are three.\n\nThe shop now has to cancel three orders, refund them and apologise. The cancellations land on the buyers whose orders happen to be picked, not on the ones who were late.",
+        "facts": [
+          [
+            "P",
+            "{eu: 3, us: 0} = 3"
+          ],
+          [
+            "N after the merge",
+            "{eu: 3, us: 3} = 6"
+          ],
+          [
+            "Stock",
+            "-3"
+          ],
+          [
+            "Orders to cancel",
+            "3"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "3 - 6 = -3: every sale counted",
+          "dbUS": "3 - 6 = -3: the replicas agree"
+        },
+        "badges": {
+          "dbEU": "stock -3",
+          "dbUS": "stock -3"
+        },
+        "packets": [
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "N {eu: 3, us: 0}",
+            "kind": "internal",
+            "info": "EU replica → US replica: its counters after three sales"
+          },
+          {
+            "path": [
+              "dbUS",
+              "dbEU"
+            ],
+            "label": "N {eu: 0, us: 3}",
+            "kind": "internal",
+            "info": "US replica → EU replica: its counters after three sales"
+          }
+        ],
+        "artefact": {
+          "title": "stock:mug-77 on both replicas after the merge",
+          "text": "P = {\"eu\": 3, \"us\": 0}    sum 3    units received\nN = {\"eu\": 3, \"us\": 3}    sum 6    units sold\nvalue = 3 - 6 = -3       6 orders, 3 mugs on the shelf"
+        }
+      },
+      {
+        "title": "Why no merge function can fix this",
+        "subtitle": "A rule over all writes needs to see all writes first",
+        "text": "A merge runs **after** the writes. By then each sale has been confirmed to a customer. A merge can combine histories; it cannot go back and refuse a sale. And no merge rule could choose which three of six honest orders were wrong.\n\nWhat CRDTs handle is anything where more information never makes an earlier answer false: counts, sets that grow, flags that only turn on. Researchers call this **monotonic**. The CALM theorem, explained by Hellerstein and Alvaro in *Keeping CALM* (2020), says that exactly such programs can run consistently without coordination.\n\n\"Stock is at least zero\" is not monotonic. A sale in another region can make a check that passed here wrong. The same goes for \"usernames are unique\" and \"a balance never goes negative\". These rules need the writers to agree **before** a write is accepted: coordination.",
+        "facts": [
+          [
+            "Fine without coordination",
+            "counts, growing sets, flags"
+          ],
+          [
+            "Needs coordination",
+            "stock >= 0, unique names, balances"
+          ],
+          [
+            "Why",
+            "the check needs the other side's writes"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "can combine sales, cannot refuse them",
+          "dbUS": "a passed check, made wrong elsewhere"
+        }
+      },
+      {
+        "title": "Fix one: one place decides every sale",
+        "subtitle": "The stock lives in a single PostgreSQL primary",
+        "show": [
+          "stock"
+        ],
+        "focus": [
+          "dbEU",
+          "dbUS",
+          "stock"
+        ],
+        "cut": [
+          [
+            "dbEU",
+            "dbUS"
+          ],
+          [
+            "dbUS",
+            "stock"
+          ]
+        ],
+        "text": "Keep likes and carts on CRDTs, and move the stock to **one place that can refuse**: the stock service, a PostgreSQL primary in the EU. Each sale is one conditional `UPDATE`. If no row changes, the mug is sold out, and the database's row lock makes two sales of the last mug impossible (see Transactions and locks).\n\nThe bill comes in two parts. Every sale from Boston now crosses the Atlantic before it can answer. And during a split, the side that cannot reach the primary **cannot sell mug-77 at all**. For this one operation the shop has chosen consistency over availability.\n\nMost teams do exactly this: merge freely where they can, and coordinate the few operations with a rule over everyone's writes.",
+        "facts": [
+          [
+            "Decides every sale",
+            "the stock service (EU)"
+          ],
+          [
+            "Sold out",
+            "UPDATE changes 0 rows"
+          ],
+          [
+            "US sale, link up",
+            "one transatlantic round trip"
+          ],
+          [
+            "US sale, link down",
+            "refused: 503, try later"
+          ]
+        ],
+        "callouts": {
+          "stock": "one conditional UPDATE per sale",
+          "dbUS": "cannot reach the stock: no sale"
+        },
+        "packets": [
+          {
+            "path": [
+              "dbEU",
+              "stock"
+            ],
+            "label": "UPDATE … AND units_left > 0",
+            "kind": "request",
+            "info": "EU region → stock service: take one mug-77 if any is left"
+          },
+          {
+            "path": [
+              "stock",
+              "dbEU"
+            ],
+            "label": "UPDATE 1 · 2 left",
+            "kind": "response",
+            "info": "Stock service → EU region: one taken, 2 left"
+          },
+          {
+            "path": [
+              "dbUS",
+              "stock"
+            ],
+            "label": "UPDATE … AND units_left > 0",
+            "kind": "error",
+            "info": "US region → stock service: the request cannot cross the failed link",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "psql shop   (on the stock service)",
+          "text": "shop=> UPDATE stock SET units_left = units_left - 1\nshop->  WHERE sku = 'mug-77' AND units_left > 0\nshop->  RETURNING units_left;\n units_left\n------------\n          2\n(1 row)\n\nUPDATE 1"
+        }
+      },
+      {
+        "title": "Fix two: give each region its own share",
+        "subtitle": "Escrow: split the three mugs before anyone buys",
+        "focus": [
+          "dbEU",
+          "dbUS"
+        ],
+        "text": "The other way is to agree **in advance**. The 3 mugs are split into rights: 2 for the EU, 1 for the US. A region may sell only while it holds a right, and selling uses one up. No region ever sells another's share, so the total can never go below zero, and sales need no round trip and keep working during a split.\n\nWhen a region runs out it asks the other to transfer some rights. That request needs the link. So during a split, the US may say \"sold out\" while the EU still has a mug: the error is now on the safe side.\n\nThis is the **escrow** method. Research systems wrap it into a data type, the **bounded counter**, which is a CRDT with transfers. It fits stock, seats and quotas: rules of the form \"never below a bound\".",
+        "facts": [
+          [
+            "Rights",
+            "eu: 2, us: 1"
+          ],
+          [
+            "Sale with a right",
+            "local, no round trip"
+          ],
+          [
+            "Sale without one",
+            "refused, or ask for a transfer"
+          ],
+          [
+            "Worst case",
+            "sold out early on one side"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "may sell 2 without asking",
+          "dbUS": "may sell 1, then must ask the EU"
+        },
+        "badges": {
+          "dbEU": "rights 2",
+          "dbUS": "rights 1"
+        },
+        "packets": [
+          {
+            "path": [
+              "clientUS",
+              "dbUS"
+            ],
+            "label": "POST /checkout mug-77",
+            "kind": "request",
+            "info": "Boston buyer → US replica: buy one mug-77"
+          },
+          {
+            "path": [
+              "dbUS",
+              "clientUS"
+            ],
+            "label": "201 · rights left: 0",
+            "kind": "response",
+            "info": "US replica → Boston buyer: sold with the US's one right"
+          },
+          {
+            "path": [
+              "dbUS",
+              "dbEU"
+            ],
+            "label": "transfer 1 right?",
+            "kind": "request",
+            "info": "US replica → EU replica: may I have one of your rights?"
+          }
+        ],
+        "artefact": {
+          "title": "stock:mug-77 as rights per region",
+          "text": "rights   eu: 2   us: 1         (sum = mugs left = 3)\n\n12:01 sale in us   us: 0         allowed: us held a right\n12:02 sale in us   refused       us holds no right\n12:02 us asks eu for 1 right     needs the link\n12:02 eu: 1   us: 1              transfer done, sale goes ahead"
+        }
+      },
+      {
+        "title": "The other cost: metadata that only grows",
+        "subtitle": "Entries per writer, tags per add, records of every remove",
+        "text": "CRDTs trade coordination for **metadata**. A G-counter keeps one entry per writer for ever. An OR-set keeps a tag for every add, and a record of every remove: a **tombstone**, which says \"this was removed\" so that an old copy arriving later cannot bring the item back.\n\nA tombstone can be thrown away only when **every** replica has seen the remove. Knowing that requires hearing from all of them, which is coordination again, so systems often keep tombstones for days, or for ever. riak_dt, the library behind Riak KV's data types, has a set that avoids them, the ORSWOT (observe-remove set without tombstones): one version vector for the whole set, and a \"birth dot\" per element.\n\n**The trade:** use CRDTs for what only combines (likes, carts, presence, shared text), and coordinate the few rules over everyone's writes.",
+        "facts": [
+          [
+            "G-counter",
+            "one entry per writer, for ever"
+          ],
+          [
+            "OR-set",
+            "a tag per add, a record per remove"
+          ],
+          [
+            "Dropping a tombstone",
+            "needs every replica to have seen it"
+          ],
+          [
+            "riak_dt ORSWOT",
+            "version vector, no tombstones"
+          ]
+        ],
+        "callouts": {
+          "dbEU": "the state holds history, not just a value",
+          "stock": "rules over all writes: coordinated"
+        },
+        "packets": [
+          {
+            "path": [
+              "dbEU",
+              "dbUS"
+            ],
+            "label": "state + tags + tombstones",
+            "kind": "internal",
+            "info": "EU replica → US replica: the value, and the metadata that makes merging safe"
+          }
+        ],
+        "artefact": {
+          "title": "cart:7710 as an OR-set, after a busy month",
+          "text": "lines in the cart now          4\nadd tags kept                212\nremove records (tombstones)  208\nbytes on disk               9.4 KB   (the 4 lines alone: 0.3 KB)"
+        }
+      }
+    ]
+  }
+]

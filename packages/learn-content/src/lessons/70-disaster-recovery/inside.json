@@ -1,0 +1,236 @@
+[
+  {
+    "id": "replication-lag",
+    "part": "db2",
+    "title": "Inside the Ireland replica: lag is data at risk",
+    "summary": "Watch orders committed in London cross to Ireland, see the gap between what was sent and what was replayed, and what is lost when London goes.",
+    "level": "associate",
+    "boxes": [
+      { "id": "london", "kind": "list", "label": "London: committed orders, in order", "ends": ["oldest", "newest"], "arrows": true },
+      { "id": "ireland", "kind": "list", "label": "Ireland: orders replayed", "ends": ["oldest", "newest"], "arrows": true },
+      { "id": "lag", "kind": "vars", "label": "Replication status" }
+    ],
+    "code": {
+      "title": "replica.py (what an asynchronous replica does)",
+      "lang": "python",
+      "text": "def on_commit(order):\n    london.append(order)\n    reply_to_shopper('saved')   # does not wait\n    send_later(order)            # to Ireland\n\ndef replica_loop():\n    while True:\n        change = receive()       # from London\n        ireland.append(change)\n        replayed_at = now()\n\ndef lag():\n    return now() - replayed_at\n\ndef promote():\n    stop_receiving()\n    accept_writes()\n    # anything not yet received is gone"
+    },
+    "real": {
+      "label": "PostgreSQL docs: monitoring a standby's replay lag",
+      "url": "https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW",
+      "text": "pg_stat_replication on the primary shows write_lag, flush_lag and replay_lag for each standby; on the standby, now() minus pg_last_xact_replay_timestamp() gives the same idea."
+    },
+    "steps": [
+      {
+        "title": "Both copies agree",
+        "text": "London has committed orders 81508 to 81510, and Ireland has replayed them all. The lag is zero: if London went now, nothing would be lost.",
+        "set": {
+          "london": [{ "id": "o8", "text": "order 81508" }, { "id": "o9", "text": "order 81509" }, { "id": "o10", "text": "order 81510" }],
+          "ireland": [{ "id": "i8", "text": "order 81508" }, { "id": "i9", "text": "order 81509" }, { "id": "i10", "text": "order 81510" }],
+          "lag": [{ "id": "lagv", "text": "lag", "sub": "0 s" }, { "id": "risk", "text": "orders at risk", "sub": "0" }]
+        },
+        "hi": ["lagv"],
+        "line": [12, 13]
+      },
+      {
+        "title": "London answers first",
+        "text": "A shopper places order 81511. London saves it and says saved at once, without waiting for Ireland. That is what makes it asynchronous, and fast.",
+        "set": { "london": [{ "id": "o8", "text": "order 81508" }, { "id": "o9", "text": "order 81509" }, { "id": "o10", "text": "order 81510" }, { "id": "o11", "text": "order 81511" }] },
+        "hi": ["o11"],
+        "line": [1, 3]
+      },
+      {
+        "title": "The change crosses later",
+        "text": "A moment later the change is sent to Ireland and replayed there. Until then, order 81511 exists in one place only.",
+        "set": { "ireland": [{ "id": "i8", "text": "order 81508" }, { "id": "i9", "text": "order 81509" }, { "id": "i10", "text": "order 81510" }, { "id": "i11", "text": "order 81511" }] },
+        "hi": ["i11"],
+        "line": [6, 10],
+        "flow": [{ "from": "london", "to": "ireland", "label": "WAL", "kind": "ask" }]
+      },
+      {
+        "title": "A busy sale: the gap grows",
+        "text": "In a sale London commits faster than Ireland replays. Orders 81512 to 81515 are confirmed to shoppers but not yet in Ireland. The lag is 120 seconds.",
+        "set": {
+          "london": [{ "id": "o11", "text": "order 81511" }, { "id": "o12", "text": "order 81512" }, { "id": "o13", "text": "order 81513" }, { "id": "o14", "text": "order 81514" }, { "id": "o15", "text": "order 81515" }],
+          "lag": [{ "id": "lagv", "text": "lag", "sub": "120 s" }, { "id": "risk", "text": "orders at risk", "sub": "4" }]
+        },
+        "hi": ["o12", "o13", "o14", "o15", "risk"],
+        "line": [12, 13]
+      },
+      {
+        "title": "London is lost",
+        "text": "The region fails. Orders 81512 to 81515 were only ever in London. The shoppers have their confirmations, but the orders are gone with the region.",
+        "bad": ["o12", "o13", "o14", "o15"],
+        "line": 4
+      },
+      {
+        "title": "Promote Ireland",
+        "text": "Ireland stops waiting and accepts writes. It holds everything up to order 81511. The data lost is exactly the lag at the moment of the disaster: 2 minutes, 4 orders.",
+        "set": { "lag": [{ "id": "lagv", "text": "lag", "sub": "frozen at 120 s" }, { "id": "lost", "text": "orders lost", "sub": "4 (2 minutes)" }] },
+        "hi": ["i11", "lost"],
+        "line": [15, 18]
+      },
+      {
+        "title": "Alert on lag, not just on failure",
+        "text": "The RPO is 15 minutes, so the team alerts when the lag passes 5 minutes, long before it matters. Lag is the RPO you have right now.",
+        "set": { "lag": [{ "id": "lagv", "text": "lag", "sub": "5 s" }, { "id": "alert", "text": "alert if lag over", "sub": "5 min" }] },
+        "hi": ["alert"],
+        "line": [12, 13]
+      }
+    ]
+  },
+  {
+    "id": "point-in-time-restore",
+    "part": "backups",
+    "title": "Inside the backups: restore to any second",
+    "summary": "See how a nightly base backup and the archive of every change let a restore stop one second before a deleted table.",
+    "level": "associate",
+    "boxes": [
+      { "id": "store", "kind": "table", "label": "Backup store: what is kept", "cols": ["file", "covers"] },
+      { "id": "db", "kind": "list", "label": "The database being restored", "ends": ["first applied", "last applied"], "arrows": true },
+      { "id": "target", "kind": "vars", "label": "Restore settings" }
+    ],
+    "code": {
+      "title": "restore.py (point-in-time recovery)",
+      "lang": "python",
+      "text": "def restore(store, target_time):\n    base = store.newest_base_before(target_time)\n    db = unpack(base)            # the nightly copy\n    for wal in store.wal_after(base):\n        for change in wal:\n            if change.time >= target_time:\n                return finish(db)    # stop just before\n            db.apply(change)\n    return finish(db)\n\ndef finish(db):\n    check_row_counts(db)\n    db.open_for_writes()\n    return db"
+    },
+    "real": {
+      "label": "PostgreSQL docs: continuous archiving and point-in-time recovery",
+      "url": "https://www.postgresql.org/docs/current/continuous-archiving.html",
+      "text": "PostgreSQL restores a base backup, then replays archived WAL files until recovery_target_time, and stops there."
+    },
+    "steps": [
+      {
+        "title": "What the store holds",
+        "text": "A base backup, a full copy taken at midnight, and every WAL file since: each holds the changes of a minute or so, archived as it filled.",
+        "set": {
+          "store": [{ "id": "base", "text": "base 00:00", "sub": "1 TB, full copy" }, { "id": "w1", "text": "WAL 00:00 to 13:58", "sub": "every change" }, { "id": "w2", "text": "WAL 13:58 to 14:01", "sub": "the bad minute" }],
+          "target": [{ "id": "t", "text": "restore to", "sub": "13:59:59" }]
+        },
+        "hi": ["base", "w1", "w2"]
+      },
+      {
+        "title": "Pick the moment",
+        "text": "The orders table was dropped at 14:00:03. The team sets the target to 13:59:59, the last moment the data was right.",
+        "hi": ["t"],
+        "bad": ["w2"],
+        "line": 1
+      },
+      {
+        "title": "Unpack the base backup",
+        "text": "First the midnight copy is unpacked. On its own it would lose 14 hours of orders, the gap a daily backup leaves.",
+        "set": { "db": [{ "id": "d0", "text": "state at 00:00" }] },
+        "hi": ["d0"],
+        "line": [2, 3]
+      },
+      {
+        "title": "Replay the changes",
+        "text": "Then every archived change is applied in order: the morning's orders come back one by one.",
+        "set": { "db": [{ "id": "d0", "text": "state at 00:00" }, { "id": "d1", "text": "+ orders to 09:00" }, { "id": "d2", "text": "+ orders to 13:59" }] },
+        "hi": ["d1", "d2"],
+        "line": [4, 8],
+        "flow": [{ "from": "store", "to": "db", "label": "WAL", "kind": "answer" }]
+      },
+      {
+        "title": "Stop before the mistake",
+        "text": "The next change is the DROP TABLE at 14:00:03, after the target. Replay stops there, so the table and every order before it survive.",
+        "set": { "db": [{ "id": "d0", "text": "state at 00:00" }, { "id": "d1", "text": "+ orders to 09:00" }, { "id": "d2", "text": "+ orders to 13:59" }, { "id": "drop", "text": "DROP TABLE (skipped)" }] },
+        "bad": ["drop"],
+        "line": [6, 7]
+      },
+      {
+        "title": "Check, then open",
+        "text": "Before shoppers come back, the restore counts rows in the main tables against what was expected, then opens the database for writes.",
+        "set": { "target": [{ "id": "t", "text": "restore to", "sub": "13:59:59" }, { "id": "rows", "text": "orders rows", "sub": "1,204,240 ok" }] },
+        "hi": ["rows"],
+        "line": [11, 14]
+      },
+      {
+        "title": "No WAL, no second",
+        "text": "Without the WAL archive the store would hold only the midnight copy, and the restore could only go back to 00:00: 14 hours of orders lost.",
+        "set": { "store": [{ "id": "base", "text": "base 00:00", "sub": "1 TB, full copy" }] },
+        "bad": ["base"],
+        "line": 2
+      }
+    ]
+  },
+  {
+    "id": "failover-runbook",
+    "part": "app2",
+    "title": "Inside the runbook: a failover against the clock",
+    "summary": "Follow the pilot light runbook step by step as a drill runs it, with the RTO clock, the DNS answer and the dependencies it checks.",
+    "level": "professional",
+    "boxes": [
+      { "id": "steps", "kind": "list", "label": "Runbook DR-1: lose London", "ends": ["first", "last"], "arrows": true },
+      { "id": "deps", "kind": "table", "label": "Dependencies in Ireland", "cols": ["what", "ready?"] },
+      { "id": "clock", "kind": "meter", "label": "Minutes since London failed (RTO 60)", "max": 60, "unit": "min" }
+    ],
+    "code": {
+      "title": "dr_drill.py (the runbook as code)",
+      "lang": "python",
+      "text": "def fail_over(region='ireland'):\n    declare_disaster()\n    fence('london-db')            # never write again\n    promote(f'{region}-db')\n    for dep in ['secrets', 'config', 'images',\n                'certificates', 'payments']:\n        assert ready(dep, region), dep\n    scale(f'{region}-app', 4)\n    wait_healthy(f'{region}-app')\n    set_dns('shop.example.com', region, ttl=60)\n    record_times()\n\ndef fail_back():\n    rebuild_as_replica('london-db', of='ireland-db')\n    wait_caught_up('london-db')\n    schedule('quiet night', switch_to='london')"
+    },
+    "steps": [
+      {
+        "title": "Declare, then fence",
+        "text": "At 5 minutes the disaster is declared. The first act is to fence London's database, so it can never take writes again, even if the region comes back.",
+        "set": {
+          "steps": [{ "id": "s1", "text": "declare disaster" }, { "id": "s2", "text": "fence London" }],
+          "clock": 5
+        },
+        "hi": ["s2"],
+        "line": [2, 3]
+      },
+      {
+        "title": "Promote the replica",
+        "text": "Ireland's database becomes the primary at 10 minutes. From here, writes go to Ireland only.",
+        "set": { "steps": [{ "id": "s1", "text": "declare disaster" }, { "id": "s2", "text": "fence London" }, { "id": "s3", "text": "promote Ireland DB" }], "clock": 10 },
+        "hi": ["s3"],
+        "line": 4
+      },
+      {
+        "title": "Check every dependency",
+        "text": "The runbook checks that each thing the app needs exists in Ireland. In last spring's drill the payment key was missing; now it is copied there every night.",
+        "set": {
+          "deps": [
+            { "id": "dsec", "text": "secrets", "sub": "yes" },
+            { "id": "dcfg", "text": "config and images", "sub": "yes" },
+            { "id": "dcert", "text": "TLS certificate", "sub": "yes" },
+            { "id": "dpay", "text": "payment key, allowlist", "sub": "yes (fixed)" }
+          ],
+          "clock": 12
+        },
+        "hi": ["dpay"],
+        "line": [5, 7]
+      },
+      {
+        "title": "Start the app servers",
+        "text": "Four app servers start from the same image as London's and pass their health checks after about 30 minutes in all.",
+        "set": { "steps": [{ "id": "s1", "text": "declare disaster" }, { "id": "s2", "text": "fence London" }, { "id": "s3", "text": "promote Ireland DB" }, { "id": "s4", "text": "scale app to 4" }], "clock": 40 },
+        "hi": ["s4"],
+        "line": [8, 9]
+      },
+      {
+        "title": "Switch DNS",
+        "text": "shop.example.com now answers with Ireland. With a 60 second TTL, nearly every shopper has moved within a couple of minutes.",
+        "set": { "steps": [{ "id": "s1", "text": "declare disaster" }, { "id": "s2", "text": "fence London" }, { "id": "s3", "text": "promote Ireland DB" }, { "id": "s4", "text": "scale app to 4" }, { "id": "s5", "text": "DNS to Ireland, TTL 60" }], "clock": 45 },
+        "hi": ["s5"],
+        "line": 10
+      },
+      {
+        "title": "Record the real times",
+        "text": "The drill finishes at 45 minutes, inside the 60 minute RTO. The times are written down: next drill, any step that got slower is looked at.",
+        "hi": ["s1", "s2", "s3", "s4", "s5"],
+        "line": 11
+      },
+      {
+        "title": "Failing back is its own plan",
+        "text": "Later, London is rebuilt as a replica of Ireland, catches up, and the switch back is scheduled for a quiet night, with the same care as the failover.",
+        "set": { "steps": [{ "id": "b1", "text": "London as replica" }, { "id": "b2", "text": "wait until caught up" }, { "id": "b3", "text": "switch on a quiet night" }] },
+        "hi": ["b1", "b2", "b3"],
+        "line": [13, 16]
+      }
+    ]
+  }
+]

@@ -1,0 +1,616 @@
+[
+  {
+    "id": "how-plan-works",
+    "part": "runner",
+    "title": "Inside Terraform: how a plan is worked out",
+    "summary": "Follow terraform plan as it compares three things: the code, the state, and the real cloud, and turns the differences into a list of actions.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "code",
+        "kind": "table",
+        "label": "The code: what should exist",
+        "cols": [
+          "resource",
+          "wanted"
+        ]
+      },
+      {
+        "id": "state",
+        "kind": "table",
+        "label": "The state: what Terraform built",
+        "cols": [
+          "resource",
+          "cloud id"
+        ]
+      },
+      {
+        "id": "plan",
+        "kind": "list",
+        "label": "The plan: actions, in order"
+      }
+    ],
+    "code": {
+      "title": "plan (simplified)",
+      "lang": "javascript",
+      "text": "function plan(config, state, cloud) {\n  const actions = []\n  for (const r of config.resources) {\n    const known = state.get(r.address)\n    if (!known) {\n      actions.push({ create: r.address })\n      continue\n    }\n    const real = cloud.read(known.id)   // refresh\n    const diff = compare(r.wanted, real)\n    if (diff.length) {\n      actions.push({ update: r.address, diff })\n    }\n  }\n  for (const address of state.addresses()) {\n    if (!config.has(address)) {\n      actions.push({ destroy: address })\n    }\n  }\n  return actions   // nothing changes yet\n}"
+    },
+    "real": {
+      "label": "Terraform docs: the terraform plan command",
+      "url": "https://developer.hashicorp.com/terraform/cli/commands/plan",
+      "text": "Terraform's own description of plan: it reads the current state of remote objects, compares it with the configuration, and proposes changes, without carrying any of them out."
+    },
+    "steps": [
+      {
+        "title": "Three sources of truth",
+        "text": "The code says 7 web servers, a load balancer and a database. The state lists the 6 servers, the load balancer and the database Terraform built before, each with the cloud's id.",
+        "set": {
+          "code": [
+            {
+              "id": "c0",
+              "text": "web[0..5]",
+              "sub": "m6i.large"
+            },
+            {
+              "id": "c6",
+              "text": "web[6]",
+              "sub": "m6i.large"
+            },
+            {
+              "id": "clb",
+              "text": "lb.shop",
+              "sub": "listener 443"
+            },
+            {
+              "id": "cdb",
+              "text": "db.shop",
+              "sub": "shop-db"
+            }
+          ],
+          "state": [
+            {
+              "id": "s0",
+              "text": "web[0..5]",
+              "sub": "i-0a41... and 5 more"
+            },
+            {
+              "id": "slb",
+              "text": "lb.shop",
+              "sub": "arn:...:lb/shop"
+            },
+            {
+              "id": "sdb",
+              "text": "db.shop",
+              "sub": "shop-db"
+            }
+          ]
+        },
+        "hi": [
+          "c6"
+        ]
+      },
+      {
+        "title": "Not in the state: create",
+        "text": "web[6] is in the code but not in the state, so Terraform has never built it. The plan gets its first action: create it.",
+        "set": {
+          "plan": [
+            {
+              "id": "p1",
+              "text": "+ create web[6]",
+              "sub": "new server"
+            }
+          ]
+        },
+        "hi": [
+          "c6",
+          "p1"
+        ],
+        "line": [
+          4,
+          8
+        ]
+      },
+      {
+        "title": "In the state: ask the cloud",
+        "text": "For each resource it knows, Terraform reads the real object from the cloud by its id. This refresh is how it sees changes made outside Terraform.",
+        "hi": [
+          "s0",
+          "slb",
+          "sdb"
+        ],
+        "line": [
+          9,
+          10
+        ],
+        "flow": [
+          {
+            "from": "state",
+            "to": "plan",
+            "label": "read by id",
+            "kind": "ask"
+          }
+        ]
+      },
+      {
+        "title": "Different from the code: update",
+        "text": "The load balancer's idle timeout is 30 s in the cloud, but the code says 60 s. The plan adds an update in place for that one attribute.",
+        "set": {
+          "plan": [
+            {
+              "id": "p1",
+              "text": "+ create web[6]",
+              "sub": "new server"
+            },
+            {
+              "id": "p2",
+              "text": "~ update lb.shop",
+              "sub": "idle_timeout 30 -> 60"
+            }
+          ]
+        },
+        "hi": [
+          "clb",
+          "p2"
+        ],
+        "line": [
+          11,
+          13
+        ]
+      },
+      {
+        "title": "In the state, not the code: destroy",
+        "text": "Anything listed in the state but gone from the code would be destroyed. Here there is nothing like that, so no destroy action is added.",
+        "hi": [
+          "s0",
+          "slb",
+          "sdb"
+        ],
+        "line": [
+          16,
+          20
+        ]
+      },
+      {
+        "title": "The plan is only a list",
+        "text": "Plan: 1 to add, 1 to change, 0 to destroy. Nothing in the cloud has changed yet. The list is saved, posted for review, and later carried out exactly by apply.",
+        "hi": [
+          "p1",
+          "p2"
+        ],
+        "line": 21
+      }
+    ]
+  },
+  {
+    "id": "state-lock",
+    "part": "state",
+    "title": "Inside the state bucket: one apply at a time",
+    "summary": "Two pull requests are merged a few seconds apart. Watch the lock make the second apply wait, so the state file is never written by two at once.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "lock",
+        "kind": "vars",
+        "label": "The lock file next to the state"
+      },
+      {
+        "id": "st",
+        "kind": "table",
+        "label": "prod/terraform.tfstate",
+        "cols": [
+          "resource",
+          "cloud id"
+        ]
+      },
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "Applies waiting",
+        "ends": [
+          "next",
+          "last"
+        ]
+      }
+    ],
+    "code": {
+      "title": "apply with a lock (simplified)",
+      "lang": "javascript",
+      "text": "async function apply(plan, backend) {\n  const lock = await backend.lock(\"prod/terraform.tfstate\")\n  if (!lock.ok) {\n    throw new Error(`state locked by ${lock.holder}`)\n  }\n  try {\n    const state = await backend.read()\n    for (const action of plan.actions) {\n      const id = await cloud.run(action)\n      state.record(action.address, id)\n    }\n    await backend.write(state)\n  } finally {\n    await backend.unlock(lock)\n  }\n}"
+    },
+    "real": {
+      "label": "Terraform docs: state locking",
+      "url": "https://developer.hashicorp.com/terraform/language/state/locking",
+      "text": "If the backend supports it, Terraform locks the state for every operation that could write it, and will not continue if taking the lock fails."
+    },
+    "steps": [
+      {
+        "title": "The state, unlocked",
+        "text": "The state lists what production has: 6 web servers, the load balancer and the database. Nobody holds the lock.",
+        "set": {
+          "lock": [
+            {
+              "id": "holder",
+              "text": "holder",
+              "sub": "nobody"
+            }
+          ],
+          "st": [
+            {
+              "id": "w",
+              "text": "web[0..5]",
+              "sub": "6 servers"
+            },
+            {
+              "id": "lb",
+              "text": "lb.shop",
+              "sub": "arn:...:lb/shop"
+            },
+            {
+              "id": "db",
+              "text": "db.shop",
+              "sub": "shop-db"
+            }
+          ]
+        },
+        "hi": [
+          "holder"
+        ]
+      },
+      {
+        "title": "Apply #412 takes the lock",
+        "text": "Priya's pull request is merged and its apply starts. Before reading anything it writes a lock file. From now on, only this apply may change the state.",
+        "set": {
+          "lock": [
+            {
+              "id": "holder",
+              "text": "holder",
+              "sub": "apply #412"
+            }
+          ]
+        },
+        "hi": [
+          "holder"
+        ],
+        "line": [
+          2,
+          5
+        ]
+      },
+      {
+        "title": "Apply #413 must wait",
+        "text": "Seconds later Sam's pull request is merged. Its apply tries to take the lock and finds it held, so it stops with an error and the pipeline retries later.",
+        "set": {
+          "queue": [
+            {
+              "id": "q413",
+              "text": "apply #413",
+              "sub": "lock held by #412"
+            }
+          ]
+        },
+        "bad": [
+          "q413"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "#412 builds its server",
+        "text": "The first apply creates web[6] and records the new server's id in the state, so every later plan will know it exists.",
+        "set": {
+          "st": [
+            {
+              "id": "w",
+              "text": "web[0..5]",
+              "sub": "6 servers"
+            },
+            {
+              "id": "w6",
+              "text": "web[6]",
+              "sub": "i-0f3a19..."
+            },
+            {
+              "id": "lb",
+              "text": "lb.shop",
+              "sub": "arn:...:lb/shop"
+            },
+            {
+              "id": "db",
+              "text": "db.shop",
+              "sub": "shop-db"
+            }
+          ]
+        },
+        "hi": [
+          "w6"
+        ],
+        "line": [
+          8,
+          12
+        ]
+      },
+      {
+        "title": "Unlock, even after an error",
+        "text": "The lock is released in finally, so a failed apply does not hold it for ever. If a crash leaves a lock behind, someone removes it by hand with terraform force-unlock.",
+        "set": {
+          "lock": [
+            {
+              "id": "holder",
+              "text": "holder",
+              "sub": "nobody"
+            }
+          ]
+        },
+        "hi": [
+          "holder"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "#413 runs on the new state",
+        "text": "The retried apply takes the lock and reads a state that already includes web[6]. Without the lock, both would have read the old state and one would have lost the other's change.",
+        "set": {
+          "lock": [
+            {
+              "id": "holder",
+              "text": "holder",
+              "sub": "apply #413"
+            }
+          ],
+          "queue": []
+        },
+        "hi": [
+          "holder",
+          "w6"
+        ],
+        "line": [
+          7,
+          7
+        ]
+      }
+    ]
+  },
+  {
+    "id": "replace-or-update",
+    "part": "runner",
+    "title": "Inside Terraform: update, replace, or refuse",
+    "summary": "A new image for the web servers and a new name for the database: watch Terraform decide what changes in place, what must be replaced, and what it refuses.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "chg",
+        "kind": "table",
+        "label": "Attributes that changed",
+        "cols": [
+          "attribute",
+          "forces new?"
+        ]
+      },
+      {
+        "id": "rules",
+        "kind": "vars",
+        "label": "The resource's lifecycle rules"
+      },
+      {
+        "id": "out",
+        "kind": "list",
+        "label": "What the plan says"
+      }
+    ],
+    "code": {
+      "title": "choose an action (simplified)",
+      "lang": "javascript",
+      "text": "function actionFor(r, real) {\n  const diff = compare(r.wanted, real)\n  if (!diff.length) return \"no-op\"\n  const replace = diff.some((d) => d.forcesNew)\n  if (!replace) return \"update\"\n  if (r.lifecycle.prevent_destroy) {\n    throw new Error(\n      `${r.address} cannot be destroyed`)\n  }\n  return r.lifecycle.create_before_destroy\n    ? \"create, then destroy\"\n    : \"destroy, then create\"\n}"
+    },
+    "real": {
+      "label": "Terraform docs: the lifecycle meta-argument",
+      "url": "https://developer.hashicorp.com/terraform/language/meta-arguments/lifecycle",
+      "text": "create_before_destroy builds the replacement first; prevent_destroy makes Terraform reject any plan that would destroy the resource."
+    },
+    "steps": [
+      {
+        "title": "A new image for the web servers",
+        "text": "The code changes the web servers' image to shop-v13. An image cannot be swapped inside a running server, so the provider marks this attribute as forcing a new resource.",
+        "set": {
+          "chg": [
+            {
+              "id": "ami",
+              "text": "web.ami",
+              "sub": "yes: forces new"
+            }
+          ],
+          "rules": [
+            {
+              "id": "cbd",
+              "text": "create_before_destroy",
+              "sub": "true"
+            }
+          ]
+        },
+        "hi": [
+          "ami"
+        ],
+        "line": [
+          2,
+          4
+        ]
+      },
+      {
+        "title": "Replace, new servers first",
+        "text": "With create_before_destroy, the new servers are built before the old ones go. The plan says: must be replaced, create then destroy.",
+        "set": {
+          "out": [
+            {
+              "id": "o1",
+              "text": "web: +/- replace",
+              "sub": "create, then destroy"
+            }
+          ]
+        },
+        "hi": [
+          "cbd",
+          "o1"
+        ],
+        "line": [
+          10,
+          12
+        ]
+      },
+      {
+        "title": "An idle timeout: in place",
+        "text": "A change to the load balancer's idle timeout does not force anything new. The same load balancer is updated where it stands.",
+        "set": {
+          "chg": [
+            {
+              "id": "ami",
+              "text": "web.ami",
+              "sub": "yes: forces new"
+            },
+            {
+              "id": "idle",
+              "text": "lb.idle_timeout",
+              "sub": "no"
+            }
+          ],
+          "out": [
+            {
+              "id": "o1",
+              "text": "web: +/- replace",
+              "sub": "create, then destroy"
+            },
+            {
+              "id": "o2",
+              "text": "lb: ~ update",
+              "sub": "in place"
+            }
+          ]
+        },
+        "hi": [
+          "idle",
+          "o2"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "A new name for the database",
+        "text": "The database's db_name changes from shop to orders. RDS cannot rename it after creation, so that forces a new database: the old one, with every order, would be destroyed.",
+        "set": {
+          "chg": [
+            {
+              "id": "ami",
+              "text": "web.ami",
+              "sub": "yes: forces new"
+            },
+            {
+              "id": "idle",
+              "text": "lb.idle_timeout",
+              "sub": "no"
+            },
+            {
+              "id": "name",
+              "text": "db.db_name",
+              "sub": "yes: forces new"
+            }
+          ],
+          "rules": [
+            {
+              "id": "pd",
+              "text": "prevent_destroy",
+              "sub": "true"
+            }
+          ]
+        },
+        "bad": [
+          "name"
+        ],
+        "line": [
+          4,
+          4
+        ]
+      },
+      {
+        "title": "prevent_destroy refuses the plan",
+        "text": "The database is marked prevent_destroy, so Terraform stops with an error instead of planning to destroy it. Nothing is applied until the code is changed.",
+        "set": {
+          "out": [
+            {
+              "id": "o1",
+              "text": "web: +/- replace",
+              "sub": "create, then destroy"
+            },
+            {
+              "id": "o2",
+              "text": "lb: ~ update",
+              "sub": "in place"
+            },
+            {
+              "id": "o3",
+              "text": "db: error",
+              "sub": "cannot be destroyed"
+            }
+          ]
+        },
+        "hi": [
+          "pd"
+        ],
+        "bad": [
+          "o3"
+        ],
+        "line": [
+          6,
+          9
+        ]
+      },
+      {
+        "title": "Without it: 1 to destroy",
+        "text": "Without prevent_destroy, the plan says destroy, then create: the default order for a replacement. Either order leaves an empty new database. Only a reader of the plan would stop it.",
+        "set": {
+          "rules": [
+            {
+              "id": "cbd",
+              "text": "create_before_destroy",
+              "sub": "true"
+            },
+            {
+              "id": "pd",
+              "text": "prevent_destroy",
+              "sub": "false"
+            }
+          ],
+          "out": [
+            {
+              "id": "o1",
+              "text": "web: +/- replace",
+              "sub": "create, then destroy"
+            },
+            {
+              "id": "o2",
+              "text": "lb: ~ update",
+              "sub": "in place"
+            },
+            {
+              "id": "o3",
+              "text": "db: -/+ replace",
+              "sub": "destroy, then create"
+            }
+          ]
+        },
+        "bad": [
+          "o3"
+        ],
+        "line": [
+          10,
+          12
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,1326 @@
+[
+  {
+    "id": "canary-v42",
+    "title": "A canary release, one step at a time",
+    "level": "professional",
+    "kind": "normal",
+    "summary": "Follow version 42 of the shop's API from 0% to 100% of the traffic: a 5% canary, an automatic comparison with v41, steps up, and a feature flag that keeps the new code switched off.",
+    "overview": {
+      "text": "The shop's API, `shop-api`, runs as version 41 on ten Kubernetes pods behind the NGINX Ingress Controller. Version 42 is ready. It changes how shipping is calculated, and nobody can be sure it is right until real customers use it.\n\nYou follow v42 from the moment it starts beside v41 to the moment it serves everyone. **Argo Rollouts** moves the traffic in steps and, at every step, compares v42 with v41 before it goes on. The new shipping code itself stays switched off behind a flag.",
+      "facts": [
+        [
+          "Service",
+          "shop-api, 10 pods of v41"
+        ],
+        [
+          "Traffic",
+          "300 requests a second"
+        ],
+        [
+          "Steps",
+          "5%, 25%, 50%, then 100%"
+        ],
+        [
+          "Gate",
+          "v42's error rate at most 1 point above v41's"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Three ways to replace a running version",
+        "subtitle": "10:00: v41 serves every customer",
+        "show": [
+          "client",
+          "lb",
+          "old"
+        ],
+        "text": "Every request to `shop.example.com` reaches the load balancer, which sends it to one of ten pods running **v41**. There are three common ways to put v42 in its place, and they differ in one thing: who meets v42 first if it is broken.\n\nA **rolling deploy** replaces pods a few at a time. Each one passes its health check, but a bug that health checks cannot see ends up on every pod. **Blue-green** starts a full second copy and switches all traffic to it at once: going back is one switch, but the switch reaches everyone. A **canary** sends a small share of real traffic to the new version and watches it first.\n\nThe shop uses a canary, with blue-green's fast way back: v41 keeps running until v42 has proved itself.",
+        "facts": [
+          [
+            "Pods running v41",
+            "10"
+          ],
+          [
+            "Traffic",
+            "300 requests / s"
+          ],
+          [
+            "Chosen strategy",
+            "canary"
+          ]
+        ],
+        "callouts": {
+          "old": "v41: ten pods, a week without trouble"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → load balancer: GET /products/42"
+          },
+          {
+            "path": [
+              "lb",
+              "old"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Load balancer → v41: the request, forwarded"
+          },
+          {
+            "path": [
+              "old",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "v41 → load balancer: 200 OK, the product page"
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Load balancer → customer: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "How far a broken version gets, by strategy",
+          "text": "             extra pods    a bad version reaches     going back\nrolling      a few         every pod, in turn        deploy v41 again\nblue-green   a full copy   everyone, at once         one switch back\ncanary       a few         5%, then more in steps    weight back to 0"
+        }
+      },
+      {
+        "title": "v42 starts beside v41, with no customers yet",
+        "subtitle": "10:00: the new image is set on the Rollout",
+        "show": [
+          "new",
+          "controller"
+        ],
+        "focus": [
+          "controller",
+          "new",
+          "old"
+        ],
+        "text": "An engineer sets the image of the `shop-api` Rollout to v42. The **deploy controller**, Argo Rollouts, reads the steps written in the Rollout and starts the first one: 5% of the traffic.\n\nFor 5% of ten pods it starts one v42 pod. The ten v41 pods stay as they are, because the stable version is not scaled down while a canary runs. The new pod gets no customers until its readiness probe passes: it has to start, connect to the database and answer `GET /healthz`.\n\nThe Rollout names two Kubernetes Services, one that selects v41's pods and one that selects v42's. That is how the load balancer can tell the two versions apart.",
+        "facts": [
+          [
+            "Pods of v42",
+            "1"
+          ],
+          [
+            "Pods of v41",
+            "10, unchanged"
+          ],
+          [
+            "Traffic to v42",
+            "none until it is ready"
+          ]
+        ],
+        "callouts": {
+          "controller": "reads the steps, starts one v42 pod",
+          "new": "1 pod, starting"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "new"
+            ],
+            "label": "start 1 pod of v42",
+            "kind": "internal",
+            "info": "Deploy controller → v42: start one pod with the new image"
+          }
+        ],
+        "artefact": {
+          "title": "shop-api-rollout.yaml   (Argo Rollouts, trimmed)",
+          "text": "strategy:\n  canary:\n    canaryService: shop-api-canary   # selects v42's pods\n    stableService: shop-api-stable   # selects v41's pods\n    trafficRouting:\n      nginx:\n        stableIngress: shop-api\n    steps:\n    - setWeight: 5\n    - pause: {duration: 10m}"
+        }
+      },
+      {
+        "title": "5% of the requests now reach v42",
+        "subtitle": "10:01: the canary weight is set on the load balancer",
+        "focus": [
+          "client",
+          "lb",
+          "new",
+          "old"
+        ],
+        "text": "The pod is ready. Argo Rollouts sets the weight on its canary Ingress, a second Ingress next to the main one, to 5. NGINX now sends each request to v42 with a chance of 5 in 100: about 15 requests a second out of 300.\n\nThe choice is made **per request**, not per customer. The same customer can load one page from v42 and the next from v41. So both versions must accept each other's sessions, cookies and cached data. A version that cannot live next to its neighbour is not ready for a canary.\n\nFor the 95% the shop is unchanged. For the 5%, it is v42, with real carts and real payment cards.",
+        "facts": [
+          [
+            "Weight",
+            "5 of 100"
+          ],
+          [
+            "Requests to v42",
+            "about 15 / s"
+          ],
+          [
+            "Chosen",
+            "per request, at random"
+          ]
+        ],
+        "callouts": {
+          "lb": "5 requests in 100 go to v42",
+          "new": "first real customers"
+        },
+        "badges": {
+          "new": "5% · 1 pod",
+          "old": "95% · 10 pods"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "lb"
+            ],
+            "label": "canary-weight: 5",
+            "kind": "internal",
+            "info": "Deploy controller → load balancer: send 5% of requests to v42"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "new"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → load balancer → v42: GET /cart, one of the 5%"
+          },
+          {
+            "path": [
+              "new",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "v42 → load balancer → customer: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "The canary Ingress that Argo Rollouts manages (trimmed)",
+          "text": "metadata:\n  annotations:\n    nginx.ingress.kubernetes.io/canary: \"true\"\n    nginx.ingress.kubernetes.io/canary-weight: \"5\"\nspec:\n  rules:\n  - host: shop.example.com"
+        }
+      },
+      {
+        "title": "The controller compares v42 with v41",
+        "subtitle": "Every minute: the same numbers, for each version",
+        "focus": [
+          "controller",
+          "old",
+          "new"
+        ],
+        "text": "Once a minute Argo Rollouts asks Prometheus one question: how much higher is v42's share of `5xx` answers than v41's, over the last two minutes? The answer must stay below 0.01, one percentage point. A second metric does the same for latency, the time the slowest 1% of answers take.\n\nComparing with v41 **at the same time** matters. A Friday sale, a slow payment provider or a bot raises errors on both versions alike. Only the difference says something about v42.\n\nBy default one failed measurement is enough: the analysis fails, the Rollout is aborted and the weight goes back to 0. Here every minute passes: 0.2% errors on both versions, p99 at 180 ms on v42 and 175 ms on v41.",
+        "facts": [
+          [
+            "v42 errors",
+            "0.2%"
+          ],
+          [
+            "v41 errors",
+            "0.2%"
+          ],
+          [
+            "p99 latency",
+            "180 ms on v42, 175 ms on v41"
+          ],
+          [
+            "Failed measurements allowed",
+            "0 (the default)"
+          ]
+        ],
+        "callouts": {
+          "controller": "v42 minus v41: 0.0 points, passed",
+          "new": "0.2% errors, like v41"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "new"
+            ],
+            "label": "error rate of v42?",
+            "kind": "internal",
+            "info": "Deploy controller → v42: read v42's error rate, through Prometheus"
+          },
+          {
+            "path": [
+              "controller",
+              "old"
+            ],
+            "label": "error rate of v41?",
+            "kind": "internal",
+            "info": "Deploy controller → v41: read v41's error rate over the same minutes"
+          }
+        ],
+        "artefact": {
+          "title": "error-rate.yaml   (AnalysisTemplate, trimmed)",
+          "text": "- name: error-rate-gap      # v42's share of 5xx minus v41's\n  interval: 1m\n  successCondition: result[0] < 0.01\n  provider:\n    prometheus:\n      query: |\n        sum(rate(http_requests_total{version=\"v42\",code=~\"5..\"}[2m]))\n          / sum(rate(http_requests_total{version=\"v42\"}[2m]))\n        - sum(rate(http_requests_total{version=\"v41\",code=~\"5..\"}[2m]))\n          / sum(rate(http_requests_total{version=\"v41\"}[2m]))"
+        }
+      },
+      {
+        "title": "Up in steps: 25%, 50%, then everyone",
+        "subtitle": "10:11 to 10:31: each step waits ten minutes",
+        "focus": [
+          "controller",
+          "lb"
+        ],
+        "text": "After ten quiet minutes the controller moves to the next step: weight 25, and enough v42 pods to carry it. Ten minutes later, 50. The comparison keeps running the whole time, so a bug that shows only under more traffic, such as a slow query or a pool of database connections that runs dry, can still stop the deploy.\n\nAfter the last pause v42 gets 100% and becomes the **stable** version. The 25% and 50% steps are not a formality: each one is a bigger test of capacity, and the first chance to see rare errors that 15 requests a second could miss.\n\nThe whole deploy took about half an hour. A person could have done each step by hand, but would have had to watch the graphs for all of it.",
+        "facts": [
+          [
+            "10:01",
+            "5%"
+          ],
+          [
+            "10:11",
+            "25%"
+          ],
+          [
+            "10:21",
+            "50%"
+          ],
+          [
+            "10:31",
+            "100%: v42 is stable"
+          ]
+        ],
+        "callouts": {
+          "lb": "weight 25, then 50, then 100"
+        },
+        "badges": {
+          "new": "100% · 10 pods",
+          "old": "0% · being retired"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "lb"
+            ],
+            "label": "canary-weight: 25",
+            "kind": "internal",
+            "info": "Deploy controller → load balancer: send 25% of requests to v42"
+          },
+          {
+            "path": [
+              "controller",
+              "lb"
+            ],
+            "label": "canary-weight: 50",
+            "kind": "internal",
+            "info": "Deploy controller → load balancer: send 50% of requests to v42"
+          }
+        ],
+        "artefact": {
+          "title": "shop-api-rollout.yaml   (all the steps)",
+          "text": "steps:\n- setWeight: 5\n- pause: {duration: 10m}\n- setWeight: 25\n- pause: {duration: 10m}\n- setWeight: 50\n- pause: {duration: 10m}\n# after the last step: 100%, and v42 becomes the stable version"
+        }
+      },
+      {
+        "title": "Deployed is not released: the feature flag",
+        "subtitle": "The new shipping code is on every pod, switched off",
+        "focus": [
+          "client",
+          "lb",
+          "new"
+        ],
+        "text": "v42 serves everyone, yet no customer has seen the new shipping calculation. It is behind a **feature flag**: a switch the code reads on every request. The flag was off for the whole deploy.\n\nSo the deploy tested that v42 runs: it starts, it answers, it is as fast as v41. The flag tests the feature: first for the shop's own staff, then for 1% of customers, then for more. If the new prices are wrong, the flag goes off in seconds, without a deploy and without undoing the other changes in v42.\n\nThe cost is code with two paths in it. Every flag needs an owner and a date to delete it, or old switches pile up and nobody knows which ones still matter.",
+        "facts": [
+          [
+            "Deploy",
+            "the code is on the servers"
+          ],
+          [
+            "Release",
+            "customers get the feature"
+          ],
+          [
+            "Flag new-shipping-calc",
+            "staff, then 1% of customers"
+          ],
+          [
+            "Turned off in",
+            "seconds, no deploy"
+          ]
+        ],
+        "callouts": {
+          "new": "new shipping code: present, switched off",
+          "client": "staff see the new prices first"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "new"
+            ],
+            "label": "GET /cart (staff)",
+            "kind": "request",
+            "info": "A staff member → load balancer → v42: GET /cart, with the flag on for them"
+          },
+          {
+            "path": [
+              "new",
+              "lb",
+              "client"
+            ],
+            "label": "200 · new shipping",
+            "kind": "response",
+            "info": "v42 → load balancer → staff member: the cart, priced by the new code"
+          }
+        ],
+        "artefact": {
+          "title": "src/cart/shipping.js   (the shop's own code)",
+          "text": "// off by default; turned on per customer by the flag service\nconst useNew = flags.isOn('new-shipping-calc', { customerId, staff })\nconst shipping = useNew\n  ? newShippingCost(cart, address)\n  : shippingCost(cart, address)"
+        }
+      },
+      {
+        "title": "What made this deploy safe",
+        "subtitle": "Small share first, a machine that compares, a fast way back",
+        "text": "Look back at what could have gone wrong. If v42 had been broken, it would have met 5% of the requests for about a minute: the time until the next measurement. Then the weight would have gone back to 0, and v41's pods, still running, would have taken everything.\n\nThree things made that true. The **canary** limited who met v42. The **gate** compared v42 with v41 per version, every minute, and needed no person to act. And the **way back** was one setting, not a new deploy.\n\nThe feature flag did the same for the risky new code inside v42: a small share first, and off in seconds. The next example takes one broken version and ships it twice: once to everyone, once as this canary.",
+        "facts": [
+          [
+            "Deploy time",
+            "about 30 minutes"
+          ],
+          [
+            "Worst case if v42 was broken",
+            "5% of requests for about 1 min"
+          ],
+          [
+            "Way back",
+            "weight 0, v41 still running"
+          ]
+        ],
+        "callouts": {
+          "controller": "compares every minute, acts by itself",
+          "old": "kept running: the way back"
+        }
+      }
+    ]
+  },
+  {
+    "id": "bad-version-everyone",
+    "title": "One bad version: everyone, or 5%",
+    "level": "professional",
+    "kind": "failure",
+    "summary": "A version that breaks checkout for customers with a discount code ships to every pod at once, and takes 15 minutes and a person to undo. The same bug as a 5% canary is stopped by the controller within two minutes.",
+    "overview": {
+      "text": "v42 has a bug. For any cart with a discount code, the checkout code reads a field that is not there and answers `500`. Four checkouts in ten use a code. Every health check passes, because `/healthz` does not apply discounts.\n\nThe bug ships twice. First as a plain rolling update to every pod, the way the shop used to deploy. Then as a 5% canary with an automatic gate. Same bug, same traffic, same Friday afternoon. Count the failed checkouts each time.",
+      "facts": [
+        [
+          "Bug",
+          "500 on checkouts with a discount code"
+        ],
+        [
+          "Checkouts hit",
+          "4 in 10"
+        ],
+        [
+          "Everyone at once",
+          "about 3,000 failed checkouts"
+        ],
+        [
+          "5% canary",
+          "about 15 failed checkouts"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "v42 goes out as a rolling update",
+        "subtitle": "Friday 14:00: a plain Kubernetes Deployment",
+        "show": [
+          "client",
+          "lb",
+          "old"
+        ],
+        "text": "The shop takes 300 requests a second, 10 of them checkouts. At 14:00 an engineer deploys v42 the old way: a Kubernetes **Deployment** with its default rolling update.\n\nKubernetes starts up to 3 extra pods of v42 (25% of 10, rounded up) and takes up to 2 pods of v41 away (25%, rounded down). As each new pod passes its readiness probe, another old one goes. In about three minutes all ten pods run v42.\n\nNothing in this process looks at what customers get. It checks one thing per pod: does `/healthz` answer `200`?",
+        "facts": [
+          [
+            "Traffic",
+            "300 requests / s, 10 checkouts / s"
+          ],
+          [
+            "maxSurge",
+            "25%: 3 extra pods"
+          ],
+          [
+            "maxUnavailable",
+            "25%: 2 pods missing"
+          ],
+          [
+            "Rollout time",
+            "about 3 minutes"
+          ]
+        ],
+        "callouts": {
+          "lb": "sends to whatever pods are ready"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "old"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → load balancer → v41: POST /checkout"
+          },
+          {
+            "path": [
+              "old",
+              "lb",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "v41 → load balancer → customer: 201 Created, order placed"
+          }
+        ],
+        "artefact": {
+          "title": "shop-api-deployment.yaml   (trimmed)",
+          "text": "spec:\n  replicas: 10\n  strategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxSurge: 25%         # the default: up to 3 extra pods\n      maxUnavailable: 25%   # the default: up to 2 pods missing"
+        }
+      },
+      {
+        "title": "Every new pod passes its health check",
+        "subtitle": "14:03: ten pods of v42, all ready",
+        "show": [
+          "new"
+        ],
+        "focus": [
+          "lb",
+          "old",
+          "new"
+        ],
+        "text": "One by one the v42 pods start, pass `GET /healthz` and take traffic. At 14:03 the last v41 pod is gone and `kubectl rollout status` reports success.\n\nThe health check is right, as far as it goes. The process runs, the database answers, the port is open. It was never meant to find a mistake in the discount code: that needs a cart, a code and a checkout.\n\nThis is the gap a deploy has to close by other means. A version can be **healthy** and **wrong** at the same time.",
+        "facts": [
+          [
+            "Pods of v42",
+            "10 of 10, ready"
+          ],
+          [
+            "Pods of v41",
+            "0"
+          ],
+          [
+            "/healthz",
+            "200 on every pod"
+          ]
+        ],
+        "callouts": {
+          "new": "healthy: /healthz answers 200",
+          "old": "replaced, pod by pod"
+        },
+        "badges": {
+          "new": "10 pods · ready",
+          "old": "0 pods"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "new"
+            ],
+            "label": "GET /products",
+            "kind": "request",
+            "info": "Load balancer → v42: GET /products, on a ready pod"
+          },
+          {
+            "path": [
+              "new",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "v42 → load balancer: 200 OK. Most pages work"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl rollout status deployment/shop-api",
+          "text": "Waiting for deployment \"shop-api\" rollout to finish:\n    7 of 10 updated replicas are available...\nWaiting for deployment \"shop-api\" rollout to finish:\n    9 of 10 updated replicas are available...\ndeployment \"shop-api\" successfully rolled out"
+        }
+      },
+      {
+        "title": "Four checkouts in ten fail",
+        "subtitle": "From 14:01: every customer with a discount code",
+        "focus": [
+          "client",
+          "lb",
+          "new"
+        ],
+        "text": "A customer with the code `AUTUMN10` presses **Pay**. v42 looks up the discount, gets nothing back for a field it expects, and throws. The customer sees an error page; the order is not placed.\n\nFrom the first v42 pod onwards, its share of checkouts with a code fails, and once all ten pods run v42 it is all of them: about **4 failed checkouts a second**. The other pages work, so the site looks fine to anyone who only browses.\n\nAcross all traffic, 4 errors in 300 requests is 1.3%. That is a lot of lost orders, and a small number on a graph.",
+        "facts": [
+          [
+            "Failed checkouts",
+            "about 4 / s"
+          ],
+          [
+            "Site-wide error rate",
+            "1.3%"
+          ],
+          [
+            "Other pages",
+            "working"
+          ]
+        ],
+        "callouts": {
+          "new": "TypeError on every discount code",
+          "client": "error page, no order"
+        },
+        "badges": {
+          "new": "4 failed checkouts / s"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "new"
+            ],
+            "label": "POST /checkout · AUTUMN10",
+            "kind": "request",
+            "info": "Customer → load balancer → v42: POST /checkout with a discount code"
+          },
+          {
+            "path": [
+              "new",
+              "lb"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "v42 → load balancer: 500 Internal Server Error"
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "Load balancer → customer: 500, the order is not placed"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl logs deploy/shop-api   (one of many)",
+          "text": "TypeError: Cannot read properties of undefined (reading 'percent')\n    at applyDiscount (/app/src/checkout/discount.js:41:32)\n    at checkoutTotal (/app/src/checkout/total.js:18:15)\n    at async placeOrder (/app/src/checkout/routes.js:66:19)"
+        }
+      },
+      {
+        "title": "The alert waits five minutes, then a person",
+        "subtitle": "14:08 the page, 14:12 a decision",
+        "focus": [
+          "client",
+          "lb"
+        ],
+        "text": "The shop's alert fires when more than 1% of all requests fail **for 5 minutes**. The wait is there on purpose, so that a short blip does not wake anyone. Here it means the alert fires at 14:08, five minutes after the error rate passed 1%.\n\nThe on-call engineer's phone rings. They open a laptop, see the errors, find the deploy at 14:00 in the team's channel, and ask its author whether to roll back or push a fix. At 14:12 they decide: roll back.\n\nNone of those minutes is careless. Paging a person, and a person thinking, simply take this long.",
+        "facts": [
+          [
+            "Error rate passed 1%",
+            "14:03"
+          ],
+          [
+            "Alert fired",
+            "14:08"
+          ],
+          [
+            "Decision to roll back",
+            "14:12"
+          ],
+          [
+            "Failed checkouts so far",
+            "about 2,300"
+          ]
+        ],
+        "callouts": {
+          "lb": "1.3% errors: alert pending 5 min"
+        },
+        "badges": {
+          "new": "4 failed checkouts / s"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "new"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → load balancer → v42: another checkout with a code"
+          },
+          {
+            "path": [
+              "new",
+              "lb",
+              "client"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "v42 → load balancer → customer: 500 again"
+          }
+        ],
+        "artefact": {
+          "title": "alerts/shop-api.rules.yaml   (Prometheus)",
+          "text": "- alert: ShopHighErrorRate\n  expr: |\n    sum(rate(http_requests_total{app=\"shop-api\",code=~\"5..\"}[1m]))\n      / sum(rate(http_requests_total{app=\"shop-api\"}[1m])) > 0.01\n  for: 5m\n  labels:\n    severity: page"
+        }
+      },
+      {
+        "title": "Going back is as slow as going forward",
+        "subtitle": "14:12 to 14:15: a rolling update in reverse",
+        "focus": [
+          "lb",
+          "old",
+          "new"
+        ],
+        "text": "`kubectl rollout undo` sets the Deployment back to v41's pod template, and Kubernetes rolls it out like any other change: a few pods at a time. v41's pods were deleted at 14:03, so each one has to start from nothing.\n\nThree minutes later the last v42 pod is gone and the errors stop. From 14:01 to 14:15, about **3,000 checkouts** failed. Each is a customer who saw an error page, and some of them did not come back to try again.\n\nThe team then reverts the commit, adds a test for a cart with a discount code, and builds v43. The rollback came first, the fix after: that order is right.",
+        "facts": [
+          [
+            "Rollback",
+            "another rolling update, 3 min"
+          ],
+          [
+            "Errors stopped",
+            "14:15"
+          ],
+          [
+            "Failed checkouts",
+            "about 3,000"
+          ],
+          [
+            "Noticed by",
+            "an alert, then a person"
+          ]
+        ],
+        "callouts": {
+          "old": "v41 back, pod by pod",
+          "new": "removed by 14:15"
+        },
+        "badges": {
+          "old": "10 pods · back",
+          "new": "0 pods"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "old"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → load balancer → v41: POST /checkout with a code"
+          },
+          {
+            "path": [
+              "old",
+              "lb",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "v41 → load balancer → customer: 201 Created, the order works again"
+          }
+        ],
+        "artefact": {
+          "title": "Rolling back the Deployment",
+          "text": "$ kubectl rollout undo deployment/shop-api\ndeployment.apps/shop-api rolled back\n$ kubectl rollout status deployment/shop-api\nWaiting for deployment \"shop-api\" rollout to finish:\n    6 of 10 updated replicas are available...\ndeployment \"shop-api\" successfully rolled out"
+        }
+      },
+      {
+        "title": "The same bug, as a 5% canary",
+        "subtitle": "The next Friday, 14:00: Argo Rollouts and a gate",
+        "show": [
+          "controller"
+        ],
+        "focus": [
+          "controller",
+          "lb",
+          "old",
+          "new"
+        ],
+        "text": "Replay the same v42 with the canary from the first example. One v42 pod gets 5% of the requests: 15 a second, half a checkout a second, and **0.2 failed checkouts a second**.\n\nThe site-wide error rate goes from 0.1% to 0.17%. The 1% alert would never fire. But the controller does not look at the site: it compares **v42 with v41**. v42 fails 1.4% of its requests, v41 0.1%: a gap of 1.3 points, above the limit of 1. The first measurement, at 14:01, fails.\n\nThe Rollout is aborted at once: the weight goes back to 0 and v41, which never stopped running, takes everything. About 15 checkouts failed, in about 70 seconds.",
+        "facts": [
+          [
+            "v42 error rate",
+            "1.4%"
+          ],
+          [
+            "v41 error rate",
+            "0.1%"
+          ],
+          [
+            "Site-wide",
+            "0.17%: below the alert"
+          ],
+          [
+            "Aborted",
+            "14:01:10, by the controller"
+          ]
+        ],
+        "callouts": {
+          "controller": "v42 1.4%, v41 0.1%: failed, abort",
+          "lb": "weight 0: everything to v41"
+        },
+        "badges": {
+          "new": "0% · aborted",
+          "old": "100%"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "new"
+            ],
+            "label": "error rate of v42?",
+            "kind": "internal",
+            "info": "Deploy controller → v42: v42's error rate over the last minutes: 1.4%"
+          },
+          {
+            "path": [
+              "controller",
+              "old"
+            ],
+            "label": "error rate of v41?",
+            "kind": "internal",
+            "info": "Deploy controller → v41: v41's error rate over the same minutes: 0.1%"
+          },
+          {
+            "path": [
+              "controller",
+              "lb"
+            ],
+            "label": "canary-weight: 0",
+            "kind": "internal",
+            "info": "Deploy controller → load balancer: send nothing to v42"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "old"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → load balancer → v41: the checkout goes to v41 again"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl argo rollouts get rollout shop-api   (trimmed)",
+          "text": "Name:            shop-api\nStatus:          ✖ Degraded\nMessage:         RolloutAborted: Rollout aborted update to revision 7:\n    Metric \"error-rate-gap\" assessed Failed due to failed (1) >\n    failureLimit (0)\nStrategy:        Canary\n  SetWeight:     0\n  ActualWeight:  0"
+        }
+      },
+      {
+        "title": "Two deploys of one bug, side by side",
+        "subtitle": "The bug was the same. The damage was not",
+        "text": "The code was equally wrong both times. What changed was how many customers met it, and who had to notice.\n\nShipped to everyone, the bug met every checkout with a code for 14 minutes, and waited for an alert, a phone call and a decision. As a canary, it met one request in twenty for about a minute, and a machine that compares versions made the call. The `5xx` graph for the whole site barely moved: per-version numbers were the only place the bug showed.\n\nThe gate has one limit worth knowing. It needs enough requests to measure: at 15 requests a second a minute is plenty, but a quiet service may need a larger share or a longer wait before its numbers mean anything.",
+        "facts": [
+          [
+            "Everyone at once",
+            "about 3,000 failed checkouts, 14 min"
+          ],
+          [
+            "5% canary with a gate",
+            "about 15 failed checkouts, 70 s"
+          ],
+          [
+            "Noticed by",
+            "a person, or the controller"
+          ]
+        ],
+        "callouts": {
+          "controller": "compares per version, acts alone",
+          "client": "about 15 errors, not 3,000"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "old"
+            ],
+            "label": "POST /checkout · AUTUMN10",
+            "kind": "request",
+            "info": "Customer → load balancer → v41: the discount works"
+          },
+          {
+            "path": [
+              "old",
+              "lb",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "v41 → load balancer → customer: 201 Created"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "expand-contract",
+    "title": "A schema change that blocks the way back",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "v42 renames a column, and in that moment v41 stops working, so there is nothing left to roll back to. The same change done as expand, migrate and contract keeps every version working, at the price of more deploys.",
+    "overview": {
+      "text": "Every safe-deploy trick so far rests on one assumption: the old version still works. During a canary v41 and v42 run side by side, and after a rollback v41 runs alone, on the same database. If v42's migration changed that database in a way v41 cannot read, there is no old version to go back to.\n\nIn this example v42 renames `orders.address` to `shipping_address`. You see the one-step rename break everything, and then the slower way: expand, migrate, contract.",
+      "facts": [
+        [
+          "Table",
+          "orders, 2.4 million rows"
+        ],
+        [
+          "Change",
+          "rename address to shipping_address"
+        ],
+        [
+          "In one step",
+          "v41 breaks: no way back"
+        ],
+        [
+          "Expand and contract",
+          "4 small changes over 2 weeks"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two versions, one database",
+        "subtitle": "During a canary, and after a rollback",
+        "show": [
+          "client",
+          "lb",
+          "old",
+          "new",
+          "db"
+        ],
+        "text": "Code can be rolled back in seconds. A database cannot: it holds the orders customers placed a minute ago. So both versions always share **one** database.\n\nDuring the canary, 95% of the requests run v41's queries and 5% run v42's, against the same `orders` table. After a rollback, v41 reads rows that v42 wrote. That gives one rule for every schema change: **it must work with the version before it and the version after it**.\n\nToday `orders` has a column `address`. v42's author wants it called `shipping_address`, because a billing address is coming.",
+        "facts": [
+          [
+            "Shared",
+            "one PostgreSQL database"
+          ],
+          [
+            "Rows in orders",
+            "2.4 million"
+          ],
+          [
+            "Rule",
+            "each schema works with two versions"
+          ]
+        ],
+        "callouts": {
+          "db": "one orders table for v41 and v42"
+        },
+        "packets": [
+          {
+            "path": [
+              "old",
+              "db"
+            ],
+            "label": "SELECT address …",
+            "kind": "request",
+            "info": "v41 → database: read an order's address"
+          },
+          {
+            "path": [
+              "db",
+              "old"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Database → v41: the order, with its address"
+          }
+        ],
+        "artefact": {
+          "title": "psql shop: \\d orders   (trimmed)",
+          "text": "   Column    |           Type           | Nullable\n-------------+--------------------------+----------\n id          | bigint                   | not null\n customer_id | bigint                   | not null\n address     | text                     |\n total_cents | integer                  | not null\n created_at  | timestamp with time zone | not null"
+        }
+      },
+      {
+        "title": "v42 renames the column as it starts",
+        "subtitle": "10:00:02: the migration runs before the canary takes any traffic",
+        "focus": [
+          "new",
+          "db",
+          "old"
+        ],
+        "text": "v42 runs its migrations when its first pod starts, before it takes a single request. The migration is one line: `ALTER TABLE orders RENAME COLUMN address TO shipping_address`. It takes milliseconds.\n\nIn that moment v41, which serves 100% of the traffic, stops working. Every query of v41 that names `address` fails, and so does every order page and checkout. The canary was meant to limit who meets v42. But the canary limits who runs the **new code**, not who sees the **new schema**: the schema reached everyone at once.\n\nThe errors start before v42 has served one customer.",
+        "facts": [
+          [
+            "Migration",
+            "RENAME COLUMN, milliseconds"
+          ],
+          [
+            "v42's share of traffic",
+            "0%, not ready yet"
+          ],
+          [
+            "v41's order pages",
+            "all failing"
+          ]
+        ],
+        "callouts": {
+          "new": "first pod runs the migration",
+          "old": "column \"address\" does not exist"
+        },
+        "badges": {
+          "old": "500 on every order"
+        },
+        "packets": [
+          {
+            "path": [
+              "new",
+              "db"
+            ],
+            "label": "RENAME COLUMN",
+            "kind": "internal",
+            "info": "v42 → database: rename address to shipping_address"
+          },
+          {
+            "path": [
+              "old",
+              "db"
+            ],
+            "label": "SELECT address …",
+            "kind": "request",
+            "info": "v41 → database: read an order's address, as always"
+          },
+          {
+            "path": [
+              "db",
+              "old"
+            ],
+            "label": "ERROR",
+            "kind": "error",
+            "info": "Database → v41: column \"address\" does not exist"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "old"
+            ],
+            "label": "GET /orders/6117",
+            "kind": "request",
+            "info": "Customer → load balancer → v41: open an order"
+          },
+          {
+            "path": [
+              "old",
+              "lb",
+              "client"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "v41 → load balancer → customer: 500"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/postgresql/postgresql-16-main.log",
+          "text": "2026-11-13 10:00:02.481 UTC [4127] ERROR:  column \"address\" does not\n    exist at character 12\n2026-11-13 10:00:02.481 UTC [4127] STATEMENT:  SELECT id, address\n    FROM orders WHERE id = $1"
+        }
+      },
+      {
+        "title": "Rolling back the code does not help",
+        "subtitle": "There is no working version to go back to",
+        "show": [
+          "controller"
+        ],
+        "focus": [
+          "controller",
+          "lb",
+          "old",
+          "db"
+        ],
+        "text": "Rolling v42 back changes nothing. The problem is the schema, not v42's code, and v41, the version a rollback goes back to, is the one failing.\n\nThe gate does not even trip: it compares v42 with v41, and v42 has no traffic yet. The team aborts the Rollout by hand, and v42's weight stays at 0. A code rollback does not touch the schema. The only way out is a second migration, written under pressure, that renames the column back. And that breaks any v42 pod still running.\n\nA rename can at least be reversed. Had the migration dropped a column or rewritten its data, the old shape would be gone, and only a restore from backup, losing the orders placed since, could bring v41 back.",
+        "facts": [
+          [
+            "Code rollback",
+            "done, no effect"
+          ],
+          [
+            "The only fix",
+            "another migration, by hand"
+          ],
+          [
+            "If data was dropped",
+            "a restore, losing new orders"
+          ]
+        ],
+        "callouts": {
+          "controller": "aborted by hand: still errors",
+          "db": "the schema stays renamed"
+        },
+        "badges": {
+          "old": "500 on every order",
+          "new": "0% · aborted"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "lb"
+            ],
+            "label": "canary-weight: 0",
+            "kind": "internal",
+            "info": "Deploy controller → load balancer: send nothing to v42"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "old"
+            ],
+            "label": "GET /orders/6117",
+            "kind": "request",
+            "info": "Customer → load balancer → v41: open an order"
+          },
+          {
+            "path": [
+              "old",
+              "db"
+            ],
+            "label": "SELECT address …",
+            "kind": "request",
+            "info": "v41 → database: the same query"
+          },
+          {
+            "path": [
+              "db",
+              "old"
+            ],
+            "label": "ERROR",
+            "kind": "error",
+            "info": "Database → v41: the column still does not exist"
+          }
+        ],
+        "artefact": {
+          "title": "The emergency fix, typed by hand at 10:09",
+          "text": "shop=> ALTER TABLE orders RENAME COLUMN shipping_address TO address;\nALTER TABLE\nshop=> -- v41 works again; every v42 pod still running now fails"
+        }
+      },
+      {
+        "title": "Expand: add the new column, break nothing",
+        "subtitle": "Change 1 of 4: the schema grows, nothing is removed",
+        "focus": [
+          "new",
+          "db",
+          "old"
+        ],
+        "text": "The safe way splits the change into steps that each work with the version before and after them. Step one **expands** the schema: add `shipping_address` beside `address`, and remove nothing.\n\nIn PostgreSQL, adding a column that allows `NULL` and has no default only changes the table's description, so it is instant even on 2.4 million rows. It still takes a brief exclusive lock, so the migration sets a short `lock_timeout`. v41 never asks for the new column and does not notice it.\n\nv42 is then written to **write both** columns on every new order, and still to **read** `address`. If v42 is rolled back, v41 finds `address` filled in on every row, including those v42 wrote.",
+        "facts": [
+          [
+            "Schema",
+            "address and shipping_address"
+          ],
+          [
+            "v41",
+            "reads and writes address"
+          ],
+          [
+            "v42",
+            "writes both, reads address"
+          ],
+          [
+            "Rollback to v41",
+            "safe"
+          ]
+        ],
+        "callouts": {
+          "db": "new column added, old one kept",
+          "new": "writes both columns"
+        },
+        "packets": [
+          {
+            "path": [
+              "new",
+              "db"
+            ],
+            "label": "ADD COLUMN",
+            "kind": "internal",
+            "info": "v42's migration → database: add shipping_address, keep address"
+          },
+          {
+            "path": [
+              "new",
+              "db"
+            ],
+            "label": "INSERT … both columns",
+            "kind": "request",
+            "info": "v42 → database: a new order, with the address in both columns"
+          },
+          {
+            "path": [
+              "old",
+              "db"
+            ],
+            "label": "SELECT address …",
+            "kind": "request",
+            "info": "v41 → database: reads address, as always. It still works"
+          }
+        ],
+        "artefact": {
+          "title": "migrations/0042_expand_shipping_address.sql",
+          "text": "-- expand: add the new column; v41 never reads it\nSET lock_timeout = '2s';   -- give up rather than wait behind long queries\nALTER TABLE orders ADD COLUMN shipping_address text;"
+        }
+      },
+      {
+        "title": "Migrate: copy the old rows, then switch reads",
+        "subtitle": "Changes 2 and 3: a backfill, and v43 reads the new column",
+        "focus": [
+          "new",
+          "db"
+        ],
+        "text": "Old orders still have an empty `shipping_address`. A background job copies them over in **batches** of 10,000 rows, with a short pause between batches. One `UPDATE` of all 2.4 million rows would hold row locks and pile up work for the database for minutes; small batches let normal traffic through.\n\nWhen every row is filled, **v43** ships: it reads `shipping_address` and still writes both columns. Rolling v43 back to v42, or even to v41, is still safe, because both columns are kept full.\n\nEach of these steps went out through the same canary, and each could be undone on its own.",
+        "facts": [
+          [
+            "Backfill",
+            "240 batches of 10,000 rows"
+          ],
+          [
+            "v43",
+            "reads shipping_address, writes both"
+          ],
+          [
+            "Rollback to v42 or v41",
+            "still safe"
+          ]
+        ],
+        "callouts": {
+          "new": "now v43: reads shipping_address",
+          "db": "both columns full on every row"
+        },
+        "packets": [
+          {
+            "path": [
+              "new",
+              "db"
+            ],
+            "label": "UPDATE … batch 118",
+            "kind": "internal",
+            "info": "Backfill job → database: copy address into shipping_address for 10,000 rows"
+          },
+          {
+            "path": [
+              "new",
+              "db"
+            ],
+            "label": "SELECT shipping_address",
+            "kind": "request",
+            "info": "v43 → database: read the address from the new column"
+          },
+          {
+            "path": [
+              "db",
+              "new"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Database → v43: the order, with shipping_address filled in"
+          }
+        ],
+        "artefact": {
+          "title": "backfill_shipping_address.sql   (one batch)",
+          "text": "UPDATE orders\n   SET shipping_address = address\n WHERE id > 1180000 AND id <= 1190000\n   AND shipping_address IS NULL;\n-- UPDATE 10000, then sleep 1 s and do the next 10,000"
+        }
+      },
+      {
+        "title": "Contract: drop the old column last",
+        "subtitle": "Change 4, two weeks later: the one step that cannot be undone",
+        "focus": [
+          "db",
+          "new"
+        ],
+        "text": "Only when no running version reads `address`, and no version that might be rolled back to does either, is the old column removed. First v44 stops writing it. Then, in a change of its own, the column is dropped: the schema **contracts**.\n\nThis is the step that cannot be undone, so it goes last and alone, after the shop is sure it will not need v41, v42 or v43 again. The shop waits two weeks, long enough for slow bugs to show.\n\nThe point of no return still exists. Expand and contract moves it to a quiet moment, away from any deploy that might need a rollback.",
+        "facts": [
+          [
+            "v44",
+            "stops writing address"
+          ],
+          [
+            "Then",
+            "DROP COLUMN address"
+          ],
+          [
+            "Safe once",
+            "no version that could return reads it"
+          ]
+        ],
+        "callouts": {
+          "db": "address dropped: the one-way step"
+        },
+        "packets": [
+          {
+            "path": [
+              "new",
+              "db"
+            ],
+            "label": "DROP COLUMN address",
+            "kind": "internal",
+            "info": "Migration → database: drop the old column, two weeks after the last version that read it"
+          }
+        ],
+        "artefact": {
+          "title": "migrations/0045_contract_drop_address.sql",
+          "text": "-- contract: only when no running or rollback version reads address\n-- (v44, which stopped writing it, has run for two weeks)\nALTER TABLE orders DROP COLUMN address;"
+        }
+      },
+      {
+        "title": "Four small changes in place of one",
+        "subtitle": "What the safe way costs, and what it buys",
+        "text": "The one-line rename became four changes over two weeks: expand, backfill, switch reads, contract. In between, the code writes the same value twice, and there is a backfill job to write and watch. That is the real price.\n\nWhat it buys is that every single deploy along the way can be canaried and rolled back like any other. The canary, the gate and the fast way back from the other examples all keep working, because the old version always works.\n\nThe rule to keep: **a schema change must work with the code before it and the code after it**. Add first, remove last, and never in the same deploy.",
+        "facts": [
+          [
+            "Changes",
+            "4, over 2 weeks"
+          ],
+          [
+            "Extra work",
+            "double writes, one backfill job"
+          ],
+          [
+            "Rollback",
+            "possible at every step"
+          ]
+        ],
+        "callouts": {
+          "old": "still works at every step",
+          "db": "add first, remove last"
+        },
+        "packets": [
+          {
+            "path": [
+              "old",
+              "db"
+            ],
+            "label": "SELECT address …",
+            "kind": "request",
+            "info": "v41 → database: during expand and migrate, v41 still works"
+          },
+          {
+            "path": [
+              "new",
+              "db"
+            ],
+            "label": "SELECT shipping_address",
+            "kind": "request",
+            "info": "v43 → database: the new code reads the new column"
+          }
+        ]
+      }
+    ]
+  }
+]

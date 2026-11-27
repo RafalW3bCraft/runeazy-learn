@@ -1,0 +1,381 @@
+{
+  "parts": [
+    "client",
+    "workers",
+    "db"
+  ],
+  "where": "In every deploy that changes a PostgreSQL schema: the migration competes for table locks with live traffic and long transactions.",
+  "company": "PostgreSQL",
+  "system": "Table locks and online DDL",
+  "headline": "In PostgreSQL, DDL queued for ACCESS EXCLUSIVE blocks every later query; lock_timeout, concurrent indexes and NOT VALID keep migrations online.",
+  "story": "PostgreSQL's documentation lists which lock each command takes and which modes conflict. Most ALTER TABLE forms need ACCESS EXCLUSIVE, briefly, but a long transaction can make them wait, and the lock queue turns that wait into an outage. lock_timeout bounds it. Concurrent index builds and constraint validation use SHARE UPDATE EXCLUSIVE so that tables stay readable and writable.",
+  "facts": [
+    [
+      "ALTER TABLE",
+      "ACCESS EXCLUSIVE (most forms)"
+    ],
+    [
+      "CREATE INDEX",
+      "SHARE: blocks writes"
+    ],
+    [
+      "CONCURRENTLY",
+      "SHARE UPDATE EXCLUSIVE"
+    ],
+    [
+      "lock_timeout default",
+      "0 (wait forever)"
+    ]
+  ],
+  "takeaway": "Set lock_timeout in every migration and retry, build indexes concurrently, add constraints NOT VALID then VALIDATE, and keep long transactions away from deploys.",
+  "sources": [
+    {
+      "label": "PostgreSQL: Explicit Locking",
+      "url": "https://www.postgresql.org/docs/current/explicit-locking.html"
+    },
+    {
+      "label": "PostgreSQL: CREATE INDEX",
+      "url": "https://www.postgresql.org/docs/current/sql-createindex.html"
+    },
+    {
+      "label": "PostgreSQL: ALTER TABLE",
+      "url": "https://www.postgresql.org/docs/current/sql-altertable.html"
+    }
+  ],
+  "asOf": "2026",
+  "scene": {
+    "nodes": [
+      {
+        "id": "deploy",
+        "type": "client",
+        "tech": "github",
+        "pos": [
+          -8.2,
+          0,
+          -2.6
+        ],
+        "label": "DEPLOY JOB",
+        "info": "A CI deploy job runs the migration against production at 5 s. Its SQL, and whether it sets lock_timeout, is in migrations/0042.sql."
+      },
+      {
+        "id": "app",
+        "type": "service",
+        "tech": "rails",
+        "pos": [
+          -6.4,
+          0,
+          3.4
+        ],
+        "label": "ORDERS API",
+        "info": "The orders API sends 10 queries a second to the orders table, alternately a SELECT (ACCESS SHARE lock) and an UPDATE (ROW EXCLUSIVE lock). Each query that has to wait for a lock stalls a request."
+      },
+      {
+        "id": "report",
+        "type": "worker",
+        "tech": "python",
+        "pos": [
+          5.4,
+          0,
+          -3.8
+        ],
+        "label": "NIGHTLY REPORT",
+        "info": "A reporting job opens a transaction at 0 s and reads orders for as long as the report runs. Its ACCESS SHARE lock is held until the transaction ends."
+      },
+      {
+        "id": "pg",
+        "type": "database",
+        "tech": "postgresql",
+        "pos": [
+          1.0,
+          0,
+          0.6
+        ],
+        "label": "POSTGRESQL",
+        "info": "PostgreSQL grants table locks in order. A request that conflicts with a lock already held waits, and later requests that conflict with the waiting one queue behind it, even if they would not conflict with what is held."
+      }
+    ],
+    "edges": [
+      [
+        "deploy",
+        "pg"
+      ],
+      [
+        "app",
+        "pg"
+      ],
+      [
+        "report",
+        "pg"
+      ]
+    ],
+    "sim": {
+      "kind": "pg-use-migrations-without-downtime",
+      "controls": [
+        {
+          "type": "select",
+          "key": "op",
+          "label": "Migration",
+          "options": [
+            [
+              "alter",
+              "ALTER TABLE ADD COLUMN"
+            ],
+            [
+              "index",
+              "CREATE INDEX"
+            ],
+            [
+              "concurrent",
+              "CREATE INDEX CONCURRENTLY"
+            ]
+          ],
+          "default": "alter",
+          "target": [
+            "deploy"
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "report",
+          "label": "Report transaction",
+          "min": 0,
+          "max": 60,
+          "step": 5,
+          "default": 30,
+          "unit": "s",
+          "target": [
+            "report"
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "timeout",
+          "label": "lock_timeout",
+          "min": 0,
+          "max": 10,
+          "step": 1,
+          "default": 0,
+          "unit": "s",
+          "target": [
+            "deploy"
+          ]
+        }
+      ],
+      "legend": [
+        {
+          "color": "#ffc53d",
+          "label": "Query, DDL"
+        },
+        {
+          "color": "#34d399",
+          "label": "Answered"
+        },
+        {
+          "color": "#fb923c",
+          "label": "Waiting"
+        },
+        {
+          "color": "#60a5fa",
+          "label": "Report"
+        },
+        {
+          "color": "#ef4444",
+          "label": "Lock timeout"
+        }
+      ]
+    }
+  },
+  "walk": {
+    "id": "real",
+    "title": "PostgreSQL table locks and online DDL",
+    "summary": "How PostgreSQL locks tables for DDL, as its documentation describes lock modes, lock_timeout and concurrent index builds.",
+    "level": "associate",
+    "kind": "normal",
+    "overview": {
+      "text": "PostgreSQL has eight table-level lock modes. Most DDL takes ACCESS EXCLUSIVE; some operations were given weaker locks so they can run on live tables.",
+      "facts": [
+        [
+          "Lock modes",
+          "8 table-level"
+        ],
+        [
+          "ALTER TABLE",
+          "mostly ACCESS EXCLUSIVE"
+        ],
+        [
+          "Online index",
+          "CONCURRENTLY"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Lock modes",
+        "subtitle": "A conflict table.",
+        "text": "Every statement takes a table lock: SELECT takes ACCESS SHARE, UPDATE ROW EXCLUSIVE, CREATE INDEX SHARE, most ALTER TABLE forms ACCESS EXCLUSIVE. The documentation's conflict table says which modes wait for which.",
+        "show": [
+          "deploy",
+          "app",
+          "report",
+          "pg"
+        ],
+        "callouts": {
+          "pg": "conflict table"
+        },
+        "facts": [
+          [
+            "SELECT",
+            "ACCESS SHARE"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "ACCESS SHARE."
+          },
+          {
+            "path": [
+              "deploy",
+              "pg"
+            ],
+            "label": "ALTER TABLE",
+            "kind": "request",
+            "info": "ACCESS EXCLUSIVE."
+          }
+        ]
+      },
+      {
+        "title": "Waiting in order",
+        "subtitle": "The queue.",
+        "text": "A lock request that conflicts with a held lock waits. Later requests that conflict with a waiting one wait behind it, so a single queued ACCESS EXCLUSIVE stops all traffic to the table. log_lock_waits reports waits longer than deadlock_timeout.",
+        "show": [],
+        "focus": [
+          "app",
+          "pg",
+          "deploy"
+        ],
+        "callouts": {
+          "pg": "queued"
+        },
+        "facts": [
+          [
+            "Logged after",
+            "deadlock_timeout (1 s)"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Queues behind the waiter."
+          }
+        ]
+      },
+      {
+        "title": "lock_timeout",
+        "subtitle": "Bound the wait.",
+        "text": "lock_timeout aborts any statement that waits longer than the given time to acquire a lock. Set per session in migrations, it bounds how long a DDL statement can hold up the queue.",
+        "show": [],
+        "focus": [
+          "deploy",
+          "pg"
+        ],
+        "callouts": {
+          "deploy": "lock_timeout = '2s'"
+        },
+        "facts": [
+          [
+            "Default",
+            "0, disabled"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "pg",
+              "deploy"
+            ],
+            "label": "lock timeout",
+            "kind": "error",
+            "info": "canceling statement due to lock timeout."
+          }
+        ]
+      },
+      {
+        "title": "Online operations",
+        "subtitle": "Weaker locks.",
+        "text": "CREATE INDEX CONCURRENTLY and VALIDATE CONSTRAINT take SHARE UPDATE EXCLUSIVE and allow reads and writes. Since PostgreSQL 11, ADD COLUMN with a non-volatile default no longer rewrites the table.",
+        "show": [],
+        "focus": [
+          "deploy",
+          "pg",
+          "report"
+        ],
+        "callouts": {
+          "pg": "SHARE UPDATE EXCLUSIVE"
+        },
+        "facts": [
+          [
+            "CIC failure",
+            "INVALID index left"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "deploy",
+              "pg"
+            ],
+            "label": "CONCURRENTLY",
+            "kind": "request",
+            "info": "No blocking."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Short locks, bounded waits.",
+        "text": "Zero-downtime migrations combine the two: choose operations that take weak or brief locks, and bound every wait with lock_timeout so a long transaction can never turn a quick change into an outage. Expand and contract spreads a risky change over several deploys.",
+        "show": [],
+        "callouts": {
+          "deploy": "expand, contract"
+        },
+        "facts": [
+          [
+            "Rule",
+            "bound every wait"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "Traffic keeps flowing."
+          },
+          {
+            "path": [
+              "report",
+              "pg"
+            ],
+            "label": "COMMIT",
+            "kind": "internal",
+            "info": "Long transactions end."
+          }
+        ]
+      }
+    ]
+  }
+}

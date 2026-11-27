@@ -1,0 +1,455 @@
+[
+  {
+    "id": "dedup",
+    "part": "flink",
+    "title": "Inside the Flink job: dropping repeated IDs",
+    "level": "beginner",
+    "summary": "Keyed by event ID, each key has one small piece of state: have I seen this ID? The first copy passes, every later copy is dropped.",
+    "boxes": [
+      {
+        "id": "cnt",
+        "kind": "vars",
+        "label": "Counters for 10:01"
+      },
+      {
+        "id": "ids",
+        "kind": "table",
+        "label": "Keyed state (sample)",
+        "cols": [
+          "event_id",
+          "state"
+        ]
+      }
+    ],
+    "code": {
+      "title": "AdAggregation.java (shape)",
+      "lang": "java",
+      "text": "events\n  .keyBy(e -> e.eventId)\n  .process(new DropSeen())   // ValueState<Boolean>\n  .keyBy(e -> e.adId)\n  .window(TumblingEventTimeWindows.of(\n      Duration.ofMinutes(1)))\n  .aggregate(new CountClicks())\n  .sinkTo(kafkaSink);         // EXACTLY_ONCE"
+    },
+    "steps": [
+      {
+        "title": "Key by event ID",
+        "text": "keyBy sends every copy of one event to the same parallel task, where its state lives.",
+        "set": {
+          "cnt": [
+            {
+              "id": "in",
+              "text": "events read",
+              "sub": "0"
+            },
+            {
+              "id": "drop",
+              "text": "dropped",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "in"
+        ],
+        "line": 2
+      },
+      {
+        "title": "First copy passes",
+        "text": "e-7f300 has no state yet. The job sets it to seen and passes the event on.",
+        "set": {
+          "ids": [
+            {
+              "id": "s0",
+              "text": "e-7f300",
+              "sub": "seen"
+            }
+          ],
+          "cnt": [
+            {
+              "id": "in",
+              "text": "events read",
+              "sub": "1"
+            },
+            {
+              "id": "drop",
+              "text": "dropped",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "s0"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Ten taps later",
+        "text": "All 10 unique IDs have passed; six are shown here.",
+        "set": {
+          "ids": [
+            {
+              "id": "s0",
+              "text": "e-7f300",
+              "sub": "seen"
+            },
+            {
+              "id": "s1",
+              "text": "e-7f301",
+              "sub": "seen"
+            },
+            {
+              "id": "s2",
+              "text": "e-7f302",
+              "sub": "seen"
+            },
+            {
+              "id": "s3",
+              "text": "e-7f303",
+              "sub": "seen"
+            },
+            {
+              "id": "s4",
+              "text": "e-7f304",
+              "sub": "seen"
+            },
+            {
+              "id": "s5",
+              "text": "e-7f305",
+              "sub": "seen"
+            }
+          ],
+          "cnt": [
+            {
+              "id": "in",
+              "text": "events read",
+              "sub": "10"
+            },
+            {
+              "id": "drop",
+              "text": "dropped",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "in"
+        ],
+        "line": 3
+      },
+      {
+        "title": "A resend arrives",
+        "text": "e-7f301 comes again. Its state says seen, so the copy is dropped before the count.",
+        "set": {
+          "cnt": [
+            {
+              "id": "in",
+              "text": "events read",
+              "sub": "11"
+            },
+            {
+              "id": "drop",
+              "text": "dropped",
+              "sub": "1"
+            }
+          ]
+        },
+        "bad": [
+          "s1"
+        ],
+        "line": 3
+      },
+      {
+        "title": "State expires",
+        "text": "After all 4 resends: 14 read, 4 dropped. A state TTL longer than any retry keeps memory bounded.",
+        "set": {
+          "cnt": [
+            {
+              "id": "in",
+              "text": "events read",
+              "sub": "14"
+            },
+            {
+              "id": "drop",
+              "text": "dropped",
+              "sub": "4"
+            }
+          ]
+        },
+        "hi": [
+          "drop"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      }
+    ]
+  },
+  {
+    "id": "commit",
+    "part": "flink",
+    "title": "Inside a checkpoint: output committed with the offsets",
+    "level": "associate",
+    "summary": "The aggregate is written into a Kafka transaction and becomes visible only when the checkpoint that covers it completes.",
+    "boxes": [
+      {
+        "id": "tx",
+        "kind": "vars",
+        "label": "Transaction ad-agg-3"
+      },
+      {
+        "id": "log",
+        "kind": "list",
+        "label": "Output topic",
+        "ends": [
+          "first",
+          "last"
+        ]
+      }
+    ],
+    "code": {
+      "title": "Sink and consumer settings",
+      "lang": "java",
+      "text": "env.enableCheckpointing(120_000); // 2 minutes\nKafkaSink.<Agg>builder()\n  .setDeliveryGuarantee(\n      DeliveryGuarantee.EXACTLY_ONCE)\n  .setTransactionalIdPrefix(\"ad-agg\")\n  .build();\n# consumers of the output topic\nisolation.level=read_committed"
+    },
+    "steps": [
+      {
+        "title": "Checkpoints every 2 minutes",
+        "text": "Uber set 2 minutes; the trade-off is output latency against checkpoint cost.",
+        "set": {
+          "tx": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "open"
+            },
+            {
+              "id": "cp",
+              "text": "checkpoint",
+              "sub": "4181"
+            }
+          ]
+        },
+        "hi": [
+          "cp"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Written, uncommitted",
+        "text": "The 10:01 aggregate, 10 clicks, is written into the open transaction.",
+        "set": {
+          "log": [
+            {
+              "id": "a1",
+              "text": "ad-42 10:01 10 (uncommitted)"
+            }
+          ]
+        },
+        "hi": [
+          "a1"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Readers cannot see it",
+        "text": "Consumers with read_committed stop at the last committed offset.",
+        "set": {
+          "tx": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "open"
+            },
+            {
+              "id": "cp",
+              "text": "visible",
+              "sub": "no"
+            }
+          ]
+        },
+        "hi": [
+          "cp"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Checkpoint completes",
+        "text": "Checkpoint 4182 completes with the input offsets; the transaction commits.",
+        "set": {
+          "tx": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "committed"
+            },
+            {
+              "id": "cp",
+              "text": "checkpoint",
+              "sub": "4182"
+            }
+          ],
+          "log": [
+            {
+              "id": "a1",
+              "text": "ad-42 10:01 10"
+            }
+          ]
+        },
+        "hi": [
+          "st"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Or a crash aborts it",
+        "text": "Had the job died first, the transaction would be aborted and the minute recomputed from checkpoint 4181.",
+        "set": {
+          "tx": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "aborted"
+            },
+            {
+              "id": "cp",
+              "text": "restore",
+              "sub": "4181"
+            }
+          ]
+        },
+        "bad": [
+          "st"
+        ],
+        "line": 5
+      }
+    ]
+  },
+  {
+    "id": "upsert",
+    "part": "pinot",
+    "title": "Inside Pinot: upsert on the record UUID",
+    "level": "associate",
+    "summary": "A real-time table with upsert keeps only the latest row per primary key, so an aggregate delivered twice is one row.",
+    "boxes": [
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "ad_minutes",
+        "cols": [
+          "record_uuid",
+          "clicks"
+        ]
+      }
+    ],
+    "code": {
+      "title": "ad_minutes table config",
+      "lang": "json",
+      "text": "{\n  \"tableName\": \"ad_minutes\",\n  \"tableType\": \"REALTIME\",\n  \"upsertConfig\": { \"mode\": \"FULL\" }\n}\n// schema: \"primaryKeyColumns\": [\"record_uuid\"]"
+    },
+    "steps": [
+      {
+        "title": "A real-time table",
+        "text": "ad_minutes ingests aggregates from the committed output topic.",
+        "set": {
+          "rows": [
+            {
+              "id": "r0",
+              "text": "41aa",
+              "sub": "7"
+            }
+          ]
+        },
+        "hi": [
+          "r0"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "The 10:01 row",
+        "text": "Record 9c1e arrives: ad-42, 10:01, 10 clicks.",
+        "set": {
+          "rows": [
+            {
+              "id": "r0",
+              "text": "41aa",
+              "sub": "7"
+            },
+            {
+              "id": "r1",
+              "text": "9c1e",
+              "sub": "10"
+            }
+          ]
+        },
+        "hi": [
+          "r1"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Delivered again",
+        "text": "A downstream retry delivers 9c1e a second time. Upsert replaces the row with the same key.",
+        "set": {
+          "rows": [
+            {
+              "id": "r0",
+              "text": "41aa",
+              "sub": "7"
+            },
+            {
+              "id": "r1",
+              "text": "9c1e",
+              "sub": "10"
+            }
+          ]
+        },
+        "hi": [
+          "r1"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Queries see one",
+        "text": "SUM(clicks) for ad-42 at 10:01 is 10, not 20.",
+        "set": {
+          "rows": [
+            {
+              "id": "r1",
+              "text": "9c1e",
+              "sub": "10"
+            }
+          ]
+        },
+        "hi": [
+          "r1"
+        ],
+        "line": 4
+      },
+      {
+        "title": "A different UUID would add",
+        "text": "Upsert only protects copies of the same record. A second aggregate with a new UUID, from counting resends, would still add.",
+        "set": {
+          "rows": [
+            {
+              "id": "r1",
+              "text": "9c1e",
+              "sub": "10"
+            },
+            {
+              "id": "r2",
+              "text": "b7d0",
+              "sub": "4"
+            }
+          ]
+        },
+        "bad": [
+          "r2"
+        ],
+        "line": 6
+      }
+    ]
+  }
+]

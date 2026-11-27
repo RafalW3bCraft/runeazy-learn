@@ -1,0 +1,1445 @@
+[
+  {
+    "id": "burn-rate-rule",
+    "part": "prom",
+    "title": "Prometheus: from counters to a page",
+    "summary": "The logic behind the burn-rate alert: an error ratio over several windows, divided by the budget, and a page only when a long and a short window agree.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "win",
+        "kind": "table",
+        "label": "Error ratio per window, and its burn rate",
+        "cols": [
+          "window",
+          "errors, burn"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in evaluate"
+      },
+      {
+        "id": "spent",
+        "kind": "meter",
+        "label": "Error budget spent this month",
+        "max": 100,
+        "unit": "%"
+      }
+    ],
+    "code": {
+      "title": "checkout-slo.ts",
+      "lang": "ts",
+      "text": "const SLO = 0.999                    // checkout, 30 days\nconst budget = 1 - SLO               // 0.001\n\nfunction errorRatio(window: string) {\n  const bad = increase('envoy_rq_5xx', window)\n  const all = increase('envoy_rq_completed', window)\n  return bad / all\n}\n\nfunction burnRate(window: string) {\n  return errorRatio(window) / budget  // 1 = lasts 30 days\n}\n\nfunction evaluate() {                // every minute\n  const page =\n    (burnRate('1h') > 14.4 && burnRate('5m') > 14.4) ||\n    (burnRate('6h') > 6 && burnRate('30m') > 6)\n  const ticket = burnRate('3d') > 1 && burnRate('6h') > 1\n  if (page) fire('CheckoutErrorBudgetBurn', 'page')\n  else if (ticket) fire('CheckoutBudgetSlowBurn', 'ticket')\n  else resolve()\n}"
+    },
+    "real": {
+      "label": "Google SRE workbook: Alerting on SLOs",
+      "url": "https://sre.google/workbook/alerting-on-slos/",
+      "text": "The workbook recommends paging at a burn rate of 14.4 over 1 hour and 6 over 6 hours, a ticket at 1 over 3 days, each with a short window 1/12 as long that must agree."
+    },
+    "steps": [
+      {
+        "title": "One number for the budget",
+        "text": "Checkout promises 99.9% over 30 days, so the budget is 0.1%: one request in a thousand may fail. At 14:00 release v412 goes out. 21% of the month's budget is already spent.",
+        "set": {
+          "win": [
+            {
+              "id": "w5m",
+              "text": "5m",
+              "sub": "0.02%, burn 0.2"
+            },
+            {
+              "id": "w30m",
+              "text": "30m",
+              "sub": "0.02%, burn 0.2"
+            },
+            {
+              "id": "w1h",
+              "text": "1h",
+              "sub": "0.02%, burn 0.2"
+            },
+            {
+              "id": "w6h",
+              "text": "6h",
+              "sub": "0.02%, burn 0.2"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-budget",
+              "text": "budget",
+              "sub": "0.001"
+            }
+          ],
+          "spent": 21
+        },
+        "hi": [
+          "v-budget"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "An error ratio per window",
+        "text": "For each window, Prometheus divides the increase in Envoy's 5xx counter by the increase in all answers. At 14:10 the last 5 minutes fail 2%, but the last hour only 0.35%.",
+        "set": {
+          "win": [
+            {
+              "id": "w5m",
+              "text": "5m",
+              "sub": "2%, burn 20"
+            },
+            {
+              "id": "w30m",
+              "text": "30m",
+              "sub": "0.68%, burn 6.8"
+            },
+            {
+              "id": "w1h",
+              "text": "1h",
+              "sub": "0.35%, burn 3.5"
+            },
+            {
+              "id": "w6h",
+              "text": "6h",
+              "sub": "0.08%, burn 0.8"
+            }
+          ]
+        },
+        "hi": [
+          "w5m"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "Divide by the budget",
+        "text": "The burn rate is the error ratio over the budget. 2% over 0.1% is 20: at that pace the month's budget lasts 36 hours. It does not depend on traffic, because it is a ratio.",
+        "hi": [
+          "w5m",
+          "v-budget"
+        ],
+        "line": 11
+      },
+      {
+        "title": "14:10: no page yet",
+        "text": "The 5-minute burn is 20, but the hour is only 3.5, and the 30-minute window's 6.8 needs the 6 hours as well. No pair agrees, so no one is woken for ten bad minutes.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-budget",
+              "text": "budget",
+              "sub": "0.001"
+            },
+            {
+              "id": "v-page",
+              "text": "page",
+              "sub": "false"
+            }
+          ]
+        },
+        "hi": [
+          "w1h",
+          "w6h"
+        ],
+        "line": [
+          15,
+          17
+        ]
+      },
+      {
+        "title": "14:43: the hour passes 14.4",
+        "text": "Each bad minute pushes the 1-hour ratio up. At 14:43 it passes 1.44%, a burn of 14.4, and the last 5 minutes are still at 20. Both halves of the first pair are true.",
+        "set": {
+          "win": [
+            {
+              "id": "w5m",
+              "text": "5m",
+              "sub": "2%, burn 20"
+            },
+            {
+              "id": "w30m",
+              "text": "30m",
+              "sub": "2%, burn 20"
+            },
+            {
+              "id": "w1h",
+              "text": "1h",
+              "sub": "1.441%, burn 14.41"
+            },
+            {
+              "id": "w6h",
+              "text": "6h",
+              "sub": "0.26%, burn 2.6"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-budget",
+              "text": "budget",
+              "sub": "0.001"
+            },
+            {
+              "id": "v-page",
+              "text": "page",
+              "sub": "true"
+            }
+          ],
+          "spent": 23
+        },
+        "hi": [
+          "w1h",
+          "w5m",
+          "v-page"
+        ],
+        "line": 16
+      },
+      {
+        "title": "Page the on-call",
+        "text": "`page` is true, so the alert fires with severity page. Alertmanager sends it to the on-call engineer's phone. The ticket branch is skipped.",
+        "hi": [
+          "v-page"
+        ],
+        "line": 19
+      },
+      {
+        "title": "Rolled back: the short window lets go",
+        "text": "v412 is rolled back at 14:52. At 14:57 the hour still reads 1.74%, but the 5 minutes are back to 0.02%, so the first pair is false. The 30-minute burn of 16.7 needs the 6 hours, at 3.1.",
+        "set": {
+          "win": [
+            {
+              "id": "w5m",
+              "text": "5m",
+              "sub": "0.02%, burn 0.2"
+            },
+            {
+              "id": "w30m",
+              "text": "30m",
+              "sub": "1.67%, burn 16.7"
+            },
+            {
+              "id": "w1h",
+              "text": "1h",
+              "sub": "1.74%, burn 17.4"
+            },
+            {
+              "id": "w6h",
+              "text": "6h",
+              "sub": "0.31%, burn 3.1"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-budget",
+              "text": "budget",
+              "sub": "0.001"
+            },
+            {
+              "id": "v-page",
+              "text": "page",
+              "sub": "false"
+            },
+            {
+              "id": "v-ticket",
+              "text": "ticket",
+              "sub": "false"
+            }
+          ]
+        },
+        "hi": [
+          "w5m"
+        ],
+        "bad": [
+          "w1h"
+        ],
+        "line": [
+          18,
+          21
+        ]
+      },
+      {
+        "title": "What the hour cost",
+        "text": "About 1,250 checkouts failed in 52 minutes: 2.4% of the month's 51,840. Spent so far is 23%, well inside the SLO, so releases carry on.",
+        "set": {
+          "spent": 23
+        },
+        "hi": [
+          "spent"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-rolling-budget",
+    "part": "prom",
+    "title": "Build it: a rolling 30-day error budget",
+    "summary": "A ring buffer of time buckets with running totals: record a request in O(1), let the oldest bucket roll off, and know at any moment how much budget is left.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "ring",
+        "kind": "ring",
+        "label": "Ring buffer: 6 buckets of 5 days"
+      },
+      {
+        "id": "sums",
+        "kind": "vars",
+        "label": "Running totals over the 30 days"
+      },
+      {
+        "id": "left",
+        "kind": "meter",
+        "label": "Failures still allowed",
+        "max": 51840
+      }
+    ],
+    "code": {
+      "title": "rolling-budget.ts",
+      "lang": "ts",
+      "text": "class RollingBudget {\n  good = new Array(6).fill(0)     // one bucket per 5 days\n  bad = new Array(6).fill(0)\n  head = 0                        // the bucket being filled\n  sumGood = 0\n  sumBad = 0\n  constructor(private slo = 0.999) {}\n\n  record(ok: boolean) {\n    if (ok) { this.good[this.head]++; this.sumGood++ }\n    else { this.bad[this.head]++; this.sumBad++ }\n  }\n\n  advance() {                     // every 5 days\n    this.head = (this.head + 1) % 6\n    this.sumGood -= this.good[this.head]  // oldest rolls off\n    this.sumBad -= this.bad[this.head]\n    this.good[this.head] = 0\n    this.bad[this.head] = 0\n  }\n\n  budgetLeft() {\n    const total = this.sumGood + this.sumBad\n    const allowed = total * (1 - this.slo)\n    return allowed - this.sumBad  // failures still allowed\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "Six buckets make 30 days",
+        "text": "Each bucket counts good and bad requests for 5 days. Six of them, in a circle, hold the rolling 30 days. A real one uses minutes; the idea is the same. Day 1 to 5 had an incident.",
+        "set": {
+          "ring": [
+            {
+              "id": "b0",
+              "text": "b0: days 1-5",
+              "sub": "18,000 bad, incident",
+              "at": 0
+            },
+            {
+              "id": "b1",
+              "text": "b1: days 6-10",
+              "sub": "2,100 bad",
+              "at": 60
+            },
+            {
+              "id": "b2",
+              "text": "b2: days 11-15",
+              "sub": "1,900 bad",
+              "at": 120
+            },
+            {
+              "id": "b3",
+              "text": "b3: days 16-20",
+              "sub": "1,700 bad",
+              "at": 180
+            },
+            {
+              "id": "b4",
+              "text": "b4: days 21-25",
+              "sub": "2,000 bad",
+              "at": 240
+            },
+            {
+              "id": "b5",
+              "text": "b5: days 26-30",
+              "sub": "1,200 bad, head",
+              "at": 300
+            }
+          ],
+          "sums": [
+            {
+              "id": "s-good",
+              "text": "sumGood",
+              "sub": "51,813,100"
+            },
+            {
+              "id": "s-bad",
+              "text": "sumBad",
+              "sub": "26,900"
+            }
+          ],
+          "left": 24940
+        },
+        "hi": [
+          "b0"
+        ],
+        "line": [
+          1,
+          7
+        ]
+      },
+      {
+        "title": "Recording is two additions",
+        "text": "Each request adds 1 to the head bucket and 1 to the running total. A failed checkout makes b5 1,201 and `sumBad` 26,901. No loop over the buckets, ever.",
+        "set": {
+          "ring": [
+            {
+              "id": "b0",
+              "text": "b0: days 1-5",
+              "sub": "18,000 bad, incident",
+              "at": 0
+            },
+            {
+              "id": "b1",
+              "text": "b1: days 6-10",
+              "sub": "2,100 bad",
+              "at": 60
+            },
+            {
+              "id": "b2",
+              "text": "b2: days 11-15",
+              "sub": "1,900 bad",
+              "at": 120
+            },
+            {
+              "id": "b3",
+              "text": "b3: days 16-20",
+              "sub": "1,700 bad",
+              "at": 180
+            },
+            {
+              "id": "b4",
+              "text": "b4: days 21-25",
+              "sub": "2,000 bad",
+              "at": 240
+            },
+            {
+              "id": "b5",
+              "text": "b5: days 26-30",
+              "sub": "1,201 bad, head",
+              "at": 300
+            }
+          ],
+          "sums": [
+            {
+              "id": "s-good",
+              "text": "sumGood",
+              "sub": "51,813,100"
+            },
+            {
+              "id": "s-bad",
+              "text": "sumBad",
+              "sub": "26,901"
+            }
+          ]
+        },
+        "hi": [
+          "b5",
+          "s-bad"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "Budget left: allowed minus spent",
+        "text": "51.84 million requests allow 0.1% to fail: 51,840. 26,901 have. So 24,939 failures are still allowed, a little under half the budget.",
+        "set": {
+          "sums": [
+            {
+              "id": "s-good",
+              "text": "sumGood",
+              "sub": "51,813,100"
+            },
+            {
+              "id": "s-bad",
+              "text": "sumBad",
+              "sub": "26,901"
+            },
+            {
+              "id": "s-allowed",
+              "text": "allowed",
+              "sub": "51,840"
+            }
+          ],
+          "left": 24939
+        },
+        "hi": [
+          "s-allowed",
+          "left"
+        ],
+        "line": [
+          22,
+          25
+        ]
+      },
+      {
+        "title": "Day 31: move the head",
+        "text": "Five days pass. `advance()` moves the head one step round the ring, onto the oldest bucket: b0, with the incident in it.",
+        "set": {
+          "ring": [
+            {
+              "id": "b0",
+              "text": "b0: days 1-5",
+              "sub": "18,000 bad, head",
+              "at": 0
+            },
+            {
+              "id": "b1",
+              "text": "b1: days 6-10",
+              "sub": "2,100 bad",
+              "at": 60
+            },
+            {
+              "id": "b2",
+              "text": "b2: days 11-15",
+              "sub": "1,900 bad",
+              "at": 120
+            },
+            {
+              "id": "b3",
+              "text": "b3: days 16-20",
+              "sub": "1,700 bad",
+              "at": 180
+            },
+            {
+              "id": "b4",
+              "text": "b4: days 21-25",
+              "sub": "2,000 bad",
+              "at": 240
+            },
+            {
+              "id": "b5",
+              "text": "b5: days 26-30",
+              "sub": "1,201 bad",
+              "at": 300
+            }
+          ]
+        },
+        "hi": [
+          "b0"
+        ],
+        "line": 15
+      },
+      {
+        "title": "The oldest bucket rolls off",
+        "text": "Before reuse, its counts leave the running totals. 18,000 bad requests from days 1 to 5 are now outside the 30 days. Again two subtractions, not a sum over everything.",
+        "set": {
+          "sums": [
+            {
+              "id": "s-good",
+              "text": "sumGood",
+              "sub": "43,191,100"
+            },
+            {
+              "id": "s-bad",
+              "text": "sumBad",
+              "sub": "8,901"
+            }
+          ]
+        },
+        "bad": [
+          "b0"
+        ],
+        "line": [
+          16,
+          17
+        ]
+      },
+      {
+        "title": "Clear it and start days 31 to 35",
+        "text": "The bucket is zeroed and becomes the head again. The same six arrays serve for ever: memory never grows, however long the service runs.",
+        "set": {
+          "ring": [
+            {
+              "id": "b0",
+              "text": "b0: days 31-35",
+              "sub": "0 bad, head",
+              "at": 0
+            },
+            {
+              "id": "b1",
+              "text": "b1: days 6-10",
+              "sub": "2,100 bad",
+              "at": 60
+            },
+            {
+              "id": "b2",
+              "text": "b2: days 11-15",
+              "sub": "1,900 bad",
+              "at": 120
+            },
+            {
+              "id": "b3",
+              "text": "b3: days 16-20",
+              "sub": "1,700 bad",
+              "at": 180
+            },
+            {
+              "id": "b4",
+              "text": "b4: days 21-25",
+              "sub": "2,000 bad",
+              "at": 240
+            },
+            {
+              "id": "b5",
+              "text": "b5: days 26-30",
+              "sub": "1,201 bad",
+              "at": 300
+            }
+          ]
+        },
+        "hi": [
+          "b0"
+        ],
+        "line": [
+          18,
+          19
+        ]
+      },
+      {
+        "title": "Five quiet days later",
+        "text": "Days 31 to 35 bring 8.64 million requests and 1,500 failures. The window is full again: 51.84 million requests, 10,401 bad. 41,439 failures are still allowed.",
+        "set": {
+          "ring": [
+            {
+              "id": "b0",
+              "text": "b0: days 31-35",
+              "sub": "1,500 bad, head",
+              "at": 0
+            },
+            {
+              "id": "b1",
+              "text": "b1: days 6-10",
+              "sub": "2,100 bad",
+              "at": 60
+            },
+            {
+              "id": "b2",
+              "text": "b2: days 11-15",
+              "sub": "1,900 bad",
+              "at": 120
+            },
+            {
+              "id": "b3",
+              "text": "b3: days 16-20",
+              "sub": "1,700 bad",
+              "at": 180
+            },
+            {
+              "id": "b4",
+              "text": "b4: days 21-25",
+              "sub": "2,000 bad",
+              "at": 240
+            },
+            {
+              "id": "b5",
+              "text": "b5: days 26-30",
+              "sub": "1,201 bad",
+              "at": 300
+            }
+          ],
+          "sums": [
+            {
+              "id": "s-good",
+              "text": "sumGood",
+              "sub": "51,829,600"
+            },
+            {
+              "id": "s-bad",
+              "text": "sumBad",
+              "sub": "10,401"
+            },
+            {
+              "id": "s-allowed",
+              "text": "allowed",
+              "sub": "51,840"
+            }
+          ],
+          "left": 41439
+        },
+        "hi": [
+          "left"
+        ],
+        "line": [
+          23,
+          24
+        ]
+      },
+      {
+        "title": "A rolling window forgives",
+        "text": "The incident did not change, it aged out. A rolling window lets old failures go after 30 days, so a team frozen by a spent budget gets room back on a known date.",
+        "hi": [
+          "left",
+          "s-bad"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "release-gate",
+    "part": "deploy",
+    "title": "The release pipeline: a gate that reads the budget",
+    "summary": "The error budget policy as code: before each release the pipeline asks how much budget is left, and holds everything but fixes while it is spent.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "Releases waiting at the gate",
+        "ends": [
+          "next",
+          "last"
+        ]
+      },
+      {
+        "id": "shipped",
+        "kind": "list",
+        "label": "Shipped to production",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "held",
+        "kind": "list",
+        "label": "Held: error budget spent"
+      },
+      {
+        "id": "left",
+        "kind": "meter",
+        "label": "Failures still allowed, of 51,840",
+        "max": 51840
+      }
+    ],
+    "code": {
+      "title": "gate.ts",
+      "lang": "ts",
+      "text": "const SLO = 0.999                      // checkout, 30 days\n\nasync function budgetLeft() {          // 1 = untouched\n  const errors = await prom.query(\n    'job:slo_errors_per_request:ratio_rate30d{job=\"checkout\"}')\n  return 1 - errors / (1 - SLO)\n}\n\nasync function gate(release: Release) {\n  if ((await budgetLeft()) > 0) return ship(release)\n  if (release.kind === 'p0-fix') return ship(release)\n  if (release.kind === 'security') return ship(release)\n  return hold(release, 'error budget spent')\n}\n\nevery('1h', async () => {              // look again\n  if ((await budgetLeft()) <= 0) return\n  for (const r of held.drain()) await gate(r)\n})"
+    },
+    "real": {
+      "label": "Google SRE workbook: example error budget policy",
+      "url": "https://sre.google/workbook/error-budget-policy/",
+      "text": "If the service has exceeded its error budget for the preceding four-week window, all changes and releases halt, other than P0 issues or security fixes, until it is back within its SLO."
+    },
+    "steps": [
+      {
+        "title": "Monday 09:00: the budget is spent",
+        "text": "Release v418 failed 0.5% of checkouts for six days. The 30-day SLI reads 99.881%, under the 99.9% target: about 62,000 failures in the window, where 51,840 are allowed. `budgetLeft()` is -0.19. Three releases wait.",
+        "set": {
+          "queue": [
+            {
+              "id": "v419",
+              "text": "v419",
+              "sub": "p0-fix: gift card bug"
+            },
+            {
+              "id": "v420",
+              "text": "v420",
+              "sub": "feature: new payment form"
+            },
+            {
+              "id": "v421",
+              "text": "v421",
+              "sub": "security: TLS library"
+            }
+          ],
+          "shipped": [
+            {
+              "id": "v418",
+              "text": "v418",
+              "sub": "the bad release"
+            }
+          ],
+          "held": [],
+          "left": 0
+        },
+        "hi": [
+          "left"
+        ],
+        "line": [
+          3,
+          6
+        ]
+      },
+      {
+        "title": "v419 is the fix: it ships",
+        "text": "The budget is below zero, so the first line of the gate does not let v419 through. The second does: it is a `p0-fix`, the repair for the very bug that spent the budget. A freeze must never block the fix.",
+        "set": {
+          "queue": [
+            {
+              "id": "v420",
+              "text": "v420",
+              "sub": "feature: new payment form"
+            },
+            {
+              "id": "v421",
+              "text": "v421",
+              "sub": "security: TLS library"
+            }
+          ],
+          "shipped": [
+            {
+              "id": "v418",
+              "text": "v418",
+              "sub": "the bad release"
+            },
+            {
+              "id": "v419",
+              "text": "v419",
+              "sub": "p0-fix: gift card bug"
+            }
+          ]
+        },
+        "hi": [
+          "v419"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "v420 is a feature: held",
+        "text": "Nothing is wrong with v420. But every change is a risk, and there is no budget left to pay for one that goes badly. It is neither a P0 fix nor a security fix, so the gate holds it.",
+        "set": {
+          "queue": [
+            {
+              "id": "v421",
+              "text": "v421",
+              "sub": "security: TLS library"
+            }
+          ],
+          "held": [
+            {
+              "id": "v420",
+              "text": "v420",
+              "sub": "feature: new payment form"
+            }
+          ]
+        },
+        "bad": [
+          "v420"
+        ],
+        "line": 13
+      },
+      {
+        "title": "v421 is a security fix: it ships",
+        "text": "v421 patches a TLS library. Security fixes are the other exception in the policy: holding one back would swap a known risk for a worse one. It ships with the budget still spent.",
+        "set": {
+          "queue": [],
+          "shipped": [
+            {
+              "id": "v418",
+              "text": "v418",
+              "sub": "the bad release"
+            },
+            {
+              "id": "v419",
+              "text": "v419",
+              "sub": "p0-fix: gift card bug"
+            },
+            {
+              "id": "v421",
+              "text": "v421",
+              "sub": "security: TLS library"
+            }
+          ]
+        },
+        "hi": [
+          "v421"
+        ],
+        "line": 12
+      },
+      {
+        "title": "Fixed, and still frozen",
+        "text": "With v419 out, errors are back at 0.02%. But the six bad days stay inside the 30-day window, so the SLI stays under the target. Every hour the pipeline looks again and holds. On Wednesday v422, another feature, joins the held list.",
+        "set": {
+          "held": [
+            {
+              "id": "v420",
+              "text": "v420",
+              "sub": "feature: new payment form"
+            },
+            {
+              "id": "v422",
+              "text": "v422",
+              "sub": "feature: wish lists"
+            }
+          ]
+        },
+        "hi": [
+          "left",
+          "v422"
+        ],
+        "line": [
+          16,
+          17
+        ]
+      },
+      {
+        "title": "18 December: the bad days age out",
+        "text": "From 17 December at 10:00 the bad hours turn 30 days old and leave the window, about 360 failures an hour. At 15:00 the next day the count is 51,768: under 51,840 for the first time. 72 failures are allowed again.",
+        "set": {
+          "left": 72
+        },
+        "hi": [
+          "left"
+        ],
+        "line": 17
+      },
+      {
+        "title": "The held releases go out",
+        "text": "`budgetLeft()` is above zero, so the loop sends each held release through the gate again, oldest first, and both ship. A careful team spaces them out: 72 failures of room is under 4 seconds of full outage.",
+        "set": {
+          "held": [],
+          "shipped": [
+            {
+              "id": "v418",
+              "text": "v418",
+              "sub": "the bad release"
+            },
+            {
+              "id": "v419",
+              "text": "v419",
+              "sub": "p0-fix: gift card bug"
+            },
+            {
+              "id": "v421",
+              "text": "v421",
+              "sub": "security: TLS library"
+            },
+            {
+              "id": "v420",
+              "text": "v420",
+              "sub": "feature: new payment form"
+            },
+            {
+              "id": "v422",
+              "text": "v422",
+              "sub": "feature: wish lists"
+            }
+          ]
+        },
+        "hi": [
+          "v420",
+          "v422"
+        ],
+        "line": 18
+      },
+      {
+        "title": "23 December: the week is gone",
+        "text": "By 23 December at 10:00 all six bad days have left the window. If nothing else goes wrong it holds 10,368 failures, the usual 0.02%, and 41,472 more are allowed: 80% of the budget is back, and nobody had to decide anything.",
+        "set": {
+          "left": 41472
+        },
+        "hi": [
+          "left"
+        ]
+      },
+      {
+        "title": "Why it is code, not a meeting",
+        "text": "Nobody argued on that Monday. The rule was agreed while things were calm, and the pipeline applied it the same way to every release. The policy also asks for a postmortem here: one incident spent more than 20% of the budget.",
+        "hi": [
+          "shipped"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "prometheus-rate",
+    "part": "prom",
+    "title": "Inside Prometheus: how rate() reads a counter",
+    "summary": "What rate() does with the samples in its window: add back counter resets, then stretch the increase to the edges of the window, with limits.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "samples",
+        "kind": "list",
+        "label": "Samples of the 5xx counter, scraped every 15 s",
+        "ends": [
+          "oldest",
+          "newest"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in rate"
+      },
+      {
+        "id": "win",
+        "kind": "meter",
+        "label": "Window covered by samples",
+        "max": 60,
+        "unit": "s"
+      }
+    ],
+    "code": {
+      "title": "extrapolatedRate, in short",
+      "lang": "ts",
+      "text": "function rate(samples: Sample[], start: number, end: number) {\n  if (samples.length < 2) return undefined     // no result\n  const first = samples[0]\n  const last = samples[samples.length - 1]\n  let increase = last.v - first.v\n  for (let i = 1; i < samples.length; i++) {\n    if (samples[i].v < samples[i - 1].v) {     // counter reset\n      increase += samples[i - 1].v\n    }\n  }\n  const sampled = last.t - first.t\n  const avgGap = sampled / (samples.length - 1)\n  let toStart = first.t - start\n  let toEnd = end - last.t\n  if (toStart >= avgGap * 1.1) toStart = avgGap / 2\n  if (toEnd >= avgGap * 1.1) toEnd = avgGap / 2\n  if (increase > 0 && first.v >= 0) {          // counters\n    const toZero = sampled * (first.v / increase)\n    if (toZero < toStart) toStart = toZero\n  }\n  const factor = (sampled + toStart + toEnd) / sampled\n  return (increase * factor) / (end - start)   // per second\n}"
+    },
+    "real": {
+      "label": "prometheus/promql/functions.go",
+      "url": "https://github.com/prometheus/prometheus/blob/main/promql/functions.go",
+      "text": "extrapolatedRate() adds the previous value at each counter reset, extrapolates to the window edges unless a gap is at least 1.1 times the average sample interval (then half an interval), and never below zero."
+    },
+    "steps": [
+      {
+        "title": "Four samples in one minute",
+        "text": "`rate(envoy_http_downstream_rq_xx{envoy_response_code_class=\"5\"}[1m])` at 14:43:00 sees the last 60 s. Prometheus scraped Envoy every 15 s, so 4 samples fall inside.",
+        "set": {
+          "samples": [
+            {
+              "id": "x1",
+              "text": "t=3 s",
+              "sub": "31,878"
+            },
+            {
+              "id": "x2",
+              "text": "t=18 s",
+              "sub": "31,890"
+            },
+            {
+              "id": "x3",
+              "text": "t=33 s",
+              "sub": "4"
+            },
+            {
+              "id": "x4",
+              "text": "t=48 s",
+              "sub": "16"
+            }
+          ],
+          "vars": [],
+          "win": 0
+        },
+        "hi": [
+          "x1",
+          "x4"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Last minus first is negative",
+        "text": "16 minus 31,878 is -31,862. A counter only goes up, so a drop means it started again from zero. Here Envoy restarted between the second and third scrape.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-inc",
+              "text": "increase",
+              "sub": "-31,862"
+            }
+          ]
+        },
+        "bad": [
+          "v-inc"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Add back the value before the reset",
+        "text": "At 33 s the value fell from 31,890 to 4. Prometheus adds the 31,890 back, as if the counter had kept going. The increase is now 28: 12, then 4, then 12.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-inc",
+              "text": "increase",
+              "sub": "28"
+            }
+          ]
+        },
+        "hi": [
+          "x2",
+          "x3",
+          "v-inc"
+        ],
+        "line": [
+          6,
+          8
+        ]
+      },
+      {
+        "title": "The samples cover 45 of 60 s",
+        "text": "The first sample is at 3 s and the last at 48 s, so the samples span 45 s. The average gap between them is 15 s, the scrape interval.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-inc",
+              "text": "increase",
+              "sub": "28"
+            },
+            {
+              "id": "v-sampled",
+              "text": "sampled",
+              "sub": "45 s"
+            },
+            {
+              "id": "v-gap",
+              "text": "avgGap",
+              "sub": "15 s"
+            }
+          ],
+          "win": 45
+        },
+        "hi": [
+          "v-sampled",
+          "win"
+        ],
+        "line": [
+          11,
+          12
+        ]
+      },
+      {
+        "title": "Stretch to the edges, if close",
+        "text": "3 s are missing at the start and 12 s at the end. Both are under 1.1 times the gap, 16.5 s, so the series probably ran on: Prometheus extrapolates all the way.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-inc",
+              "text": "increase",
+              "sub": "28"
+            },
+            {
+              "id": "v-sampled",
+              "text": "sampled",
+              "sub": "45 s"
+            },
+            {
+              "id": "v-gap",
+              "text": "avgGap",
+              "sub": "15 s"
+            },
+            {
+              "id": "v-start",
+              "text": "toStart",
+              "sub": "3 s"
+            },
+            {
+              "id": "v-end",
+              "text": "toEnd",
+              "sub": "12 s"
+            }
+          ]
+        },
+        "hi": [
+          "v-start",
+          "v-end"
+        ],
+        "line": [
+          13,
+          16
+        ]
+      },
+      {
+        "title": "Never below zero",
+        "text": "A counter cannot have been below 0 before the window. At this slope it would take about 51,000 s to fall from 31,878 to 0, far more than 3 s, so the start is left as it is.",
+        "hi": [
+          "x1",
+          "v-start"
+        ],
+        "line": [
+          17,
+          19
+        ]
+      },
+      {
+        "title": "Scale up, then per second",
+        "text": "The factor is (45 + 3 + 12) / 45 = 1.33. The increase becomes 37.3, divided by 60 s: 0.62 errors a second. Note 37.3 is not a whole number, though only whole requests failed.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-inc",
+              "text": "increase",
+              "sub": "28"
+            },
+            {
+              "id": "v-factor",
+              "text": "factor",
+              "sub": "1.33"
+            },
+            {
+              "id": "v-rate",
+              "text": "result",
+              "sub": "0.62 per second"
+            }
+          ],
+          "win": 60
+        },
+        "hi": [
+          "v-rate"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      },
+      {
+        "title": "Why SLO rules use long windows",
+        "text": "Over one minute, a few seconds of extrapolation and one reset change the answer a lot. Over 5 minutes or an hour, with hundreds of samples, they barely move it. That is one reason burn-rate rules use them.",
+        "hi": [
+          "v-rate"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "alertmanager-notify",
+    "part": "alertmanager",
+    "title": "Inside Alertmanager: one page, not one a minute",
+    "summary": "What Alertmanager does between Prometheus and the phone: keep one alert per label set, wait a little, mute what a louder alert covers, and notify only on a change.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "inbox",
+        "kind": "list",
+        "label": "Arriving from Prometheus"
+      },
+      {
+        "id": "alerts",
+        "kind": "table",
+        "label": "Alerts held: one per label set",
+        "cols": [
+          "alertname",
+          "state"
+        ]
+      },
+      {
+        "id": "wait",
+        "kind": "meter",
+        "label": "group_wait for the new group",
+        "max": 30,
+        "unit": "s"
+      },
+      {
+        "id": "phone",
+        "kind": "list",
+        "label": "Notifications sent",
+        "ends": [
+          "first",
+          "latest"
+        ]
+      }
+    ],
+    "code": {
+      "title": "alertmanager.yml",
+      "lang": "yaml",
+      "text": "route:\n  receiver: tickets\n  group_by: [alertname, job]\n  group_wait: 30s        # before a new group's first notice\n  group_interval: 5m     # then look at the group this often\n  repeat_interval: 4h    # the same news again after this long\n  routes:\n    - matchers: [severity=\"page\"]\n      receiver: oncall-pager\n\ninhibit_rules:\n  - source_matchers: [severity=\"page\"]\n    target_matchers: [severity=\"ticket\"]\n    equal: [job]\n\nreceivers:\n  - name: oncall-pager\n    pagerduty_configs:\n      - routing_key_file: /etc/alertmanager/pagerduty.key\n  - name: tickets\n    webhook_configs:\n      - url: https://tickets.example.com/alertmanager"
+    },
+    "real": {
+      "label": "Alertmanager docs: configuration",
+      "url": "https://prometheus.io/docs/alerting/latest/configuration/",
+      "text": "`group_wait` defaults to 30s, `group_interval` to 5m and `repeat_interval` to 4h. An inhibit rule mutes target alerts while a source alert exists with the same values for the labels in `equal`."
+    },
+    "steps": [
+      {
+        "title": "02:43: Prometheus sends an alert",
+        "text": "Release v431 has failed 2% of checkouts since 02:00. At 02:43 the burn-rate rule turns true, and Prometheus posts the alert to Alertmanager: a set of labels and a start time, nothing more.",
+        "set": {
+          "inbox": [
+            {
+              "id": "a1",
+              "text": "CheckoutErrorBudgetBurn",
+              "sub": "severity=page, job=checkout"
+            }
+          ],
+          "alerts": [],
+          "wait": 0,
+          "phone": []
+        },
+        "hi": [
+          "a1"
+        ]
+      },
+      {
+        "title": "Filed by its labels, then routed",
+        "text": "Alertmanager keeps one alert per set of labels. It walks the routes: `severity=\"page\"` matches the child route, so the receiver is `oncall-pager`. `group_by` puts the alert in a group of its own for this alertname and job.",
+        "set": {
+          "inbox": [],
+          "alerts": [
+            {
+              "id": "a1",
+              "text": "CheckoutErrorBudgetBurn",
+              "sub": "page, firing since 02:43"
+            }
+          ]
+        },
+        "hi": [
+          "a1"
+        ],
+        "line": [
+          7,
+          9
+        ]
+      },
+      {
+        "title": "Wait 30 seconds before the first notice",
+        "text": "The group is new, so `group_wait` runs first: 30 seconds in which related alerts can join the group, and an alert that would mute this one can arrive. Tonight none does.",
+        "set": {
+          "wait": 30
+        },
+        "hi": [
+          "wait"
+        ],
+        "line": 4
+      },
+      {
+        "title": "02:43:30: one page",
+        "text": "The wait is over. Alertmanager sends one notification to the `oncall-pager` receiver, listing every firing alert in the group: here, one. The on-call engineer's phone rings.",
+        "set": {
+          "wait": 0,
+          "phone": [
+            {
+              "id": "n1",
+              "text": "02:43:30 page",
+              "sub": "CheckoutErrorBudgetBurn"
+            }
+          ]
+        },
+        "hi": [
+          "n1"
+        ],
+        "line": [
+          17,
+          19
+        ]
+      },
+      {
+        "title": "The same alert comes every minute",
+        "text": "While the rule stays true, Prometheus sends the alert again, by default at most once a minute. Alertmanager expects that: an alert that stops coming ends by itself when its `endsAt` time passes.",
+        "set": {
+          "inbox": [
+            {
+              "id": "a1b",
+              "text": "CheckoutErrorBudgetBurn",
+              "sub": "sent again at 02:44"
+            }
+          ]
+        },
+        "hi": [
+          "a1b"
+        ]
+      },
+      {
+        "title": "Same labels: nothing new to say",
+        "text": "The copy has the same labels, so it is the same alert, brought up to date. Every `group_interval` Alertmanager asks: has an alert in this group fired or resolved since the last notice? No. Only after `repeat_interval`, 4 hours, would it repeat itself.",
+        "set": {
+          "inbox": [],
+          "alerts": [
+            {
+              "id": "a1",
+              "text": "CheckoutErrorBudgetBurn",
+              "sub": "page, firing, seen 02:44"
+            }
+          ]
+        },
+        "hi": [
+          "a1"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "04:55: the slow-burn alert fires too",
+        "text": "Undoing v431 needs a database change, and it drags on. After 175 bad minutes the 3-day window also burns faster than 1, and the ticket alert arrives. It matches no child route, so it falls to the top route: `tickets`.",
+        "set": {
+          "alerts": [
+            {
+              "id": "a1",
+              "text": "CheckoutErrorBudgetBurn",
+              "sub": "page, firing, seen 04:55"
+            },
+            {
+              "id": "a2",
+              "text": "CheckoutErrorBudgetSlowBurn",
+              "sub": "ticket, firing"
+            }
+          ]
+        },
+        "hi": [
+          "a2"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Muted by the page",
+        "text": "The inhibit rule mutes a `ticket` alert while a `page` alert with the same `job` exists. The engineer is already working on checkout: a ticket about the same burn would be noise. Alertmanager holds it and sends nothing.",
+        "set": {
+          "alerts": [
+            {
+              "id": "a1",
+              "text": "CheckoutErrorBudgetBurn",
+              "sub": "page, firing, seen 04:55"
+            },
+            {
+              "id": "a2",
+              "text": "CheckoutErrorBudgetSlowBurn",
+              "sub": "ticket, firing, muted"
+            }
+          ]
+        },
+        "hi": [
+          "a1"
+        ],
+        "bad": [
+          "a2"
+        ],
+        "line": [
+          11,
+          14
+        ]
+      },
+      {
+        "title": "05:32: resolved, and the ticket goes out",
+        "text": "v431 is gone at 05:10, and at 05:32 the page rule turns false: Prometheus sends the alert as resolved. At the next look at each group, the pager is told, and the ticket, no longer muted, goes to the ticket system for the morning.",
+        "set": {
+          "alerts": [
+            {
+              "id": "a2",
+              "text": "CheckoutErrorBudgetSlowBurn",
+              "sub": "ticket, firing"
+            }
+          ],
+          "phone": [
+            {
+              "id": "n1",
+              "text": "02:43:30 page",
+              "sub": "CheckoutErrorBudgetBurn"
+            },
+            {
+              "id": "n2",
+              "text": "05:33 resolved",
+              "sub": "CheckoutErrorBudgetBurn"
+            },
+            {
+              "id": "n3",
+              "text": "05:35 ticket",
+              "sub": "CheckoutErrorBudgetSlowBurn"
+            }
+          ]
+        },
+        "hi": [
+          "n2",
+          "n3"
+        ],
+        "line": [
+          20,
+          22
+        ]
+      },
+      {
+        "title": "Hundreds of alerts in, one page out",
+        "text": "By 05:35 Prometheus had sent the page alert about 170 times and the ticket alert about 40 times. The phone rang once. Grouping, three timers and one inhibit rule stand between a rule file and an engineer who still trusts the pager.",
+        "hi": [
+          "phone"
+        ]
+      }
+    ]
+  }
+]

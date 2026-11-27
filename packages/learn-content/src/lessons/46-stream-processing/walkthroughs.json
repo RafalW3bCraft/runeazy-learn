@@ -1,0 +1,1248 @@
+[
+  {
+    "id": "count-by-event-time",
+    "title": "One ad view, counted in the right minute",
+    "level": "expert",
+    "kind": "normal",
+    "summary": "Follow one ad view from a phone to a per-minute count: event time, a one-minute tumbling window, the watermark that closes it, and a view that arrives too late.",
+    "overview": {
+      "text": "The shop's app shows **sponsored products**, and brands pay per thousand views. A Flink job reads every view from Kafka and counts views per ad per minute. Billing and budget pacing run on those counts, so a minute must hold exactly the views that happened in it.\n\nYou follow one view of ad 7, seen at 12:01:58 on a phone. It meets two clocks, joins a window, waits for a watermark, and is counted. Then a phone that was offline in a tunnel sends views from a minute that is already closed.",
+      "facts": [
+        [
+          "Window",
+          "1 minute, tumbling, by event time"
+        ],
+        [
+          "Watermark",
+          "newest event time seen, minus 10 s"
+        ],
+        [
+          "Allowed lateness",
+          "0 by default: late views dropped"
+        ],
+        [
+          "Flink",
+          "2.x DataStream API, Java"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Every view carries two times",
+        "subtitle": "12:01:58: a customer scrolls past a sponsored mug",
+        "show": [
+          "phones",
+          "collector",
+          "events"
+        ],
+        "focus": [
+          "phones",
+          "collector",
+          "events"
+        ],
+        "text": "A stream job has two clocks. **Event time** is when the view happened: the phone writes it into the view. **Processing time** is when the job happens to handle it, which can be milliseconds or hours later.\n\nThe app sends the view to the event collector, which writes it to the Kafka topic `ad-views` (see Publish and subscribe). The view says `viewed_at: 12:01:58.120`. It reaches Kafka 290 ms later. Kafka stamps the record with its own timestamp, the producer's clock, which is not the phone's. The job is told to ignore that one and read `viewed_at`.\n\nBilling asks \"how many views did ad 7 get between 12:01 and 12:02?\". Only event time can answer that.",
+        "facts": [
+          [
+            "Event time",
+            "12:01:58.120, on the phone"
+          ],
+          [
+            "Reaches Kafka",
+            "12:01:58.410"
+          ],
+          [
+            "Kafka record timestamp",
+            "the collector's clock"
+          ],
+          [
+            "Counted by",
+            "viewed_at, the event time"
+          ]
+        ],
+        "callouts": {
+          "phones": "stamps the view with its own clock",
+          "events": "keeps views in arrival order"
+        },
+        "packets": [
+          {
+            "path": [
+              "phones",
+              "collector"
+            ],
+            "label": "POST /v1/views",
+            "kind": "request",
+            "info": "Phone → collector: one view of ad 7, viewed_at 12:01:58.120"
+          },
+          {
+            "path": [
+              "collector",
+              "events"
+            ],
+            "label": "produce ad-views",
+            "kind": "request",
+            "info": "Collector → Kafka: the view, as one record on topic ad-views"
+          }
+        ],
+        "artefact": {
+          "title": "The view, as the app sends it",
+          "text": "POST /v1/views HTTP/1.1\nHost: events.shop.example.com\nContent-Type: application/json\n\n{\"view_id\": \"7f3a9c41\", \"ad_id\": 7, \"device\": \"a91c\",\n \"viewed_at\": \"2026-11-13T12:01:58.120Z\"}"
+        }
+      },
+      {
+        "title": "The job puts the view in the 12:01 window",
+        "subtitle": "Tumbling windows: one minute each, no gaps, no overlap",
+        "show": [
+          "job"
+        ],
+        "focus": [
+          "events",
+          "job"
+        ],
+        "text": "The Flink job reads `ad-views`, groups views by ad, and cuts time into **tumbling windows**: back-to-back minutes, 12:01:00 to 12:01:59.999, then 12:02:00 onwards. Each view belongs to exactly one window, chosen by its event time.\n\nThis view goes into **ad 7, 12:01**. The window is not a list of views. It is one running number in the job's state, which now reads 1,839.\n\nWhy not count by processing time? Because then the answer depends on when the job ran. If the job stops for ten minutes and catches up, ten minutes of views would land in the minute they were read. Counted by event time, the same views always give the same counts, even when they are read again.",
+        "facts": [
+          [
+            "Key",
+            "ad_id"
+          ],
+          [
+            "Window",
+            "[12:01:00, 12:02:00)"
+          ],
+          [
+            "State kept",
+            "one count per ad per open window"
+          ],
+          [
+            "Read again later",
+            "the same counts"
+          ]
+        ],
+        "callouts": {
+          "job": "ad 7, window 12:01: 1,839 so far"
+        },
+        "badges": {
+          "job": "ad 7 · 12:01 · 1,839"
+        },
+        "packets": [
+          {
+            "path": [
+              "events",
+              "job"
+            ],
+            "label": "ad 7 · 12:01:58.120",
+            "kind": "request",
+            "info": "Kafka → Flink job: the view, read at 12:01:58.6. It counts in window 12:01"
+          }
+        ],
+        "artefact": {
+          "title": "AdCountJob.java",
+          "text": "DataStream<AdView> views = env.fromSource(adViewsSource,\n    WatermarkStrategy\n        .<AdView>forBoundedOutOfOrderness(Duration.ofSeconds(10))\n        .withTimestampAssigner((v, ts) -> v.viewedAtMillis()),\n    \"ad-views\");\n\nviews.keyBy(AdView::adId)\n     .window(TumblingEventTimeWindows.of(Duration.ofMinutes(1)))\n     .aggregate(new CountViews(), new EmitAdCount());"
+        }
+      },
+      {
+        "title": "The watermark decides that 12:01 is over",
+        "subtitle": "12:02:10: no more views older than 12:02 are expected",
+        "focus": [
+          "job",
+          "counts"
+        ],
+        "show": [
+          "counts"
+        ],
+        "text": "When is the 12:01 window complete? The clock on the wall cannot say: a view from 12:01:59 may still be on its way. Flink uses a **watermark**, a marker that says \"no more events older than T are expected\".\n\nThis job uses `forBoundedOutOfOrderness(10 s)`: the watermark is the newest event time seen, minus 10 seconds (minus 1 ms). At 12:02:10.3 a view stamped 12:02:10.0 arrives, the watermark moves to 12:01:59.999, and every 12:01 window fires. Ad 7's count, 1,840, goes to the topic `ad-counts`, and the window's state is deleted.\n\nThe 10 seconds is a guess about the network that you choose. The job pays for it: every count is at least 10 seconds behind its minute.",
+        "facts": [
+          [
+            "Watermark",
+            "max event time - 10 s - 1 ms"
+          ],
+          [
+            "12:01 window fires",
+            "at about 12:02:10"
+          ],
+          [
+            "Ad 7, 12:01",
+            "1,840 views"
+          ],
+          [
+            "After firing",
+            "the window's state is deleted"
+          ]
+        ],
+        "callouts": {
+          "job": "watermark passed 12:01:59.999: fire",
+          "counts": "one record per ad per minute"
+        },
+        "badges": {
+          "job": "watermark 12:01:59.999"
+        },
+        "packets": [
+          {
+            "path": [
+              "events",
+              "job"
+            ],
+            "label": "ad 3 · 12:02:10.000",
+            "kind": "request",
+            "info": "Kafka → Flink job: a view stamped 12:02:10.000. The watermark moves to 12:01:59.999"
+          },
+          {
+            "path": [
+              "job",
+              "counts"
+            ],
+            "label": "ad 7 · 12:01 · 1,840",
+            "kind": "response",
+            "info": "Flink job → ad-counts: the closed window, ad 7 had 1,840 views in minute 12:01"
+          }
+        ],
+        "artefact": {
+          "title": "How the watermark moved (newest event time minus 10 s)",
+          "text": "read at        event time     watermark       windows that fire\n12:02:08.4     12:02:08.1     12:01:58.099    none\n12:02:09.7     12:02:09.5     12:01:59.499    none\n12:02:10.3     12:02:10.0     12:01:59.999    every 12:01 window"
+        }
+      },
+      {
+        "title": "A phone comes out of a tunnel",
+        "subtitle": "12:03:21: six views from 12:01, sent two minutes late",
+        "focus": [
+          "phones",
+          "events",
+          "job"
+        ],
+        "text": "A customer scrolled the app in a train tunnel between 12:01:30 and 12:01:50. The phone had no signal, so it kept the six views it made and sends them at 12:03:21, when the train comes out. Their event times are in minute 12:01.\n\nBy now the watermark is near 12:03:11. The 12:01 window fired a minute ago and its state is gone. To Flink these views are **late**: they belong to a window the watermark has already passed. By default the allowed lateness is 0, and a late element is **dropped**. The count for ad 7 stays at 1,840 for ever.\n\nNo error is logged. The only trace is a counter, `numLateRecordsDropped`, on the window operator.",
+        "facts": [
+          [
+            "Views sent",
+            "12:03:21, two minutes late"
+          ],
+          [
+            "Their event time",
+            "12:01:30 to 12:01:50"
+          ],
+          [
+            "Watermark",
+            "about 12:03:11"
+          ],
+          [
+            "What Flink does",
+            "drops them, by default"
+          ]
+        ],
+        "callouts": {
+          "phones": "6 views kept offline, sent late",
+          "job": "window 12:01 is gone: dropped"
+        },
+        "badges": {
+          "job": "late: 6 dropped"
+        },
+        "packets": [
+          {
+            "path": [
+              "phones",
+              "collector",
+              "events"
+            ],
+            "label": "6 views from 12:01",
+            "kind": "retry",
+            "info": "Phone → collector → Kafka: six views made offline at 12:01, sent at 12:03:21"
+          },
+          {
+            "path": [
+              "events",
+              "job"
+            ],
+            "label": "ad 7 · 12:01:44",
+            "kind": "error",
+            "info": "Kafka → Flink job: a view for window 12:01, which has already fired. Dropped",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "Flink metrics for the window operator (12:03:30)",
+          "text": "metric                    value\ncurrentInputWatermark     1794571391000   (12:03:11)\nnumLateRecordsDropped     6"
+        }
+      },
+      {
+        "title": "Keep windows open longer, and keep the rest aside",
+        "subtitle": "Allowed lateness updates a count. A side output catches the rest",
+        "focus": [
+          "job",
+          "counts"
+        ],
+        "text": "Two Flink settings decide what happens to late views: one corrects the count, the other keeps the rest aside.\n\n`allowedLateness(2 min)` keeps each window's state for two more minutes after the watermark passes it. Each late view then **fires the window again** with the new count. After the six from the tunnel, ad 7, 12:01 reads 1,846. Downstream must treat that as a correction of the earlier record, not as a second record to add.\n\nViews later than that go to a **side output** with `sideOutputLateData`. This job writes them to a topic, `late-views`, and a nightly batch job adds them to the bill. Nothing is lost without a trace.\n\nThe cost of allowed lateness is memory: every window's state now lives three minutes instead of one.",
+        "facts": [
+          [
+            "allowedLateness",
+            "2 minutes"
+          ],
+          [
+            "A late view within it",
+            "fires the window again: 1,846"
+          ],
+          [
+            "Later than that",
+            "side output: topic late-views"
+          ],
+          [
+            "Cost",
+            "window state kept 2 min longer"
+          ]
+        ],
+        "callouts": {
+          "job": "fires 12:01 again with the late views",
+          "counts": "a corrected count for the same minute"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "counts"
+            ],
+            "label": "ad 7 · 12:01 · 1,846",
+            "kind": "response",
+            "info": "Flink job → ad-counts: window 12:01 fired again, now with the six late views"
+          }
+        ],
+        "artefact": {
+          "title": "AdCountJob.java   (late views)",
+          "text": "OutputTag<AdView> lateTag = new OutputTag<AdView>(\"late-views\") {};\n\nSingleOutputStreamOperator<AdCount> counts = views\n    .keyBy(AdView::adId)\n    .window(TumblingEventTimeWindows.of(Duration.ofMinutes(1)))\n    .allowedLateness(Duration.ofMinutes(2))\n    .sideOutputLateData(lateTag)\n    .aggregate(new CountViews(), new EmitAdCount());\n\ncounts.getSideOutput(lateTag).sinkTo(lateViewsSink);"
+        }
+      },
+      {
+        "title": "Billing stores one row per ad per minute",
+        "subtitle": "A correction replaces the row, it does not add to it",
+        "show": [
+          "billing"
+        ],
+        "focus": [
+          "counts",
+          "billing"
+        ],
+        "text": "A loader reads `ad-counts` and writes each record into PostgreSQL. Because a window can fire more than once, the loader **upserts** on the key `(ad_id, minute)`: the first record inserts the row, a correction overwrites it.\n\nSo minute 12:01 for ad 7 ends as one row with 1,846 views, not two rows that add up to 3,686. The brand is billed 4.00 dollars per thousand views, so this minute costs it 7.38.\n\nThis is the idea of Idempotency again: a write that says \"set the count to 1,846\" can be repeated safely, and \"add 1,846\" cannot. The next example shows what happens when the second kind meets a crash.",
+        "facts": [
+          [
+            "Table",
+            "ad_view_counts"
+          ],
+          [
+            "Key",
+            "(ad_id, minute)"
+          ],
+          [
+            "Ad 7, 12:01",
+            "1,846 views, one row"
+          ],
+          [
+            "Billed",
+            "4.00 per 1,000 views: 7.38"
+          ]
+        ],
+        "callouts": {
+          "billing": "upsert: the same minute is one row"
+        },
+        "packets": [
+          {
+            "path": [
+              "counts",
+              "billing"
+            ],
+            "label": "ad 7 · 12:01 · 1,840",
+            "kind": "request",
+            "info": "ad-counts → billing: the first count, inserted as a new row"
+          },
+          {
+            "path": [
+              "counts",
+              "billing"
+            ],
+            "label": "ad 7 · 12:01 · 1,846",
+            "kind": "request",
+            "info": "ad-counts → billing: the corrected count, which replaces the row"
+          }
+        ],
+        "artefact": {
+          "title": "What the loader runs for each record",
+          "text": "INSERT INTO ad_view_counts (ad_id, minute, views)\nVALUES (7, '2026-11-13 12:01:00+00', 1846)\nON CONFLICT (ad_id, minute)\nDO UPDATE SET views = EXCLUDED.views;"
+        }
+      },
+      {
+        "title": "The watermark is a bet about the network",
+        "subtitle": "Wait longer and fewer views are late. Answer later",
+        "text": "The view from 12:01:58 reached the bill at about 12:02:10. Everything in between was a choice.\n\nThe **watermark delay**, 10 seconds here, says how out of order views may arrive and still count normally. Raise it to 3 minutes and the tunnel views would count at once, but every minute's count would reach billing and budget pacing 3 minutes late. **Allowed lateness** keeps the fast answer and corrects it later, at the price of memory and of sending updates. The **side output** catches whatever is later still.\n\nMeasure how late your events really are before you pick the numbers: phones that go offline make a long tail, servers in a data centre a short one.",
+        "facts": [
+          [
+            "Watermark delay",
+            "10 s: counts 10 s after the minute"
+          ],
+          [
+            "Allowed lateness",
+            "2 min of corrections"
+          ],
+          [
+            "Later than that",
+            "late-views topic, billed nightly"
+          ],
+          [
+            "Views dropped",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "job": "event time, watermark, lateness: all chosen",
+          "billing": "one row per ad per minute"
+        },
+        "artefact": {
+          "title": "One view's timeline",
+          "text": "12:01:58.120  viewed on the phone          (event time)\n12:01:58.410  written to Kafka, ad-views\n12:01:58.6    counted in window ad 7, 12:01  (processing time)\n12:02:10.3    watermark passes 12:01:59.999: window fires\n12:02:10.5    ad 7, 12:01, 1,840 views in ad_view_counts"
+        }
+      }
+    ]
+  },
+  {
+    "id": "crash-bills-minute-twice",
+    "title": "A crash bills one minute twice",
+    "level": "expert",
+    "kind": "failure",
+    "summary": "The counting job crashes 40 seconds after it writes minute 12:02. It restarts from a checkpoint taken before that minute, counts it again, and every brand is billed twice for it.",
+    "overview": {
+      "text": "The same job, a month earlier. It takes a **checkpoint** every 2 minutes, so it can restart after a failure. But its Kafka sink is set to at least once, and the billing loader adds a row for every record it reads.\n\nAt 12:03:40 a Flink TaskManager dies. Flink notices within a minute and restarts the job by itself, and nothing looks wrong. Two days later a brand asks why its invoice shows twice the views its own tools counted for one minute. Follow how a correct restart produces a wrong bill, and the fix.",
+      "facts": [
+        [
+          "Checkpoints",
+          "every 2 minutes"
+        ],
+        [
+          "Kafka sink",
+          "DeliveryGuarantee.AT_LEAST_ONCE"
+        ],
+        [
+          "Crash",
+          "12:03:40, a TaskManager is lost"
+        ],
+        [
+          "Billed twice",
+          "minute 12:02, every ad"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A checkpoint saves state and offsets together",
+        "subtitle": "12:02:00: checkpoint 41",
+        "show": [
+          "phones",
+          "collector",
+          "events",
+          "job",
+          "ckpt"
+        ],
+        "focus": [
+          "events",
+          "job",
+          "ckpt"
+        ],
+        "text": "Every 2 minutes Flink takes a **checkpoint**: the Kafka offsets it has read up to and its open counts, saved together as one snapshot.\n\nThe Kafka source records its offsets and sends a marker, a **barrier**, down the stream behind the last view it read. When the barrier reaches the window operator, the operator saves its open counts. Both go to S3: \"these counts are exactly the views before these offsets\".\n\nCheckpoint 41 completes at 12:02:00.4. It holds the offsets of `ad-views` and the open windows, including a nearly empty 12:02.\n\nAfter a crash, Flink restores the latest completed checkpoint and reads Kafka again from the saved offsets. The state and the input then agree. The question is what happened to the **output** in between.",
+        "facts": [
+          [
+            "Checkpoint",
+            "41, at 12:02:00"
+          ],
+          [
+            "Saved",
+            "source offsets + window state"
+          ],
+          [
+            "Stored in",
+            "S3"
+          ],
+          [
+            "Next one due",
+            "12:04:00"
+          ]
+        ],
+        "callouts": {
+          "job": "barrier passes: snapshot offsets and counts",
+          "ckpt": "checkpoint 41: one consistent snapshot"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "ckpt"
+            ],
+            "label": "checkpoint 41",
+            "kind": "internal",
+            "info": "Flink job → S3: offsets of ad-views and the open window counts"
+          },
+          {
+            "path": [
+              "ckpt",
+              "job"
+            ],
+            "label": "stored",
+            "kind": "response",
+            "info": "S3 → Flink job: the snapshot is stored. Checkpoint 41 is complete"
+          }
+        ],
+        "artefact": {
+          "title": "jobmanager.log   (trimmed)",
+          "text": "2026-11-13 12:02:00,004 INFO  CheckpointCoordinator - Triggering\n    checkpoint 41 (type=CheckpointType{name='Checkpoint', ...})\n    @ 1794571320000 for job a3f0c2e19b7d4e6f8c1d2b3a4e5f6071.\n2026-11-13 12:02:00,416 INFO  CheckpointCoordinator - Completed\n    checkpoint 41 for job a3f0c2e19b7d4e6f8c1d2b3a4e5f6071\n    (2481533 bytes, checkpointDuration=412 ms, finalizationTime=6 ms)."
+        }
+      },
+      {
+        "title": "Minute 12:02 closes, and billing adds it",
+        "subtitle": "12:03:10: the counts are visible at once",
+        "show": [
+          "counts",
+          "billing"
+        ],
+        "focus": [
+          "job",
+          "counts",
+          "billing"
+        ],
+        "text": "At 12:03:10 the watermark passes 12:02:59.999 and every 12:02 window fires. Ad 7 had 1,912 views.\n\nThe sink is `AT_LEAST_ONCE`: it writes each record to `ad-counts` right away, and only makes sure at the next checkpoint that Kafka has acknowledged it. The billing loader reads the record within a second and runs a plain `INSERT`. Invoices are a `SUM(views)` over these rows.\n\nNotice the gap. Minute 12:02 is in billing at 12:03:11. The job's record that minute 12:02 is done would be in checkpoint 42, at 12:04:00. For 49 seconds the outside world knows more than the checkpoint does.",
+        "facts": [
+          [
+            "Window fires",
+            "12:03:10"
+          ],
+          [
+            "Ad 7, 12:02",
+            "1,912 views"
+          ],
+          [
+            "In billing",
+            "12:03:11, one row"
+          ],
+          [
+            "In a checkpoint",
+            "not until 12:04:00"
+          ]
+        ],
+        "callouts": {
+          "counts": "written at once, no transaction",
+          "billing": "INSERT: one row per record read"
+        },
+        "badges": {
+          "billing": "12:02 · ad 7 · 1,912"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "counts"
+            ],
+            "label": "ad 7 · 12:02 · 1,912",
+            "kind": "response",
+            "info": "Flink job → ad-counts: window 12:02 fired, ad 7 had 1,912 views"
+          },
+          {
+            "path": [
+              "counts",
+              "billing"
+            ],
+            "label": "INSERT 12:02 · 1,912",
+            "kind": "request",
+            "info": "ad-counts → billing: the loader inserts a row for ad 7, minute 12:02"
+          }
+        ],
+        "artefact": {
+          "title": "billing-loader.log",
+          "text": "2026-11-13T12:03:11.204Z ad-counts p=3 offset=88412\n    INSERT ad_id=7 minute=12:02 views=1912\n2026-11-13T12:03:11.205Z ad-counts p=3 offset=88413\n    INSERT ad_id=12 minute=12:02 views=644"
+        }
+      },
+      {
+        "title": "12:03:40: the job crashes mid-window",
+        "subtitle": "A TaskManager stops answering, and its memory is gone",
+        "focus": [
+          "events",
+          "job"
+        ],
+        "down": [
+          "job"
+        ],
+        "text": "At 12:03:40 a machine running part of the job loses its network, and with it everything that part held in memory.\n\nIt runs one of the job's TaskManagers. The JobManager stops hearing its heartbeat, and after the default `heartbeat.timeout` of 50 seconds it declares the TaskManager lost. Flink fails the whole job and restarts it, as its restart strategy says.\n\nEverything in the TaskManager's memory is gone, including the open 12:03 window, 40 seconds into its minute. That is fine: nothing about 12:03 was written anywhere, and the views are still in Kafka.\n\nThe views keep arriving in `ad-views` while the job is down. The topic keeps them for 3 days, so none are lost. The job's lag grows by about 3,500 views a second.",
+        "facts": [
+          [
+            "Crash",
+            "12:03:40"
+          ],
+          [
+            "Lost from memory",
+            "the open 12:03 windows"
+          ],
+          [
+            "Views meanwhile",
+            "kept in ad-views"
+          ],
+          [
+            "Noticed",
+            "12:04:30, after 50 s of silence"
+          ]
+        ],
+        "callouts": {
+          "job": "TaskManager lost: state in memory gone",
+          "events": "views pile up: nothing is lost"
+        },
+        "badges": {
+          "job": "RESTARTING",
+          "events": "lag growing"
+        },
+        "packets": [
+          {
+            "path": [
+              "events",
+              "job"
+            ],
+            "label": "ad 7 · 12:03:40",
+            "kind": "error",
+            "info": "Kafka → Flink job: no task is reading. The view stays in the topic",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "jobmanager.log   (trimmed)",
+          "text": "2026-11-13 12:04:30,117 INFO  DefaultExecutionGraph - Job ad-counts\n    (a3f0c2e19b7d4e6f8c1d2b3a4e5f6071) switched from state RUNNING\n    to RESTARTING.\njava.util.concurrent.TimeoutException: Heartbeat of TaskManager\n    with id 10.0.3.21:40517-2f0a3c timed out."
+        }
+      },
+      {
+        "title": "Back to checkpoint 41, and read again",
+        "subtitle": "12:04:41: the job is back, at 12:02:00",
+        "focus": [
+          "events",
+          "job",
+          "ckpt"
+        ],
+        "text": "The job restarts and restores **checkpoint 41**, the latest completed one. Its window state is set back to 12:02:00, and the Kafka source seeks to the offsets saved in it.\n\nThis is the correct recovery, and it is all Flink promises inside the job: the state now reflects every view **exactly once**, as if the crash never happened. It does that by reading the views since 12:02:00 a second time: almost three minutes of them.\n\nThose two minutes include all of minute 12:02. The window fills up again, view by view, and reaches the same 1,912 for ad 7. Then the watermark passes 12:02:59.999 again.",
+        "facts": [
+          [
+            "Restored",
+            "checkpoint 41, from 12:02:00"
+          ],
+          [
+            "Read again",
+            "12:02:00 to 12:04:41"
+          ],
+          [
+            "State after replay",
+            "correct: each view once"
+          ],
+          [
+            "Window 12:02",
+            "rebuilt, about to fire again"
+          ]
+        ],
+        "callouts": {
+          "ckpt": "latest completed: 41",
+          "job": "state and offsets back at 12:02:00"
+        },
+        "badges": {
+          "job": "replaying from 12:02:00"
+        },
+        "packets": [
+          {
+            "path": [
+              "ckpt",
+              "job"
+            ],
+            "label": "restore checkpoint 41",
+            "kind": "response",
+            "info": "S3 → Flink job: the window state and offsets saved at 12:02:00"
+          },
+          {
+            "path": [
+              "events",
+              "job"
+            ],
+            "label": "seek, read from 12:02:00",
+            "kind": "retry",
+            "info": "Kafka → Flink job: views from the offsets in checkpoint 41, read a second time"
+          }
+        ],
+        "artefact": {
+          "title": "jobmanager.log   (trimmed)",
+          "text": "2026-11-13 12:04:41,630 INFO  CheckpointCoordinator - Restoring\n    job a3f0c2e19b7d4e6f8c1d2b3a4e5f6071 from Checkpoint 41\n    @ 1794571320000 for a3f0c2e19b7d4e6f8c1d2b3a4e5f6071 located at\n    s3://shop-flink/checkpoints/a3f0c2e19b7d4e6f8c1d2b3a4e5f6071/chk-41."
+        }
+      },
+      {
+        "title": "Minute 12:02 is written a second time",
+        "subtitle": "12:04:58: the same count, a new row",
+        "focus": [
+          "job",
+          "counts",
+          "billing"
+        ],
+        "text": "The replay catches up, and every 12:02 window fires again: ad 7, 12:02, 1,912. The sink writes the record to `ad-counts`, and the loader inserts a **second row**.\n\nThe invoice sums the rows: 3,824 views for that minute. Every ad that ran in minute 12:02 is billed twice, about 211,000 extra views in all. Budget pacing reads the same table, sees brands spending twice as fast, and pauses some campaigns early.\n\nNothing logged an error. Flink recovered as designed, and the loader inserted what it read. The duplicate lives between them: in output that was published after the last checkpoint.",
+        "facts": [
+          [
+            "Ad 7, 12:02",
+            "2 rows: 3,824 views billed"
+          ],
+          [
+            "Extra views billed",
+            "about 211,000, every ad"
+          ],
+          [
+            "Errors logged",
+            "none"
+          ],
+          [
+            "Found by",
+            "a brand comparing its own counts"
+          ]
+        ],
+        "callouts": {
+          "counts": "the same minute, written again",
+          "billing": "INSERT again: minute 12:02 doubled"
+        },
+        "badges": {
+          "billing": "12:02 · ad 7 · 3,824"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "counts"
+            ],
+            "label": "ad 7 · 12:02 · 1,912",
+            "kind": "retry",
+            "info": "Flink job → ad-counts: window 12:02 fired again after the replay"
+          },
+          {
+            "path": [
+              "counts",
+              "billing"
+            ],
+            "label": "INSERT 12:02 · 1,912",
+            "kind": "error",
+            "info": "ad-counts → billing: a second row for ad 7, minute 12:02"
+          }
+        ],
+        "artefact": {
+          "title": "psql billing",
+          "text": "billing=> SELECT minute, count(*) AS rows, sum(views)\nbilling->   FROM ad_view_counts WHERE ad_id = 7\nbilling->    AND minute BETWEEN '12:01' AND '12:03' GROUP BY 1;\n       minute        | rows | sum\n---------------------+------+------\n 2026-11-13 12:01:00 |    1 | 1846\n 2026-11-13 12:02:00 |    2 | 3824\n 2026-11-13 12:03:00 |    1 | 1887"
+        }
+      },
+      {
+        "title": "The fix: output becomes visible with the checkpoint",
+        "subtitle": "Kafka transactions, committed in two phases",
+        "focus": [
+          "job",
+          "counts",
+          "ckpt"
+        ],
+        "text": "The output must become visible together with the checkpoint, never before it.\n\nWith `DeliveryGuarantee.EXACTLY_ONCE`, the sink writes into a **Kafka transaction**. When the barrier reaches it, it flushes and **pre-commits**: the records are in Kafka, but marked uncommitted. Only when every part of the job has finished checkpoint 42 does Flink tell the sink to **commit**. That is a **two-phase commit**, with the checkpoint as the coordinator.\n\nReaders must skip uncommitted records. The loader sets `isolation.level=read_committed`; Kafka's default, `read_uncommitted`, would read them at once and bring the bug back.\n\nAfter a crash, the restarted sink aborts the transaction left open. No reader ever sees it, and the replay writes those counts again, inside a new transaction.",
+        "facts": [
+          [
+            "Sink",
+            "DeliveryGuarantee.EXACTLY_ONCE"
+          ],
+          [
+            "Also required",
+            "setTransactionalIdPrefix"
+          ],
+          [
+            "Readers",
+            "isolation.level=read_committed"
+          ],
+          [
+            "Commit",
+            "when the checkpoint completes"
+          ]
+        ],
+        "callouts": {
+          "job": "pre-commit at the barrier, commit after",
+          "counts": "uncommitted until checkpoint 42 is done"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "counts"
+            ],
+            "label": "12:02 · 1,912 (in txn)",
+            "kind": "request",
+            "info": "Flink job → ad-counts: the count, written inside an open Kafka transaction"
+          },
+          {
+            "path": [
+              "job",
+              "ckpt"
+            ],
+            "label": "checkpoint 42",
+            "kind": "internal",
+            "info": "Flink job → S3: the snapshot, including the sink's pending transaction"
+          },
+          {
+            "path": [
+              "job",
+              "counts"
+            ],
+            "label": "commit transaction",
+            "kind": "internal",
+            "info": "Flink job → Kafka: checkpoint 42 is complete, commit the transaction"
+          }
+        ],
+        "artefact": {
+          "title": "AdCountJob.java   (the sink, fixed)",
+          "text": "KafkaSink<AdCount> sink = KafkaSink.<AdCount>builder()\n    .setBootstrapServers(\"10.0.4.11:9092,10.0.4.12:9092\")\n    .setRecordSerializer(new AdCountSerializer(\"ad-counts\"))\n    .setDeliveryGuarantee(DeliveryGuarantee.EXACTLY_ONCE)\n    .setTransactionalIdPrefix(\"ad-counts\")\n    .build();\n\n// billing-loader consumer config\nisolation.level=read_committed"
+        }
+      },
+      {
+        "title": "The same crash, billed once",
+        "subtitle": "Replay it with transactions on",
+        "text": "With transactions on, the same crash bills minute 12:02 once.\n\nMinute 12:02 fires at 12:03:10 and goes into the open transaction. The loader, reading committed records only, sees nothing yet. At 12:03:40 the crash leaves that transaction open, and the restarted sink **aborts** it. The job restores checkpoint 41, replays, fires minute 12:02 again into a new transaction, and checkpoint 42, the first after the restart, commits it at 12:06:12. The loader reads one record and inserts one row.\n\nThe price is time. A count now reaches billing only when the next checkpoint completes, up to 2 minutes after its window fires. The third example looks at that cost, and at what this guarantee does not cover.\n\n**The rule:** after a restart, a stream job replays everything since its last checkpoint. Anything it published in that time must be either invisible until the checkpoint, or safe to publish twice.",
+        "facts": [
+          [
+            "First write of 12:02",
+            "aborted, never read"
+          ],
+          [
+            "Rows for ad 7, 12:02",
+            "1"
+          ],
+          [
+            "Count visible",
+            "at the next checkpoint"
+          ],
+          [
+            "Cost",
+            "up to 2 min more delay"
+          ]
+        ],
+        "callouts": {
+          "counts": "aborted, then committed once",
+          "billing": "one row for minute 12:02"
+        },
+        "badges": {
+          "billing": "12:02 · ad 7 · 1,912"
+        },
+        "packets": [
+          {
+            "path": [
+              "counts",
+              "billing"
+            ],
+            "label": "12:02 · 1,912 (committed)",
+            "kind": "response",
+            "info": "ad-counts → billing: the committed count, read once with read_committed"
+          }
+        ],
+        "artefact": {
+          "title": "billing-loader.log",
+          "text": "2026-11-13T12:06:12.508Z ad-counts p=3 offset=88496\n    INSERT ad_id=7 minute=12:02 views=1912\n2026-11-13T12:06:12.509Z ad-counts p=3 offset=88497\n    INSERT ad_id=7 minute=12:03 views=1887"
+        }
+      }
+    ]
+  },
+  {
+    "id": "exactly-once-limits",
+    "title": "What exactly once costs, and where it stops",
+    "level": "expert",
+    "kind": "tradeoff",
+    "summary": "Transactions tie output latency to the checkpoint interval, need a transaction timeout that outlasts a restart, and do nothing for an email the job sends itself.",
+    "overview": {
+      "text": "With transactions on, the shop's counts are billed once, even through crashes. The guarantee is precise: Flink's state, and the output of a transactional sink, reflect each view once. It says nothing about anything else the job touches.\n\nThis example looks at the three costs teams meet next: results that arrive in bursts at each checkpoint, a timeout that can quietly lose committed work, and a budget email that is sent twice. Then it compares transactions with the other way to the same result: a sink that is safe to write twice.",
+      "facts": [
+        [
+          "Checkpoint interval",
+          "2 minutes"
+        ],
+        [
+          "Output visible",
+          "when the checkpoint completes"
+        ],
+        [
+          "Covered",
+          "Flink state + transactional sinks"
+        ],
+        [
+          "Not covered",
+          "calls to the outside world"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Counts arrive in bursts, at each checkpoint",
+        "subtitle": "The checkpoint interval is now the output delay",
+        "show": [
+          "events",
+          "job",
+          "ckpt",
+          "counts",
+          "billing"
+        ],
+        "focus": [
+          "job",
+          "counts",
+          "billing"
+        ],
+        "text": "With exactly once, a count becomes readable only when the checkpoint after it completes.\n\nWith checkpoints at 12:04, 12:06 and 12:08, minute 12:02 is billed at 12:04 and minute 12:03 at 12:06. Counts reach billing two at a time, 1 to 2 minutes after their minute ends.\n\nFor billing that is fine. For budget pacing it is not: a brand whose budget runs out at 12:03:30 keeps getting shown, and charged, until pacing sees the counts. Uber, in the real-world example, names the checkpoint interval as the main limit on how fast its ad counts arrive.",
+        "facts": [
+          [
+            "Minute 12:02",
+            "fires 12:03:10, billed 12:04:00"
+          ],
+          [
+            "Minute 12:03",
+            "fires 12:04:10, billed 12:06:00"
+          ],
+          [
+            "Delay after the minute",
+            "1 to 2 minutes"
+          ],
+          [
+            "Set by",
+            "the checkpoint interval"
+          ]
+        ],
+        "callouts": {
+          "counts": "two minutes of counts, committed at once",
+          "billing": "counts arrive in pairs"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "ckpt"
+            ],
+            "label": "checkpoint 43",
+            "kind": "internal",
+            "info": "Flink job → S3: checkpoint 43 at 12:06:00"
+          },
+          {
+            "path": [
+              "job",
+              "counts"
+            ],
+            "label": "commit transaction",
+            "kind": "internal",
+            "info": "Flink job → Kafka: commit the counts for minutes 12:03 and 12:04"
+          },
+          {
+            "path": [
+              "counts",
+              "billing"
+            ],
+            "label": "12:03 + 12:04 counts",
+            "kind": "response",
+            "info": "ad-counts → billing: two minutes of counts become readable together"
+          }
+        ],
+        "artefact": {
+          "title": "billing-loader.log   (one ad, one row per minute)",
+          "text": "2026-11-13T12:04:00.5Z  INSERT ad_id=7 minute=12:02 views=1912\n2026-11-13T12:06:00.4Z  INSERT ad_id=7 minute=12:03 views=1887\n2026-11-13T12:06:00.4Z  INSERT ad_id=7 minute=12:04 views=1951\n2026-11-13T12:08:00.6Z  INSERT ad_id=7 minute=12:05 views=1904\n2026-11-13T12:08:00.6Z  INSERT ad_id=7 minute=12:06 views=1938"
+        }
+      },
+      {
+        "title": "Shorter checkpoints cost work and storage",
+        "subtitle": "10 seconds instead of 2 minutes",
+        "focus": [
+          "job",
+          "ckpt"
+        ],
+        "text": "The obvious fix is a shorter interval. At 10 seconds, counts reach billing 10 to 20 seconds after their minute ends.\n\nEvery checkpoint has a price. The job writes its state to S3: here the window counts are small, but a job that also remembers every `view_id` for deduplication carries gigabytes. Each checkpoint also commits one Kafka transaction per sink task. If a checkpoint takes longer than the interval, the next one starts as soon as it ends and the job spends its time checkpointing. `min-pause` guarantees the job some time to work in between.\n\nTeams pick the longest interval their slowest reader can live with. Uber picked 2 minutes.",
+        "facts": [
+          [
+            "Interval 2 min",
+            "counts 1 to 2 min late"
+          ],
+          [
+            "Interval 10 s",
+            "counts 10 to 20 s late"
+          ],
+          [
+            "Each checkpoint",
+            "state to S3 + a commit per sink task"
+          ],
+          [
+            "Flink default",
+            "checkpointing off"
+          ]
+        ],
+        "callouts": {
+          "ckpt": "every checkpoint writes the state again",
+          "job": "min-pause: time to work between them"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "ckpt"
+            ],
+            "label": "checkpoint every 10 s",
+            "kind": "internal",
+            "info": "Flink job → S3: a checkpoint every 10 seconds instead of every 2 minutes"
+          },
+          {
+            "path": [
+              "ckpt",
+              "job"
+            ],
+            "label": "stored",
+            "kind": "response",
+            "info": "S3 → Flink job: checkpoint complete, the sink may commit"
+          }
+        ],
+        "artefact": {
+          "title": "config.yaml   (the job's Flink configuration)",
+          "text": "execution.checkpointing.interval: 10s\nexecution.checkpointing.mode: EXACTLY_ONCE\nexecution.checkpointing.min-pause: 5s\nexecution.checkpointing.timeout: 10min\nexecution.checkpointing.dir: s3://shop-flink/checkpoints"
+        }
+      },
+      {
+        "title": "A transaction timeout that outlasts a restart",
+        "subtitle": "Kafka aborts a transaction that stays open too long",
+        "focus": [
+          "job",
+          "counts"
+        ],
+        "text": "A transaction pre-committed in a checkpoint must still be open when Flink comes back to commit it, or its counts are lost.\n\nKafka aborts any transaction older than the producer's `transaction.timeout.ms`. If a restart takes longer than that, the counts the checkpoint calls done are thrown away: **data loss**, with no duplicate to give it away. Flink's docs say to set the timeout above the longest checkpoint plus the longest restart.\n\nThere is a ceiling. Brokers refuse a timeout above `transaction.max.timeout.ms`, 15 minutes by default. Flink's KafkaSink asks for 1 hour unless told otherwise, so against default brokers the sink fails to start until one of the two is changed.\n\nOpen transactions also hold readers back: a `read_committed` consumer cannot read past the oldest open one in a partition.",
+        "facts": [
+          [
+            "Producer default",
+            "transaction.timeout.ms: 1 minute"
+          ],
+          [
+            "KafkaSink sets it to",
+            "1 hour"
+          ],
+          [
+            "Broker cap, default",
+            "transaction.max.timeout.ms: 15 min"
+          ],
+          [
+            "Must exceed",
+            "longest checkpoint + longest restart"
+          ]
+        ],
+        "callouts": {
+          "counts": "aborts a transaction older than its timeout",
+          "job": "must commit before the timeout runs out"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "counts"
+            ],
+            "label": "commit after 20 min down",
+            "kind": "error",
+            "info": "Flink job → Kafka: commit a transaction the broker has already aborted",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "AdCountJob.java   (the sink, with an explicit timeout)",
+          "text": "KafkaSink.<AdCount>builder()\n    .setDeliveryGuarantee(DeliveryGuarantee.EXACTLY_ONCE)\n    .setTransactionalIdPrefix(\"ad-counts\")\n    // above the longest checkpoint + restart, at most the broker's\n    // transaction.max.timeout.ms (900000 by default)\n    .setProperty(\"transaction.timeout.ms\", \"900000\")"
+        }
+      },
+      {
+        "title": "An email is not rolled back",
+        "subtitle": "12:03:20: the job tells a brand its budget is spent",
+        "show": [
+          "email"
+        ],
+        "focus": [
+          "job",
+          "email"
+        ],
+        "text": "The job also watches budgets. When ad 7's spend for the day passes 500 dollars, a function in the job calls the email service: \"your budget is spent\". At 12:03:20 it does, and the brand gets the email.\n\nAt 12:03:40 the job crashes and restores checkpoint 41, from 12:02:00. Its state says no email was sent, because at 12:02:00 none had been. The replay reaches the same view, the budget passes 500 again, and the job sends the email **again**.\n\nExactly once is a promise about Flink's state and about sinks that take part in the checkpoint. A call to the outside world happens when it happens. A checkpoint can rewind the job's memory, but not the brand's inbox.",
+        "facts": [
+          [
+            "First email",
+            "12:03:20, before the crash"
+          ],
+          [
+            "Restored to",
+            "12:02:00: no email sent yet"
+          ],
+          [
+            "Second email",
+            "12:04:52, during the replay"
+          ],
+          [
+            "Covered by exactly once",
+            "no"
+          ]
+        ],
+        "callouts": {
+          "job": "replay: the budget is passed again",
+          "email": "the same email, sent twice"
+        },
+        "badges": {
+          "email": "2 emails to brand 7"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "email"
+            ],
+            "label": "POST budget spent · ad 7",
+            "kind": "request",
+            "info": "Flink job → email service: ad 7 has spent its daily budget (12:03:20)"
+          },
+          {
+            "path": [
+              "job",
+              "email"
+            ],
+            "label": "POST budget spent · ad 7",
+            "kind": "retry",
+            "info": "Flink job → email service: the same email again, during the replay (12:04:52)"
+          }
+        ],
+        "artefact": {
+          "title": "email service: messages to brand 7",
+          "text": "2026-11-13T12:03:20.418Z  202  to=ads@brand7.example\n    subject=\"Your daily budget for ad 7 is spent\"\n2026-11-13T12:04:52.031Z  202  to=ads@brand7.example\n    subject=\"Your daily budget for ad 7 is spent\""
+        }
+      },
+      {
+        "title": "Give the side effect its own key",
+        "subtitle": "The fix from Idempotency, applied to a stream",
+        "focus": [
+          "job",
+          "email"
+        ],
+        "text": "The fix is the one from the Idempotency topic: a key, made from the data, that the email service checks.\n\nWith the email the job sends `budget-7-2026-11-13`, the ad and the day: the same key every time it decides the same thing. The email service stores the key and sends at most one email per key. On the replay it answers \"already sent\".\n\nThe key must come from the data, not from the run. A random id or the processing time would differ on the replay and defeat the purpose.\n\nAnother common design takes the call out of the job: the job writes a \"budget spent\" record through its transactional sink, and a small service reads committed records and sends the email with the same key.",
+        "facts": [
+          [
+            "Key",
+            "budget-7-2026-11-13"
+          ],
+          [
+            "Made from",
+            "the ad and the day: same on replay"
+          ],
+          [
+            "Not from",
+            "a random id or the clock"
+          ],
+          [
+            "Emails sent",
+            "1"
+          ]
+        ],
+        "callouts": {
+          "job": "same decision, same key",
+          "email": "key seen before: not sent again"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "email"
+            ],
+            "label": "POST + key budget-7-…",
+            "kind": "retry",
+            "info": "Flink job → email service: the replayed email, with key budget-7-2026-11-13"
+          },
+          {
+            "path": [
+              "email",
+              "job"
+            ],
+            "label": "200 already sent",
+            "kind": "response",
+            "info": "Email service → Flink job: this key was sent at 12:03:20, nothing sent now"
+          }
+        ],
+        "artefact": {
+          "title": "The request the job sends",
+          "text": "POST /v1/messages HTTP/1.1\nHost: mail.example.net\nIdempotency-Key: budget-7-2026-11-13\nContent-Type: application/json\n\n{\"to\": \"ads@brand7.example\", \"template\": \"budget-spent\", \"ad_id\": 7}"
+        }
+      },
+      {
+        "title": "Or skip transactions: write so a repeat is harmless",
+        "subtitle": "Upsert by (ad, minute): duplicates overwrite themselves",
+        "focus": [
+          "job",
+          "counts",
+          "billing"
+        ],
+        "text": "There is a second road to a correct bill: keep the sink at least once, and make the **write idempotent**.\n\nThe loader upserts on `(ad_id, minute)`, so a replayed 12:02 count overwrites the first with the same number. Counts are visible at once: the delay is the watermark's 10 seconds, not the checkpoint's 2 minutes.\n\nIt holds only if a replay produces the **same** record: count by event time, never by processing time, and key it by something the data decides. Every reader must also be careful: a service that adds up what it reads still counts twice.\n\nUber uses both: Kafka transactions, and a record id that its stores use to upsert or drop duplicates.",
+        "facts": [
+          [
+            "Sink",
+            "AT_LEAST_ONCE, visible at once"
+          ],
+          [
+            "Billing write",
+            "upsert on (ad_id, minute)"
+          ],
+          [
+            "Delay",
+            "about 10 s, the watermark"
+          ],
+          [
+            "Needs",
+            "the same count on every replay"
+          ]
+        ],
+        "callouts": {
+          "counts": "may hold 12:02 twice",
+          "billing": "second copy overwrites: one row"
+        },
+        "packets": [
+          {
+            "path": [
+              "job",
+              "counts",
+              "billing"
+            ],
+            "label": "12:02 · 1,912",
+            "kind": "response",
+            "info": "Flink job → ad-counts → billing: minute 12:02, upserted as one row"
+          },
+          {
+            "path": [
+              "job",
+              "counts",
+              "billing"
+            ],
+            "label": "12:02 · 1,912 (replayed)",
+            "kind": "retry",
+            "info": "Flink job → ad-counts → billing: the replayed count overwrites the same row"
+          }
+        ],
+        "artefact": {
+          "title": "psql billing   (after the replay)",
+          "text": "billing=> SELECT minute, count(*) AS rows, sum(views)\nbilling->   FROM ad_view_counts WHERE ad_id = 7\nbilling->    AND minute = '2026-11-13 12:02' GROUP BY 1;\n       minute        | rows | sum\n---------------------+------+------\n 2026-11-13 12:02:00 |    1 | 1912\n(1 row)"
+        }
+      },
+      {
+        "title": "Choose per reader, and for every side effect",
+        "subtitle": "What each design promises, and what it costs",
+        "text": "Each design trades speed against what every reader must get right.\n\n**At least once with inserts** is fast and wrong after every crash: the minutes since the last checkpoint are counted twice. **At least once with upserts** is fast and right, if the records are deterministic and every reader upserts. **Exactly once with Kafka transactions** is right for any reader that reads committed records, and as slow as the checkpoint interval.\n\nNone of them covers a call the job makes to the outside world. That needs its own key, chosen from the data.\n\n**The rule:** exactly once means each event affects the job's state and its transactional output once. It does not mean each event is processed once: after a crash some are processed twice, and everything outside the guarantee sees it.",
+        "facts": [
+          [
+            "At least once + insert",
+            "fast, doubles after a crash"
+          ],
+          [
+            "At least once + upsert",
+            "fast, right if deterministic"
+          ],
+          [
+            "Exactly once (transactions)",
+            "right, as slow as checkpoints"
+          ],
+          [
+            "Emails, payments, calls",
+            "need their own key"
+          ]
+        ],
+        "callouts": {
+          "job": "replays after every crash",
+          "billing": "right if invisible or idempotent",
+          "email": "outside the guarantee: needs a key"
+        },
+        "artefact": {
+          "title": "The three designs, after one crash at 12:03:40",
+          "text": "design                       12:02 rows   visible after   emails\nat least once + INSERT       2 (double)   about 10 s      2\nat least once + upsert       1            about 10 s      2\nexactly once (transactions)  1            1 to 2 min      2\nany design + email key       -            -               1"
+        }
+      }
+    ]
+  }
+]

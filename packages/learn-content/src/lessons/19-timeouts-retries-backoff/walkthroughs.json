@@ -1,0 +1,1436 @@
+[
+  {
+    "id": "timeout-then-retry",
+    "title": "A timeout, then a retry that works",
+    "level": "associate",
+    "kind": "normal",
+    "summary": "Follow one order whose first call to the payment service gets no answer: how long the checkout service waits, why it tries again, and why the customer hardly notices.",
+    "overview": {
+      "text": "A customer presses Pay. To finish the order, the shop's **checkout service** has to ask the **payment service** to charge the card. This time the first call gets no answer.\n\nYou follow that one order: how long checkout waits, how it decides to try again, and what the customer sees of it. Along the way you see where the two numbers in the configuration come from: 1 second and 3 tries.",
+      "facts": [
+        [
+          "The order",
+          "POST /orders, order 7731"
+        ],
+        [
+          "Checkout's timeout",
+          "1 s per try"
+        ],
+        [
+          "Tries",
+          "3 at most"
+        ],
+        [
+          "Normal answer time",
+          "about 0.2 s"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "An order needs a second service",
+        "subtitle": "12:00:07, a customer presses Pay",
+        "show": [
+          "client",
+          "gateway",
+          "checkout",
+          "payment"
+        ],
+        "text": "A customer presses Pay. The request goes through the gateway to the **checkout service**, and checkout cannot finish it alone: it has to ask the **payment service** to charge the card.\n\nThat makes checkout the **caller** and the payment service its **dependency**. The call between them is an ordinary HTTP request, `POST /charges`, over the shop's internal network.\n\nA call to another machine is not like calling a function. The answer can be late. It can also never come: the other machine may have crashed, or the network may have dropped the message. The caller has to decide beforehand what it will do then.",
+        "facts": [
+          [
+            "Caller",
+            "checkout service, 10.0.1.21"
+          ],
+          [
+            "Dependency",
+            "payment service, 10.0.2.31"
+          ],
+          [
+            "The call",
+            "POST /charges"
+          ],
+          [
+            "Normal answer time",
+            "about 0.2 s"
+          ]
+        ],
+        "callouts": {
+          "checkout": "cannot charge a card by itself",
+          "payment": "the dependency"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → gateway → checkout service: POST /orders, pay for the cart"
+          }
+        ],
+        "artefact": {
+          "title": "The request, as sent by the browser",
+          "text": "POST /orders HTTP/1.1\nHost: shop.example.com\nContent-Type: application/json\nContent-Length: 42\n\n{\"cart_id\": \"c-5521\", \"payment\": \"card-1\"}"
+        }
+      },
+      {
+        "title": "Before calling: decide how long to wait",
+        "subtitle": "The timeout comes from the payment service's own numbers",
+        "focus": [
+          "checkout",
+          "payment"
+        ],
+        "text": "Checkout sets a **timeout** on the call: it will wait 1 second for the answer, and not a moment longer.\n\nThe number is not a guess. Over the last week half of all charges were answered within 0.18 s, 99 in 100 within 0.62 s, and 999 in 1,000 within 0.9 s. A timeout of 1 s sits just above those slow but normal answers. A healthy call almost never reaches it, and a stuck one is cut off after one second, not after a minute.\n\nThe timeout has to be written down. Python's `requests` library, which checkout uses, waits forever unless it is given one.",
+        "facts": [
+          [
+            "Half of the calls",
+            "answered within 0.18 s"
+          ],
+          [
+            "99 in 100 (p99)",
+            "within 0.62 s"
+          ],
+          [
+            "999 in 1,000 (p99.9)",
+            "within 0.9 s"
+          ],
+          [
+            "Timeout",
+            "1 s"
+          ]
+        ],
+        "callouts": {
+          "checkout": "will wait 1 s, no longer"
+        },
+        "artefact": {
+          "title": "checkout/payments.py",
+          "text": "def charge(order):\n    r = session.post(\n        \"http://10.0.2.31:8080/charges\",\n        json={\"order_id\": order.id, \"amount\": order.total},\n        timeout=(0.25, 1.0),  # seconds: 0.25 to connect, 1.0 to answer\n    )\n    r.raise_for_status()\n    return r.json()"
+        }
+      },
+      {
+        "title": "No answer comes",
+        "subtitle": "12:00:07.31 to 12:00:08.31: one second of silence",
+        "focus": [
+          "checkout",
+          "payment"
+        ],
+        "text": "Checkout sends the call, and nothing comes back. No answer, and no error either. After exactly 1 second the timeout fires and checkout stops waiting.\n\nThe payment service runs on three machines behind one address. This call went to a machine that had just dropped off the network, and the request was lost with it.\n\nCheckout knows none of that. A timeout tells the caller one thing only: no answer came in time. The call may never have arrived, or it may have been carried out with only the answer lost. Without the timeout, this worker of the checkout service would still be waiting.",
+        "facts": [
+          [
+            "Sent",
+            "12:00:07.31"
+          ],
+          [
+            "Given up",
+            "12:00:08.31, after 1 s"
+          ],
+          [
+            "What checkout knows",
+            "no answer came, nothing more"
+          ]
+        ],
+        "callouts": {
+          "payment": "this machine is gone: silence",
+          "checkout": "1 s is up: stops waiting"
+        },
+        "badges": {
+          "checkout": "waited 1.0 s"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges (try 1)",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges for order 7731. No answer comes back",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "checkout.log   (the warning the HTTP library writes)",
+          "text": "12:00:08.312 WARNING urllib3.connectionpool: Retrying (Retry(total=1,\n    connect=None, read=None, redirect=None, status=None)) after\n    connection broken by 'ReadTimeoutError(\"HTTPConnectionPool(\n    host='10.0.2.31', port=8080): Read timed out. (read timeout=1.0)\")':\n    /charges"
+        }
+      },
+      {
+        "title": "Is this failure worth another try?",
+        "subtitle": "Retry what can be different next time",
+        "focus": [
+          "checkout"
+        ],
+        "text": "A timeout is the kind of failure that a second try can fix, so checkout will try again. Not every failure is.\n\nRetry when the next try may go differently: a **timeout**, a **connection reset**, or a `502`, `503` or `504`, which all say that something on the server side is in trouble right now. Do not retry a `400`, `404` or `422`: the request itself is wrong and will be wrong again. A declined card is an answer, not a failure.\n\nThe policy is a few lines of configuration. `POST` has to be allowed by name, because the library does not retry it by default: sending a charge twice is only safe if the payment service can recognise the repeat. That is the topic Idempotency.",
+        "facts": [
+          [
+            "Retry",
+            "timeout, connection reset, 502, 503, 504"
+          ],
+          [
+            "Do not retry",
+            "400, 404, 422: the request is wrong"
+          ],
+          [
+            "Tries allowed",
+            "3: one call and 2 retries"
+          ]
+        ],
+        "callouts": {
+          "checkout": "a timeout: worth another try"
+        },
+        "artefact": {
+          "title": "checkout/payments.py   (the retry policy)",
+          "text": "from requests.adapters import HTTPAdapter\nfrom urllib3.util import Retry\n\nretry = Retry(\n    total=2,                           # 2 retries: 3 tries in all\n    allowed_methods=[\"POST\"],          # POST is not retried by default\n    status_forcelist=[502, 503, 504],  # also retry these answers\n    backoff_factor=0.25,               # 1st retry at once, 2nd after 0.5 s\n)\nsession = requests.Session()\nsession.mount(\"http://\", HTTPAdapter(max_retries=retry))"
+        }
+      },
+      {
+        "title": "The second try is answered",
+        "subtitle": "12:00:08.31: the same request, sent again",
+        "focus": [
+          "checkout",
+          "payment"
+        ],
+        "text": "Checkout sends the same request again, and this time the answer comes in 0.19 s: `201 Created`. The card is charged once, and the order can be finished.\n\nThe retry went out over a new connection and reached one of the two healthy machines. That is why a second try so often works: most failures are **brief** or **partial**. One machine of several is gone, a connection broke, a restart is in progress. The same call a moment later takes a different path.\n\nThis first retry is sent without waiting. Had it failed too, the library would have waited 0.5 s before the last try. Waiting longer before each new try is called **backoff**, and the next example shows why it matters.",
+        "facts": [
+          [
+            "Try 1",
+            "no answer within 1 s"
+          ],
+          [
+            "Try 2",
+            "201 Created in 0.19 s"
+          ],
+          [
+            "Charges made",
+            "1"
+          ]
+        ],
+        "callouts": {
+          "payment": "a healthy machine answers",
+          "checkout": "same request, second try"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges (try 2)",
+            "kind": "retry",
+            "info": "Checkout service → payment service: the same POST /charges, sent again over a new connection"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created · 0.19 s",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created, the card is charged"
+          }
+        ],
+        "artefact": {
+          "title": "checkout.log",
+          "text": "12:00:08.503 INFO  checkout.orders: order=7731 charged, status=201\n    tries=2 total=1.193s"
+        }
+      },
+      {
+        "title": "What the customer and the gateway saw",
+        "subtitle": "One request, one answer, 1.2 seconds",
+        "focus": [
+          "client",
+          "gateway",
+          "checkout"
+        ],
+        "text": "The customer saw a checkout that took 1.2 seconds, not 0.2. No error, no second click. The gateway logged one request and one `201`.\n\nThe gateway has a limit of its own. NGINX waits up to 60 seconds between two reads from a server behind it unless told otherwise. Here it is set to 5 seconds: after that the customer gets a `504`, whatever checkout is still doing.\n\nSo the numbers have to fit inside each other. Checkout's worst case is three tries of 1 s and one wait of 0.5 s: about 3.5 seconds. That is under the gateway's 5, so checkout can always finish its tries before the gateway gives up.",
+        "facts": [
+          [
+            "Status",
+            "201 Created"
+          ],
+          [
+            "Time at the gateway",
+            "1.203 s"
+          ],
+          [
+            "Gateway waits at most",
+            "5 s (proxy_read_timeout)"
+          ],
+          [
+            "Checkout's worst case",
+            "3 tries, about 3.5 s"
+          ]
+        ],
+        "callouts": {
+          "gateway": "one request, one 201",
+          "client": "waited 1.2 s, saw no error"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "client"
+            ],
+            "label": "201 Created · order 7731",
+            "kind": "response",
+            "info": "Checkout service → gateway → customer: 201 Created, order 7731 is paid"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/access.log   (on the gateway)",
+          "text": "198.51.100.24 - - [13/Nov/2026:12:00:08 +0000] \"POST /orders HTTP/1.1\" 201\n    rt=1.203 upstream=10.0.1.21:8000"
+        }
+      },
+      {
+        "title": "A timeout, a retry, and numbers that fit",
+        "subtitle": "What to take from one order",
+        "text": "One call was lost and the customer never knew. Three small decisions did that, all made before anything went wrong.\n\n**A timeout on every call**, set a little above the dependency's slow normal answers. **A retry for failures that may pass**, and none for requests that are simply wrong. **Few tries**, so that the worst case still fits inside the time the gateway and the customer will wait.\n\nA retry is not free, though. It is one more call to a service that has just shown signs of trouble. The next example shows the day when every caller does that at the same moment.",
+        "facts": [
+          [
+            "Timeout",
+            "1 s: just above p99.9 (0.9 s)"
+          ],
+          [
+            "Retry",
+            "timeouts, resets, 502, 503, 504"
+          ],
+          [
+            "Tries",
+            "3 at most, inside the gateway's 5 s"
+          ]
+        ],
+        "callouts": {
+          "checkout": "waits 1 s, tries 3 times at most",
+          "gateway": "waits 5 s for the whole order"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → gateway → checkout service: POST /orders, the next order"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created · 0.18 s",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created on the first try"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout service → gateway → customer: 201 Created"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "retry-storm",
+    "title": "A slowdown becomes an outage",
+    "level": "associate",
+    "kind": "failure",
+    "summary": "The payment service gets slow, every call from checkout times out and is sent again at once, and three times the traffic takes down a service that was only slow. See what stops it.",
+    "overview": {
+      "text": "Friday, 14:02. The payment service is slow: a charge takes 1.5 seconds, not 0.2. It is slow, not down, and it could still serve every order.\n\nThe checkout service does not know that. Its timeout is 1 second, and it sends a failed call again at once, up to three tries. Watch well-meant retries turn a slow afternoon into an outage of two services, and then see the three changes that stop it.",
+      "facts": [
+        [
+          "Orders",
+          "40 a second"
+        ],
+        [
+          "Payment answer time",
+          "1.5 s today, 0.2 s normally"
+        ],
+        [
+          "Checkout's timeout",
+          "1 s"
+        ],
+        [
+          "Checkout's tries",
+          "3, sent at once"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A normal afternoon",
+        "subtitle": "13 November, 14:00: everything has room to spare",
+        "show": [
+          "client",
+          "gateway",
+          "checkout",
+          "payment"
+        ],
+        "text": "The shop takes 40 orders a second. For each one the checkout service calls the payment service, which answers in about 0.2 seconds. It has 100 workers, so it could serve 500 calls a second: more than twelve times what it is asked for.\n\nThe call is protected the way the previous example set it up, with one difference: there is no backoff. A call that fails is sent again at once, up to three tries in all. On a normal day almost no call fails, so nobody has noticed the difference.",
+        "facts": [
+          [
+            "Orders",
+            "40 a second"
+          ],
+          [
+            "Payment answer time",
+            "0.2 s"
+          ],
+          [
+            "Payment service can serve",
+            "100 workers / 0.2 s = 500 a second"
+          ],
+          [
+            "Checkout",
+            "1 s timeout, 3 tries, no backoff"
+          ]
+        ],
+        "callouts": {
+          "payment": "asked for 40, could serve 500",
+          "checkout": "1 s timeout, 3 tries, at once"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → gateway → checkout service: POST /orders"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created · 0.2 s",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created after 0.2 s"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout service → gateway → customer: 201 Created, the order is paid"
+          }
+        ],
+        "artefact": {
+          "title": "checkout/payments.py   (the retry policy in production)",
+          "text": "retry = Retry(\n    total=2,                           # 2 retries: 3 tries in all\n    allowed_methods=[\"POST\"],\n    status_forcelist=[502, 503, 504],\n)                                      # no backoff_factor: retry at once\nsession.mount(\"http://\", HTTPAdapter(max_retries=retry))"
+        }
+      },
+      {
+        "title": "The payment service slows down",
+        "subtitle": "14:02: slow, but still keeping up",
+        "focus": [
+          "checkout",
+          "payment"
+        ],
+        "text": "At 14:02 the payment service's database gets slow, and a charge now takes 1.5 seconds. That is bad, but it is not an outage: 100 workers at 1.5 s each still finish 67 calls a second, and only 40 are asked for.\n\nIf checkout waited 1.5 seconds, every order would go through, a little late. But checkout waits 1 second. Its timeout was chosen for a service that answers in 0.2 s, with room for the slow answers of a normal day. Today every answer is slower than that.",
+        "facts": [
+          [
+            "Answer time",
+            "1.5 s (was 0.2 s)"
+          ],
+          [
+            "Can serve now",
+            "100 workers / 1.5 s = 67 a second"
+          ],
+          [
+            "Is asked for",
+            "40 a second"
+          ],
+          [
+            "Checkout's timeout",
+            "1 s"
+          ]
+        ],
+        "callouts": {
+          "payment": "slow, but 67 a second is enough",
+          "checkout": "gives up after 1 s"
+        },
+        "badges": {
+          "payment": "1.5 s per call"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges. The answer will take 1.5 s"
+          }
+        ],
+        "artefact": {
+          "title": "Timing one charge by hand, from the checkout machine",
+          "text": "$ curl -s -o /dev/null -w '%{http_code}  %{time_total} s\\n' \\\n    -X POST http://10.0.2.31:8080/charges \\\n    -H 'Content-Type: application/json' -d @charge.json\n201  1.512418 s"
+        }
+      },
+      {
+        "title": "Every call times out and is sent again",
+        "subtitle": "One order is now three calls",
+        "focus": [
+          "checkout",
+          "payment"
+        ],
+        "text": "After 1 second checkout gives up on each call and sends it again at once. The second try takes 1.5 s as well, so it times out too, and so does the third. Every order now costs the payment service three calls.\n\nThe payment service cannot tell. Nothing reports to it that a caller has stopped waiting, so it finishes each charge after 1.5 s and sends an answer that nobody reads. Only the idempotency key on the call keeps three tries from becoming three charges (see the topic Idempotency).\n\nCount what arrives: 40 orders a second, three calls each, is **120 calls a second** at a service that can serve 67 today. Before the retries it was slow. Now it is overloaded.",
+        "facts": [
+          [
+            "Calls for one order",
+            "3"
+          ],
+          [
+            "Calls arriving",
+            "3 × 40 = 120 a second"
+          ],
+          [
+            "Can serve",
+            "67 a second"
+          ],
+          [
+            "Answers that arrive in time",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "checkout": "timeout, send again, timeout",
+          "payment": "cannot tell that the caller left"
+        },
+        "badges": {
+          "payment": "120 arriving · serves 67"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges (try 1)",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges, the first try"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "try 2, at once",
+            "kind": "retry",
+            "info": "Checkout service → payment service: the same call again, the moment try 1 timed out"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 after 1.5 s: unread",
+            "kind": "error",
+            "info": "Payment service → checkout service: the answer to try 1, half a second after checkout stopped waiting"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "try 3, at once",
+            "kind": "retry",
+            "info": "Checkout service → payment service: the same call a third time"
+          }
+        ],
+        "artefact": {
+          "title": "checkout.log",
+          "text": "14:02:13.406 ERROR checkout.orders: order=9114 payment failed, tries=3\n    requests.exceptions.ConnectionError: HTTPConnectionPool(\n    host='10.0.2.31', port=8080): Max retries exceeded with url:\n    /charges (Caused by ReadTimeoutError(\"HTTPConnectionPool(\n    host='10.0.2.31', port=8080): Read timed out. (read timeout=1.0)\"))"
+        }
+      },
+      {
+        "title": "Two services are down, and no machine is broken",
+        "subtitle": "14:03: what the customers and the operator see",
+        "focus": [
+          "gateway",
+          "checkout",
+          "payment"
+        ],
+        "text": "Calls now wait in line at the payment service behind calls that nobody is waiting for. By the time a worker picks one up, its caller has long given up. The service works flat out, 67 charges a second, and **none of its answers is used**.\n\nThe damage spreads to the caller. An order used to keep a checkout worker for 0.2 s. Now it keeps one for 3 seconds, three timeouts in a row, so 40 orders a second need 120 workers. Checkout has 100. Even a cart view, which never calls the payment service, finds no free worker and ends as a `504` at the gateway.\n\nThe operator sees a strange picture: every machine is healthy, the payment service gets three times its normal traffic, and nothing completes.",
+        "facts": [
+          [
+            "Orders completed",
+            "0"
+          ],
+          [
+            "Checkout workers waiting",
+            "100 of 100"
+          ],
+          [
+            "Cart views",
+            "504 from the gateway after 5 s"
+          ],
+          [
+            "Traffic at the payment service",
+            "3 times normal"
+          ]
+        ],
+        "callouts": {
+          "checkout": "every worker is waiting",
+          "payment": "works on calls nobody waits for",
+          "gateway": "gives up after 5 s: 504"
+        },
+        "badges": {
+          "checkout": "100 of 100 waiting",
+          "payment": "the line keeps growing"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "checkout"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → gateway → checkout service: GET /cart. No worker is free to take it",
+            "drop": true
+          },
+          {
+            "path": [
+              "gateway",
+              "client"
+            ],
+            "label": "504 Gateway Time-out",
+            "kind": "error",
+            "info": "Gateway → customer: 504, the checkout service did not answer within 5 s"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/error.log   (on the gateway)",
+          "text": "2026/11/13 14:03:41 [error] 1187#1187: *90211 upstream timed out (110:\n    Connection timed out) while reading response header from upstream,\n    client: 198.51.100.77, server: shop.example.com, request: \"GET /cart\n    HTTP/1.1\", upstream: \"http://10.0.1.21:8000/cart\", host:\n    \"shop.example.com\""
+        }
+      },
+      {
+        "title": "First: a budget for retries",
+        "subtitle": "Retries are allowed only while few calls fail",
+        "focus": [
+          "checkout",
+          "payment"
+        ],
+        "text": "The first change puts a ceiling on the damage: a **retry budget**. Checkout may retry only as long as retries add at most 10% to the calls it sends.\n\nOn a normal day one call in a thousand fails, and the budget is never felt. Today every call fails, the budget is used up within a second, and from then on nearly every call is sent **once**. The payment service gets 44 calls a second, not 120, and can serve 67. It is slow again, and no longer drowning.\n\nOrders still fail, because 1.5 s is longer than the timeout. But they fail after 1 second, not 3, so about 40 checkout workers are busy, not all 100, and carts work again. Envoy and the AWS SDKs have such a budget built in.",
+        "facts": [
+          [
+            "Budget",
+            "retries add at most 10% to the calls"
+          ],
+          [
+            "Calls arriving",
+            "about 44 a second, not 120"
+          ],
+          [
+            "Checkout workers waiting",
+            "about 40 of 100"
+          ],
+          [
+            "Cart views",
+            "answered again"
+          ]
+        ],
+        "callouts": {
+          "checkout": "budget used up: one try each",
+          "payment": "44 arriving, can serve 67"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges (one try)",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges, sent once. The budget allows no retry"
+          },
+          {
+            "path": [
+              "client",
+              "gateway",
+              "checkout"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → gateway → checkout service: GET /cart"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Checkout service → gateway → customer: 200 OK, the cart. A worker was free"
+          }
+        ],
+        "artefact": {
+          "title": "checkout/retry_budget.py",
+          "text": "class RetryBudget:\n    \"\"\"Retries may add at most 10% to the calls we send.\"\"\"\n    def __init__(self):\n        self.tokens = 10.0                 # a few retries in hand\n    def on_call(self):                     # every call earns 0.1 retry\n        self.tokens = min(10.0, self.tokens + 0.1)\n    def may_retry(self):\n        if self.tokens < 1:\n            return False                   # used up: fail, do not retry\n        self.tokens -= 1\n        return True"
+        }
+      },
+      {
+        "title": "Then: back off, with jitter",
+        "subtitle": "Wait longer before each try, and not all at the same moment",
+        "focus": [
+          "checkout",
+          "payment"
+        ],
+        "text": "The second change is about when a retry is sent. Not at once: after a wait that doubles each time, 0.5 s, then 1 s, then 2 s. This is **exponential backoff**. A service in trouble gets a pause when it needs one, and the later tries arrive when the trouble may be over.\n\nBackoff alone has a flaw. Calls that failed in the same second would all come back in the same second, as a new spike. So each wait is cut to a random length: **jitter**. Now the retries arrive spread out, as a trickle.\n\nBackoff does not make retries fewer. It spreads them over time. The number of tries and the budget limit how many there are.",
+        "facts": [
+          [
+            "Wait before try 2",
+            "random, up to 0.5 s"
+          ],
+          [
+            "Wait before try 3",
+            "random, up to 1 s"
+          ],
+          [
+            "Without jitter",
+            "all retries return in the same instant"
+          ],
+          [
+            "With jitter",
+            "they arrive spread out"
+          ]
+        ],
+        "callouts": {
+          "checkout": "waits a random time, then retries",
+          "payment": "gets its retries as a trickle"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges (try 1)",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges, the first try"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "503 Service Unavailable",
+            "kind": "error",
+            "info": "Payment service → checkout service: 503, too busy right now"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "try 2, after 0.31 s",
+            "kind": "retry",
+            "info": "Checkout service → payment service: the same call, after a random wait of 0.31 s"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created"
+          }
+        ],
+        "artefact": {
+          "title": "checkout/backoff.py",
+          "text": "import random\n\ndef wait_before(retry):                    # retry: 0 for the first retry\n    longest = min(8.0, 0.5 * 2 ** retry)   # 0.5 s, 1 s, 2 s ... at most 8 s\n    return random.uniform(0, longest)      # jitter: anywhere below that"
+        }
+      },
+      {
+        "title": "The timeout, and what to remember",
+        "subtitle": "The payment service was never down. Its callers made it so",
+        "text": "The third change is the timeout itself. It was tuned so tightly to a good day that one slow hour pushed **every** call over it. The team raises it to 2 seconds and lowers the tries to 2, so that the worst case still fits inside the gateway's 5 seconds. Charges of 1.5 s now succeed, late but paid.\n\nRemember the shape of this outage. The trigger was small: one service got slow. The outage was made by its callers, each doing the sensible thing for one call and the wrong thing for the system. Retries help when failures are rare. When most calls fail, they are extra load on something that is already struggling.\n\nA **circuit breaker** goes one step further and stops calling a failing dependency for a while. That is the topic Circuit breakers and bulkheads.",
+        "facts": [
+          [
+            "Limit the tries",
+            "2, and a budget of 10%"
+          ],
+          [
+            "Space them out",
+            "backoff with jitter"
+          ],
+          [
+            "Leave room in the timeout",
+            "2 s, not 1 s"
+          ],
+          [
+            "At 1.5 s per answer",
+            "orders complete, 40 calls a second"
+          ]
+        ],
+        "callouts": {
+          "payment": "still slow, and keeping up",
+          "checkout": "waits 2 s, retries rarely"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → gateway → checkout service: POST /orders"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges, with a timeout of 2 s"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created · 1.5 s",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created after 1.5 s, in time"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout service → gateway → customer: 201 Created, late but paid"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "choosing-the-numbers",
+    "title": "Choosing the timeout and the tries",
+    "level": "associate",
+    "kind": "tradeoff",
+    "summary": "Too short a timeout fails good calls, too long a timeout ties up the caller, and retries at two layers multiply. See how to pick numbers that fit inside each other.",
+    "overview": {
+      "text": "Every call between services needs three decisions: how long to wait, how often to try again, and which layer does the retrying. Each one has a cost in both directions.\n\nThis example sets the numbers for the call from the checkout service to the payment service, one at a time, and shows what goes wrong at each extreme.",
+      "facts": [
+        [
+          "Timeout too short",
+          "healthy calls are cut off"
+        ],
+        [
+          "Timeout too long",
+          "the caller's workers are tied up"
+        ],
+        [
+          "Each extra try",
+          "more load on the dependency"
+        ],
+        [
+          "Retries at two layers",
+          "multiply each other"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Start with how long the calls really take",
+        "subtitle": "A week of answer times from the payment service",
+        "show": [
+          "client",
+          "gateway",
+          "checkout",
+          "payment"
+        ],
+        "text": "A timeout is a statement about someone else's speed, so start by measuring it. Over a week the payment service answered half of its calls within 0.18 s.\n\nThe slow end matters more than the middle: 99 calls in 100 were answered within 0.62 s, and 999 in 1,000 within 0.9 s. These marks are called the 99th and the 99.9th **percentile**, written p99 and p99.9.\n\nThe slowest call of the week took 4.71 s. You do not plan for that one: a call that slow is better given up and sent again. With these numbers on the table, look at three possible timeouts: 0.2 s, 30 s and 1 s.",
+        "facts": [
+          [
+            "p50: half of the calls",
+            "0.18 s"
+          ],
+          [
+            "p99: 99 in 100",
+            "0.62 s"
+          ],
+          [
+            "p99.9: 999 in 1,000",
+            "0.90 s"
+          ],
+          [
+            "Slowest of the week",
+            "4.71 s"
+          ]
+        ],
+        "callouts": {
+          "payment": "answers in 0.18 s, mostly",
+          "checkout": "how long should it wait?"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created · 0.18 s",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created after 0.18 s, a typical answer"
+          }
+        ],
+        "artefact": {
+          "title": "Answer times of POST /charges, last 7 days",
+          "text": "percentile    seconds\np50           0.18\np90           0.31\np99           0.62\np99.9         0.90\nmax           4.71"
+        }
+      },
+      {
+        "title": "Too short: healthy calls are thrown away",
+        "subtitle": "A timeout of 0.2 s, close to the usual answer time",
+        "focus": [
+          "checkout",
+          "payment"
+        ],
+        "text": "Set the timeout to 0.2 s, close to the usual answer time, and about four calls in ten are cut off just before their answer arrives. Nothing was wrong with them.\n\nEach of those calls is sent again, so on an ordinary day the payment service gets about 1.6 times its real traffic and does the same work twice. The customer waits longer, not shorter: 0.2 s for the lost try, and then a whole second try.\n\nA tight timeout is also fragile. If the payment service gets only a little slower, say 0.25 s per call, every call is over the line at once. That is how the outage in the previous example began.",
+        "facts": [
+          [
+            "Timeout",
+            "0.2 s"
+          ],
+          [
+            "Healthy calls cut off",
+            "about 4 in 10"
+          ],
+          [
+            "Load on the payment service",
+            "about 1.6 times the real traffic"
+          ]
+        ],
+        "callouts": {
+          "checkout": "gave up 0.04 s too early",
+          "payment": "does the same charge twice"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges (try 1)",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges, the first try"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 after 0.24 s: too late",
+            "kind": "error",
+            "info": "Payment service → checkout service: 201 Created after 0.24 s. Checkout stopped waiting at 0.2 s"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges (try 2)",
+            "kind": "retry",
+            "info": "Checkout service → payment service: the same call again"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created · 0.17 s",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created after 0.17 s, in time"
+          }
+        ],
+        "artefact": {
+          "title": "checkout/payments.py   (too short)",
+          "text": "r = session.post(\n    \"http://10.0.2.31:8080/charges\",\n    json=charge,\n    timeout=(0.25, 0.2),    # 0.2 s to answer: p50 is already 0.18 s\n)"
+        }
+      },
+      {
+        "title": "Too long: the caller is tied up",
+        "subtitle": "A timeout of 30 s, and a payment service that stops answering",
+        "focus": [
+          "gateway",
+          "checkout",
+          "payment"
+        ],
+        "down": [
+          "payment"
+        ],
+        "text": "Now set the timeout to 30 s, a round number that looks safe, and let the payment service stop answering. Every order holds a checkout worker for 30 seconds. At 40 orders a second, all 100 workers are stuck after **2.5 seconds**.\n\nFrom then on checkout answers nobody. Carts, order history, everything the service does is waiting behind calls to a dependency that is not there. The gateway gives up after its own 5 seconds and sends a `504`.\n\nA timeout does not repair the payment service. It decides how long its trouble is carried by the caller: 1 second per call, or 30.",
+        "facts": [
+          [
+            "Timeout",
+            "30 s"
+          ],
+          [
+            "Orders",
+            "40 a second"
+          ],
+          [
+            "Checkout workers",
+            "100"
+          ],
+          [
+            "All of them waiting after",
+            "100 / 40 = 2.5 s"
+          ]
+        ],
+        "callouts": {
+          "payment": "answers nothing",
+          "checkout": "100 workers, all waiting",
+          "gateway": "gives up after 5 s: 504"
+        },
+        "badges": {
+          "checkout": "100 of 100 waiting"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges. No answer will come, and checkout waits 30 s",
+            "drop": true
+          },
+          {
+            "path": [
+              "client",
+              "gateway",
+              "checkout"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → gateway → checkout service: GET /cart. No worker is free to take it",
+            "drop": true
+          },
+          {
+            "path": [
+              "gateway",
+              "client"
+            ],
+            "label": "504 Gateway Time-out",
+            "kind": "error",
+            "info": "Gateway → customer: 504, the checkout service did not answer within 5 s"
+          }
+        ],
+        "artefact": {
+          "title": "curl -i --http1.1 https://shop.example.com/cart",
+          "text": "HTTP/1.1 504 Gateway Time-out\nServer: nginx\nContent-Type: text/html"
+        }
+      },
+      {
+        "title": "A little above the slow normal answers",
+        "subtitle": "The timeout that fits: 1 second",
+        "focus": [
+          "checkout",
+          "payment"
+        ],
+        "text": "The timeout that fits is read from the measurements. Decide how many healthy calls you accept to lose: say 1 in 1,000. That is the 99.9th percentile, 0.9 s. Add a little room and you have **1 second**.\n\nAt 1 s a healthy call is almost never cut off, and a stuck one costs a worker one second. The room matters: on a slow day all answers shift, and a timeout that sits exactly on p99.9 would turn that shift into a wave of retries.\n\nConnecting gets a limit of its own, and a much shorter one. Reaching a healthy machine in the same data centre takes milliseconds, so 0.25 s is generous. A machine that is gone is then noticed in a quarter of a second.",
+        "facts": [
+          [
+            "Accept to lose",
+            "1 healthy call in 1,000"
+          ],
+          [
+            "That is p99.9",
+            "0.90 s"
+          ],
+          [
+            "Timeout for the answer",
+            "1 s"
+          ],
+          [
+            "Timeout to connect",
+            "0.25 s"
+          ]
+        ],
+        "callouts": {
+          "checkout": "waits 1 s: just above p99.9"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges, with a timeout of 1 s"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created · 0.21 s",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created after 0.21 s"
+          }
+        ],
+        "artefact": {
+          "title": "checkout/payments.py",
+          "text": "r = session.post(\n    \"http://10.0.2.31:8080/charges\",\n    json=charge,\n    timeout=(0.25, 1.0),    # (connect, read) in seconds\n)"
+        }
+      },
+      {
+        "title": "How many tries: each one is more load",
+        "subtitle": "Cheap on a good day, expensive on a bad one",
+        "focus": [
+          "gateway",
+          "checkout",
+          "payment"
+        ],
+        "text": "A retry costs the payment service one more call, so count what the tries cost on a good day and on a bad one.\n\nOn a good day 1 call in 1,000 times out and is sent again: 0.1% more traffic. Three tries make a rare failure invisible for almost nothing. On a bad day every call fails, and three tries are **three times the traffic**, sent to a service that is already struggling.\n\nSo keep the number small: two or three tries, never ten. And check that they fit into the time the customer has. Three tries of 1 s and a wait of 0.5 s are 3.5 s, inside the 5 s the gateway allows.",
+        "facts": [
+          [
+            "Good day",
+            "1 call in 1,000 is retried: 0.1% more load"
+          ],
+          [
+            "Bad day",
+            "every call, 3 tries: 3 times the load"
+          ],
+          [
+            "Worst case for one order",
+            "3 × 1 s + 0.5 s = 3.5 s"
+          ],
+          [
+            "The gateway allows",
+            "5 s"
+          ]
+        ],
+        "callouts": {
+          "checkout": "3 tries at most",
+          "payment": "pays for every retry",
+          "gateway": "waits 5 s for the order"
+        },
+        "artefact": {
+          "title": "/etc/nginx/conf.d/shop.conf   (on the gateway)",
+          "text": "location /orders {\n    proxy_pass            http://10.0.1.21:8000;\n    proxy_connect_timeout 1s;\n    proxy_read_timeout    5s;     # the default is 60s\n    proxy_next_upstream   off;    # the gateway itself never retries\n}"
+        }
+      },
+      {
+        "title": "Retries at two layers multiply",
+        "subtitle": "Checkout tries 3 times. So does the payment service",
+        "show": [
+          "bank"
+        ],
+        "focus": [
+          "checkout",
+          "payment",
+          "bank"
+        ],
+        "text": "The payment service has a dependency of its own: the bank's API. Its developers were careful too, and wrapped that call in three tries.\n\nNow the bank gets slow. The payment service tries the bank three times and then fails. Checkout sees a failed call and sends it again, and the payment service tries the bank three more times. One order: 3 × 3 = **9 calls at the bank**. If the shop's app also retried three times, it would be 27.\n\nEach team did something reasonable, and together they built a machine that multiplies load at the worst moment. The rule is to retry at **one layer**. Here the team keeps the retry in checkout and removes it from the payment service, which now reports a failed bank call upwards as a `503`.",
+        "facts": [
+          [
+            "Checkout tries",
+            "3"
+          ],
+          [
+            "The payment service tries the bank",
+            "3 times for each call"
+          ],
+          [
+            "Calls at the bank for one order",
+            "3 × 3 = 9"
+          ],
+          [
+            "With a third layer",
+            "27"
+          ]
+        ],
+        "callouts": {
+          "bank": "one order, nine calls",
+          "payment": "tries the bank 3 times",
+          "checkout": "sends all of that 3 times"
+        },
+        "badges": {
+          "bank": "9 calls for 1 order"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges (try 1)",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges, the first try"
+          },
+          {
+            "path": [
+              "payment",
+              "bank"
+            ],
+            "label": "charge (try 1 of 3)",
+            "kind": "request",
+            "info": "Payment service → bank API: charge the card. The bank is slow and this times out",
+            "drop": true
+          },
+          {
+            "path": [
+              "payment",
+              "bank"
+            ],
+            "label": "charge (try 2 of 3)",
+            "kind": "retry",
+            "info": "Payment service → bank API: the same charge again. It times out too",
+            "drop": true
+          },
+          {
+            "path": [
+              "payment",
+              "bank"
+            ],
+            "label": "charge (try 3 of 3)",
+            "kind": "retry",
+            "info": "Payment service → bank API: a third time, and a third timeout",
+            "drop": true
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "503 Service Unavailable",
+            "kind": "error",
+            "info": "Payment service → checkout service: 503, the bank did not answer"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges (try 2)",
+            "kind": "retry",
+            "info": "Checkout service → payment service: the same call again, which starts three more calls to the bank"
+          }
+        ],
+        "artefact": {
+          "title": "Two retry policies, written by two teams",
+          "text": "# checkout/payments.py: checkout calls the payment service\nretry = Retry(total=2, allowed_methods=[\"POST\"], backoff_factor=0.25)\n\n// BankClient.java: the payment service calls the bank\n@Retryable(maxAttempts = 3, backoff = @Backoff(delay = 200, multiplier = 2))\npublic Charge charge(ChargeRequest request) { ... }"
+        }
+      },
+      {
+        "title": "One deadline for the whole request",
+        "subtitle": "Nobody should work for a customer who has left",
+        "focus": [
+          "gateway",
+          "checkout",
+          "payment"
+        ],
+        "text": "The gateway answers the customer within 5 seconds, with a `504` if it must. But a timeout only stops the waiting. The work behind it goes on: checkout may be in its third try and the payment service in the middle of a charge, for a customer who has already been shown an error.\n\nThe cure is a **deadline**: one time limit for the whole request, set where it enters. Every service passes on what is left of it. A call that arrives with too little time left is refused at once, and each inner timeout is cut down to the time that remains.\n\ngRPC has deadlines built in: a call carries its deadline to the server. Over plain HTTP it is a header that the services agree on, and a few lines of code.",
+        "facts": [
+          [
+            "Deadline",
+            "5 s, counted from the gateway"
+          ],
+          [
+            "Each service",
+            "passes on the time that is left"
+          ],
+          [
+            "Too little time left",
+            "refuse at once, do no work"
+          ]
+        ],
+        "callouts": {
+          "gateway": "starts the clock: 5 s",
+          "checkout": "passes on what is left",
+          "payment": "does no work nobody waits for"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → gateway → checkout service: POST /orders. The customer waits 5 s at most"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges · 4.9 s left",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges, with the header X-Deadline-Ms: 4900"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created, well inside the deadline"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout service → gateway → customer: 201 Created"
+          }
+        ],
+        "artefact": {
+          "title": "checkout/payments.py   (with a deadline)",
+          "text": "def charge(order, deadline):          # deadline: time.monotonic() + 5.0\n    left = deadline - time.monotonic()\n    if left < 0.3:                    # no time for a useful answer\n        raise DeadlineExceeded()      # stop here: nobody is waiting\n    return session.post(\n        \"http://10.0.2.31:8080/charges\",\n        json=order.charge,\n        headers={\"X-Deadline-Ms\": str(int(left * 1000))},\n        timeout=(0.25, min(1.0, left)),\n    )"
+        }
+      },
+      {
+        "title": "Three numbers that fit inside each other",
+        "subtitle": "What to write down for every call between services",
+        "text": "For every call from one service to another, write down three numbers and check them against each other.\n\nThe **timeout**: a little above the dependency's slow normal answers, taken from measurements. Too short fails good calls and adds load. Too long hands the dependency's trouble to the caller. The **tries**: two or three, with backoff and jitter, at one layer only, because layers multiply. The **deadline**: the time the customer will wait, with every inner timeout and every try inside it.\n\nNone of these numbers stays right for ever. Answer times change as a service grows, so check the numbers again whenever the measurements move.",
+        "facts": [
+          [
+            "Timeout",
+            "1 s: just above p99.9 of 0.9 s"
+          ],
+          [
+            "Tries",
+            "3, in checkout only, with backoff and jitter"
+          ],
+          [
+            "Deadline",
+            "5 s for the whole order"
+          ],
+          [
+            "Worst case",
+            "3.5 s, inside the 5 s"
+          ]
+        ],
+        "callouts": {
+          "gateway": "deadline: 5 s",
+          "checkout": "timeout 1 s, 3 tries",
+          "payment": "calls the bank once"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → gateway → checkout service: POST /orders"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Checkout service → payment service: POST /charges, timeout 1 s, 3 tries at most"
+          },
+          {
+            "path": [
+              "payment",
+              "bank"
+            ],
+            "label": "charge",
+            "kind": "request",
+            "info": "Payment service → bank API: charge the card, tried once"
+          },
+          {
+            "path": [
+              "bank",
+              "payment"
+            ],
+            "label": "approved",
+            "kind": "response",
+            "info": "Bank API → payment service: the charge is approved"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Payment service → checkout service: 201 Created"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout service → gateway → customer: 201 Created"
+          }
+        ]
+      }
+    ]
+  }
+]

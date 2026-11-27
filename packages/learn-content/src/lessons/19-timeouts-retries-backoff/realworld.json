@@ -1,0 +1,548 @@
+{
+  "parts": [
+    "lb",
+    "server1",
+    "server2",
+    "server3",
+    "db"
+  ],
+  "where": "Timeouts and retries sit on every arrow of the map: wherever one part calls another, the caller decides how long to wait and when to try again.",
+  "company": "Amazon Web Services",
+  "system": "The retries built into the AWS SDKs",
+  "headline": "Every AWS SDK retries failed calls for you: few tries, random growing waits and a budget, so that many clients cannot flood a service in trouble.",
+  "story": "An **AWS SDK** is the library a program uses to call AWS. In its standard mode it makes up to **3 attempts**, waits a random time with a doubling upper bound between them, and keeps a **retry quota** of 500 tokens that stops retries when most calls fail. Amazon's engineers give the reason: in a stack five services deep, three tries at each layer multiply the load on the bottom one by 243.",
+  "facts": [
+    [
+      "Attempts in standard mode",
+      "3: one request, up to two retries"
+    ],
+    [
+      "Wait before a retry",
+      "random(0, 1) × min(20 s, base × 2^retry)"
+    ],
+    [
+      "Retry quota",
+      "a token bucket of 500 tokens"
+    ],
+    [
+      "Five layers, three tries each",
+      "243 times the load (2019 article)"
+    ]
+  ],
+  "takeaway": "A retry helps one caller and costs the service extra work, so the caller's library limits it: few tries, random growing waits, and a budget.",
+  "sources": [
+    {
+      "label": "Amazon Builders' Library: Timeouts, retries, and backoff with jitter (2019)",
+      "url": "https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/"
+    },
+    {
+      "label": "AWS SDKs and Tools Reference Guide: Retry behavior",
+      "url": "https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html"
+    },
+    {
+      "label": "AWS Architecture Blog: Exponential Backoff And Jitter (2015)",
+      "url": "https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/"
+    },
+    {
+      "label": "AWS Developer Blog: Introducing Retry Throttling (2016)",
+      "url": "https://aws.amazon.com/blogs/developer/introducing-retry-throttling/"
+    }
+  ],
+  "asOf": "2026",
+  "scene": {
+    "nodes": [
+      {
+        "id": "app",
+        "type": "service",
+        "pos": [
+          -7.5,
+          0,
+          1
+        ],
+        "label": "YOUR APPLICATION",
+        "info": "Your own program, running anywhere. It calls AWS through an AWS SDK, for example the SDK for Python (Boto3) or the SDK for Java."
+      },
+      {
+        "id": "sdk",
+        "type": "gateway",
+        "pos": [
+          -2.5,
+          0,
+          0
+        ],
+        "label": "AWS SDK",
+        "info": "The library inside your program that sends each request to AWS. It sorts every failure, waits, and retries: in standard mode up to 3 attempts in all."
+      },
+      {
+        "id": "quota",
+        "type": "ratelimiter",
+        "pos": [
+          -2.5,
+          0,
+          -4.2
+        ],
+        "label": "RETRY QUOTA",
+        "info": "A token bucket inside the SDK client: 500 tokens when full. Every retry takes tokens out and every success puts some back. When it is empty, the SDK stops retrying."
+      },
+      {
+        "id": "aws",
+        "type": "cloud",
+        "pos": [
+          4.5,
+          0,
+          0
+        ],
+        "label": "AWS SERVICE ENDPOINT",
+        "info": "The address of the AWS service being called. It answers each request, or fails it with an error such as HTTP 503."
+      },
+      {
+        "id": "others",
+        "type": "client",
+        "pos": [
+          1,
+          0,
+          4.6
+        ],
+        "label": "1,000 OTHER CLIENTS",
+        "info": "Other programs that call the same service through SDK clients of their own. Each keeps its own retry quota: it is not shared across processes or hosts."
+      }
+    ],
+    "edges": [
+      [
+        "app",
+        "sdk"
+      ],
+      [
+        "sdk",
+        "aws"
+      ],
+      [
+        "sdk",
+        "quota"
+      ],
+      [
+        "others",
+        "aws"
+      ]
+    ]
+  },
+  "walk": {
+    "id": "real",
+    "title": "How an AWS SDK retries a failed call",
+    "level": "associate",
+    "summary": "Follow one call from a program through the AWS SDK: which failures it retries, how long it waits, and what makes it stop.",
+    "steps": [
+      {
+        "title": "Your code makes one call. The SDK does the rest",
+        "subtitle": "Timeouts and retries live in the client library",
+        "show": [
+          "app",
+          "sdk",
+          "aws"
+        ],
+        "text": "A program does not talk to AWS directly. It calls a function of an **AWS SDK**, and the SDK sends the request to the service's endpoint. If the request fails in a way that may pass, the SDK sends it again by itself. Your code sees one call and one result.\n\nAmazon's own rule comes first: set a timeout on any remote call. For the value, its engineers take a rate of false timeouts they accept, such as 0.1%, and read the matching percentile of the service's answer times: p99.9.",
+        "facts": [
+          [
+            "Retry mode",
+            "standard, recommended for all workloads"
+          ],
+          [
+            "Max attempts",
+            "3: one request, up to two retries"
+          ],
+          [
+            "Amazon's timeout rule",
+            "p99.9, for 0.1% false timeouts (2019)"
+          ]
+        ],
+        "callouts": {
+          "sdk": "sends, waits and retries for you"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "sdk"
+            ],
+            "label": "one API call",
+            "kind": "request",
+            "info": "Your application → AWS SDK: one call to an AWS service"
+          },
+          {
+            "path": [
+              "sdk",
+              "aws"
+            ],
+            "label": "attempt 1",
+            "kind": "request",
+            "info": "AWS SDK → AWS service endpoint: the request, attempt 1"
+          }
+        ]
+      },
+      {
+        "title": "The service answers 503. Is it worth a retry?",
+        "subtitle": "The SDK sorts every error into one of three kinds",
+        "focus": [
+          "sdk",
+          "aws"
+        ],
+        "text": "The first attempt fails with an HTTP `503`. The SDK does not retry blindly: it first sorts the error into one of three kinds.\n\n**Transient** errors may be gone in a moment: a 500, 502, 503 or 504, a connection reset, a socket timeout. They are retried soon. **Throttling** errors mean the service asked the client to slow down, so the SDK waits longer. Everything else, such as a `ValidationException`, is **not retried**: the same request would fail the same way.",
+        "facts": [
+          [
+            "Transient",
+            "HTTP 500, 502, 503, 504, reset, timeout"
+          ],
+          [
+            "Throttling",
+            "ThrottlingException and similar"
+          ],
+          [
+            "Not retried",
+            "ValidationException, AccessDeniedException"
+          ]
+        ],
+        "callouts": {
+          "sdk": "503: transient, may be retried"
+        },
+        "packets": [
+          {
+            "path": [
+              "aws",
+              "sdk"
+            ],
+            "label": "HTTP 503",
+            "kind": "error",
+            "info": "AWS service endpoint → AWS SDK: HTTP 503, a transient error"
+          }
+        ]
+      },
+      {
+        "title": "Before retrying, it asks the retry quota",
+        "subtitle": "A token bucket that empties when most calls fail",
+        "show": [
+          "quota"
+        ],
+        "focus": [
+          "sdk",
+          "quota"
+        ],
+        "text": "Before it retries, the SDK checks its **retry quota**: a token bucket that starts with 500 tokens. Every retry takes tokens out. A success puts tokens back.\n\nOn a normal day almost every request succeeds, the bucket stays full and the quota is never noticed. It is there for the bad day, when most requests fail and the retries of many clients would add load to a service that is already in trouble. AWS added this to the SDK for Java in 2016.",
+        "facts": [
+          [
+            "Bucket",
+            "500 tokens when full"
+          ],
+          [
+            "A retry",
+            "takes tokens out"
+          ],
+          [
+            "A success",
+            "puts tokens back"
+          ],
+          [
+            "In the AWS SDK since",
+            "2016"
+          ]
+        ],
+        "callouts": {
+          "quota": "full: this retry is allowed"
+        },
+        "badges": {
+          "quota": "500 tokens"
+        },
+        "packets": [
+          {
+            "path": [
+              "sdk",
+              "quota"
+            ],
+            "label": "may I retry?",
+            "kind": "internal",
+            "info": "AWS SDK → retry quota: are there tokens for one more retry?"
+          },
+          {
+            "path": [
+              "quota",
+              "sdk"
+            ],
+            "label": "yes",
+            "kind": "response",
+            "info": "Retry quota → AWS SDK: yes, tokens taken"
+          }
+        ]
+      },
+      {
+        "title": "It waits a random time, then tries again",
+        "subtitle": "Exponential backoff with full jitter",
+        "focus": [
+          "sdk",
+          "aws"
+        ],
+        "text": "The SDK does not retry at once. It waits a random time between zero and a limit, and the limit doubles with every retry. AWS calls this exponential backoff with **full jitter**. No wait is ever longer than 20 seconds.\n\nIn the reference guide's own example the base is 50 ms for a transient error. Attempt 2 comes after up to 50 ms and fails again with a 503. Attempt 3 comes after up to 100 ms and succeeds. Your code gets its result and never sees the two failures.",
+        "facts": [
+          [
+            "Wait",
+            "random(0, 1) × min(20 s, base × 2^retry)"
+          ],
+          [
+            "Base, transient error",
+            "50 ms (2026 guide)"
+          ],
+          [
+            "Base, throttling",
+            "1,000 ms (2026 guide)"
+          ]
+        ],
+        "callouts": {
+          "sdk": "waits 0 to 50 ms, then 0 to 100 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "sdk",
+              "aws"
+            ],
+            "label": "attempt 2",
+            "kind": "retry",
+            "info": "AWS SDK → AWS service endpoint: attempt 2, after a random wait of up to 50 ms"
+          },
+          {
+            "path": [
+              "aws",
+              "sdk"
+            ],
+            "label": "HTTP 503",
+            "kind": "error",
+            "info": "AWS service endpoint → AWS SDK: HTTP 503 again"
+          },
+          {
+            "path": [
+              "sdk",
+              "aws"
+            ],
+            "label": "attempt 3",
+            "kind": "retry",
+            "info": "AWS SDK → AWS service endpoint: attempt 3, after a random wait of up to 100 ms"
+          },
+          {
+            "path": [
+              "aws",
+              "sdk"
+            ],
+            "label": "success",
+            "kind": "response",
+            "info": "AWS service endpoint → AWS SDK: the request succeeded"
+          },
+          {
+            "path": [
+              "sdk",
+              "app"
+            ],
+            "label": "the result",
+            "kind": "response",
+            "info": "AWS SDK → your application: the result of the one call you made"
+          }
+        ],
+        "artefact": {
+          "title": "AWS SDKs and Tools Reference Guide: the backoff formula",
+          "text": "delay = random(0, 1) × min(20,000 ms, base_delay × 2^retry)\n\nAttempt 1   initial request             HTTP 503\nAttempt 2   after random(0, 50 ms)      HTTP 503\nAttempt 3   after random(0, 100 ms)     succeeds"
+        }
+      },
+      {
+        "title": "Why random: a thousand clients fail at once",
+        "subtitle": "Jitter turns a spike of retries into a trickle",
+        "show": [
+          "others"
+        ],
+        "focus": [
+          "others",
+          "aws"
+        ],
+        "text": "Your program is not the only client. Suppose 1,000 clients all get a 503 at the same moment. With a fixed wait, all 1,000 would retry at the same moment too, and hit the service as one new spike.\n\nWith full jitter each client picks its own random wait, so the first retries are spread evenly across the 50 ms window. Marc Brooker of AWS showed the effect in a simulation in 2015: with 100 clients competing for one database row, adding jitter cut the number of calls by more than half.",
+        "facts": [
+          [
+            "Fixed wait",
+            "1,000 retries in the same instant"
+          ],
+          [
+            "Full jitter",
+            "spread evenly over the 50 ms window"
+          ],
+          [
+            "2015 simulation, 100 clients",
+            "jitter cut the calls by more than half"
+          ]
+        ],
+        "callouts": {
+          "others": "each picks its own random wait"
+        },
+        "packets": [
+          {
+            "path": [
+              "others",
+              "aws"
+            ],
+            "label": "retry, after 7 ms",
+            "kind": "retry",
+            "info": "One other client → AWS service endpoint: its retry, after a random 7 ms"
+          },
+          {
+            "path": [
+              "others",
+              "aws"
+            ],
+            "label": "retry, after 23 ms",
+            "kind": "retry",
+            "info": "Another client → AWS service endpoint: its retry, after a random 23 ms"
+          },
+          {
+            "path": [
+              "others",
+              "aws"
+            ],
+            "label": "retry, after 41 ms",
+            "kind": "retry",
+            "info": "A third client → AWS service endpoint: its retry, after a random 41 ms"
+          }
+        ]
+      },
+      {
+        "title": "On a bad day the SDK stops retrying",
+        "subtitle": "An empty quota means: fail fast, and add no load",
+        "focus": [
+          "sdk",
+          "quota",
+          "aws"
+        ],
+        "text": "Now suppose most requests keep failing. Every retry drains the quota and hardly any success refills it. When it reaches zero, the SDK returns errors to your code straight away, without retrying.\n\nYour program fails fast and its threads and connections are free again, and the service gets less retry traffic, which helps it recover. When requests start to succeed, the bucket refills and retries resume. In a 2016 test of the SDK for Java, a client without this limit kept retrying at full pace even when every request failed.",
+        "facts": [
+          [
+            "Quota at zero",
+            "the error goes straight to your code"
+          ],
+          [
+            "When requests succeed again",
+            "the bucket refills, retries resume"
+          ],
+          [
+            "2016 test of the SDK for Java",
+            "30 minutes, errors raised to 100%"
+          ]
+        ],
+        "callouts": {
+          "quota": "empty: no more retries",
+          "sdk": "returns the error at once"
+        },
+        "badges": {
+          "quota": "0 tokens",
+          "aws": "most requests fail"
+        },
+        "packets": [
+          {
+            "path": [
+              "sdk",
+              "aws"
+            ],
+            "label": "attempt 1",
+            "kind": "request",
+            "info": "AWS SDK → AWS service endpoint: a new request, attempt 1"
+          },
+          {
+            "path": [
+              "aws",
+              "sdk"
+            ],
+            "label": "HTTP 503",
+            "kind": "error",
+            "info": "AWS service endpoint → AWS SDK: HTTP 503"
+          },
+          {
+            "path": [
+              "sdk",
+              "quota"
+            ],
+            "label": "may I retry?",
+            "kind": "internal",
+            "info": "AWS SDK → retry quota: are there tokens for a retry?"
+          },
+          {
+            "path": [
+              "quota",
+              "sdk"
+            ],
+            "label": "no: empty",
+            "kind": "error",
+            "info": "Retry quota → AWS SDK: no tokens left"
+          },
+          {
+            "path": [
+              "sdk",
+              "app"
+            ],
+            "label": "error, no retry",
+            "kind": "error",
+            "info": "AWS SDK → your application: the error, returned without a retry"
+          }
+        ]
+      },
+      {
+        "title": "One layer retries, not five",
+        "subtitle": "Why Amazon keeps the retry in a single place",
+        "text": "The SDK is one layer, and real systems have several. Amazon's engineers describe a call that passes through a stack five services deep and ends at a database, with three tries at each layer. When the database starts to fail, the tries multiply: 3, 9, 27, 81, **243 times** the load, \"making it unlikely to ever recover\".\n\nSo their practice is to retry at a single point in the stack. For your program that means: if the SDK already retries, do not wrap its call in a retry loop of your own.",
+        "facts": [
+          [
+            "Five layers, three tries each",
+            "243 times the load on the database"
+          ],
+          [
+            "Amazon's practice",
+            "retry at a single point in the stack"
+          ]
+        ],
+        "callouts": {
+          "sdk": "the one place that retries",
+          "app": "no retry loop of its own"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "sdk"
+            ],
+            "label": "one API call",
+            "kind": "request",
+            "info": "Your application → AWS SDK: one call, with no retry loop around it"
+          },
+          {
+            "path": [
+              "sdk",
+              "aws"
+            ],
+            "label": "attempt 1",
+            "kind": "request",
+            "info": "AWS SDK → AWS service endpoint: the request, attempt 1"
+          },
+          {
+            "path": [
+              "aws",
+              "sdk"
+            ],
+            "label": "success",
+            "kind": "response",
+            "info": "AWS service endpoint → AWS SDK: the request succeeded"
+          },
+          {
+            "path": [
+              "sdk",
+              "app"
+            ],
+            "label": "the result",
+            "kind": "response",
+            "info": "AWS SDK → your application: the result"
+          }
+        ]
+      }
+    ]
+  }
+}

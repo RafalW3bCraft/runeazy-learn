@@ -1,0 +1,88 @@
+[
+  {
+    "do": ["Press play and let the caches fill from empty."],
+    "watch": ["Local hit rate", "Redis hit rate", "Database reads / s", "Average fetch time"],
+    "see": [
+      "Over about 45 seconds **Local hit rate** on each **APP SERVER** climbs to about 60%.",
+      "**Redis hit rate** on the **SHARED CACHE (REDIS)** climbs to about 70%, and **Database reads / s** stays under 1.",
+      "Green packets that stop at an app server never cross the network.",
+      "**Average fetch time** on **SHOPPERS** falls to well under 1 ms."
+    ],
+    "why": "Each layer only sees what the one in front of it missed. The local caches take the popular products, Redis takes most of the rest, and only the misses of both reach the database: 0.4 x 0.3 is about 12% at first, and less as Redis warms up.",
+    "wait": 45,
+    "idea": "Misses multiply",
+    "expect": [
+      { "stat": "Local hit rate", "node": "app2", "goes": "above", "value": 30 },
+      { "stat": "Redis hit rate", "goes": "above", "value": 45 },
+      { "stat": "Database reads / s", "goes": "below", "value": 1.5 },
+      { "stat": "Average fetch time", "goes": "below", "value": 1.4 }
+    ]
+  },
+  {
+    "do": ["Turn off **In-process cache**."],
+    "watch": ["Redis reads / s", "Average fetch time", "Redis hit rate"],
+    "see": [
+      "Every read now crosses the network to Redis.",
+      "**Redis reads / s** rises to match **Traffic**, about 6.",
+      "**Average fetch time** rises to about 1.1 ms or more.",
+      "Redis's own hit rate goes up, because it now sees the popular items too."
+    ],
+    "why": "A local hit is a lookup in the process's own memory, about 100 ns. Without it, even the most popular product costs a network round trip of about 1 ms, on every read.",
+    "wait": 20,
+    "idea": "In-process cache",
+    "expect": [
+      { "stat": "Redis reads / s", "goes": "up" },
+      { "stat": "Redis reads / s", "goes": "above", "value": 5 },
+      { "stat": "Average fetch time", "goes": "above", "value": 0.9 }
+    ]
+  },
+  {
+    "do": ["Turn **In-process cache** back on.", "Set **Price changes** to 60 / min and **Local TTL** to 60 s."],
+    "watch": ["Stale pages", "Local hit rate"],
+    "see": [
+      "Orange answers start to come straight back from the app servers: those are old prices from a copy the server kept.",
+      "**Stale pages** on **SHOPPERS** climbs past 10%, often 20% or more."
+    ],
+    "why": "A price change deletes the key from Redis and from app server 1's own memory. Servers 2 and 3 are never told, so each keeps serving its old copy until its 60-second TTL runs out.",
+    "wait": 40,
+    "idea": "Stale local copies",
+    "expect": [
+      { "stat": "Stale pages", "goes": "up" },
+      { "stat": "Stale pages", "goes": "above", "value": 10 }
+    ]
+  },
+  {
+    "do": ["Turn on **Invalidate over pub/sub**."],
+    "watch": ["Stale pages", "Local hit rate"],
+    "see": [
+      "The servers restart with the new code, so their caches start empty.",
+      "Now each price change is followed by blue messages from **SHARED CACHE (REDIS)** to the other two servers, which drop their copy at once.",
+      "**Stale pages** falls to about 0."
+    ],
+    "why": "The writer deletes the key from Redis, then publishes it on cache:invalidate. Every server subscribes to that channel, so every copy goes within a millisecond or so, and the next read fetches the new price.",
+    "then": "Turn it off again and try **Local TTL** at 2 s instead: stale pages fall too, but so does the **Local hit rate**.",
+    "wait": 30,
+    "idea": "Pub/sub and short TTLs",
+    "expect": [
+      { "stat": "Stale pages", "goes": "below", "value": 3 }
+    ]
+  },
+  {
+    "do": ["Turn pub/sub off.", "Set **What is cached** to **Per-user carts**."],
+    "watch": ["Local hit rate", "Database reads / s", "Average fetch time"],
+    "see": [
+      "300 shoppers, each reading only their own cart.",
+      "**Local hit rate** falls below 20%, and the local caches fill with carts nobody asks for again on that server.",
+      "**Database reads / s** rises above 2 while Redis warms up.",
+      "**Average fetch time** rises above 2.5 ms."
+    ],
+    "why": "A cart is read by one shopper, whose requests are spread over three servers, and each server holds only 20 entries. So the same cart rarely comes back to the same server while its copy is still there: the local layer costs memory and saves almost nothing.",
+    "wait": 30,
+    "idea": "When a local layer pays",
+    "expect": [
+      { "stat": "Local hit rate", "node": "app2", "goes": "below", "value": 20 },
+      { "stat": "Database reads / s", "goes": "above", "value": 2 },
+      { "stat": "Average fetch time", "goes": "above", "value": 2.5 }
+    ]
+  }
+]

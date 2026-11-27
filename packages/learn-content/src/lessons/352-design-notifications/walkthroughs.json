@@ -1,0 +1,889 @@
+[
+  {
+    "id": "baseline",
+    "title": "Order shipped, tagged",
+    "summary": "n-77 goes to 8 users. Two sends time out and are retried, but the tag makes each retry replace the first copy: 8 notifications for 8 people.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "n-77 goes to 8 users. Two sends time out and are retried, but the tag makes each retry replace the first copy: 8 notifications for 8 people. The notification is fanned out through a queue; workers check preferences, send through FCM and retry timeouts with backoff.",
+      "facts": [
+        [
+          "Recipients",
+          "8"
+        ],
+        [
+          "Replace by tag",
+          "On"
+        ],
+        [
+          "Notifications shown",
+          "8"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One request, stored once",
+        "subtitle": "n-77 to 8 users.",
+        "show": [
+          "api",
+          "queue"
+        ],
+        "focus": [
+          "api",
+          "queue"
+        ],
+        "text": "The order service asks the **notify API** to send n-77, \"your order has shipped\", to **8 users**. The API stores the notification once with its id and puts 8 messages on the **send queue**, one per recipient, partitioned by user id so any worker can take any message.",
+        "callouts": {
+          "queue": "8 messages"
+        },
+        "facts": [
+          [
+            "Recipients",
+            "8"
+          ],
+          [
+            "Notification",
+            "n-77"
+          ]
+        ],
+        "artefact": {
+          "title": "Request",
+          "text": "POST /notifications\n{ \"id\": \"n-77\", \"category\": \"orders\",\n  \"users\": [1..8], \"title\": \"Your order has shipped\" }"
+        },
+        "packets": [
+          {
+            "path": [
+              "api",
+              "queue"
+            ],
+            "label": "n-77 to 8 users",
+            "kind": "request",
+            "info": "Stored once, fanned out to one message per user."
+          }
+        ]
+      },
+      {
+        "title": "Preferences and tokens",
+        "subtitle": "Allowed? Which devices?",
+        "show": [
+          "worker",
+          "prefs"
+        ],
+        "focus": [
+          "queue",
+          "worker",
+          "prefs"
+        ],
+        "text": "A **delivery worker** takes each message and reads the user’s **preferences**: order updates are allowed, it is not quiet hours, and these are the device tokens. One user still has a token for an old phone the app was removed from; the worker does not know that yet.",
+        "callouts": {
+          "prefs": "orders: on"
+        },
+        "facts": [
+          [
+            "Category",
+            "orders"
+          ]
+        ],
+        "artefact": {
+          "title": "Preferences (PostgreSQL)",
+          "text": "SELECT token FROM devices d\n  JOIN prefs p USING (user_id)\n WHERE user_id = 4 AND p.orders;\n-- 2 rows"
+        },
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "worker",
+              "prefs"
+            ],
+            "label": "prefs for user 4",
+            "kind": "internal",
+            "info": "Category, quiet hours and tokens."
+          }
+        ]
+      },
+      {
+        "title": "Send through the provider",
+        "subtitle": "One HTTP request per device.",
+        "show": [
+          "provider",
+          "phones"
+        ],
+        "focus": [
+          "worker",
+          "provider",
+          "phones"
+        ],
+        "text": "The worker sends each push to the **push provider**, Firebase Cloud Messaging, with the tag `n-77` on every attempt. The provider accepts it and delivers it to the **phone** when it is reachable. The old phone’s token comes back 404 UNREGISTERED and is deleted.",
+        "callouts": {
+          "provider": "8 accepted"
+        },
+        "facts": [
+          [
+            "Pushes sent first time",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "Push request (FCM HTTP v1)",
+          "text": "POST /v1/projects/shop/messages:send\n{ \"message\": { \"token\": \"f9Kq...\",\n  \"notification\": { \"title\": \"Your order has shipped\" },\n  \"android\": { \"notification\": { \"tag\": \"n-77\" } },\n  \"apns\": { \"headers\": { \"apns-collapse-id\": \"n-77\" } } } }"
+        },
+        "packets": [
+          {
+            "path": [
+              "worker",
+              "provider",
+              "phones"
+            ],
+            "label": "push n-77",
+            "kind": "request",
+            "info": "The provider delivers the push."
+          },
+          {
+            "path": [
+              "provider",
+              "worker"
+            ],
+            "label": "404 UNREGISTERED",
+            "kind": "error",
+            "info": "The old phone’s token is dead."
+          }
+        ]
+      },
+      {
+        "title": "Two sends time out",
+        "subtitle": "Delivered or not? The worker cannot tell.",
+        "show": [],
+        "focus": [
+          "worker",
+          "provider"
+        ],
+        "text": "**2 of the sends** get no answer before the 10-second deadline. The provider may have accepted them, or not; the worker cannot know. It retries both after a short backoff, which brings the total to **10 pushes sent** for 8 users. Retrying is right; the question is what the phone does with a copy it already has.",
+        "callouts": {
+          "worker": "2 retries"
+        },
+        "facts": [
+          [
+            "Retries",
+            "2"
+          ],
+          [
+            "Pushes sent",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "send n-77 user=1 err=\"context deadline exceeded\" retry_in=0.7s\nsend n-77 user=2 err=\"context deadline exceeded\" retry_in=1.4s"
+        },
+        "packets": [
+          {
+            "path": [
+              "worker",
+              "provider"
+            ],
+            "label": "push n-77",
+            "kind": "request",
+            "info": "No answer in time."
+          },
+          {
+            "path": [
+              "provider",
+              "worker"
+            ],
+            "label": "timeout",
+            "kind": "error",
+            "info": "Ambiguous: maybe delivered."
+          },
+          {
+            "path": [
+              "worker",
+              "provider",
+              "phones"
+            ],
+            "label": "retry n-77",
+            "kind": "retry",
+            "info": "Sent again."
+          }
+        ]
+      },
+      {
+        "title": "What the phones show",
+        "subtitle": "Replaced or repeated.",
+        "show": [],
+        "focus": [
+          "phones"
+        ],
+        "text": "Both first attempts had in fact arrived. The retries carry the same tag, so each one **replaces** the notification already in the tray. Every user sees exactly one: **8 notifications shown**.",
+        "callouts": {
+          "phones": "Notifications shown: 8"
+        },
+        "facts": [
+          [
+            "Notifications shown",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "Phone tray, user 1",
+          "text": "Your order has shipped    (tag n-77, replaced once)"
+        },
+        "packets": [
+          {
+            "path": [
+              "provider",
+              "phones"
+            ],
+            "label": "retry n-77",
+            "kind": "retry",
+            "info": "The second copy reaches the phone."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Fan out, check, send, retry safely.",
+        "text": "The **notify API** stores n-77 once and fans it out on the **send queue**; **delivery workers** check **preferences** and tokens, send through the **push provider**, delete dead tokens and retry timeouts with backoff. With 8 recipients and 2 retries, 10 pushes are sent and phones show 8 notifications.",
+        "callouts": {
+          "worker": "retries are safe with a tag"
+        },
+        "facts": [
+          [
+            "Pushes sent",
+            "10"
+          ],
+          [
+            "Notifications shown",
+            "8"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "api",
+              "queue",
+              "worker"
+            ],
+            "label": "n-78",
+            "kind": "request",
+            "info": "The next notification fans out."
+          },
+          {
+            "path": [
+              "worker",
+              "provider",
+              "phones"
+            ],
+            "label": "push",
+            "kind": "request",
+            "info": "And is delivered."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "no-tag",
+    "title": "Retries without a tag",
+    "summary": "The same send without a tag: the two retried pushes show as second notifications, so 10 alerts reach 8 people.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "The same send without a tag: the two retried pushes show as second notifications, so 10 alerts reach 8 people. The notification is fanned out through a queue; workers check preferences, send through FCM and retry timeouts with backoff.",
+      "facts": [
+        [
+          "Recipients",
+          "8"
+        ],
+        [
+          "Replace by tag",
+          "Off"
+        ],
+        [
+          "Notifications shown",
+          "10"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One request, stored once",
+        "subtitle": "n-77 to 8 users.",
+        "show": [
+          "api",
+          "queue"
+        ],
+        "focus": [
+          "api",
+          "queue"
+        ],
+        "text": "The order service asks the **notify API** to send n-77, \"your order has shipped\", to **8 users**. The API stores the notification once with its id and puts 8 messages on the **send queue**, one per recipient, partitioned by user id so any worker can take any message.",
+        "callouts": {
+          "queue": "8 messages"
+        },
+        "facts": [
+          [
+            "Recipients",
+            "8"
+          ],
+          [
+            "Notification",
+            "n-77"
+          ]
+        ],
+        "artefact": {
+          "title": "Request",
+          "text": "POST /notifications\n{ \"id\": \"n-77\", \"category\": \"orders\",\n  \"users\": [1..8], \"title\": \"Your order has shipped\" }"
+        },
+        "packets": [
+          {
+            "path": [
+              "api",
+              "queue"
+            ],
+            "label": "n-77 to 8 users",
+            "kind": "request",
+            "info": "Stored once, fanned out to one message per user."
+          }
+        ]
+      },
+      {
+        "title": "Preferences and tokens",
+        "subtitle": "Allowed? Which devices?",
+        "show": [
+          "worker",
+          "prefs"
+        ],
+        "focus": [
+          "queue",
+          "worker",
+          "prefs"
+        ],
+        "text": "A **delivery worker** takes each message and reads the user’s **preferences**: order updates are allowed, it is not quiet hours, and these are the device tokens. One user still has a token for an old phone the app was removed from; the worker does not know that yet.",
+        "callouts": {
+          "prefs": "orders: on"
+        },
+        "facts": [
+          [
+            "Category",
+            "orders"
+          ]
+        ],
+        "artefact": {
+          "title": "Preferences (PostgreSQL)",
+          "text": "SELECT token FROM devices d\n  JOIN prefs p USING (user_id)\n WHERE user_id = 4 AND p.orders;\n-- 2 rows"
+        },
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "worker",
+              "prefs"
+            ],
+            "label": "prefs for user 4",
+            "kind": "internal",
+            "info": "Category, quiet hours and tokens."
+          }
+        ]
+      },
+      {
+        "title": "Send through the provider",
+        "subtitle": "One HTTP request per device.",
+        "show": [
+          "provider",
+          "phones"
+        ],
+        "focus": [
+          "worker",
+          "provider",
+          "phones"
+        ],
+        "text": "The worker sends each push to the **push provider**, Firebase Cloud Messaging, with the tag `n-77` left out. The provider accepts it and delivers it to the **phone** when it is reachable. The old phone’s token comes back 404 UNREGISTERED and is deleted.",
+        "callouts": {
+          "provider": "8 accepted"
+        },
+        "facts": [
+          [
+            "Pushes sent first time",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "Push request (FCM HTTP v1)",
+          "text": "POST /v1/projects/shop/messages:send\n{ \"message\": { \"token\": \"f9Kq...\",\n  \"notification\": { \"title\": \"Your order has shipped\" },\n  \"android\": { \"priority\": \"normal\" } } }"
+        },
+        "packets": [
+          {
+            "path": [
+              "worker",
+              "provider",
+              "phones"
+            ],
+            "label": "push n-77",
+            "kind": "request",
+            "info": "The provider delivers the push."
+          },
+          {
+            "path": [
+              "provider",
+              "worker"
+            ],
+            "label": "404 UNREGISTERED",
+            "kind": "error",
+            "info": "The old phone’s token is dead."
+          }
+        ]
+      },
+      {
+        "title": "Two sends time out",
+        "subtitle": "Delivered or not? The worker cannot tell.",
+        "show": [],
+        "focus": [
+          "worker",
+          "provider"
+        ],
+        "text": "**2 of the sends** get no answer before the 10-second deadline. The provider may have accepted them, or not; the worker cannot know. It retries both after a short backoff, which brings the total to **10 pushes sent** for 8 users. Retrying is right; the question is what the phone does with a copy it already has.",
+        "callouts": {
+          "worker": "2 retries"
+        },
+        "facts": [
+          [
+            "Retries",
+            "2"
+          ],
+          [
+            "Pushes sent",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "send n-77 user=1 err=\"context deadline exceeded\" retry_in=0.7s\nsend n-77 user=2 err=\"context deadline exceeded\" retry_in=1.4s"
+        },
+        "packets": [
+          {
+            "path": [
+              "worker",
+              "provider"
+            ],
+            "label": "push n-77",
+            "kind": "request",
+            "info": "No answer in time."
+          },
+          {
+            "path": [
+              "provider",
+              "worker"
+            ],
+            "label": "timeout",
+            "kind": "error",
+            "info": "Ambiguous: maybe delivered."
+          },
+          {
+            "path": [
+              "worker",
+              "provider",
+              "phones"
+            ],
+            "label": "retry n-77",
+            "kind": "retry",
+            "info": "Sent again."
+          }
+        ]
+      },
+      {
+        "title": "What the phones show",
+        "subtitle": "Replaced or repeated.",
+        "show": [],
+        "focus": [
+          "phones"
+        ],
+        "text": "Both first attempts had in fact arrived. Without a tag, each retry is a **new** notification, so two users are alerted twice: **10 notifications shown** for 8 users. Users who get duplicates turn notifications off, which costs far more than the duplicate itself.",
+        "callouts": {
+          "phones": "Notifications shown: 10"
+        },
+        "facts": [
+          [
+            "Notifications shown",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Phone tray, user 1",
+          "text": "Your order has shipped\nYour order has shipped"
+        },
+        "packets": [
+          {
+            "path": [
+              "provider",
+              "phones"
+            ],
+            "label": "retry n-77",
+            "kind": "retry",
+            "info": "The second copy reaches the phone."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Fan out, check, send, retry safely.",
+        "text": "The **notify API** stores n-77 once and fans it out on the **send queue**; **delivery workers** check **preferences** and tokens, send through the **push provider**, delete dead tokens and retry timeouts with backoff. With 8 recipients and 2 retries, 10 pushes are sent and phones show 10 notifications.",
+        "callouts": {
+          "worker": "retries are safe with a tag"
+        },
+        "facts": [
+          [
+            "Pushes sent",
+            "10"
+          ],
+          [
+            "Notifications shown",
+            "10"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "api",
+              "queue",
+              "worker"
+            ],
+            "label": "n-78",
+            "kind": "request",
+            "info": "The next notification fans out."
+          },
+          {
+            "path": [
+              "worker",
+              "provider",
+              "phones"
+            ],
+            "label": "push",
+            "kind": "request",
+            "info": "And is delivered."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "bigger",
+    "title": "Twice the recipients",
+    "summary": "16 recipients, no tag: 18 pushes and 18 alerts. Duplicates scale with timeouts, which is why the tag matters most on the biggest campaigns.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "16 recipients, no tag: 18 pushes and 18 alerts. Duplicates scale with timeouts, which is why the tag matters most on the biggest campaigns. The notification is fanned out through a queue; workers check preferences, send through FCM and retry timeouts with backoff.",
+      "facts": [
+        [
+          "Recipients",
+          "16"
+        ],
+        [
+          "Replace by tag",
+          "Off"
+        ],
+        [
+          "Notifications shown",
+          "18"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One request, stored once",
+        "subtitle": "n-77 to 16 users.",
+        "show": [
+          "api",
+          "queue"
+        ],
+        "focus": [
+          "api",
+          "queue"
+        ],
+        "text": "The order service asks the **notify API** to send n-77, \"your order has shipped\", to **16 users**. The API stores the notification once with its id and puts 16 messages on the **send queue**, one per recipient, partitioned by user id so any worker can take any message.",
+        "callouts": {
+          "queue": "16 messages"
+        },
+        "facts": [
+          [
+            "Recipients",
+            "16"
+          ],
+          [
+            "Notification",
+            "n-77"
+          ]
+        ],
+        "artefact": {
+          "title": "Request",
+          "text": "POST /notifications\n{ \"id\": \"n-77\", \"category\": \"orders\",\n  \"users\": [1..16], \"title\": \"Your order has shipped\" }"
+        },
+        "packets": [
+          {
+            "path": [
+              "api",
+              "queue"
+            ],
+            "label": "n-77 to 16 users",
+            "kind": "request",
+            "info": "Stored once, fanned out to one message per user."
+          }
+        ]
+      },
+      {
+        "title": "Preferences and tokens",
+        "subtitle": "Allowed? Which devices?",
+        "show": [
+          "worker",
+          "prefs"
+        ],
+        "focus": [
+          "queue",
+          "worker",
+          "prefs"
+        ],
+        "text": "A **delivery worker** takes each message and reads the user’s **preferences**: order updates are allowed, it is not quiet hours, and these are the device tokens. One user still has a token for an old phone the app was removed from; the worker does not know that yet.",
+        "callouts": {
+          "prefs": "orders: on"
+        },
+        "facts": [
+          [
+            "Category",
+            "orders"
+          ]
+        ],
+        "artefact": {
+          "title": "Preferences (PostgreSQL)",
+          "text": "SELECT token FROM devices d\n  JOIN prefs p USING (user_id)\n WHERE user_id = 4 AND p.orders;\n-- 2 rows"
+        },
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "worker",
+              "prefs"
+            ],
+            "label": "prefs for user 4",
+            "kind": "internal",
+            "info": "Category, quiet hours and tokens."
+          }
+        ]
+      },
+      {
+        "title": "Send through the provider",
+        "subtitle": "One HTTP request per device.",
+        "show": [
+          "provider",
+          "phones"
+        ],
+        "focus": [
+          "worker",
+          "provider",
+          "phones"
+        ],
+        "text": "The worker sends each push to the **push provider**, Firebase Cloud Messaging, with the tag `n-77` left out. The provider accepts it and delivers it to the **phone** when it is reachable. The old phone’s token comes back 404 UNREGISTERED and is deleted.",
+        "callouts": {
+          "provider": "16 accepted"
+        },
+        "facts": [
+          [
+            "Pushes sent first time",
+            "16"
+          ]
+        ],
+        "artefact": {
+          "title": "Push request (FCM HTTP v1)",
+          "text": "POST /v1/projects/shop/messages:send\n{ \"message\": { \"token\": \"f9Kq...\",\n  \"notification\": { \"title\": \"Your order has shipped\" },\n  \"android\": { \"priority\": \"normal\" } } }"
+        },
+        "packets": [
+          {
+            "path": [
+              "worker",
+              "provider",
+              "phones"
+            ],
+            "label": "push n-77",
+            "kind": "request",
+            "info": "The provider delivers the push."
+          },
+          {
+            "path": [
+              "provider",
+              "worker"
+            ],
+            "label": "404 UNREGISTERED",
+            "kind": "error",
+            "info": "The old phone’s token is dead."
+          }
+        ]
+      },
+      {
+        "title": "Two sends time out",
+        "subtitle": "Delivered or not? The worker cannot tell.",
+        "show": [],
+        "focus": [
+          "worker",
+          "provider"
+        ],
+        "text": "**2 of the sends** get no answer before the 10-second deadline. The provider may have accepted them, or not; the worker cannot know. It retries both after a short backoff, which brings the total to **18 pushes sent** for 16 users. Retrying is right; the question is what the phone does with a copy it already has.",
+        "callouts": {
+          "worker": "2 retries"
+        },
+        "facts": [
+          [
+            "Retries",
+            "2"
+          ],
+          [
+            "Pushes sent",
+            "18"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "send n-77 user=1 err=\"context deadline exceeded\" retry_in=0.7s\nsend n-77 user=2 err=\"context deadline exceeded\" retry_in=1.4s"
+        },
+        "packets": [
+          {
+            "path": [
+              "worker",
+              "provider"
+            ],
+            "label": "push n-77",
+            "kind": "request",
+            "info": "No answer in time."
+          },
+          {
+            "path": [
+              "provider",
+              "worker"
+            ],
+            "label": "timeout",
+            "kind": "error",
+            "info": "Ambiguous: maybe delivered."
+          },
+          {
+            "path": [
+              "worker",
+              "provider",
+              "phones"
+            ],
+            "label": "retry n-77",
+            "kind": "retry",
+            "info": "Sent again."
+          }
+        ]
+      },
+      {
+        "title": "What the phones show",
+        "subtitle": "Replaced or repeated.",
+        "show": [],
+        "focus": [
+          "phones"
+        ],
+        "text": "Both first attempts had in fact arrived. Without a tag, each retry is a **new** notification, so two users are alerted twice: **18 notifications shown** for 16 users. Users who get duplicates turn notifications off, which costs far more than the duplicate itself.",
+        "callouts": {
+          "phones": "Notifications shown: 18"
+        },
+        "facts": [
+          [
+            "Notifications shown",
+            "18"
+          ]
+        ],
+        "artefact": {
+          "title": "Phone tray, user 1",
+          "text": "Your order has shipped\nYour order has shipped"
+        },
+        "packets": [
+          {
+            "path": [
+              "provider",
+              "phones"
+            ],
+            "label": "retry n-77",
+            "kind": "retry",
+            "info": "The second copy reaches the phone."
+          }
+        ]
+      },
+      {
+        "title": "At campaign scale",
+        "subtitle": "Rates, not counts.",
+        "show": [],
+        "focus": [
+          "queue",
+          "worker",
+          "provider"
+        ],
+        "text": "A campaign to 10 million users with a 0.1% timeout rate retries 10,000 sends. Without tags, up to 10,000 people get the same alert twice. The fix costs nothing at send time: derive the tag from the notification id, and keep a short-lived record of (notification, device) so a worker that restarts does not resend what already succeeded.",
+        "callouts": {
+          "worker": "0.1% of 10 M = 10,000"
+        },
+        "facts": [
+          [
+            "Possible duplicates",
+            "10,000"
+          ]
+        ],
+        "artefact": {
+          "title": "Sent log (Redis)",
+          "text": "SET sent:n-77:dev:f9Kq 1 NX EX 86400\n# OK: first send\n# (nil): already sent, skip after restart"
+        },
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "worker"
+            ],
+            "label": "redelivered",
+            "kind": "internal",
+            "info": "After a worker restart, the sent log prevents a resend."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Fan out, check, send, retry safely.",
+        "text": "The **notify API** stores n-77 once and fans it out on the **send queue**; **delivery workers** check **preferences** and tokens, send through the **push provider**, delete dead tokens and retry timeouts with backoff. With 16 recipients and 2 retries, 18 pushes are sent and phones show 18 notifications.",
+        "callouts": {
+          "worker": "retries are safe with a tag"
+        },
+        "facts": [
+          [
+            "Pushes sent",
+            "18"
+          ],
+          [
+            "Notifications shown",
+            "18"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "api",
+              "queue",
+              "worker"
+            ],
+            "label": "n-78",
+            "kind": "request",
+            "info": "The next notification fans out."
+          },
+          {
+            "path": [
+              "worker",
+              "provider",
+              "phones"
+            ],
+            "label": "push",
+            "kind": "request",
+            "info": "And is delivered."
+          }
+        ]
+      }
+    ]
+  }
+]

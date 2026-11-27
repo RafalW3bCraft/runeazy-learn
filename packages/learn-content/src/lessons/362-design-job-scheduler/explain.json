@@ -1,0 +1,715 @@
+[
+  {
+    "kind": "storyboard",
+    "title": "Decide once, queue, run, report",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "scheduler",
+          "label": "Schedulers",
+          "shape": "worker",
+          "at": [
+            110,
+            200
+          ],
+          "small": [
+            60,
+            165
+          ],
+          "detail": "Same loop, many replicas."
+        },
+        {
+          "id": "db",
+          "label": "Metadata DB",
+          "shape": "database",
+          "at": [
+            380,
+            90
+          ],
+          "small": [
+            190,
+            80
+          ],
+          "detail": "Locks and the run key."
+        },
+        {
+          "id": "broker",
+          "label": "Celery broker",
+          "shape": "queue",
+          "at": [
+            380,
+            320
+          ],
+          "small": [
+            190,
+            250
+          ],
+          "detail": "Tasks waiting to run."
+        },
+        {
+          "id": "workers",
+          "label": "Celery workers",
+          "shape": "worker",
+          "at": [
+            650,
+            320
+          ],
+          "small": [
+            320,
+            250
+          ],
+          "detail": "Run and heartbeat."
+        },
+        {
+          "id": "api",
+          "label": "API server",
+          "shape": "service",
+          "at": [
+            650,
+            90
+          ],
+          "small": [
+            320,
+            80
+          ],
+          "detail": "Takes state reports."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Who is due?",
+        "say": "All 3 scheduler replicas ask the database which DAGs are due at 02:00. One locks the 3 due rows; the others skip them.",
+        "moves": [
+          {
+            "from": "scheduler",
+            "to": "db",
+            "label": "SKIP LOCKED"
+          },
+          {
+            "from": "db",
+            "to": "scheduler",
+            "label": "3 due",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "Create the runs",
+        "say": "The replica holding the locks inserts one dag_run per DAG, keyed by run_id scheduled__2026-11-2..., and moves each DAG to its next 02:00.",
+        "moves": [
+          {
+            "from": "scheduler",
+            "to": "db",
+            "label": "INSERT dag_run",
+            "tone": "work"
+          }
+        ],
+        "states": {
+          "db": {
+            "text": "3 runs",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "Queue the tasks",
+        "say": "Each run has a task ready. The scheduler sends it to the Celery broker; it does not run it.",
+        "moves": [
+          {
+            "from": "scheduler",
+            "to": "broker",
+            "label": "queue task"
+          },
+          {
+            "from": "broker",
+            "to": "workers",
+            "label": "take task",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "Report back",
+        "say": "Workers heartbeat while the task runs and report success through the API server, which writes the state.",
+        "moves": [
+          {
+            "from": "workers",
+            "to": "api",
+            "label": "success",
+            "tone": "ok"
+          },
+          {
+            "from": "api",
+            "to": "db",
+            "label": "state",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Runs created",
+          "value": "3 for 3 DAGs"
+        }
+      }
+    ],
+    "idea": "overview"
+  },
+  {
+    "kind": "storyboard",
+    "title": "Name the run after its slot",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "scheduler",
+          "label": "Schedulers",
+          "shape": "worker",
+          "at": [
+            110,
+            200
+          ],
+          "small": [
+            60,
+            165
+          ],
+          "detail": "Same loop, many replicas."
+        },
+        {
+          "id": "db",
+          "label": "Metadata DB",
+          "shape": "database",
+          "at": [
+            380,
+            90
+          ],
+          "small": [
+            190,
+            80
+          ],
+          "detail": "Locks and the run key."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "A run is a slot, not an event",
+        "say": "nightly_report at 02:00 on 23 November has one identity, scheduled__2026-11-23T02:00:00+00:00, whichever replica notices it.",
+        "states": {
+          "scheduler": {
+            "text": "run_id from time",
+            "tone": "now"
+          }
+        }
+      },
+      {
+        "title": "The first insert wins",
+        "say": "INSERT INTO dag_run (dag_id, run_id, ...) succeeds once. The unique key (dag_id, run_id) holds the decision in the database, not in a process.",
+        "moves": [
+          {
+            "from": "scheduler",
+            "to": "db",
+            "label": "INSERT",
+            "tone": "work"
+          },
+          {
+            "from": "db",
+            "to": "scheduler",
+            "label": "INSERT 0 1",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "A second insert fails",
+        "say": "Any later insert for the same slot gets duplicate key value violates unique constraint. The loser logs it and carries on.",
+        "moves": [
+          {
+            "from": "scheduler",
+            "to": "db",
+            "label": "INSERT",
+            "tone": "work"
+          },
+          {
+            "from": "db",
+            "to": "scheduler",
+            "label": "duplicate key",
+            "tone": "bad"
+          }
+        ]
+      },
+      {
+        "title": "Without the key",
+        "say": "If each replica made a random run ID, 3 replicas would create 9 runs for 3 DAGs, and nothing would notice until two invoices went out.",
+        "states": {
+          "db": {
+            "text": "9 runs",
+            "tone": "bad"
+          }
+        },
+        "result": {
+          "label": "Duplicates",
+          "value": "6 with no key"
+        }
+      }
+    ],
+    "idea": "one-run-per-intended-time"
+  },
+  {
+    "idea": "lock-the-due-rows",
+    "kind": "grid",
+    "title": "Runs created when 3 DAGs fall due",
+    "setup": {
+      "cols": [
+        "due DAGs",
+        "runs, key on",
+        "runs, key off",
+        "duplicates",
+        "billing runs"
+      ],
+      "rows": [
+        "1 replica",
+        "2 replicas",
+        "3 replicas",
+        "4 replicas",
+        "6 replicas"
+      ],
+      "rowHeading": "schedulers"
+    },
+    "steps": [
+      {
+        "say": "Every replica sees the same 3 DAGs due at 02:00.",
+        "cells": [
+          [
+            "3",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "",
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "3 due"
+      },
+      {
+        "say": "With the run key and row locks, the number of replicas makes no difference: one run per DAG.",
+        "cells": [
+          [
+            "3",
+            "3",
+            "",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "always 3"
+      },
+      {
+        "say": "Without them, each replica creates its own: 3 x replicas.",
+        "cells": [
+          [
+            "3",
+            "3",
+            "3",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "6",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "9",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "12",
+            "",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "18",
+            "",
+            ""
+          ]
+        ],
+        "note": "3 x replicas"
+      },
+      {
+        "say": "Everything beyond 3 is a duplicate.",
+        "cells": [
+          [
+            "3",
+            "3",
+            "3",
+            "0",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "6",
+            "3",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "9",
+            "6",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "12",
+            "9",
+            ""
+          ],
+          [
+            "3",
+            "3",
+            "18",
+            "15",
+            ""
+          ]
+        ],
+        "note": "runs - 3"
+      },
+      {
+        "say": "billing_export alone runs once per replica: adding replicas for availability multiplies the side effects.",
+        "cells": [
+          [
+            "3",
+            "3",
+            "3",
+            "0",
+            "1 exports"
+          ],
+          [
+            "3",
+            "3",
+            "6",
+            "3",
+            "2 exports"
+          ],
+          [
+            "3",
+            "3",
+            "9",
+            "6",
+            "3 exports"
+          ],
+          [
+            "3",
+            "3",
+            "12",
+            "9",
+            "4 exports"
+          ],
+          [
+            "3",
+            "3",
+            "18",
+            "15",
+            "6 exports"
+          ]
+        ],
+        "note": "invoices twice"
+      }
+    ]
+  },
+  {
+    "kind": "storyboard",
+    "title": "The scheduler decides; workers do",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "scheduler",
+          "label": "Schedulers",
+          "shape": "worker",
+          "at": [
+            110,
+            200
+          ],
+          "small": [
+            60,
+            165
+          ],
+          "detail": "Same loop, many replicas."
+        },
+        {
+          "id": "broker",
+          "label": "Celery broker",
+          "shape": "queue",
+          "at": [
+            380,
+            320
+          ],
+          "small": [
+            190,
+            250
+          ],
+          "detail": "Tasks waiting to run."
+        },
+        {
+          "id": "workers",
+          "label": "Celery workers",
+          "shape": "worker",
+          "at": [
+            650,
+            320
+          ],
+          "small": [
+            320,
+            250
+          ],
+          "detail": "Run and heartbeat."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Ready to run",
+        "say": "Once a run exists its first task instance is scheduled, then queued. The scheduler process stays light: it only decides.",
+        "states": {
+          "scheduler": {
+            "text": "queued",
+            "tone": "now"
+          }
+        }
+      },
+      {
+        "title": "Into the broker",
+        "say": "The CeleryExecutor puts one message per task instance into Redis: 3 messages for 3 runs.",
+        "moves": [
+          {
+            "from": "scheduler",
+            "to": "broker",
+            "label": "queue task",
+            "tone": "work"
+          }
+        ],
+        "states": {
+          "broker": {
+            "text": "3 waiting",
+            "tone": "now"
+          }
+        }
+      },
+      {
+        "title": "Any free worker",
+        "say": "Workers take messages as they have free slots. Add workers to run more tasks at once; add schedulers only for availability.",
+        "moves": [
+          {
+            "from": "broker",
+            "to": "workers",
+            "label": "take task",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "Duplicates reach the workers too",
+        "say": "With no run key the broker would hold 9 messages, and the workers would run every one of them, faithfully.",
+        "states": {
+          "workers": {
+            "text": "9 tasks",
+            "tone": "bad"
+          }
+        },
+        "result": {
+          "label": "Tasks queued",
+          "value": "3 with the key"
+        }
+      }
+    ],
+    "idea": "queue-tasks-to-workers"
+  },
+  {
+    "kind": "storyboard",
+    "title": "Notice lost work, retry it safely",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "scheduler",
+          "label": "Schedulers",
+          "shape": "worker",
+          "at": [
+            110,
+            200
+          ],
+          "small": [
+            60,
+            165
+          ],
+          "detail": "Same loop, many replicas."
+        },
+        {
+          "id": "workers",
+          "label": "Celery workers",
+          "shape": "worker",
+          "at": [
+            650,
+            320
+          ],
+          "small": [
+            320,
+            250
+          ],
+          "detail": "Run and heartbeat."
+        },
+        {
+          "id": "api",
+          "label": "API server",
+          "shape": "service",
+          "at": [
+            650,
+            90
+          ],
+          "small": [
+            320,
+            80
+          ],
+          "detail": "Takes state reports."
+        },
+        {
+          "id": "db",
+          "label": "Metadata DB",
+          "shape": "database",
+          "at": [
+            380,
+            90
+          ],
+          "small": [
+            190,
+            80
+          ],
+          "detail": "Locks and the run key."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Heartbeats",
+        "say": "A worker running a task heartbeats through the API server, which records the time against the task instance.",
+        "moves": [
+          {
+            "from": "workers",
+            "to": "api",
+            "label": "heartbeat",
+            "tone": "work"
+          },
+          {
+            "from": "api",
+            "to": "db",
+            "label": "last seen",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "A worker dies",
+        "say": "Its heartbeats stop. After the heartbeat timeout, 5 minutes by default, the scheduler marks the task failed and, if it has retries left, schedules it again.",
+        "states": {
+          "workers": {
+            "text": "no heartbeat",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "Retry means at least once",
+        "say": "The lost worker may have written half the export. The task must be safe to run twice: write to a path named by the run, or upsert by key.",
+        "states": {
+          "db": {
+            "text": "try 2 of 3",
+            "tone": "slow"
+          }
+        }
+      },
+      {
+        "title": "Missed slots",
+        "say": "If every scheduler was down at 02:00, catchup decides whether the missed run is created when one comes back. Choose it per DAG.",
+        "states": {
+          "scheduler": {
+            "text": "catchup?",
+            "tone": "now"
+          }
+        },
+        "result": {
+          "label": "Guarantee",
+          "value": "once per slot"
+        }
+      }
+    ],
+    "idea": "heartbeats-retries-and-missed-runs"
+  }
+]

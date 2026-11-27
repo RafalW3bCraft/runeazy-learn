@@ -1,0 +1,235 @@
+[
+  {
+    "id": "read-session-cookie",
+    "part": "app1",
+    "title": "Inside the app: from a cookie to a signed-in user",
+    "summary": "Follow one request through the app's session code: read the Cookie header, look the id up in Redis, and know who is asking.",
+    "level": "beginner",
+    "boxes": [
+      { "id": "req", "kind": "list", "label": "The request: the text the browser sent" },
+      { "id": "vars", "kind": "vars", "label": "Variables in loadSession" },
+      { "id": "redis", "kind": "table", "label": "Redis: session keys", "cols": ["key", "value"] }
+    ],
+    "code": {
+      "title": "app/session.js",
+      "lang": "javascript",
+      "text": "async function loadSession(req, res) {\n  const sid = parseCookies(req.headers.cookie).sid\n  if (!sid) return redirect(res, '/login')\n\n  const data = await redis.get(`sess:${sid}`)\n  if (!data) return redirect(res, '/login')\n\n  // a request resets the idle timeout\n  await redis.expire(`sess:${sid}`, 1800)\n  req.session = JSON.parse(data)\n}\n\nasync function login(req, res, userId) {\n  const sid = crypto.randomBytes(16).toString('hex')\n  await redis.set(`sess:${sid}`,\n    JSON.stringify({ userId, basket: [] }), 'EX', 1800)\n  res.setHeader('Set-Cookie', `sid=${sid}; Path=/;` +\n    ' Max-Age=1800; HttpOnly; Secure; SameSite=Lax')\n}"
+    },
+    "steps": [
+      {
+        "title": "A request arrives",
+        "text": "Your browser asks for your basket. Among the headers is the one it added by itself: `Cookie: sid=9f2c41…`. The server has no other way to know who you are.",
+        "set": {
+          "req": [
+            { "id": "r1", "text": "GET /basket HTTP/1.1", "sub": "the request line" },
+            { "id": "r2", "text": "Host: shop.example.com", "sub": "a header" },
+            { "id": "r3", "text": "Cookie: sid=9f2c41…", "sub": "added by the browser" }
+          ],
+          "redis": [
+            { "id": "k1", "text": "sess:9f2c41…", "sub": "user 1001, basket [42]" },
+            { "id": "k2", "text": "sess:a71e09…", "sub": "user 1002, basket []" }
+          ]
+        },
+        "hi": ["r3"]
+      },
+      {
+        "title": "Read the id from the cookie",
+        "text": "parseCookies splits the header into name and value pairs. The app needs only one of them, `sid`. If it is missing, the shopper is not signed in.",
+        "set": { "vars": [{ "id": "sid", "text": "sid", "sub": "9f2c41…" }] },
+        "hi": ["sid", "r3"],
+        "line": [2, 3]
+      },
+      {
+        "title": "Look the id up in Redis",
+        "text": "One GET by key. The id is 128 random bits, so the only way to find a session is to hold its id. Here it is found: user 1001, with a kettle in the basket.",
+        "set": { "vars": [{ "id": "sid", "text": "sid", "sub": "9f2c41…" }, { "id": "data", "text": "data", "sub": "{ userId: 1001, basket: [42] }" }] },
+        "hi": ["k1", "data"],
+        "line": [5, 6],
+        "flow": [{ "from": "vars", "to": "redis", "label": "GET sess:9f2c41…", "kind": "ask" }, { "from": "redis", "to": "vars", "label": "user 1001", "kind": "answer" }]
+      },
+      {
+        "title": "Reset the idle timeout",
+        "text": "Each request starts the 30 minutes again with EXPIRE. A shopper who keeps clicking stays signed in; one who leaves for longer is signed out by Redis itself.",
+        "set": { "redis": [{ "id": "k1", "text": "sess:9f2c41…", "sub": "user 1001, TTL 1800 s" }, { "id": "k2", "text": "sess:a71e09…", "sub": "user 1002, basket []" }] },
+        "hi": ["k1"],
+        "line": [8, 9],
+        "flow": [{ "from": "vars", "to": "redis", "label": "EXPIRE 1800", "kind": "ask" }]
+      },
+      {
+        "title": "The handler knows who is asking",
+        "text": "`req.session` now holds user 1001. The code that builds the basket page reads it like any variable, and never sees the cookie or Redis.",
+        "set": { "vars": [{ "id": "sid", "text": "sid", "sub": "9f2c41…" }, { "id": "data", "text": "data", "sub": "{ userId: 1001, basket: [42] }" }, { "id": "sess", "text": "req.session", "sub": "user 1001" }] },
+        "hi": ["sess"],
+        "line": 10
+      },
+      {
+        "title": "At sign-in: a new id and a cookie",
+        "text": "`login` makes a fresh random id, stores the session with a 30 minute expiry, and sends Set-Cookie with HttpOnly, Secure and SameSite=Lax.",
+        "set": { "redis": [{ "id": "k1", "text": "sess:9f2c41…", "sub": "user 1001, TTL 1800 s" }, { "id": "k2", "text": "sess:a71e09…", "sub": "user 1002, basket []" }, { "id": "k3", "text": "sess:5b0d7e…", "sub": "user 1003, basket []" }] },
+        "hi": ["k3"],
+        "line": [13, 18]
+      }
+    ]
+  },
+  {
+    "id": "cookie-jar",
+    "part": "shoppers",
+    "title": "Inside Chrome: which requests get the cookie",
+    "summary": "The browser's cookie jar, and the checks it makes before adding the shop's cookie to a request: host, path, Secure and SameSite.",
+    "level": "associate",
+    "boxes": [
+      { "id": "jar", "kind": "table", "label": "Cookie jar for shop.example.com", "cols": ["cookie", "attributes"] },
+      { "id": "out", "kind": "list", "label": "The request about to leave" },
+      { "id": "vars", "kind": "vars", "label": "The browser's checks" }
+    ],
+    "code": {
+      "title": "cookie-checks (simplified)",
+      "lang": "javascript",
+      "text": "function cookiesFor(request, jar) {\n  return jar.filter((c) =>\n    hostMatches(c, request.url) &&      // Domain\n    request.url.path.startsWith(c.path) && // Path\n    (!c.secure || request.url.https) &&    // Secure\n    sameSiteAllows(c, request) &&\n    !expired(c))                           // Max-Age\n}\n\nfunction sameSiteAllows(c, request) {\n  if (!request.crossSite) return true\n  if (c.sameSite === 'None') return true\n  if (c.sameSite === 'Lax')\n    return request.topLevel && request.method === 'GET'\n  return false                            // Strict\n}\n\n// document.cookie in a page script\nconst visible = (jar) => jar.filter((c) => !c.httpOnly)"
+    },
+    "steps": [
+      {
+        "title": "The jar holds the shop's cookie",
+        "text": "At sign-in Chrome stored `sid` for shop.example.com with Path=/, Max-Age=1800, HttpOnly, Secure and SameSite=Lax. Nothing is sent yet.",
+        "set": { "jar": [{ "id": "c", "text": "sid=9f2c41…", "sub": "Path=/ Secure HttpOnly Lax" }] },
+        "hi": ["c"]
+      },
+      {
+        "title": "A click on the shop's own page",
+        "text": "GET https://shop.example.com/basket. The host and path match, it is HTTPS, it is not cross-site, and the cookie is in date. All checks pass, so the cookie goes.",
+        "set": {
+          "out": [{ "id": "o1", "text": "GET /basket", "sub": "https, same site" }, { "id": "o2", "text": "Cookie: sid=9f2c41…", "sub": "added" }],
+          "vars": [{ "id": "v1", "text": "crossSite", "sub": "false" }, { "id": "v2", "text": "sent", "sub": "yes" }]
+        },
+        "hi": ["o2", "c"],
+        "line": [1, 8]
+      },
+      {
+        "title": "An old http:// link",
+        "text": "GET http://shop.example.com/offers, from an old email. The cookie is Secure and this is not HTTPS, so it is left off. HAProxy redirects to https:// and the next request carries it.",
+        "set": {
+          "out": [{ "id": "o3", "text": "GET http://…/offers", "sub": "plain HTTP" }],
+          "vars": [{ "id": "v3", "text": "https", "sub": "false" }, { "id": "v2", "text": "sent", "sub": "no: Secure" }]
+        },
+        "hi": ["o3", "v3"],
+        "line": 5
+      },
+      {
+        "title": "A hidden form on evil.example",
+        "text": "POST https://shop.example.com/orders, started by a page on evil.example. It is cross-site and not a top-level GET, so Lax says no. The shop gets a post with no cookie.",
+        "set": {
+          "out": [{ "id": "o4", "text": "POST /orders", "sub": "from evil.example" }],
+          "vars": [{ "id": "v1", "text": "crossSite", "sub": "true" }, { "id": "v4", "text": "method", "sub": "POST" }, { "id": "v2", "text": "sent", "sub": "no: SameSite=Lax" }]
+        },
+        "hi": ["o4"],
+        "bad": ["o4"],
+        "line": [13, 14]
+      },
+      {
+        "title": "A link from a search result",
+        "text": "You follow a link to the kettle's page from a search engine. Cross-site, but a top-level GET, so Lax sends the cookie and you arrive signed in. Strict would not.",
+        "set": {
+          "out": [{ "id": "o5", "text": "GET /products/42", "sub": "top-level, from a link" }, { "id": "o6", "text": "Cookie: sid=9f2c41…", "sub": "added" }],
+          "vars": [{ "id": "v1", "text": "crossSite", "sub": "true" }, { "id": "v4", "text": "method", "sub": "GET" }, { "id": "v2", "text": "sent", "sub": "yes: Lax allows it" }]
+        },
+        "hi": ["o6"],
+        "line": [13, 14]
+      },
+      {
+        "title": "A page script reads document.cookie",
+        "text": "A script on the page asks for document.cookie. The jar holds sid, but it is HttpOnly, so the script gets an empty string. The cookie still goes with requests as before.",
+        "set": {
+          "out": [],
+          "vars": [{ "id": "v5", "text": "document.cookie", "sub": "\"\" (sid is HttpOnly)" }]
+        },
+        "hi": ["v5", "c"],
+        "line": [18, 19]
+      }
+    ]
+  },
+  {
+    "id": "redis-sessions",
+    "part": "redis",
+    "title": "Inside Redis: sessions that expire by themselves",
+    "summary": "What the session store holds, how a TTL ends an idle session without any code running, and what signing out does.",
+    "level": "associate",
+    "boxes": [
+      { "id": "keys", "kind": "table", "label": "Keys in Redis", "cols": ["key", "TTL left"] },
+      { "id": "cmds", "kind": "list", "label": "Commands from the app servers", "ends": ["oldest", "newest"] },
+      { "id": "mem", "kind": "meter", "label": "Sessions held", "max": 40, "unit": "sessions" }
+    ],
+    "steps": [
+      {
+        "title": "Three sessions, each with a TTL",
+        "text": "Every session key was written with EX 1800. Redis keeps the expiry time beside the key, and counts down on its own.",
+        "set": {
+          "keys": [
+            { "id": "k1", "text": "sess:9f2c41…", "sub": "1650 s" },
+            { "id": "k2", "text": "sess:a71e09…", "sub": "40 s" },
+            { "id": "k3", "text": "sess:04bd3c…", "sub": "1200 s" }
+          ],
+          "mem": 3
+        },
+        "hi": ["k1", "k2", "k3"]
+      },
+      {
+        "title": "Server 2 reads a session",
+        "text": "A GET from server 2 for user 1001, then an EXPIRE that sets the TTL back to 1800 s. Any of the three servers could have sent it.",
+        "set": {
+          "cmds": [{ "id": "c1", "text": "GET sess:9f2c41…", "sub": "from app2" }, { "id": "c2", "text": "EXPIRE sess:9f2c41… 1800", "sub": "from app2" }],
+          "keys": [
+            { "id": "k1", "text": "sess:9f2c41…", "sub": "1800 s" },
+            { "id": "k2", "text": "sess:a71e09…", "sub": "40 s" },
+            { "id": "k3", "text": "sess:04bd3c…", "sub": "1200 s" }
+          ]
+        },
+        "hi": ["c1", "c2", "k1"]
+      },
+      {
+        "title": "An idle session runs out",
+        "text": "User 1002 has not clicked for 30 minutes. When the TTL reaches 0 Redis deletes the key by itself. No app code runs; the next request with that id simply finds nothing.",
+        "set": {
+          "keys": [
+            { "id": "k1", "text": "sess:9f2c41…", "sub": "1760 s" },
+            { "id": "k3", "text": "sess:04bd3c…", "sub": "1160 s" }
+          ],
+          "mem": 2
+        },
+        "bad": ["k2"]
+      },
+      {
+        "title": "A new sign-in",
+        "text": "User 1003 signs in on server 3. A SET with EX 1800 adds a new key under a fresh random id.",
+        "set": {
+          "cmds": [{ "id": "c1", "text": "GET sess:9f2c41…", "sub": "from app2" }, { "id": "c2", "text": "EXPIRE sess:9f2c41… 1800", "sub": "from app2" }, { "id": "c3", "text": "SET sess:5b0d7e… EX 1800", "sub": "from app3" }],
+          "keys": [
+            { "id": "k1", "text": "sess:9f2c41…", "sub": "1755 s" },
+            { "id": "k3", "text": "sess:04bd3c…", "sub": "1155 s" },
+            { "id": "k4", "text": "sess:5b0d7e…", "sub": "1800 s" }
+          ],
+          "mem": 3
+        },
+        "hi": ["c3", "k4"]
+      },
+      {
+        "title": "Signing out is a DEL",
+        "text": "User 1001 presses Sign out. Server 1 deletes the key at once. Any copy of the cookie, anywhere, now points at nothing.",
+        "set": {
+          "cmds": [{ "id": "c2", "text": "EXPIRE sess:9f2c41… 1800", "sub": "from app2" }, { "id": "c3", "text": "SET sess:5b0d7e… EX 1800", "sub": "from app3" }, { "id": "c4", "text": "DEL sess:9f2c41…", "sub": "from app1" }],
+          "keys": [
+            { "id": "k3", "text": "sess:04bd3c…", "sub": "1150 s" },
+            { "id": "k4", "text": "sess:5b0d7e…", "sub": "1795 s" }
+          ],
+          "mem": 2
+        },
+        "hi": ["c4"],
+        "bad": ["k1"]
+      },
+      {
+        "title": "If Redis goes down",
+        "text": "Every server needs Redis on every request, so if it stops, nobody can be recognised. That is why the session store runs with a replica and appendonly on, so a restart does not sign everyone out.",
+        "hi": ["k3", "k4"]
+      }
+    ]
+  }
+]

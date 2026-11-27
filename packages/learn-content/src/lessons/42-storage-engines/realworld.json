@@ -1,0 +1,572 @@
+{
+  "parts": [
+    "db"
+  ],
+  "where": "The storage engine is the bottom of the database: it decides how every row is written to and read from disk.",
+  "company": "Meta (Facebook)",
+  "system": "MyRocks, RocksDB under MySQL, for the User Database",
+  "headline": "Facebook moved its User Database, tens of petabytes of social graph in MySQL, from InnoDB's B-tree to MyRocks, an LSM tree.",
+  "story": "UDB stores likes, comments and shares behind the TAO cache. On flash, InnoDB wasted space: pages were part empty and compressed blocks were rounded up to 8 KB. **MyRocks** puts RocksDB under MySQL, so the SQL stayed the same. Bulk loading kept the migration from stalling writes, and the move finished in August 2017.",
+  "facts": [
+    [
+      "Data in UDB",
+      "tens of petabytes"
+    ],
+    [
+      "Instance size",
+      "62.3% smaller than compressed InnoDB"
+    ],
+    [
+      "Bytes written to flash",
+      "down 75%"
+    ],
+    [
+      "UDB servers",
+      "less than half as many"
+    ]
+  ],
+  "takeaway": "An LSM tree can halve the servers for a write-heavy, space-bound database, if compaction and stalls are engineered for.",
+  "sources": [
+    {
+      "label": "VLDB 2020: MyRocks, LSM-tree storage for Facebook's social graph",
+      "url": "https://www.vldb.org/pvldb/vol13/p3217-matsunobu.pdf"
+    },
+    {
+      "label": "engineering.fb.com: MyRocks (2016)",
+      "url": "https://engineering.fb.com/2016/08/31/core-infra/myrocks-a-space-and-write-optimized-mysql-database/"
+    }
+  ],
+  "asOf": "2020",
+  "scene": {
+    "nodes": [
+      {
+        "id": "tao",
+        "type": "cache",
+        "pos": [
+          -8,
+          0,
+          0
+        ],
+        "label": "TAO",
+        "info": "TAO, Facebook's distributed write-through cache for the social graph. Most reads and writes that reach UDB come from TAO, not from applications directly."
+      },
+      {
+        "id": "mysql",
+        "type": "database",
+        "pos": [
+          -3.5,
+          0,
+          0
+        ],
+        "label": "MYSQL + ROCKSDB",
+        "tech": "mysql",
+        "info": "One MySQL instance of UDB, Facebook's User Database: a massively sharded MySQL service that stores the social graph. Since 2017 its storage engine is MyRocks."
+      },
+      {
+        "id": "innodb",
+        "type": "database",
+        "pos": [
+          -4,
+          0,
+          4.5
+        ],
+        "label": "B-TREE ENGINE (BEFORE)",
+        "tech": "mysql",
+        "info": "InnoDB, the B-tree engine UDB used before MyRocks: 16 KB pages, compressed to 8 KB blocks on flash. Its data was dumped and loaded into MyRocks."
+      },
+      {
+        "id": "binlog",
+        "type": "service",
+        "pos": [
+          -4,
+          0,
+          -4.5
+        ],
+        "label": "BINLOG SERVERS",
+        "info": "Binlog Servers keep only recent MySQL binary logs, not a copy of the database. Each MySQL instance sends its log to two of them, with semi-synchronous replication."
+      },
+      {
+        "id": "wal",
+        "type": "queue",
+        "pos": [
+          0.5,
+          0,
+          -5
+        ],
+        "label": "ROCKSDB WAL",
+        "tech": "rocksdb",
+        "info": "RocksDB's write-ahead log. Every write is appended here as well as to the MemTable, so it survives a crash."
+      },
+      {
+        "id": "memtable",
+        "type": "cache",
+        "pos": [
+          0.5,
+          0,
+          -1
+        ],
+        "label": "MEMTABLE",
+        "tech": "rocksdb",
+        "info": "RocksDB's in-memory write buffer, a skip list. When it reaches its set size it is flushed to disk as a Sorted Strings Table (SST) file."
+      },
+      {
+        "id": "upper",
+        "type": "database",
+        "pos": [
+          5,
+          0,
+          -1
+        ],
+        "label": "UPPER LEVELS",
+        "tech": "rocksdb",
+        "info": "SST files in L0 and the levels above the last one. UDB compresses them with LZ4, a fast algorithm, so flushes and compactions keep up with writes."
+      },
+      {
+        "id": "lmax",
+        "type": "database",
+        "pos": [
+          6,
+          0,
+          4.5
+        ],
+        "label": "LMAX (ZSTANDARD)",
+        "tech": "rocksdb",
+        "info": "The last level, Lmax, which holds most of the data. UDB compresses it with Zstandard, a stronger and slower algorithm, to save the most space."
+      }
+    ],
+    "edges": [
+      [
+        "tao",
+        "mysql"
+      ],
+      [
+        "tao",
+        "innodb"
+      ],
+      [
+        "innodb",
+        "mysql"
+      ],
+      [
+        "mysql",
+        "binlog"
+      ],
+      [
+        "mysql",
+        "wal"
+      ],
+      [
+        "mysql",
+        "memtable"
+      ],
+      [
+        "memtable",
+        "upper"
+      ],
+      [
+        "upper",
+        "lmax"
+      ],
+      [
+        "mysql",
+        "lmax"
+      ]
+    ]
+  },
+  "walk": {
+    "id": "real",
+    "title": "How UDB moved from InnoDB to MyRocks",
+    "level": "expert",
+    "summary": "Follow Facebook's User Database from InnoDB on flash to MyRocks: the write path, per-level compression, reads, the stalls from burst writes, and the result.",
+    "steps": [
+      {
+        "title": "UDB: the social graph's MySQL tier",
+        "subtitle": "Likes, comments and shares, through the TAO cache",
+        "show": [
+          "tao",
+          "mysql"
+        ],
+        "focus": [
+          "tao",
+          "mysql"
+        ],
+        "text": "Facebook's **User Database (UDB)** holds the social graph: likes, comments, shares. It is MySQL, massively sharded, and it stores tens of petabytes.\n\nApplications rarely query it directly. They ask **TAO**, a distributed write-through cache, and TAO reads and writes the rows in UDB. Each MySQL instance sends its binary log to two **Binlog Servers** in the same region, so a commit is safe without a full second copy nearby.",
+        "facts": [
+          [
+            "Data in UDB",
+            "tens of petabytes"
+          ],
+          [
+            "In front of it",
+            "TAO, a write-through cache"
+          ],
+          [
+            "Shape",
+            "massively sharded MySQL"
+          ]
+        ],
+        "callouts": {
+          "tao": "most reads and writes come from here",
+          "mysql": "one shard of UDB"
+        },
+        "packets": [
+          {
+            "path": [
+              "tao",
+              "mysql"
+            ],
+            "label": "write: a new like",
+            "kind": "request",
+            "info": "TAO → MySQL: store a new association row"
+          },
+          {
+            "path": [
+              "mysql",
+              "tao"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "MySQL → TAO: committed"
+          }
+        ]
+      },
+      {
+        "title": "On InnoDB, flash space was the limit",
+        "subtitle": "Before MyRocks: a B-tree on flash storage",
+        "show": [
+          "innodb"
+        ],
+        "focus": [
+          "tao",
+          "innodb"
+        ],
+        "text": "UDB first ran on **InnoDB**. Once it moved to flash in 2013, the limit was no longer disk reads but disk space. InnoDB compression, on since 2011, saved about 50%, and could not save more: a 16 KB page compressed to 5 KB still took an 8 KB block.\n\nThe B-tree wasted space too: random writes fragmented pages, leaving about 25 to 30% of each one unused. And a single changed row meant writing its whole page, plus the doublewrite copy, which amplified writes to the flash.",
+        "facts": [
+          [
+            "InnoDB compression",
+            "about 50% saved (since 2011)"
+          ],
+          [
+            "Page space wasted",
+            "25 to 30%"
+          ],
+          [
+            "Compressed block",
+            "8 KB, even for 5 KB of data"
+          ]
+        ],
+        "callouts": {
+          "innodb": "8 KB blocks, 25-30% of each page wasted"
+        },
+        "packets": [
+          {
+            "path": [
+              "tao",
+              "innodb"
+            ],
+            "label": "write: a new comment",
+            "kind": "request",
+            "info": "TAO → InnoDB: a small row, which dirties a whole page"
+          },
+          {
+            "path": [
+              "innodb",
+              "tao"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "InnoDB → TAO: committed"
+          }
+        ],
+        "artefact": {
+          "title": "InnoDB compressed page, as the MyRocks paper describes it",
+          "text": "page in memory          16 KB\ncompressed data          5 KB\nkey_block_size           8 KB   (1, 2, 4 or 8 KB)\nspace used on flash      8 KB\nmost saving possible    50 %"
+        }
+      },
+      {
+        "title": "MyRocks: a write goes to the WAL and MemTable",
+        "subtitle": "RocksDB under MySQL, with the same SQL on top",
+        "show": [
+          "binlog",
+          "wal",
+          "memtable"
+        ],
+        "focus": [
+          "mysql",
+          "binlog",
+          "wal",
+          "memtable"
+        ],
+        "text": "**MyRocks** puts RocksDB under MySQL through MySQL's pluggable storage engine API, so clients, SQL and replication stay as they were. Facebook started the work in 2014.\n\nIn RocksDB a write is added to the in-memory **MemTable** and to the **Write Ahead Log**. Nothing on disk is changed in place. When the MemTable reaches its set size it is flushed to a new SST file. At commit, the instance also sends its binary log to two Binlog Servers.",
+        "facts": [
+          [
+            "Built on",
+            "MySQL's storage engine API"
+          ],
+          [
+            "Write path",
+            "MemTable + WAL"
+          ],
+          [
+            "Binlog",
+            "to 2 Binlog Servers, semi-sync"
+          ]
+        ],
+        "callouts": {
+          "memtable": "the write lands in memory",
+          "binlog": "2 copies of the log, no full database"
+        },
+        "packets": [
+          {
+            "path": [
+              "tao",
+              "mysql"
+            ],
+            "label": "write: a new like",
+            "kind": "request",
+            "info": "TAO → MySQL on RocksDB: the same SQL as before"
+          },
+          {
+            "path": [
+              "mysql",
+              "wal"
+            ],
+            "label": "append",
+            "kind": "internal",
+            "info": "MyRocks → WAL: the write is appended to the log"
+          },
+          {
+            "path": [
+              "mysql",
+              "memtable"
+            ],
+            "label": "put",
+            "kind": "internal",
+            "info": "MyRocks → MemTable: added to the sorted buffer in memory"
+          },
+          {
+            "path": [
+              "mysql",
+              "binlog"
+            ],
+            "label": "binlog event",
+            "kind": "internal",
+            "info": "MySQL → Binlog Server: the transaction, sent semi-synchronously"
+          }
+        ]
+      },
+      {
+        "title": "Flushes and compactions, compressed per level",
+        "subtitle": "LZ4 above, Zstandard in the last level",
+        "show": [
+          "upper",
+          "lmax"
+        ],
+        "focus": [
+          "memtable",
+          "upper",
+          "lmax"
+        ],
+        "text": "MemTables are flushed to SST files, and compaction merges them down the levels. Most of the data ends up in the last level, **Lmax**, but most compaction work happens above it: about 80% of compaction bytes in UDB.\n\nSo UDB compresses each level differently: fast **LZ4** for the upper levels, strong **Zstandard** for Lmax. Compared with Zstandard everywhere, that cut the time spent compacting to about a third, and flushes and compactions keep up with the writes.",
+        "facts": [
+          [
+            "Upper levels",
+            "LZ4"
+          ],
+          [
+            "Lmax",
+            "Zstandard"
+          ],
+          [
+            "Compaction bytes above Lmax",
+            "about 80%"
+          ],
+          [
+            "Compaction time",
+            "cut to about a third"
+          ]
+        ],
+        "callouts": {
+          "upper": "fast LZ4: most merging happens here",
+          "lmax": "strong Zstandard: most data lives here"
+        },
+        "packets": [
+          {
+            "path": [
+              "memtable",
+              "upper"
+            ],
+            "label": "flush to SST",
+            "kind": "internal",
+            "info": "MemTable → L0: a new sorted file"
+          },
+          {
+            "path": [
+              "upper",
+              "lmax"
+            ],
+            "label": "compaction",
+            "kind": "internal",
+            "info": "Upper levels → Lmax: merged and recompressed with Zstandard"
+          }
+        ]
+      },
+      {
+        "title": "Reads: bloom filters, and a seek per sorted run",
+        "subtitle": "What it took to match InnoDB on reads",
+        "focus": [
+          "tao",
+          "mysql",
+          "memtable",
+          "upper",
+          "lmax"
+        ],
+        "text": "A lookup searches the MemTables, then every L0 file, then the levels below. **Bloom filters**, kept in each SST at about 10 bits per key, skip files that cannot hold the key, but they must be cached in memory to help.\n\nRange scans, such as everyone who liked a post, cannot use plain bloom filters and read a block from each sorted run. Facebook added **prefix bloom filters** for scans with an equality on the key's first columns, and a reverse key order for descending scans, which raised their throughput by about 15%.",
+        "facts": [
+          [
+            "Bloom filters",
+            "about 10 bits per key"
+          ],
+          [
+            "For range scans",
+            "prefix bloom filters"
+          ],
+          [
+            "Descending scans",
+            "about 15% faster, reversed keys"
+          ]
+        ],
+        "callouts": {
+          "upper": "every L0 file and one file per level",
+          "mysql": "point lookups skip files by bloom filter"
+        },
+        "packets": [
+          {
+            "path": [
+              "tao",
+              "mysql"
+            ],
+            "label": "read: likes of a post",
+            "kind": "request",
+            "info": "TAO → MySQL: a range scan over one post's likes"
+          },
+          {
+            "path": [
+              "mysql",
+              "memtable",
+              "upper",
+              "lmax"
+            ],
+            "label": "seek in each run",
+            "kind": "internal",
+            "info": "MyRocks → RocksDB: one seek in the MemTable, each L0 file and each level"
+          },
+          {
+            "path": [
+              "mysql",
+              "tao"
+            ],
+            "label": "rows",
+            "kind": "response",
+            "info": "MySQL → TAO: the merged result"
+          }
+        ]
+      },
+      {
+        "title": "Burst writes stalled, so loads skip the MemTable",
+        "subtitle": "Migrating UDB: dump from InnoDB, bulk load into MyRocks",
+        "focus": [
+          "innodb",
+          "mysql",
+          "lmax"
+        ],
+        "text": "The paper names burst writes as one of the most common causes of stalls. The migration itself was one: dumping from InnoDB and loading into MyRocks wrote faster than flush and compaction could keep up, and user writes stalled too.\n\nThe fix was **bulk loading**. MyRocks builds sorted SST files itself and ingests them straight into **Lmax**, skipping the MemTable and every compaction. Loads ran 2.2 to 5.7 times faster than into InnoDB, and the stalls from migration jobs were gone.",
+        "facts": [
+          [
+            "Bulk load path",
+            "SST files straight into Lmax"
+          ],
+          [
+            "Load speed vs InnoDB",
+            "2.2 to 5.7 times faster"
+          ],
+          [
+            "Stalls from migration jobs",
+            "eliminated"
+          ]
+        ],
+        "callouts": {
+          "lmax": "new SST files land here directly",
+          "innodb": "dumped, table by table"
+        },
+        "packets": [
+          {
+            "path": [
+              "innodb",
+              "mysql"
+            ],
+            "label": "dump of a table",
+            "kind": "request",
+            "info": "InnoDB instance → MyRocks instance: the rows of one table"
+          },
+          {
+            "path": [
+              "mysql",
+              "lmax"
+            ],
+            "label": "ingest SST files",
+            "kind": "internal",
+            "info": "MyRocks → Lmax: sorted files ingested, no MemTable, no compaction"
+          }
+        ]
+      },
+      {
+        "title": "Half the servers for the same data",
+        "subtitle": "UDB on MyRocks since August 2017",
+        "text": "Facebook finished moving UDB from InnoDB to MyRocks in **August 2017**. For the same data the instance size fell by **62.3%** compared with compressed InnoDB, and bytes written to flash fell by **75%**, which allowed cheaper flash with fewer write cycles. CPU time was slightly lower too.\n\nTogether, that cut the number of UDB database servers to **less than half**. The paper is also frank about the cost: on read-heavy databases whose data fits in memory, MyRocks was hardly better than InnoDB, and Facebook did not target them.",
+        "facts": [
+          [
+            "Migration finished",
+            "August 2017"
+          ],
+          [
+            "Instance size",
+            "62.3% smaller than compressed InnoDB"
+          ],
+          [
+            "Bytes written to flash",
+            "down 75%"
+          ],
+          [
+            "UDB servers",
+            "less than half"
+          ]
+        ],
+        "callouts": {
+          "mysql": "same SQL, half the servers",
+          "lmax": "most data, compressed with Zstandard"
+        },
+        "packets": [
+          {
+            "path": [
+              "tao",
+              "mysql"
+            ],
+            "label": "write: a new like",
+            "kind": "request",
+            "info": "TAO → MySQL on RocksDB: the everyday write path"
+          },
+          {
+            "path": [
+              "mysql",
+              "tao"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "MySQL → TAO: committed"
+          }
+        ]
+      }
+    ]
+  }
+}

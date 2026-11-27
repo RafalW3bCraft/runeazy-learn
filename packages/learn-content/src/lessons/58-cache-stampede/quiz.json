@@ -1,0 +1,74 @@
+[
+  {
+    "hint": "Count arrivals during one rebuild while the value is absent. Which requests can start their own rebuild?",
+    "q": "Product 42's page is cached for 15 s and takes 1.2 s to rebuild. It expires while 500 requests a second ask for it. With plain cache-aside, roughly how many identical queries reach the database?",
+    "options": ["1", "About 3, one per app server", "Hundreds: every request in the rebuild time misses and queries", "None: Redis serves the old copy until the new one is ready"],
+    "answer": 1,
+    "explain": "Every request that arrives while the key is missing misses too, and each sends its own query: about 500 a second for 1.2 s, or 600, and more as the pile slows the database down.",
+    "idea": "The stampede",
+    "replay": { "experiment": 0, "metric": "Duplicate queries / min" }
+  },
+  {
+    "hint": "Where does the map of in-flight promises live? Who else can see it?",
+    "q": "The shop adds single-flight (a map of in-flight promises by key) to each of its 3 app servers. At the next expiry of product 42, how many queries for it can the database get?",
+    "options": ["Exactly 1", "Up to 3: one per app server", "As many as before, because single-flight only works for writes", "0, because single-flight serves the old value"],
+    "answer": 1,
+    "explain": "Single-flight coalesces requests inside one process. Each server sends its own query, so 3 servers mean up to 3. A lock in Redis is needed for one across all of them.",
+    "idea": "Request coalescing",
+    "replay": null
+  },
+  {
+    "hint": "What happens to the lock if its holder crashes mid-rebuild?",
+    "q": "Why does the Redis lock for a rebuild have an expiry, as in SET lock:product:42 me NX PX 5000?",
+    "options": ["Redis does not allow keys without a TTL", "So that if the holder crashes, another request can take over the rebuild instead of everyone waiting for ever", "To make the lock faster", "So that two requests can hold it at once"],
+    "answer": 1,
+    "explain": "A holder can die or hang mid-rebuild. Without an expiry the lock would stay, and every request for the key would wait on a rebuild that never comes.",
+    "idea": "Lock or lease",
+    "replay": { "experiment": 1, "metric": "Duplicate queries / min" }
+  },
+  {
+    "hint": "With only a lock, what do the other shoppers do while the one rebuild runs?",
+    "q": "With a lock, the database gets one query per expiry. What does serving stale while revalidating add?",
+    "options": ["Nothing: they do the same thing", "Shoppers no longer wait for the rebuild: they get the old page at once while one request refreshes it", "It removes the need for a lock", "It makes the page always up to date"],
+    "answer": 1,
+    "explain": "A lock stops the extra queries, but everyone who missed still waits for the one rebuild. Serving the expired copy removes the wait; the price is a page up to one rebuild old.",
+    "idea": "Stale while revalidate",
+    "replay": { "experiment": 2, "metric": "Slow pages / min" }
+  },
+  {
+    "hint": "A slower rebuild needs a longer head start. Which quantity measures that?",
+    "q": "In XFetch, a read refreshes early when now - delta * beta * ln(rand) >= expiry. What is delta?",
+    "options": ["The TTL", "How long the last rebuild of the value took", "The number of requests a second", "The time since the value was written"],
+    "answer": 1,
+    "explain": "A value that takes longer to rebuild needs to be refreshed earlier, so the window scales with delta. Beta above 1 makes it earlier still.",
+    "idea": "Early expiration (XFetch)",
+    "replay": null
+  },
+  {
+    "hint": "Pages filled in the same second, with the same TTL: when do they expire?",
+    "q": "After a deploy, all 40 product pages are cached in the same second with a TTL of exactly 15 s. What does adding a random 20% to each TTL change?",
+    "options": ["The pages are cached for less time on average", "They stop expiring all in the same second, so their rebuilds spread out", "The hit rate drops to zero", "Nothing: jitter is only for retries"],
+    "answer": 1,
+    "explain": "Pages filled together expire together, then refill together and expire together again. A random spread makes them drift apart after one or two rounds.",
+    "idea": "TTL jitter",
+    "replay": null
+  },
+  {
+    "hint": "How does a cluster decide which node holds a key, and how many nodes hold it?",
+    "q": "In a flash sale, one Redis node of three is at 180% CPU and the other two are at 15%. Adding a fourth node does not help. Why?",
+    "options": ["Redis can only use three nodes", "All the reads are for one key, and one key lives on one node: a fourth node gets none of them", "The new node starts cold", "The database is the bottleneck"],
+    "answer": 1,
+    "explain": "A cluster spreads keys, not reads of one key. Copies under several names, or a short local cache in each app server, spread the hot key itself.",
+    "idea": "Hot keys",
+    "replay": { "experiment": 3, "metric": "CPU" }
+  },
+  {
+    "hint": "A lock limits queries per key. How many keys are missing after the rename?",
+    "q": "A deploy renames every cache key from v1 to v2. The shop already uses a lock per key. Why do pages still slow down?",
+    "options": ["The lock is not shared between versions", "Every page misses at once: one query per page is still the whole catalogue hitting the database together", "Redis has to restart", "The old keys block the new ones"],
+    "answer": 1,
+    "explain": "A lock stops many queries for one key. A cold cache asks for every key at once. Warming the new version first, then switching, avoids it.",
+    "idea": "Cold cache and warming",
+    "replay": { "experiment": 4, "metric": "Slow pages / min" }
+  }
+]

@@ -1,0 +1,961 @@
+[
+  {
+    "id": "baseline",
+    "title": "A post to eight followers",
+    "summary": "8 local followers and followers on 3 other servers: 12 fan-out writes, then each timeline read is one Redis call.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "8 local followers and followers on 3 other servers: 12 fan-out writes, then each timeline read is one Redis call. Mastodon keeps the follow graph in PostgreSQL, fans each post out to Redis home feeds with Sidekiq and delivers once per remote server over ActivityPub.",
+      "facts": [
+        [
+          "Local followers",
+          "8"
+        ],
+        [
+          "Remote servers",
+          "3"
+        ],
+        [
+          "Fan-out writes",
+          "12"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Post a status",
+        "subtitle": "Saved once, answered at once.",
+        "show": [
+          "users",
+          "web",
+          "postgres"
+        ],
+        "focus": [
+          "users",
+          "web",
+          "postgres"
+        ],
+        "text": "Account **109** posts. **Mastodon web** inserts one row into statuses in **PostgreSQL** and answers 200 with the new status. The expensive part, putting it in front of every follower, has not happened yet: the request only queues a distribution job, so posting stays fast whatever the audience.",
+        "callouts": {
+          "web": "200"
+        },
+        "facts": [
+          [
+            "Status rows written",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Request",
+          "text": "POST /api/v1/statuses\nstatus=Deploy finished, all green\n\n200 {\"id\": \"113508412345678901\", ...}"
+        },
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "postgres"
+            ],
+            "label": "POST status",
+            "kind": "request",
+            "info": "Saved exactly once."
+          },
+          {
+            "path": [
+              "web",
+              "users"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "The post is live."
+          }
+        ]
+      },
+      {
+        "title": "Find the followers",
+        "subtitle": "8 local, 3 other servers.",
+        "show": [
+          "sidekiq"
+        ],
+        "focus": [
+          "sidekiq",
+          "postgres"
+        ],
+        "text": "A **Sidekiq** job reads the author’s followers through the index on **target_account_id**. It keeps local followers who have signed in recently, **8** of them, and collects the distinct shared inboxes of the remote ones: **3** servers. Followers who have been away get nothing pushed; their feed will be rebuilt if they return.",
+        "callouts": {
+          "postgres": "8 local"
+        },
+        "facts": [
+          [
+            "Local followers",
+            "8"
+          ],
+          [
+            "Remote servers",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "The query, in short",
+          "text": "SELECT account_id FROM follows\nWHERE target_account_id = 109;"
+        },
+        "packets": [
+          {
+            "path": [
+              "web",
+              "sidekiq"
+            ],
+            "label": "distribute",
+            "kind": "internal",
+            "info": "Queued in Sidekiq."
+          },
+          {
+            "path": [
+              "sidekiq",
+              "postgres"
+            ],
+            "label": "followers",
+            "kind": "request",
+            "info": "By target_account_id."
+          },
+          {
+            "path": [
+              "postgres",
+              "sidekiq"
+            ],
+            "label": "8 ids",
+            "kind": "response",
+            "info": "The followers."
+          }
+        ]
+      },
+      {
+        "title": "9 home feeds written",
+        "subtitle": "One ZADD per follower, and the author.",
+        "show": [
+          "feeds"
+        ],
+        "focus": [
+          "sidekiq",
+          "feeds"
+        ],
+        "text": "One feed insert job per follower adds status **113508412345678901** to that follower’s sorted set, scored by the ID, which grows with time. The author’s own feed gets it too: **9** writes. Each insert then trims the set to the newest 400.",
+        "callouts": {
+          "feeds": "Feed writes: 9"
+        },
+        "facts": [
+          [
+            "Feed writes",
+            "9"
+          ],
+          [
+            "Feed cap",
+            "400"
+          ]
+        ],
+        "artefact": {
+          "title": "redis-cli (one follower)",
+          "text": "ZADD feed:home:4401 113508412345678901 113508412345678901\nZREMRANGEBYRANK feed:home:4401 0 -401"
+        },
+        "packets": [
+          {
+            "path": [
+              "sidekiq",
+              "feeds"
+            ],
+            "label": "ZADD",
+            "kind": "internal",
+            "info": "One follower’s feed."
+          }
+        ]
+      },
+      {
+        "title": "3 deliveries to other servers",
+        "subtitle": "One per shared inbox.",
+        "show": [
+          "remote"
+        ],
+        "focus": [
+          "sidekiq",
+          "remote"
+        ],
+        "text": "Remote followers are reached through ActivityPub. One delivery job per shared inbox POSTs the signed Create activity: **3** POSTs, however many followers each server holds. Each server answers 202 and does its own fan-out to its users. A server that is down is retried with backoff instead of blocking the others.",
+        "callouts": {
+          "remote": "Inboxes: 3"
+        },
+        "facts": [
+          [
+            "Deliveries",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "Delivery",
+          "text": "POST https://fosstodon.org/inbox\nSignature: keyId=\"https://example.social/users/dev#main-key\"\n202 Accepted"
+        },
+        "packets": [
+          {
+            "path": [
+              "sidekiq",
+              "remote"
+            ],
+            "label": "POST /inbox",
+            "kind": "request",
+            "info": "A signed Create activity."
+          },
+          {
+            "path": [
+              "remote",
+              "sidekiq"
+            ],
+            "label": "202",
+            "kind": "response",
+            "info": "Accepted for fan-out."
+          }
+        ]
+      },
+      {
+        "title": "A follower reads one key",
+        "subtitle": "ZREVRANGE, 20 IDs.",
+        "show": [],
+        "focus": [
+          "users",
+          "web",
+          "feeds"
+        ],
+        "text": "A follower opens Home. Mastodon reads the newest **20** IDs from their sorted set with one ZREVRANGE and loads those statuses by primary key. No join across follows happens at read time: that work was paid when the post was written.",
+        "callouts": {
+          "feeds": "20 IDs"
+        },
+        "facts": [
+          [
+            "Reads per view",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Request",
+          "text": "GET /api/v1/timelines/home?limit=20\n200 [20 statuses]"
+        },
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "feeds"
+            ],
+            "label": "GET home",
+            "kind": "request",
+            "info": "One Redis key read."
+          },
+          {
+            "path": [
+              "feeds",
+              "web",
+              "users"
+            ],
+            "label": "20 posts",
+            "kind": "response",
+            "info": "Newest first."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Store edges, fan out, deliver, read.",
+        "text": "One row per follow, indexed both ways; one status row; **9** feed writes for local followers and the author; **3** deliveries for other servers: **12 fan-out writes** per post. Every timeline read is a single Redis call, and Redis can always be rebuilt from PostgreSQL.",
+        "callouts": {
+          "sidekiq": "12 writes"
+        },
+        "facts": [
+          [
+            "Fan-out writes",
+            "12"
+          ],
+          [
+            "Feed writes",
+            "9"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "postgres"
+            ],
+            "label": "POST status",
+            "kind": "request",
+            "info": "The next post."
+          },
+          {
+            "path": [
+              "sidekiq",
+              "feeds"
+            ],
+            "label": "ZADD",
+            "kind": "internal",
+            "info": "Its fan-out."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "bigger",
+    "title": "Forty followers, ten servers",
+    "summary": "The audience grows to 40 local followers on 10 servers. Feed writes rise to 41, deliveries to 10, and reads do not change.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The audience grows to 40 local followers on 10 servers. Feed writes rise to 41, deliveries to 10, and reads do not change. Mastodon keeps the follow graph in PostgreSQL, fans each post out to Redis home feeds with Sidekiq and delivers once per remote server over ActivityPub.",
+      "facts": [
+        [
+          "Local followers",
+          "40"
+        ],
+        [
+          "Remote servers",
+          "10"
+        ],
+        [
+          "Fan-out writes",
+          "51"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Post a status",
+        "subtitle": "Saved once, answered at once.",
+        "show": [
+          "users",
+          "web",
+          "postgres"
+        ],
+        "focus": [
+          "users",
+          "web",
+          "postgres"
+        ],
+        "text": "Account **109** posts. **Mastodon web** inserts one row into statuses in **PostgreSQL** and answers 200 with the new status. The expensive part, putting it in front of every follower, has not happened yet: the request only queues a distribution job, so posting stays fast whatever the audience.",
+        "callouts": {
+          "web": "200"
+        },
+        "facts": [
+          [
+            "Status rows written",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Request",
+          "text": "POST /api/v1/statuses\nstatus=Deploy finished, all green\n\n200 {\"id\": \"113508412345678901\", ...}"
+        },
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "postgres"
+            ],
+            "label": "POST status",
+            "kind": "request",
+            "info": "Saved exactly once."
+          },
+          {
+            "path": [
+              "web",
+              "users"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "The post is live."
+          }
+        ]
+      },
+      {
+        "title": "Find the followers",
+        "subtitle": "40 local, 10 other servers.",
+        "show": [
+          "sidekiq"
+        ],
+        "focus": [
+          "sidekiq",
+          "postgres"
+        ],
+        "text": "A **Sidekiq** job reads the author’s followers through the index on **target_account_id**. It keeps local followers who have signed in recently, **40** of them, and collects the distinct shared inboxes of the remote ones: **10** servers. Followers who have been away get nothing pushed; their feed will be rebuilt if they return.",
+        "callouts": {
+          "postgres": "40 local"
+        },
+        "facts": [
+          [
+            "Local followers",
+            "40"
+          ],
+          [
+            "Remote servers",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "The query, in short",
+          "text": "SELECT account_id FROM follows\nWHERE target_account_id = 109;"
+        },
+        "packets": [
+          {
+            "path": [
+              "web",
+              "sidekiq"
+            ],
+            "label": "distribute",
+            "kind": "internal",
+            "info": "Queued in Sidekiq."
+          },
+          {
+            "path": [
+              "sidekiq",
+              "postgres"
+            ],
+            "label": "followers",
+            "kind": "request",
+            "info": "By target_account_id."
+          },
+          {
+            "path": [
+              "postgres",
+              "sidekiq"
+            ],
+            "label": "40 ids",
+            "kind": "response",
+            "info": "The followers."
+          }
+        ]
+      },
+      {
+        "title": "41 home feeds written",
+        "subtitle": "One ZADD per follower, and the author.",
+        "show": [
+          "feeds"
+        ],
+        "focus": [
+          "sidekiq",
+          "feeds"
+        ],
+        "text": "One feed insert job per follower adds status **113508412345678901** to that follower’s sorted set, scored by the ID, which grows with time. The author’s own feed gets it too: **41** writes. Each insert then trims the set to the newest 400.",
+        "callouts": {
+          "feeds": "Feed writes: 41"
+        },
+        "facts": [
+          [
+            "Feed writes",
+            "41"
+          ],
+          [
+            "Feed cap",
+            "400"
+          ]
+        ],
+        "artefact": {
+          "title": "redis-cli (one follower)",
+          "text": "ZADD feed:home:4401 113508412345678901 113508412345678901\nZREMRANGEBYRANK feed:home:4401 0 -401"
+        },
+        "packets": [
+          {
+            "path": [
+              "sidekiq",
+              "feeds"
+            ],
+            "label": "ZADD",
+            "kind": "internal",
+            "info": "One follower’s feed."
+          }
+        ]
+      },
+      {
+        "title": "10 deliveries to other servers",
+        "subtitle": "One per shared inbox.",
+        "show": [
+          "remote"
+        ],
+        "focus": [
+          "sidekiq",
+          "remote"
+        ],
+        "text": "Remote followers are reached through ActivityPub. One delivery job per shared inbox POSTs the signed Create activity: **10** POSTs, however many followers each server holds. Each server answers 202 and does its own fan-out to its users. A server that is down is retried with backoff instead of blocking the others.",
+        "callouts": {
+          "remote": "Inboxes: 10"
+        },
+        "facts": [
+          [
+            "Deliveries",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Delivery",
+          "text": "POST https://fosstodon.org/inbox\nSignature: keyId=\"https://example.social/users/dev#main-key\"\n202 Accepted"
+        },
+        "packets": [
+          {
+            "path": [
+              "sidekiq",
+              "remote"
+            ],
+            "label": "POST /inbox",
+            "kind": "request",
+            "info": "A signed Create activity."
+          },
+          {
+            "path": [
+              "remote",
+              "sidekiq"
+            ],
+            "label": "202",
+            "kind": "response",
+            "info": "Accepted for fan-out."
+          }
+        ]
+      },
+      {
+        "title": "A follower reads one key",
+        "subtitle": "ZREVRANGE, 20 IDs.",
+        "show": [],
+        "focus": [
+          "users",
+          "web",
+          "feeds"
+        ],
+        "text": "A follower opens Home. Mastodon reads the newest **20** IDs from their sorted set with one ZREVRANGE and loads those statuses by primary key. No join across follows happens at read time: that work was paid when the post was written.",
+        "callouts": {
+          "feeds": "20 IDs"
+        },
+        "facts": [
+          [
+            "Reads per view",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Request",
+          "text": "GET /api/v1/timelines/home?limit=20\n200 [20 statuses]"
+        },
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "feeds"
+            ],
+            "label": "GET home",
+            "kind": "request",
+            "info": "One Redis key read."
+          },
+          {
+            "path": [
+              "feeds",
+              "web",
+              "users"
+            ],
+            "label": "20 posts",
+            "kind": "response",
+            "info": "Newest first."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Store edges, fan out, deliver, read.",
+        "text": "One row per follow, indexed both ways; one status row; **41** feed writes for local followers and the author; **10** deliveries for other servers: **51 fan-out writes** per post. Every timeline read is a single Redis call, and Redis can always be rebuilt from PostgreSQL.",
+        "callouts": {
+          "sidekiq": "51 writes"
+        },
+        "facts": [
+          [
+            "Fan-out writes",
+            "51"
+          ],
+          [
+            "Feed writes",
+            "41"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "postgres"
+            ],
+            "label": "POST status",
+            "kind": "request",
+            "info": "The next post."
+          },
+          {
+            "path": [
+              "sidekiq",
+              "feeds"
+            ],
+            "label": "ZADD",
+            "kind": "internal",
+            "info": "Its fan-out."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "returning",
+    "title": "A user comes back after months",
+    "summary": "Same post, 8 followers. One follower has not signed in for months, so nothing was pushed to them and their feed is gone.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Same post, 8 followers. One follower has not signed in for months, so nothing was pushed to them and their feed is gone. Mastodon keeps the follow graph in PostgreSQL, fans each post out to Redis home feeds with Sidekiq and delivers once per remote server over ActivityPub.",
+      "facts": [
+        [
+          "Local followers",
+          "8"
+        ],
+        [
+          "Remote servers",
+          "3"
+        ],
+        [
+          "Fan-out writes",
+          "12"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Post a status",
+        "subtitle": "Saved once, answered at once.",
+        "show": [
+          "users",
+          "web",
+          "postgres"
+        ],
+        "focus": [
+          "users",
+          "web",
+          "postgres"
+        ],
+        "text": "Account **109** posts. **Mastodon web** inserts one row into statuses in **PostgreSQL** and answers 200 with the new status. The expensive part, putting it in front of every follower, has not happened yet: the request only queues a distribution job, so posting stays fast whatever the audience.",
+        "callouts": {
+          "web": "200"
+        },
+        "facts": [
+          [
+            "Status rows written",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Request",
+          "text": "POST /api/v1/statuses\nstatus=Deploy finished, all green\n\n200 {\"id\": \"113508412345678901\", ...}"
+        },
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "postgres"
+            ],
+            "label": "POST status",
+            "kind": "request",
+            "info": "Saved exactly once."
+          },
+          {
+            "path": [
+              "web",
+              "users"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "The post is live."
+          }
+        ]
+      },
+      {
+        "title": "Find the followers",
+        "subtitle": "8 local, 3 other servers.",
+        "show": [
+          "sidekiq"
+        ],
+        "focus": [
+          "sidekiq",
+          "postgres"
+        ],
+        "text": "A **Sidekiq** job reads the author’s followers through the index on **target_account_id**. It keeps local followers who have signed in recently, **8** of them, and collects the distinct shared inboxes of the remote ones: **3** servers. Followers who have been away get nothing pushed; their feed will be rebuilt if they return.",
+        "callouts": {
+          "postgres": "8 local"
+        },
+        "facts": [
+          [
+            "Local followers",
+            "8"
+          ],
+          [
+            "Remote servers",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "The query, in short",
+          "text": "SELECT account_id FROM follows\nWHERE target_account_id = 109;"
+        },
+        "packets": [
+          {
+            "path": [
+              "web",
+              "sidekiq"
+            ],
+            "label": "distribute",
+            "kind": "internal",
+            "info": "Queued in Sidekiq."
+          },
+          {
+            "path": [
+              "sidekiq",
+              "postgres"
+            ],
+            "label": "followers",
+            "kind": "request",
+            "info": "By target_account_id."
+          },
+          {
+            "path": [
+              "postgres",
+              "sidekiq"
+            ],
+            "label": "8 ids",
+            "kind": "response",
+            "info": "The followers."
+          }
+        ]
+      },
+      {
+        "title": "9 home feeds written",
+        "subtitle": "One ZADD per follower, and the author.",
+        "show": [
+          "feeds"
+        ],
+        "focus": [
+          "sidekiq",
+          "feeds"
+        ],
+        "text": "One feed insert job per follower adds status **113508412345678901** to that follower’s sorted set, scored by the ID, which grows with time. The author’s own feed gets it too: **9** writes. Each insert then trims the set to the newest 400.",
+        "callouts": {
+          "feeds": "Feed writes: 9"
+        },
+        "facts": [
+          [
+            "Feed writes",
+            "9"
+          ],
+          [
+            "Feed cap",
+            "400"
+          ]
+        ],
+        "artefact": {
+          "title": "redis-cli (one follower)",
+          "text": "ZADD feed:home:4401 113508412345678901 113508412345678901\nZREMRANGEBYRANK feed:home:4401 0 -401"
+        },
+        "packets": [
+          {
+            "path": [
+              "sidekiq",
+              "feeds"
+            ],
+            "label": "ZADD",
+            "kind": "internal",
+            "info": "One follower’s feed."
+          }
+        ]
+      },
+      {
+        "title": "3 deliveries to other servers",
+        "subtitle": "One per shared inbox.",
+        "show": [
+          "remote"
+        ],
+        "focus": [
+          "sidekiq",
+          "remote"
+        ],
+        "text": "Remote followers are reached through ActivityPub. One delivery job per shared inbox POSTs the signed Create activity: **3** POSTs, however many followers each server holds. Each server answers 202 and does its own fan-out to its users. A server that is down is retried with backoff instead of blocking the others.",
+        "callouts": {
+          "remote": "Inboxes: 3"
+        },
+        "facts": [
+          [
+            "Deliveries",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "Delivery",
+          "text": "POST https://fosstodon.org/inbox\nSignature: keyId=\"https://example.social/users/dev#main-key\"\n202 Accepted"
+        },
+        "packets": [
+          {
+            "path": [
+              "sidekiq",
+              "remote"
+            ],
+            "label": "POST /inbox",
+            "kind": "request",
+            "info": "A signed Create activity."
+          },
+          {
+            "path": [
+              "remote",
+              "sidekiq"
+            ],
+            "label": "202",
+            "kind": "response",
+            "info": "Accepted for fan-out."
+          }
+        ]
+      },
+      {
+        "title": "A follower reads one key",
+        "subtitle": "ZREVRANGE, 20 IDs.",
+        "show": [],
+        "focus": [
+          "users",
+          "web",
+          "feeds"
+        ],
+        "text": "A follower opens Home. Mastodon reads the newest **20** IDs from their sorted set with one ZREVRANGE and loads those statuses by primary key. No join across follows happens at read time: that work was paid when the post was written.",
+        "callouts": {
+          "feeds": "20 IDs"
+        },
+        "facts": [
+          [
+            "Reads per view",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Request",
+          "text": "GET /api/v1/timelines/home?limit=20\n200 [20 statuses]"
+        },
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "feeds"
+            ],
+            "label": "GET home",
+            "kind": "request",
+            "info": "One Redis key read."
+          },
+          {
+            "path": [
+              "feeds",
+              "web",
+              "users"
+            ],
+            "label": "20 posts",
+            "kind": "response",
+            "info": "Newest first."
+          }
+        ]
+      },
+      {
+        "title": "No feed for a returning user",
+        "subtitle": "206 while it is rebuilt.",
+        "show": [],
+        "focus": [
+          "users",
+          "web",
+          "feeds",
+          "postgres"
+        ],
+        "text": "Account **4412** has been away for months. Fan-out skipped them, and their old feed was not kept. Their first GET of Home finds no feed: Mastodon answers **206 Partial Content** and queues a regeneration job that reads the accounts they follow and their recent statuses from PostgreSQL, rebuilding up to 400 IDs. The app retries and gets 200.",
+        "callouts": {
+          "feeds": "rebuilding"
+        },
+        "facts": [
+          [
+            "First answer",
+            "206"
+          ],
+          [
+            "Rebuilt up to",
+            "400"
+          ]
+        ],
+        "artefact": {
+          "title": "Log",
+          "text": "GET /api/v1/timelines/home 206\nRegenerationWorker account_id=4412\nGET /api/v1/timelines/home 200"
+        },
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "feeds"
+            ],
+            "label": "GET home",
+            "kind": "request",
+            "info": "No feed is kept."
+          },
+          {
+            "path": [
+              "web",
+              "postgres"
+            ],
+            "label": "rebuild",
+            "kind": "retry",
+            "info": "From the follows table."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Store edges, fan out, deliver, read.",
+        "text": "One row per follow, indexed both ways; one status row; **9** feed writes for local followers and the author; **3** deliveries for other servers: **12 fan-out writes** per post. Every timeline read is a single Redis call, and Redis can always be rebuilt from PostgreSQL.",
+        "callouts": {
+          "sidekiq": "12 writes"
+        },
+        "facts": [
+          [
+            "Fan-out writes",
+            "12"
+          ],
+          [
+            "Feed writes",
+            "9"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "users",
+              "web",
+              "postgres"
+            ],
+            "label": "POST status",
+            "kind": "request",
+            "info": "The next post."
+          },
+          {
+            "path": [
+              "sidekiq",
+              "feeds"
+            ],
+            "label": "ZADD",
+            "kind": "internal",
+            "info": "Its fan-out."
+          }
+        ]
+      }
+    ]
+  }
+]

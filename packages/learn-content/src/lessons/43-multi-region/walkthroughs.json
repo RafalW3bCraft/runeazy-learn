@@ -1,0 +1,557 @@
+[
+  {
+    "id": "order-across-the-atlantic",
+    "title": "One order, two continents, a moment apart",
+    "level": "expert",
+    "kind": "normal",
+    "summary": "The shop adds a region in Frankfurt. Follow one order from Berlin: how DNS picks the region, where the order is written, when Virginia gets its copy, and what waiting for that copy would cost.",
+    "overview": {
+      "text": "The shop has run in one AWS region, Virginia, since it opened. Half of its customers are now in Europe, and every one of their clicks crosses the Atlantic and back.\n\nThis example adds a second region in Frankfurt and follows one order from a customer in Berlin: how DNS sends her to Frankfurt, where the order is written, when the copy reaches Virginia, and what it would cost to wait for that copy before answering.",
+      "facts": [
+        ["Regions", "Virginia (us-east-1), Frankfurt (eu-central-1)"],
+        ["Database", "Cassandra, one datacenter per region"],
+        ["Order", "7713, from a customer in Berlin"],
+        ["Copy to Virginia", "sent at once, lands after the answer"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One region is too far for half the customers",
+        "subtitle": "Before: the whole shop runs in Virginia",
+        "show": ["custUs", "custEu", "appUs", "dbUs"],
+        "text": "A customer in Berlin is about 6,700 km from the shop's servers in Virginia, so every round trip to them takes about 100 ms. No faster network fixes that: light in glass fibre covers about 200 km per millisecond.\n\nThat is 67 ms for a round trip in theory, and about 100 ms in practice, because cables do not follow the shortest line and every router adds a little. A new HTTPS connection costs two round trips (TCP, then TLS 1.3) before the request's own, so a Berlin customer waits about 300 ms before a page starts to arrive. A customer in New York, 350 km away, waits about 60.\n\nAnd if the Virginia region has an outage, the shop is gone on both continents.",
+        "facts": [
+          ["Light in fibre", "about 200 km per ms"],
+          ["Berlin to Virginia", "about 6,700 km"],
+          ["Round trip, in theory", "67 ms"],
+          ["Round trip, measured", "about 100 ms"]
+        ],
+        "callouts": {
+          "custEu": "every click crosses the Atlantic and back",
+          "appUs": "the only region: Virginia"
+        },
+        "packets": [
+          { "path": ["custEu", "appUs"], "label": "GET /cart", "kind": "request", "info": "Customer in Berlin → app in Virginia: GET /cart, across the Atlantic" },
+          { "path": ["appUs", "custEu"], "label": "200 OK (101 ms)", "kind": "response", "info": "App in Virginia → customer in Berlin: 200 OK, one round trip later" }
+        ],
+        "artefact": {
+          "title": "ping -c 3 shop.example.com   (from Berlin)",
+          "text": "PING shop.example.com (203.0.113.10): 56 data bytes\n64 bytes from 203.0.113.10: icmp_seq=0 ttl=47 time=101.342 ms\n64 bytes from 203.0.113.10: icmp_seq=1 ttl=47 time=100.871 ms\n64 bytes from 203.0.113.10: icmp_seq=2 ttl=47 time=101.105 ms\n\n--- shop.example.com ping statistics ---\n3 packets transmitted, 3 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 100.871/101.106/101.342/0.192 ms"
+        }
+      },
+      {
+        "title": "A second region with a full copy of the data",
+        "subtitle": "Frankfurt gets its own app servers and its own database nodes",
+        "show": ["appEu", "dbEu"],
+        "focus": ["appEu", "dbUs", "dbEu"],
+        "text": "The shop builds the same stack again in Frankfurt (AWS eu-central-1): app servers and three Cassandra nodes. To Cassandra each region is a **datacenter**, and the keyspace says how many copies of every row each one keeps: three in `us-east` and three in `eu-central`.\n\nNothing is split by country. Frankfurt holds every order and every customer, and so does Virginia, so either region can serve anyone.\n\nThe new nodes start empty. `nodetool rebuild -- us-east` streams the existing data to them from Virginia, once. From then on **every write is sent to all six replicas**, whichever region it was made in.",
+        "facts": [
+          ["Replicas", "3 in Virginia, 3 in Frankfurt"],
+          ["Replication strategy", "NetworkTopologyStrategy"],
+          ["Each write is sent to", "all 6 replicas"],
+          ["Filled from Virginia by", "nodetool rebuild -- us-east"]
+        ],
+        "callouts": {
+          "dbEu": "a full copy, not a share of the data",
+          "dbUs": "sends every write to Frankfurt too"
+        },
+        "packets": [
+          { "path": ["dbUs", "dbEu"], "label": "existing data (rebuild)", "kind": "internal", "info": "Virginia → Frankfurt: the existing data, streamed once to the new nodes" }
+        ],
+        "artefact": {
+          "title": "cqlsh: the shop's keyspace, now in two datacenters",
+          "text": "ALTER KEYSPACE shop WITH replication = {\n    'class': 'NetworkTopologyStrategy',\n    'us-east': 3,\n    'eu-central': 3\n};"
+        }
+      },
+      {
+        "title": "DNS sends Berlin to Frankfurt",
+        "subtitle": "Latency-based routing: one name, the nearest region's address",
+        "show": ["dns"],
+        "focus": ["custUs", "custEu", "dns"],
+        "text": "Both regions now answer for `shop.example.com`. The shop's DNS, Amazon Route 53, holds two records for the name, one per region, with **latency-based routing**: it answers each lookup with the record of the region that has the lowest latency from where the lookup came. (DNS covers how a lookup works.)\n\nFrom Berlin the answer is `203.0.113.20`, Frankfurt. From New York it is `203.0.113.10`, Virginia. Each record has a health check, so a region that fails its checks is left out of the answers.\n\nThe other common way is **anycast**: one address announced from many places at once, so the network itself carries each customer to the nearest. It does not wait for a DNS TTL to run out, so it can move traffic faster.",
+        "facts": [
+          ["Records for the name", "2: Virginia and Frankfurt"],
+          ["Routing policy", "latency"],
+          ["TTL", "60 s"],
+          ["Answer in Berlin", "203.0.113.20, Frankfurt"]
+        ],
+        "callouts": {
+          "dns": "answers with the nearest region",
+          "custEu": "gets Frankfurt's address"
+        },
+        "packets": [
+          { "path": ["custEu", "dns"], "label": "A shop.example.com?", "kind": "request", "info": "Customer in Berlin → DNS: what is the address of shop.example.com?" },
+          { "path": ["dns", "custEu"], "label": "203.0.113.20", "kind": "response", "info": "DNS → customer: 203.0.113.20, Frankfurt, the lowest latency from Berlin" }
+        ],
+        "artefact": {
+          "title": "Route 53: the two records for shop.example.com (trimmed)",
+          "text": "{\"Name\": \"shop.example.com\", \"Type\": \"A\", \"TTL\": 60,\n \"SetIdentifier\": \"virginia\", \"Region\": \"us-east-1\",\n \"ResourceRecords\": [{\"Value\": \"203.0.113.10\"}]}\n{\"Name\": \"shop.example.com\", \"Type\": \"A\", \"TTL\": 60,\n \"SetIdentifier\": \"frankfurt\", \"Region\": \"eu-central-1\",\n \"ResourceRecords\": [{\"Value\": \"203.0.113.20\"}]}"
+        }
+      },
+      {
+        "title": "Written in Frankfurt, answered in 28 ms",
+        "subtitle": "14:00:05: two of three Frankfurt replicas confirm, and that is enough",
+        "focus": ["custEu", "appEu", "dbEu"],
+        "text": "The customer pays, and the app writes order 7713 with the consistency level **LOCAL_QUORUM**: wait until a majority of the replicas in the local datacenter, 2 of the 3 in Frankfurt, have stored it.\n\nThey do within a few milliseconds. The app answers `201 Created`, and the customer sees **Order confirmed** 28 ms after she pressed the button: 15 ms for the round trip to Frankfurt, the rest for the app and the write.\n\nNotice what the app did not wait for: Virginia. The write was sent there as well, but nobody is waiting for its answer.",
+        "facts": [
+          ["Consistency level", "LOCAL_QUORUM"],
+          ["Waits for", "2 of the 3 replicas in Frankfurt"],
+          ["Customer answered after", "28 ms"],
+          ["Waits for Virginia", "no"]
+        ],
+        "callouts": {
+          "appEu": "LOCAL_QUORUM: 2 of 3 in Frankfurt",
+          "dbEu": "stored on 2 replicas: done"
+        },
+        "badges": { "dbEu": "order 7713 stored" },
+        "packets": [
+          { "path": ["custEu", "appEu"], "label": "POST /v1/orders", "kind": "request", "info": "Customer in Berlin → app in Frankfurt: POST /v1/orders, order 7713" },
+          { "path": ["appEu", "dbEu"], "label": "INSERT order 7713", "kind": "request", "info": "App → Frankfurt database: INSERT the order, with LOCAL_QUORUM" },
+          { "path": ["dbEu", "appEu"], "label": "2 of 3 replicas: ok", "kind": "response", "info": "Frankfurt database → app: two local replicas have stored it" },
+          { "path": ["appEu", "custEu"], "label": "201 Created (28 ms)", "kind": "response", "info": "App → customer: 201 Created, order confirmed" }
+        ],
+        "artefact": {
+          "title": "orders-db.js   (the app's Cassandra client in Frankfurt)",
+          "text": "const cassandra = require('cassandra-driver');\n\nconst client = new cassandra.Client({\n  contactPoints: ['10.0.2.11', '10.0.2.12', '10.0.2.13'],\n  localDataCenter: 'eu-central',\n  keyspace: 'shop',\n  queryOptions: { consistency: cassandra.types.consistencies.localQuorum },\n});"
+        }
+      },
+      {
+        "title": "The copy reaches Virginia after the answer",
+        "subtitle": "Asynchronous: for a moment the order exists on one continent only",
+        "focus": ["dbEu", "dbUs"],
+        "text": "The copy of order 7713 crosses the Atlantic on its own time. On a quiet day it lands about 50 ms after the write. When the link or the Virginia nodes are busy it can take seconds, and a write Virginia has not confirmed within 2 seconds is kept in Frankfurt as a **hint**, to be sent again later.\n\nUntil the copy lands, a request that reaches Virginia does not see the order. Worse, if Frankfurt disappeared in that moment, the order would exist nowhere else.\n\nHow much acknowledged data a region failure can take with it is called the **RPO**, the recovery point objective. With asynchronous copies it is never zero: it is however far behind the copies happen to be at that moment.",
+        "facts": [
+          ["Copy sent", "with the local write, not waited for"],
+          ["Lands, on a quiet day", "about 50 ms later"],
+          ["Not confirmed within 2 s", "kept as a hint, sent again"],
+          ["RPO", "however far behind the copies are"]
+        ],
+        "callouts": {
+          "dbUs": "does not have order 7713 yet",
+          "dbEu": "the only continent with the order"
+        },
+        "packets": [
+          { "path": ["dbEu", "dbUs"], "label": "order 7713 (copy)", "kind": "internal", "info": "Frankfurt → Virginia: the copy of order 7713, after the customer already has her answer" }
+        ],
+        "artefact": {
+          "title": "cqlsh in Virginia, 20 ms after the customer's answer",
+          "text": "cqlsh:shop> CONSISTENCY LOCAL_ONE;\nConsistency level set to LOCAL_ONE.\ncqlsh:shop> SELECT id, status FROM orders WHERE id = 7713;\n\n id | status\n----+--------\n\n(0 rows)"
+        }
+      },
+      {
+        "title": "Waiting for Virginia would cost a round trip",
+        "subtitle": "EACH_QUORUM: a synchronous write across the Atlantic",
+        "focus": ["appEu", "dbEu", "dbUs"],
+        "text": "The app could wait for Virginia as well. The consistency level **EACH_QUORUM** waits for a majority of the replicas in **each** datacenter: 2 in Frankfurt and 2 in Virginia.\n\nThen the order is on both continents before the customer hears a word, and the RPO for orders is zero. The price is one Atlantic round trip on every write, about 90 ms, so the answer takes about 120 ms instead of 28.\n\nThere is a second price. While Virginia cannot be reached, an EACH_QUORUM write cannot succeed at all: Cassandra refuses it or it times out. A write that waits for the other region depends on the other region.",
+        "facts": [
+          ["EACH_QUORUM waits for", "2 of 3 replicas in each region"],
+          ["Extra on every write", "one Atlantic round trip, about 90 ms"],
+          ["Customer answered after", "about 120 ms, not 28"],
+          ["Virginia unreachable", "the write fails"]
+        ],
+        "callouts": {
+          "dbEu": "now waits for 2 Virginia replicas too",
+          "appEu": "every write: about 90 ms more"
+        },
+        "packets": [
+          { "path": ["appEu", "dbEu"], "label": "INSERT, EACH_QUORUM", "kind": "request", "info": "App → Frankfurt database: INSERT order 7714, wait for both regions" },
+          { "path": ["dbEu", "dbUs"], "label": "order 7714", "kind": "internal", "info": "Frankfurt → Virginia: the write, and this time the app waits for it" },
+          { "path": ["dbUs", "dbEu"], "label": "2 of 3 stored", "kind": "response", "info": "Virginia → Frankfurt: two Virginia replicas have stored it" },
+          { "path": ["dbEu", "appEu"], "label": "ok (93 ms)", "kind": "response", "info": "Frankfurt database → app: stored in both regions, 93 ms after the INSERT" }
+        ],
+        "artefact": {
+          "title": "orders.log   (the same insert at two consistency levels)",
+          "text": "2026-11-13T14:00:05.212Z insert order=7713 cl=LOCAL_QUORUM took=4ms\n2026-11-13T14:00:41.870Z insert order=7714 cl=EACH_QUORUM took=93ms\n2026-11-13T14:01:12.004Z insert order=7715 cl=EACH_QUORUM took=91ms"
+        }
+      },
+      {
+        "title": "Near the customer, a moment behind each other",
+        "subtitle": "What the second region bought, and what it left open",
+        "text": "Two regions bought two things. Customers are answered from their own continent: an order in 28 ms instead of about 110. And either region can serve everyone if the other one fails.\n\nThey did not buy one single copy of the truth. For a moment after every write, the two regions disagree. Two questions follow from that moment, and the next two examples answer them. What is lost when a region fails inside it? And what happens when both regions change the same thing inside it?",
+        "facts": [
+          ["Order answered in Berlin", "28 ms, not about 110"],
+          ["One region fails", "the other can serve everyone"],
+          ["The two copies agree", "a moment after each write"]
+        ],
+        "callouts": {
+          "dbUs": "a moment behind Frankfurt",
+          "dbEu": "a moment behind Virginia"
+        },
+        "packets": [
+          { "path": ["custUs", "appUs"], "label": "POST /v1/orders", "kind": "request", "info": "Customer in New York → app in Virginia: an order, written in Virginia" },
+          { "path": ["appUs", "custUs"], "label": "201 Created (31 ms)", "kind": "response", "info": "App in Virginia → customer in New York: 201 Created" },
+          { "path": ["dbUs", "dbEu"], "label": "order 7720 (copy)", "kind": "internal", "info": "Virginia → Frankfurt: the copy, a moment later" }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "region-down-orders-missing",
+    "title": "Virginia goes dark with orders in transit",
+    "level": "expert",
+    "kind": "failure",
+    "summary": "The Virginia region fails during a sale. US customers wait minutes for DNS to move them, about 600 confirmed orders are missing in Frankfurt, and some of what returns hours later loses to newer writes.",
+    "overview": {
+      "text": "Saturday's sale, 13 November 2026. Both regions are busy, and the copies from Virginia to Frankfurt are running about 4 seconds behind. At 14:02:31 the Virginia region goes dark.\n\nYou follow what the customers see, how long it takes DNS to send the US customers to Frankfurt, which confirmed orders Frankfurt has never heard of, and what happens when Virginia comes back. Then the fixes, and what each one costs.",
+      "facts": [
+        ["Orders in Virginia", "150 a second"],
+        ["Copies to Frankfurt", "about 4 s behind"],
+        ["Confirmed orders only in Virginia", "about 600"],
+        ["US customers without a working shop", "about 2.5 minutes"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A busy sale, and copies 4 seconds behind",
+        "subtitle": "14:00: the lag monitor shows Frankfurt falling behind",
+        "show": ["custUs", "custEu", "dns", "appUs", "appEu", "dbUs", "dbEu"],
+        "text": "Virginia takes 150 orders a second and Frankfurt 90. Each order is written with LOCAL_QUORUM in its own region and copied to the other, as in the first example.\n\nThe shop measures how far behind the copies are with a **heartbeat**: a row that Virginia sets to the current time every second, read in Frankfurt. Today, with Frankfurt's nodes busy with Europe's own sale, the row in Frankfurt is about 4 seconds old. Copies that Frankfurt has not confirmed within 2 seconds wait in Virginia as hints.\n\nNo customer notices any of this. Every order is confirmed in under 40 ms, and nobody has set an alert on the heartbeat.",
+        "facts": [
+          ["Virginia", "150 orders a second"],
+          ["Frankfurt", "90 orders a second"],
+          ["Heartbeat age in Frankfurt", "about 4 s"],
+          ["Alert on the lag", "none"]
+        ],
+        "callouts": {
+          "dbEu": "Virginia's heartbeat here: 4 s old",
+          "dbUs": "copies queued for Frankfurt"
+        },
+        "badges": { "dbUs": "≈ 600 orders not copied" },
+        "packets": [
+          { "path": ["custUs", "appUs"], "label": "POST /v1/orders", "kind": "request", "info": "Customer in the US → app in Virginia: an order during the sale" },
+          { "path": ["appUs", "dbUs"], "label": "INSERT, LOCAL_QUORUM", "kind": "request", "info": "App → Virginia database: write the order, wait for 2 of 3 local replicas" },
+          { "path": ["appUs", "custUs"], "label": "201 Created (31 ms)", "kind": "response", "info": "App → customer: order confirmed" },
+          { "path": ["dbUs", "dbEu"], "label": "copies, 4 s behind", "kind": "internal", "info": "Virginia → Frankfurt: the copies, running about 4 seconds behind" }
+        ],
+        "artefact": {
+          "title": "cqlsh: the shop's lag monitor",
+          "text": "-- in Virginia, every second, with LOCAL_QUORUM:\nUPDATE heartbeat SET at = toTimestamp(now()) WHERE dc = 'us-east';\n\n-- in Frankfurt at 14:00:00, with LOCAL_ONE:\ncqlsh:shop> SELECT at FROM heartbeat WHERE dc = 'us-east';\n\n at\n---------------------------------\n 2026-11-13 13:59:55.941000+0000"
+        }
+      },
+      {
+        "title": "14:02:31: the Virginia region goes dark",
+        "subtitle": "App servers and database nodes unreachable at once",
+        "focus": ["custUs", "appUs", "dbUs"],
+        "down": ["appUs", "dbUs"],
+        "text": "At 14:02:31 Virginia stops answering: the app servers and all three database nodes at once, as in a power or network failure of the whole region.\n\nUS customers' browsers still hold Virginia's address, `203.0.113.10`, and DNS is still handing it out. Their orders hang and fail. Frankfurt notices nothing at first, except that the copies from Virginia have stopped arriving.\n\nThis is the outage the second region was built for. The questions now are how fast the US customers are moved, and what was left behind.",
+        "facts": [
+          ["Virginia", "app and database unreachable"],
+          ["US customers", "orders time out"],
+          ["Frankfurt", "serving Europe as before"]
+        ],
+        "callouts": {
+          "custUs": "orders hang, then time out",
+          "appUs": "the whole region is dark"
+        },
+        "packets": [
+          { "path": ["custUs", "appUs"], "label": "POST /v1/orders", "kind": "request", "info": "Customer in the US → Virginia: the order never gets an answer", "drop": true }
+        ],
+        "artefact": {
+          "title": "curl from New York, 14:02:40",
+          "text": "$ curl -sS -m 10 -X POST https://shop.example.com/v1/orders \\\n    -H 'Content-Type: application/json' -d @order.json\ncurl: (28) Connection timed out after 10002 milliseconds"
+        }
+      },
+      {
+        "title": "Two and a half minutes until DNS moves them",
+        "subtitle": "Health checks must fail, and cached answers must expire",
+        "focus": ["custUs", "dns", "appEu"],
+        "down": ["appUs", "dbUs"],
+        "text": "Route 53 checks Virginia's address every 30 seconds from several places and calls it unhealthy after 3 failures in a row: about 90 seconds. Only then does it answer US customers with Frankfurt's address.\n\nResolvers and browsers that already hold Virginia's address keep it until its 60-second TTL runs out, and some software keeps it longer. The last US customers reach Frankfurt about 2.5 minutes after the failure.\n\nThat time is the **RTO**, the recovery time objective. Once moved, US customers are served from Frankfurt, about 110 ms away: slower, but working.",
+        "facts": [
+          ["Check interval", "30 s"],
+          ["Failures before unhealthy", "3"],
+          ["Record TTL", "60 s"],
+          ["RTO for US customers", "about 2.5 minutes"]
+        ],
+        "callouts": {
+          "dns": "Virginia unhealthy: answers Frankfurt",
+          "custUs": "now ordering in Frankfurt, 110 ms away"
+        },
+        "badges": { "appEu": "serving both continents" },
+        "packets": [
+          { "path": ["custUs", "dns"], "label": "A shop.example.com?", "kind": "request", "info": "Customer in the US → DNS: the old answer has expired, so ask again" },
+          { "path": ["dns", "custUs"], "label": "203.0.113.20", "kind": "response", "info": "DNS → customer: Frankfurt's address, the only healthy region" },
+          { "path": ["custUs", "appEu"], "label": "POST /v1/orders", "kind": "request", "info": "Customer in the US → app in Frankfurt: an order, across the Atlantic" },
+          { "path": ["appEu", "custUs"], "label": "201 Created (128 ms)", "kind": "response", "info": "App in Frankfurt → customer in the US: order confirmed, more slowly" }
+        ],
+        "artefact": {
+          "title": "aws route53 get-health-check   (Virginia's check, trimmed)",
+          "text": "\"HealthCheckConfig\": {\n    \"IPAddress\": \"203.0.113.10\",\n    \"Port\": 443,\n    \"Type\": \"HTTPS\",\n    \"ResourcePath\": \"/health\",\n    \"RequestInterval\": 30,\n    \"FailureThreshold\": 3\n}"
+        }
+      },
+      {
+        "title": "Confirmed orders that Frankfurt never received",
+        "subtitle": "The last 4 seconds of Virginia's writes are stuck in Virginia",
+        "focus": ["dbUs", "dbEu"],
+        "down": ["appUs", "dbUs"],
+        "cut": [["dbUs", "dbEu"]],
+        "text": "When Virginia went dark, its copies to Frankfurt were about 4 seconds behind. Those 4 seconds hold about **600 orders**. Each was written in Virginia, confirmed to its customer, and paid for. None of them is in Frankfurt.\n\nThey are not destroyed. They sit on the disks of Virginia's nodes, as rows and as hints, and they will be sent when Virginia comes back. Until then, for the shop that is still running, they do not exist.\n\nThis is the RPO of the setup, measured the hard way. Nobody chose it: it is however far behind the copies happened to be at 14:02:31.",
+        "facts": [
+          ["Copies behind at the failure", "about 4 s"],
+          ["Orders only in Virginia", "about 600"],
+          ["Confirmed to customers", "all of them"],
+          ["Where they are", "on Virginia's disks, until it returns"]
+        ],
+        "callouts": {
+          "dbUs": "about 600 confirmed orders, stuck here",
+          "dbEu": "has never heard of them"
+        },
+        "badges": { "dbUs": "≈ 600 orders not copied", "dbEu": "≈ 600 orders missing" },
+        "packets": [
+          { "path": ["dbUs", "dbEu"], "label": "orders 88411 to 89010", "kind": "internal", "info": "Virginia → Frankfurt: the last copies never leave the dark region", "drop": true }
+        ],
+        "artefact": {
+          "title": "cqlsh in Frankfurt, 14:06   (an order confirmed at 14:02:29)",
+          "text": "cqlsh:shop> SELECT id, status FROM orders WHERE id = 88731;\n\n id | status\n----+--------\n\n(0 rows)"
+        }
+      },
+      {
+        "title": "Customers see paid orders that do not exist",
+        "subtitle": "14:06: support tickets, and some customers order again",
+        "focus": ["custUs", "appEu", "dbEu"],
+        "down": ["appUs", "dbUs"],
+        "text": "A US customer who ordered at 14:02:29 got a confirmation email and a charge on her card. Now, served by Frankfurt, her order page answers `404`. Some customers in her position order again. Others write to support.\n\nSupport finds all of them in a place the shop does not run: the payment provider. It has a record of every charge, and about 600 charges made before 14:02:31 have no order in Frankfurt.\n\nThe shop has to choose: refund those customers, re-create their orders from the payment records, or wait for Virginia and risk shipping twice to customers who ordered again.",
+        "facts": [
+          ["Order page", "404 Not Found"],
+          ["Charges with no order", "about 600"],
+          ["Found from", "the payment provider's records"],
+          ["Risk", "orders shipped twice"]
+        ],
+        "callouts": {
+          "custUs": "charged, but the order is gone",
+          "appEu": "404: no such order here"
+        },
+        "packets": [
+          { "path": ["custUs", "appEu"], "label": "GET /v1/orders/88731", "kind": "request", "info": "Customer in the US → app in Frankfurt: show my order 88731" },
+          { "path": ["appEu", "dbEu"], "label": "SELECT order 88731", "kind": "request", "info": "App → Frankfurt database: read order 88731" },
+          { "path": ["dbEu", "appEu"], "label": "0 rows", "kind": "response", "info": "Frankfurt database → app: no such order" },
+          { "path": ["appEu", "custUs"], "label": "404 Not Found", "kind": "error", "info": "App → customer: 404, for an order she has paid for" }
+        ],
+        "artefact": {
+          "title": "access.log in Frankfurt",
+          "text": "198.51.100.47 - - [13/Nov/2026:14:06:12 +0000] \"GET /v1/orders/88731\n    HTTP/1.1\" 404 41 \"-\" \"Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like\n    Mac OS X)\""
+        }
+      },
+      {
+        "title": "Virginia returns, and some old writes lose",
+        "subtitle": "16:10: the stuck copies arrive, and last writer wins decides",
+        "focus": ["dbUs", "dbEu"],
+        "text": "At 16:10 Virginia is back. Its nodes send their stored hints to Frankfurt, and a repair compares the two copies for anything the hints missed. The 600 orders arrive in Frankfurt with their original timestamps.\n\nThe orders themselves come through cleanly: each has its own key, and nothing wrote to it in between. The rows they changed are another matter. Frankfurt has updated the stock count of the sale's best seller for two hours since 14:02:31. Virginia's updates of that column are older, so **last writer wins** drops them. The 140 units Virginia sold in its last 4 seconds are never subtracted.\n\nSome failures do not end when the region comes back.",
+        "facts": [
+          ["Virginia back", "16:10, after 2 h 8 min"],
+          ["The 600 orders", "arrive in Frankfurt intact"],
+          ["Virginia's older stock updates", "dropped by last writer wins"],
+          ["Units sold but not subtracted", "140"]
+        ],
+        "callouts": {
+          "dbUs": "sends its stuck copies at last",
+          "dbEu": "keeps its newer stock value"
+        },
+        "packets": [
+          { "path": ["dbUs", "dbEu"], "label": "hints: 600 orders", "kind": "internal", "info": "Virginia → Frankfurt: the stuck orders, with their original timestamps" },
+          { "path": ["dbUs", "dbEu"], "label": "stock of 42 (older)", "kind": "internal", "info": "Virginia → Frankfurt: an old stock update, which loses to Frankfurt's newer one", "drop": true }
+        ],
+        "artefact": {
+          "title": "cqlsh in Frankfurt, 16:15",
+          "text": "cqlsh:shop> SELECT stock, WRITETIME(stock) FROM products WHERE id = 42;\n\n stock | writetime(stock)\n-------+------------------\n   312 | 1794586198204117\n\n(1 rows)"
+        }
+      },
+      {
+        "title": "The fix: know the RPO and RTO, then pay for less",
+        "subtitle": "Each improvement costs latency, money or work",
+        "text": "The shop makes three changes. **It alerts on lag**: the heartbeat now pages someone when Frankfurt is more than 1 second behind, so the RPO is known before a failure and not after.\n\n**Missing orders can be rebuilt.** Every charge at the payment provider carries its order id, and a job re-creates missing orders from those records. That is safe because creating an order is idempotent by its id. **Failover is faster**: checks every 10 seconds and 2 failures, so about 20 seconds plus the 60-second TTL.\n\nWriting orders with EACH_QUORUM would make their RPO zero, at about 90 ms per order. With only two regions it would also stop all orders whenever either region is down. A synchronous design needs a third region, so that two of three can still agree.",
+        "facts": [
+          ["Lag alert", "Frankfurt more than 1 s behind"],
+          ["Missing orders", "re-created from payment records"],
+          ["Detection", "10 s checks, out after 2"],
+          ["RPO of zero", "sync writes, and 3 regions"]
+        ],
+        "callouts": {
+          "dns": "checks every 10 s, out after 2 failures",
+          "dbEu": "pages someone if more than 1 s behind"
+        },
+        "artefact": {
+          "title": "aws route53 get-health-check   (after the fix, trimmed)",
+          "text": "\"HealthCheckConfig\": {\n    \"IPAddress\": \"203.0.113.10\",\n    \"Port\": 443,\n    \"Type\": \"HTTPS\",\n    \"ResourcePath\": \"/health\",\n    \"RequestInterval\": 10,\n    \"FailureThreshold\": 2\n}"
+        }
+      }
+    ]
+  },
+  {
+    "id": "home-region-or-last-writer",
+    "title": "Home region or last writer wins",
+    "level": "expert",
+    "kind": "tradeoff",
+    "summary": "Two people spend the same store credit in two regions within half a second, and last writer wins quietly loses one update. Compare writes that cannot lose a race with a home region per account.",
+    "overview": {
+      "text": "Ana in Berlin and Ben, on a business trip in New York, share one shop account with 100.00 of store credit. On Friday evening both spend it within the same second, Ana through Frankfurt and Ben through Virginia.\n\nWith both regions writing the account, last writer wins quietly drops one update, and 130.00 is spent from 100.00. You see why, then compare two designs: change the data so that a lost race loses nothing, or give each account a home region and send every write there.",
+      "facts": [
+        ["Account", "318, store credit 100.00"],
+        ["Ana", "Berlin, spends 60.00 in Frankfurt"],
+        ["Ben", "New York, spends 70.00 in Virginia"],
+        ["Time apart", "0.4 s"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One account, written in two regions",
+        "subtitle": "Each region reads and writes account 318 on its own replicas",
+        "show": ["custUs", "custEu", "appUs", "appEu", "dbUs", "dbEu"],
+        "text": "Account 318 is stored in both datacenters, like every row. Spending store credit is a read and a write: read the credit, check that it is enough, write the new value.\n\nEach region does both steps on its own replicas with LOCAL_QUORUM, which is what makes it fast. So the check \"is it enough?\" is made against the local copy. It cannot see a purchase made in the other region less than a moment ago.\n\nWhen two writes change the same column, Cassandra keeps the one with the later **timestamp** on every replica. That rule is last writer wins.",
+        "facts": [
+          ["Credit", "100.00 in both regions"],
+          ["Spending", "read, check, write"],
+          ["Check made against", "the local copy"],
+          ["Two writes of one column", "the later timestamp is kept"]
+        ],
+        "callouts": {
+          "appEu": "checks the credit in Frankfurt only",
+          "appUs": "checks the credit in Virginia only"
+        },
+        "packets": [
+          { "path": ["custEu", "appEu"], "label": "GET /v1/account", "kind": "request", "info": "Ana → app in Frankfurt: show my account" },
+          { "path": ["appEu", "dbEu"], "label": "SELECT credit", "kind": "request", "info": "App → Frankfurt database: read the credit of account 318" },
+          { "path": ["dbEu", "appEu"], "label": "credit 100.00", "kind": "response", "info": "Frankfurt database → app: 100.00 of store credit" }
+        ],
+        "artefact": {
+          "title": "spend-credit.js   (version one)",
+          "text": "const rs = await client.execute(\n  'SELECT credit_cents FROM accounts WHERE id = ?', [id], { prepare: true });\nconst credit = rs.first().credit_cents;\nif (credit < amount) throw new NotEnoughCredit();\nawait client.execute(\n  'UPDATE accounts SET credit_cents = ? WHERE id = ?',\n  [credit - amount, id], { prepare: true });"
+        }
+      },
+      {
+        "title": "Ana and Ben spend the same 100.00",
+        "subtitle": "18:40:12: 0.4 seconds apart, on two continents",
+        "focus": ["appUs", "appEu", "dbUs", "dbEu"],
+        "text": "At 18:40:12.10 Ana buys a 60.00 lamp through Frankfurt. The app reads 100.00, finds it enough, and writes 40.00.\n\nAt 18:40:12.50 Ben buys a 70.00 jacket through Virginia. Ana's write has not reached Virginia yet, so the app there also reads 100.00, also finds it enough, and writes 30.00.\n\nBoth are confirmed at once. Each check was correct for the copy it looked at. Neither copy was the whole truth.",
+        "facts": [
+          ["Ana, Frankfurt, 18:40:12.10", "100.00 − 60.00: writes 40.00"],
+          ["Ben, Virginia, 18:40:12.50", "100.00 − 70.00: writes 30.00"],
+          ["Both purchases", "confirmed"]
+        ],
+        "callouts": {
+          "dbEu": "credit is now 40.00",
+          "dbUs": "credit is now 30.00"
+        },
+        "badges": { "dbEu": "credit 40.00", "dbUs": "credit 30.00" },
+        "packets": [
+          { "path": ["custEu", "appEu"], "label": "buy lamp, 60.00", "kind": "request", "info": "Ana → app in Frankfurt: buy a 60.00 lamp with store credit" },
+          { "path": ["appEu", "dbEu"], "label": "UPDATE credit = 40.00", "kind": "request", "info": "App → Frankfurt database: credit was 100.00, write 40.00" },
+          { "path": ["custUs", "appUs"], "label": "buy jacket, 70.00", "kind": "request", "info": "Ben → app in Virginia: buy a 70.00 jacket with store credit" },
+          { "path": ["appUs", "dbUs"], "label": "UPDATE credit = 30.00", "kind": "request", "info": "App → Virginia database: credit was 100.00, write 30.00" },
+          { "path": ["appEu", "custEu"], "label": "201 Created", "kind": "response", "info": "App → Ana: purchase confirmed" },
+          { "path": ["appUs", "custUs"], "label": "201 Created", "kind": "response", "info": "App → Ben: purchase confirmed" }
+        ]
+      },
+      {
+        "title": "The copies cross, and the later write wins",
+        "subtitle": "No error anywhere, and 130.00 spent from 100.00",
+        "focus": ["dbUs", "dbEu"],
+        "text": "Each region now sends its write to the other. Virginia receives 40.00 stamped .10 and keeps its own 30.00 stamped .50. Frankfurt receives 30.00 stamped .50 and replaces its 40.00. A moment later both say **30.00**.\n\nThe replicas agree, and that is all last writer wins promises. Ana's update is gone without an error, a log line or a count of conflicts: 130.00 of goods left for 100.00 of credit.\n\nThe rule also trusts the servers' clocks to put the writes in order (Clocks and event ordering covers how that fails). And the same race hits stock counts, seat bookings and usernames: anything checked locally and changed in two places.",
+        "facts": [
+          ["Virginia keeps", "30.00, its own, later"],
+          ["Frankfurt keeps", "30.00, Virginia's, later"],
+          ["Lost without an error", "Ana's update"],
+          ["Spent from 100.00", "130.00"]
+        ],
+        "callouts": {
+          "dbEu": "replaces 40.00 with the later 30.00",
+          "dbUs": "keeps 30.00: Ana's 40.00 is older"
+        },
+        "badges": { "dbEu": "credit 30.00", "dbUs": "credit 30.00" },
+        "packets": [
+          { "path": ["dbEu", "dbUs"], "label": "40.00 @ 18:40:12.10", "kind": "internal", "info": "Frankfurt → Virginia: Ana's write, older than Virginia's own" },
+          { "path": ["dbUs", "dbEu"], "label": "30.00 @ 18:40:12.50", "kind": "internal", "info": "Virginia → Frankfurt: Ben's write, newer, so it replaces Ana's" }
+        ],
+        "artefact": {
+          "title": "cqlsh in Frankfurt, a second later",
+          "text": "cqlsh:shop> SELECT credit_cents, WRITETIME(credit_cents) FROM accounts\n        ... WHERE id = 318;\n\n credit_cents | writetime(credit_cents)\n--------------+-------------------------\n         3000 |        1794595212500000\n\n(1 rows)"
+        }
+      },
+      {
+        "title": "Option one: writes that cannot lose a race",
+        "subtitle": "Record each spend as its own row, and add them up",
+        "focus": ["appUs", "appEu", "dbUs", "dbEu"],
+        "text": "One answer keeps both regions writing and changes the data, so that last writer wins has nothing to throw away. Instead of overwriting one balance, each purchase **inserts its own row** with its own id. Two rows never collide, both purchases survive, and the balance is the credit minus the sum of the rows.\n\nInserts under unique keys are safe to race and safe to repeat. A write that sets a value outright is safe to repeat, but if two regions set different values, one is lost. Most write-anywhere data is designed around that.\n\nIt does not stop the overspend. Each region still checks a local sum that is a moment old, so Ana and Ben are both approved. But nothing is lost: the shop sees a balance of −30.00 and can ask for the difference. For a shop that may be acceptable. For a bank it is not.",
+        "facts": [
+          ["Write", "one new row per spend"],
+          ["Updates lost", "none"],
+          ["Overspend", "still possible, but visible"],
+          ["Answer time", "unchanged: local writes"]
+        ],
+        "callouts": {
+          "dbEu": "both spends kept: balance −30.00",
+          "dbUs": "both spends kept: balance −30.00"
+        },
+        "badges": { "dbEu": "balance −30.00", "dbUs": "balance −30.00" },
+        "packets": [
+          { "path": ["appEu", "dbEu"], "label": "INSERT spend 60.00", "kind": "request", "info": "App in Frankfurt → database: a new row for Ana's spend" },
+          { "path": ["appUs", "dbUs"], "label": "INSERT spend 70.00", "kind": "request", "info": "App in Virginia → database: a new row for Ben's spend" },
+          { "path": ["dbEu", "dbUs"], "label": "spend 60.00 (copy)", "kind": "internal", "info": "Frankfurt → Virginia: Ana's row, which collides with nothing" },
+          { "path": ["dbUs", "dbEu"], "label": "spend 70.00 (copy)", "kind": "internal", "info": "Virginia → Frankfurt: Ben's row, which collides with nothing" }
+        ],
+        "artefact": {
+          "title": "cqlsh: a table of spends instead of one balance",
+          "text": "CREATE TABLE credit_spends (\n    account_id   int,\n    spend_id     timeuuid,\n    amount_cents int,\n    PRIMARY KEY (account_id, spend_id)\n);\n\nSELECT sum(amount_cents) FROM credit_spends WHERE account_id = 318;"
+        }
+      },
+      {
+        "title": "Option two: every account has a home region",
+        "subtitle": "Account 318 is homed in Frankfurt, so Ben's spend goes there",
+        "focus": ["custUs", "appUs", "appEu", "dbEu"],
+        "text": "The other answer is a **home region** per account. Account 318 was opened in Berlin, so its row says `home = 'eu-central'`, and only Frankfurt may change it. Ben's purchase reaches Virginia as before, and the app there forwards it to the app in Frankfurt.\n\nWith every write to the row in one region, Frankfurt can check and write in one step: a **conditional update**, `IF credit_cents = 10000`. Cassandra runs it as a lightweight transaction among Frankfurt's replicas only (serial consistency `LOCAL_SERIAL`). Ana's update came first and set 4000. Ben's condition is now false, and nothing is written: `[applied] False`.\n\nBen sees \"not enough store credit\", which is the truth.",
+        "facts": [
+          ["Home of account 318", "Frankfurt"],
+          ["Ben's request", "forwarded from Virginia to Frankfurt"],
+          ["Check and write", "one conditional update"],
+          ["Serial consistency", "LOCAL_SERIAL"]
+        ],
+        "callouts": {
+          "appUs": "not homed here: forward to Frankfurt",
+          "dbEu": "IF credit_cents = 10000: false"
+        },
+        "badges": { "dbEu": "credit 40.00" },
+        "packets": [
+          { "path": ["custUs", "appUs"], "label": "buy jacket, 70.00", "kind": "request", "info": "Ben → app in Virginia: buy a 70.00 jacket with store credit" },
+          { "path": ["appUs", "appEu"], "label": "forward: spend 70.00", "kind": "request", "info": "App in Virginia → app in Frankfurt: account 318 is homed there" },
+          { "path": ["appEu", "dbEu"], "label": "UPDATE … IF credit = 100.00", "kind": "request", "info": "App in Frankfurt → database: write 30.00 only if the credit is still 100.00" },
+          { "path": ["dbEu", "appEu"], "label": "[applied] False", "kind": "response", "info": "Database → app: not applied, the credit is 40.00" },
+          { "path": ["appEu", "appUs"], "label": "409 not enough credit", "kind": "error", "info": "App in Frankfurt → app in Virginia: refused" },
+          { "path": ["appUs", "custUs"], "label": "409 not enough credit", "kind": "error", "info": "App in Virginia → Ben: not enough store credit" }
+        ],
+        "artefact": {
+          "title": "cqlsh in Frankfurt: Ben's spend, as the app runs it",
+          "text": "cqlsh:shop> SERIAL CONSISTENCY LOCAL_SERIAL;\nSerial consistency level set to LOCAL_SERIAL.\ncqlsh:shop> UPDATE accounts SET credit_cents = 3000 WHERE id = 318\n        ... IF credit_cents = 10000;\n\n [applied] | credit_cents\n-----------+--------------\n     False |         4000"
+        }
+      },
+      {
+        "title": "What the home region costs",
+        "subtitle": "Distance for travellers, and a wait when the home region fails",
+        "focus": ["custUs", "appUs", "appEu"],
+        "text": "Ben pays for correctness with distance. Every change to his account now crosses the Atlantic: about 120 ms instead of 30, for as long as he is in New York. Most customers stay near their home region, so most requests stay local, and a customer who moves can be re-homed.\n\nThe bigger cost is a failure. If Frankfurt goes down, nobody may change account 318 until it is re-homed in Virginia, and that is safe only once Frankfurt's last writes to it have arrived. While Frankfurt is dark, nobody can know that. So the shop must choose, per kind of data, between waiting and taking a small risk.\n\nA third design, serial consistency `SERIAL`, runs the transaction across both regions: correct without a home, but several Atlantic round trips per write, and no writes while either region is down.",
+        "facts": [
+          ["Ben's writes", "about 120 ms instead of 30"],
+          ["Home region down", "the account waits to be re-homed"],
+          ["SERIAL, no home", "several round trips per write"]
+        ],
+        "callouts": {
+          "custUs": "every change crosses the Atlantic",
+          "appEu": "the only place account 318 changes"
+        }
+      },
+      {
+        "title": "Choose per kind of data",
+        "subtitle": "Most systems use all three ways, table by table",
+        "text": "There is no single right answer for a whole shop, so teams decide table by table.\n\n**Write anywhere, last writer wins** for data where a lost race does no harm or cannot happen: orders and events with unique ids, \"set the status to shipped\", the last page a customer viewed. **A home region** for data with a rule that must hold, such as a balance that must not go below zero, or a username that must be unique. **Write in one region** for data that changes rarely and is read everywhere, such as the product catalogue.\n\nAmazon's guide to DynamoDB global tables names the same three choices: write to any Region, write to your Region, and write to one Region. The Real world step shows them.",
+        "facts": [
+          ["Unique inserts, set-to writes", "any region"],
+          ["Balances, unique names", "a home region"],
+          ["Catalogue, settings", "one region"]
+        ],
+        "callouts": {
+          "dbEu": "orders: any region · credit: home region",
+          "dbUs": "catalogue: written in one region only"
+        }
+      }
+    ]
+  }
+]

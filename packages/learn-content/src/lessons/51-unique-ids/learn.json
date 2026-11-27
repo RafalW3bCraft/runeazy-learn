@@ -1,0 +1,257 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Every order needs an id before it is saved",
+        "subtitle": "Three order services, one orders table, and no two ids may be equal.",
+        "callouts": { "orders": "primary key: the order id", "app2": "which number is next?" },
+        "packets": [
+          { "path": ["shoppers", "app2"], "label": "POST /orders", "kind": "request", "info": "A shopper orders a kettle, and ORDER SERVICE 2 takes the order." },
+          { "path": ["app2", "ticket"], "label": "next number?", "kind": "request", "info": "With one counter, the service must ask the ticket server first." },
+          { "path": ["ticket", "app2"], "label": "7131", "kind": "response", "info": "The ticket server answers with the next number." },
+          { "path": ["app2", "orders"], "label": "INSERT id 7131", "kind": "request", "info": "Only now can the order be inserted with its id." }
+        ]
+      },
+      {
+        "title": "Or each service makes its own ids",
+        "subtitle": "A Snowflake id or a UUID needs no round trip and no one to ask.",
+        "callouts": { "app1": "makes 381050840984592384 itself", "ticket": "not asked at all" },
+        "packets": [
+          { "path": ["shoppers", "app1"], "label": "POST /orders", "kind": "request", "info": "Another order reaches ORDER SERVICE 1." },
+          { "path": ["app1", "orders"], "label": "INSERT 3810…2384", "kind": "request", "info": "Its Snowflake id was made in memory: time, machine id 1, sequence 0." },
+          { "path": ["orders", "app1"], "label": "INSERT 0 1", "kind": "response", "info": "PostgreSQL appends it at the right edge of the index." },
+          { "path": ["app1", "shoppers"], "label": "201 Created", "kind": "response", "info": "The shopper gets the order number at once." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "One counter",
+    "steps": [
+      {
+        "title": "Every id is a round trip",
+        "subtitle": "Three services, one counter: each order waits for it.",
+        "focus": ["app1", "app2", "app3", "ticket"],
+        "badges": { "ticket": "2 tickets / s", "app1": "ID wait 1.6 ms" },
+        "packets": [
+          { "path": ["app1", "ticket"], "label": "REPLACE INTO …", "kind": "request", "info": "ORDER SERVICE 1 asks for the next number." },
+          { "path": ["app3", "ticket"], "label": "REPLACE INTO …", "kind": "request", "info": "So does ORDER SERVICE 3, at the same moment." },
+          { "path": ["ticket", "app1"], "label": "7131", "kind": "response", "info": "Service 1 gets 7131." },
+          { "path": ["ticket", "app3"], "label": "7132", "kind": "response", "info": "Service 3 gets 7132: one machine keeps them in order." }
+        ]
+      },
+      {
+        "title": "The counter is down: nothing sells",
+        "subtitle": "The services and the database are fine. No order can get an id.",
+        "down": ["ticket"],
+        "callouts": { "ticket": "down: no numbers", "orders": "healthy, and idle" },
+        "packets": [
+          { "path": ["shoppers", "app2"], "label": "POST /orders", "kind": "request", "info": "An order arrives as usual." },
+          { "path": ["app2", "ticket"], "label": "REPLACE INTO …", "kind": "request", "drop": true, "info": "Connection refused: the only machine that counts is down." },
+          { "path": ["app2", "shoppers"], "label": "503", "kind": "error", "info": "The order fails, though every other part is healthy." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Ticket servers and ranges",
+    "steps": [
+      {
+        "title": "Two ticket servers: odd and even",
+        "subtitle": "Each steps by 2, so either can go down without the other.",
+        "focus": ["app1", "app2", "ticket", "ticket2"],
+        "callouts": { "ticket": "offset 1: odd numbers", "ticket2": "offset 2: even numbers" },
+        "packets": [
+          { "path": ["app1", "ticket"], "label": "next number?", "kind": "request", "info": "Service 1 asks ticket server 1." },
+          { "path": ["ticket", "app1"], "label": "7133", "kind": "response", "info": "Ticket server 1 only hands out odd numbers." },
+          { "path": ["app2", "ticket2"], "label": "next number?", "kind": "request", "info": "Service 2 asks ticket server 2." },
+          { "path": ["ticket2", "app2"], "label": "7134", "kind": "response", "info": "Ticket server 2 only hands out even numbers." }
+        ]
+      },
+      {
+        "title": "Take a block of 1000 at once",
+        "subtitle": "One round trip, then a thousand ids from memory.",
+        "focus": ["app3", "ticket", "orders"],
+        "badges": { "app3": "1000 left in block" },
+        "callouts": { "app3": "ids 714000 to 714999 are mine" },
+        "packets": [
+          { "path": ["app3", "ticket"], "label": "next block?", "kind": "request", "info": "Service 3 asks for a whole block, not one id." },
+          { "path": ["ticket", "app3"], "label": "block 714", "kind": "response", "info": "Block 714 means ids 714000 to 714999." },
+          { "path": ["app3", "orders"], "label": "INSERT id 714000", "kind": "request", "info": "The first order uses 714000, with no round trip." },
+          { "path": ["app3", "orders"], "label": "INSERT id 714001", "kind": "request", "info": "And the next one 714001, and so on for 998 more." }
+        ]
+      },
+      {
+        "title": "A crash leaves a gap",
+        "subtitle": "The rest of the block is lost: ids are unique, not gapless.",
+        "focus": ["app1", "app3", "ticket"],
+        "down": ["app3"],
+        "callouts": { "app3": "crashed: 714002 to 714999 unused", "app1": "block 715: 715000 next" },
+        "packets": [
+          { "path": ["app1", "ticket"], "label": "next block?", "kind": "request", "info": "Service 1 has used up its block and asks for another." },
+          { "path": ["ticket", "app1"], "label": "block 715", "kind": "response", "info": "Nobody will ever use 714002 to 714999, and that is fine." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "UUIDv4",
+    "steps": [
+      {
+        "title": "122 random bits, made anywhere",
+        "subtitle": "No counter, no coordination, and practically no chance of a repeat.",
+        "focus": ["app1", "app2", "app3", "orders"],
+        "callouts": { "app1": "f47ac10b-58cc-4372-a567-0e02b2c3d479", "ticket": "never asked" },
+        "packets": [
+          { "path": ["app1", "orders"], "label": "INSERT f47ac10b…", "kind": "request", "info": "Service 1 made a version 4 UUID in memory." },
+          { "path": ["app2", "orders"], "label": "INSERT 0b7e5c1a…", "kind": "request", "info": "Service 2 made one too, at the same moment, with no risk of a clash." }
+        ]
+      },
+      {
+        "title": "Random keys land all over the index",
+        "subtitle": "Each insert opens some page in the middle, and full pages split.",
+        "focus": ["app3", "orders"],
+        "badges": { "orders": "page fill 70%" },
+        "callouts": { "orders": "full page split: two half-empty pages" },
+        "packets": [
+          { "path": ["app3", "orders"], "label": "INSERT 3d1f99a0…", "kind": "request", "info": "This id sorts between two old ones, in a page that is already full." },
+          { "path": ["orders", "app3"], "label": "INSERT 0 1", "kind": "response", "info": "Saved, after reading that page and splitting it in two." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Time-ordered UUIDs",
+    "steps": [
+      {
+        "title": "UUIDv7: the time comes first",
+        "subtitle": "48 bits of Unix milliseconds, then 74 random bits.",
+        "focus": ["app1", "app2", "orders"],
+        "callouts": { "app1": "01a1e960-d600-7a1c-…", "app2": "01a1e960-d601-7f03-…" },
+        "packets": [
+          { "path": ["app1", "orders"], "label": "INSERT 01a1e960-d600…", "kind": "request", "info": "Made at 12:00:00.000: the first 12 hex digits are the time." },
+          { "path": ["app2", "orders"], "label": "INSERT 01a1e960-d601…", "kind": "request", "info": "Made one millisecond later on another service, so it sorts after." }
+        ]
+      },
+      {
+        "title": "Later ids go to the right edge",
+        "subtitle": "Inserts append, almost as with a counter, and pages stay full.",
+        "focus": ["app3", "orders"],
+        "badges": { "orders": "page fill 88%" },
+        "callouts": { "orders": "new ids append at the right edge" },
+        "packets": [
+          { "path": ["app3", "orders"], "label": "INSERT 01a1e960-d602…", "kind": "request", "info": "The newest id is the largest, so it goes to the last page." },
+          { "path": ["orders", "app3"], "label": "INSERT 0 1", "kind": "response", "info": "No page in the middle is touched." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Snowflake layout",
+    "steps": [
+      {
+        "title": "Time, machine, sequence: 64 bits",
+        "subtitle": "41 bits of milliseconds, 10 of machine id, 12 of sequence.",
+        "focus": ["app2", "orders"],
+        "callouts": { "app2": "time 90849630004, machine 2, seq 0" },
+        "badges": { "app2": "machine id 2" },
+        "packets": [
+          { "path": ["shoppers", "app2"], "label": "POST /orders", "kind": "request", "info": "An order reaches ORDER SERVICE 2, machine id 2." },
+          { "path": ["app2", "orders"], "label": "INSERT 3810…5408", "kind": "request", "info": "(ms << 22) | (2 << 12) | 0: made in memory in well under a microsecond." }
+        ]
+      },
+      {
+        "title": "4096 ids per millisecond per machine",
+        "subtitle": "The sequence counts ids made in the same millisecond.",
+        "focus": ["app1", "app3", "orders"],
+        "callouts": { "app1": "same ms: sequence 0, then 1", "app3": "machine 3: never equal to machine 1" },
+        "packets": [
+          { "path": ["app1", "orders"], "label": "INSERT (t, 1, 0)", "kind": "request", "info": "Machine 1, sequence 0." },
+          { "path": ["app1", "orders"], "label": "INSERT (t, 1, 1)", "kind": "request", "info": "Machine 1 again in the same millisecond: sequence 1." },
+          { "path": ["app3", "orders"], "label": "INSERT (t, 3, 0)", "kind": "request", "info": "Machine 3 in the same millisecond: a different id because of the machine bits." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Clocks and the sequence",
+    "steps": [
+      {
+        "title": "The clock steps back 3 ms",
+        "subtitle": "chrony finds the clock fast and steps it back.",
+        "focus": ["app2", "orders"],
+        "badges": { "app2": "clock 3 ms behind" },
+        "callouts": { "app2": "last id at .004, clock now says .001" },
+        "packets": [
+          { "path": ["app2", "orders"], "label": "INSERT (.004, 2, 0)", "kind": "request", "info": "The last id service 2 made, at 12:00:30.004." }
+        ]
+      },
+      {
+        "title": "Refuse until the clock catches up",
+        "subtitle": "An id from an earlier millisecond could repeat one already given.",
+        "focus": ["shoppers", "app2", "orders"],
+        "callouts": { "app2": "Clock moved backwards: refusing" },
+        "packets": [
+          { "path": ["shoppers", "app2"], "label": "POST /orders", "kind": "request", "info": "An order arrives at 12:00:30.001 by the stepped clock." },
+          { "path": ["app2", "shoppers"], "label": "503", "kind": "error", "info": "The generator refuses for 3 ms, as Twitter's Snowflake does." },
+          { "path": ["shoppers", "app1"], "label": "POST /orders", "kind": "retry", "info": "The retry goes to another service, whose clock is fine." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Machine ids",
+    "steps": [
+      {
+        "title": "Each service leases its machine id",
+        "subtitle": "A key in etcd, tied to a lease that must be kept alive.",
+        "focus": ["app1", "app2", "app3", "etcd"],
+        "badges": { "etcd": "3 leases held" },
+        "callouts": { "etcd": "/shop/id-workers/1, /2, /3" },
+        "packets": [
+          { "path": ["app1", "etcd"], "label": "put if absent: /1", "kind": "internal", "info": "Service 1 claims machine id 1, tied to a 10-second lease." },
+          { "path": ["app3", "etcd"], "label": "put if absent: /3", "kind": "internal", "info": "Service 3 claims machine id 3." },
+          { "path": ["app2", "etcd"], "label": "lease keepalive", "kind": "internal", "info": "Service 2 renews its lease every few seconds, or stops making ids." }
+        ]
+      },
+      {
+        "title": "A copied config: two machines, one id",
+        "subtitle": "Same millisecond, same machine id, same sequence: the same id.",
+        "focus": ["app1", "app3", "orders"],
+        "badges": { "app1": "machine id 1", "app3": "machine id 1" },
+        "callouts": { "orders": "duplicate key value violates…" },
+        "packets": [
+          { "path": ["app1", "orders"], "label": "INSERT (t, 1, 0)", "kind": "request", "info": "Service 1 made an id in this millisecond, sequence 0." },
+          { "path": ["app3", "orders"], "label": "INSERT (t, 1, 0)", "kind": "error", "info": "Service 3 made exactly the same id: PostgreSQL rejects it." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "What an ID gives away",
+    "steps": [
+      {
+        "title": "Ids that sort by time",
+        "subtitle": "ORDER BY id is newest first, and a page can say before=<id>.",
+        "focus": ["shoppers", "app2", "orders"],
+        "callouts": { "orders": "newest first, without a created_at index" },
+        "packets": [
+          { "path": ["shoppers", "app2"], "label": "GET /orders?before=…", "kind": "request", "info": "The next page of a customer's orders, older than the last id shown." },
+          { "path": ["app2", "orders"], "label": "WHERE id < … LIMIT 20", "kind": "request", "info": "A range scan on the primary key, newest first." },
+          { "path": ["orders", "app2"], "label": "20 rows", "kind": "response", "info": "The id alone gives the order of creation." }
+        ]
+      },
+      {
+        "title": "A counter tells your sales",
+        "subtitle": "Two orders a week apart: the difference is the number of orders.",
+        "focus": ["shoppers", "app1"],
+        "callouts": { "shoppers": "7131 today, 7531 in a week: 400" },
+        "packets": [
+          { "path": ["shoppers", "app1"], "label": "POST /orders", "kind": "request", "info": "A rival places one order today." },
+          { "path": ["app1", "shoppers"], "label": "order 7131", "kind": "response", "info": "Order number 7131, and another next week numbered 7531." }
+        ]
+      }
+    ]
+  }
+]

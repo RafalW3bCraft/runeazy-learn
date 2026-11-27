@@ -1,0 +1,281 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Answer the check, keep getting requests",
+        "subtitle": "A health check is a small question, asked again and again.",
+        "focus": ["client", "lb", "app2"],
+        "callouts": { "lb": "is app server 2 alive?", "app2": "answers 200 OK: alive" },
+        "badges": { "lb": "3 of 3 in rotation" },
+        "packets": [
+          { "path": ["lb", "app2"], "label": "GET /health", "kind": "internal", "info": "The load balancer asks app server 2 its small question." },
+          { "path": ["app2", "lb"], "label": "200 OK", "kind": "response", "info": "It answers, so it stays in rotation." },
+          { "path": ["client", "lb", "app2"], "label": "GET /cart", "kind": "request", "info": "So a customer's request may be sent to it." },
+          { "path": ["app2", "lb", "client"], "label": "200 OK", "kind": "response", "info": "The customer gets the cart." }
+        ]
+      },
+      {
+        "title": "No answer: traffic moves to the others",
+        "subtitle": "That move is failover. First the load balancer has to notice.",
+        "down": ["app2"],
+        "callouts": { "lb": "app2 is DOWN: use app1 and app3" },
+        "badges": { "app2": "DOWN", "lb": "2 of 3 in rotation" },
+        "packets": [
+          { "path": ["lb", "app2"], "label": "GET /health", "kind": "internal", "drop": true, "info": "App server 2 has crashed. Its check gets no answer." },
+          { "path": ["client", "lb", "app1"], "label": "GET /cart", "kind": "request", "info": "Once it is marked down, requests go to app server 1." },
+          { "path": ["app1", "lb", "client"], "label": "200 OK", "kind": "response", "info": "Answered by a server that is left." },
+          { "path": ["client", "lb", "app3"], "label": "GET /products/42", "kind": "request", "info": "And to app server 3. Each now takes half of the traffic." },
+          { "path": ["app3", "lb", "client"], "label": "200 OK", "kind": "response", "info": "Customers no longer land on the dead server." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Active check",
+    "steps": [
+      {
+        "title": "The load balancer asks every server",
+        "subtitle": "GET /health every 2 seconds. It expects 200 OK.",
+        "focus": ["lb", "app1", "app2", "app3"],
+        "callouts": { "lb": "asks every server, every 2 seconds" },
+        "packets": [
+          { "path": ["lb", "app1"], "label": "GET /health", "kind": "internal", "info": "A small request made only for checking. No customer sent it." },
+          { "path": ["app1", "lb"], "label": "200 OK", "kind": "response", "info": "App server 1 passes." },
+          { "path": ["lb", "app2"], "label": "GET /health", "kind": "internal", "info": "The same question for app server 2." },
+          { "path": ["app2", "lb"], "label": "200 OK", "kind": "response", "info": "App server 2 passes." },
+          { "path": ["lb", "app3"], "label": "GET /health", "kind": "internal", "info": "And for app server 3." },
+          { "path": ["app3", "lb"], "label": "200 OK", "kind": "response", "info": "All three pass. Two seconds later it asks again." }
+        ]
+      },
+      {
+        "title": "A dead server fails its own check",
+        "subtitle": "The check finds it without waiting for a customer.",
+        "focus": ["lb", "app1", "app2", "app3"],
+        "down": ["app2"],
+        "callouts": { "app2": "process killed: port 3000 is closed" },
+        "badges": { "app2": "1 of 3 checks failed" },
+        "packets": [
+          { "path": ["lb", "app1"], "label": "GET /health", "kind": "internal", "info": "The next round of checks begins." },
+          { "path": ["app1", "lb"], "label": "200 OK", "kind": "response", "info": "App server 1 passes." },
+          { "path": ["lb", "app2"], "label": "GET /health", "kind": "internal", "drop": true, "info": "App server 2 has crashed. The connection is refused: a failed check." },
+          { "path": ["lb", "app3"], "label": "GET /health", "kind": "internal", "info": "App server 3 is asked as usual." },
+          { "path": ["app3", "lb"], "label": "200 OK", "kind": "response", "info": "App server 3 passes." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Passive check",
+    "steps": [
+      {
+        "title": "No check traffic: real requests are watched",
+        "subtitle": "The first sign of a dead server is a customer's failed request.",
+        "focus": ["client", "lb", "app2"],
+        "down": ["app2"],
+        "callouts": { "lb": "sends no checks, counts failures", "client": "has already seen the failure" },
+        "badges": { "app2": "1 failed request" },
+        "packets": [
+          { "path": ["client", "lb", "app2"], "label": "GET /cart", "kind": "request", "drop": true, "info": "A real request is sent to app server 2, which has crashed. It is refused." },
+          { "path": ["lb", "client"], "label": "error page", "kind": "error", "info": "With no retry, the customer sees the failure. It is counted." }
+        ]
+      },
+      {
+        "title": "After the failure, the server is left out",
+        "subtitle": "No extra traffic was needed, but a customer paid for the lesson.",
+        "focus": ["client", "lb", "app1", "app2"],
+        "down": ["app2"],
+        "callouts": { "lb": "learned it from a real request" },
+        "badges": { "app2": "out of rotation" },
+        "packets": [
+          { "path": ["client", "lb", "app1"], "label": "GET /products/42", "kind": "request", "info": "The next request goes to a server that has not failed." },
+          { "path": ["app1", "lb", "client"], "label": "200 OK", "kind": "response", "info": "App server 1 answers." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Interval, timeout, fall and rise",
+    "steps": [
+      {
+        "title": "Out after 3 failed checks in a row",
+        "subtitle": "Interval 2 s between checks, fall 3. One miss is not enough.",
+        "focus": ["lb", "app2"],
+        "down": ["app2"],
+        "callouts": { "lb": "counts failures: 1, 2, 3", "app2": "no answer to any check" },
+        "badges": { "app2": "3 checks failed: DOWN" },
+        "packets": [
+          { "path": ["lb", "app2"], "label": "GET /health (12:00:11)", "kind": "internal", "drop": true, "info": "No answer within the timeout: the first failed check." },
+          { "path": ["lb", "app2"], "label": "GET /health (12:00:13)", "kind": "internal", "drop": true, "info": "One interval later, 2 seconds: the second failed check." },
+          { "path": ["lb", "app2"], "label": "GET /health (12:00:15)", "kind": "internal", "drop": true, "info": "The third in a row. That is the fall count: the server is marked down." }
+        ]
+      },
+      {
+        "title": "Back in after 2 passed checks in a row",
+        "subtitle": "Rise 2: the server is running again, but not trusted at once.",
+        "focus": ["lb", "app2"],
+        "callouts": { "lb": "wants 2 passes first (rise 2)", "app2": "passes twice in a row: trusted again" },
+        "badges": { "lb": "3 of 3 in rotation" },
+        "packets": [
+          { "path": ["lb", "app2"], "label": "GET /health (12:00:41)", "kind": "internal", "info": "App server 2 is listening again. It is checked like before." },
+          { "path": ["app2", "lb"], "label": "200 OK: 1 of 2", "kind": "response", "info": "The first pass. It gets no requests yet." },
+          { "path": ["lb", "app2"], "label": "GET /health (12:00:43)", "kind": "internal", "info": "Two seconds later, the next check." },
+          { "path": ["app2", "lb"], "label": "200 OK: 2 of 2", "kind": "response", "info": "The second pass in a row: back in rotation." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Detection time",
+    "steps": [
+      {
+        "title": "Dead, but the load balancer does not know",
+        "subtitle": "Until 3 checks fail, the dead server still gets its share.",
+        "focus": ["client", "lb", "app1", "app2"],
+        "down": ["app2"],
+        "callouts": { "lb": "has not noticed: still counts on app2", "app2": "connection refused" },
+        "badges": { "lb": "3 of 3 in rotation" },
+        "packets": [
+          { "path": ["client", "lb", "app2"], "label": "GET /cart", "kind": "request", "drop": true, "info": "12:00:11: a request is sent to app server 2, one second after its crash." },
+          { "path": ["lb", "client"], "label": "503 Service Unavailable", "kind": "error", "info": "The customer gets an error. One request in three fails like this." },
+          { "path": ["client", "lb", "app1"], "label": "GET /products/42", "kind": "request", "info": "A request that goes to app server 1 is fine." },
+          { "path": ["app1", "lb", "client"], "label": "200 OK", "kind": "response", "info": "The other two servers answer as usual." }
+        ]
+      },
+      {
+        "title": "Noticed after about interval × fall",
+        "subtitle": "2 s × 3 is about 6 s. The gap cost about 500 requests.",
+        "down": ["app2"],
+        "callouts": { "lb": "gap ≈ interval × fall", "app2": "no more requests are sent here" },
+        "badges": { "app2": "DOWN", "lb": "2 of 3 in rotation" },
+        "packets": [
+          { "path": ["client", "lb", "app1"], "label": "GET /cart", "kind": "request", "info": "12:00:15: the third check has failed. The same request now goes to app server 1." },
+          { "path": ["app1", "lb", "client"], "label": "200 OK", "kind": "response", "info": "The cart arrives." },
+          { "path": ["client", "lb", "app3"], "label": "GET /products/42", "kind": "request", "info": "Or to app server 3." },
+          { "path": ["app3", "lb", "client"], "label": "200 OK", "kind": "response", "info": "The failures stop. They lasted as long as the detection time." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Shallow and deep checks",
+    "steps": [
+      {
+        "title": "Too shallow: a broken server stays in",
+        "subtitle": "The process answers, so the check passes. Its pages fail.",
+        "focus": ["client", "lb", "app3", "db"],
+        "cut": [["app3", "db"]],
+        "callouts": { "app3": "alive, but cut off from the database", "lb": "check passes: keeps sending customers" },
+        "packets": [
+          { "path": ["lb", "app3"], "label": "GET /health", "kind": "internal", "info": "A shallow check asks only whether the process answers." },
+          { "path": ["app3", "lb"], "label": "200 OK", "kind": "response", "info": "It does, so app server 3 stays in rotation." },
+          { "path": ["client", "lb", "app3"], "label": "GET /cart", "kind": "request", "info": "A customer is sent to it." },
+          { "path": ["app3", "db"], "label": "SELECT … cart", "kind": "request", "drop": true, "info": "It cannot reach the database." },
+          { "path": ["app3", "lb", "client"], "label": "500 Internal Server Error", "kind": "error", "info": "The customer gets an error, and the next check still passes." }
+        ]
+      },
+      {
+        "title": "Too deep: one blip fails every server",
+        "subtitle": "The check asks the database, and the database is restarting.",
+        "focus": ["lb", "app1", "app2", "app3", "db"],
+        "down": ["db"],
+        "callouts": { "db": "the only part that is really down", "lb": "all three fail together" },
+        "packets": [
+          { "path": ["lb", "app1"], "label": "GET /health", "kind": "internal", "info": "A deep check: the server runs a query before it answers." },
+          { "path": ["app1", "db"], "label": "SELECT 1", "kind": "internal", "drop": true, "info": "Refused: the database is restarting for 20 seconds." },
+          { "path": ["app1", "lb"], "label": "503", "kind": "error", "info": "App server 1 fails its check, although nothing is wrong with it." },
+          { "path": ["lb", "app2"], "label": "GET /health", "kind": "internal", "info": "App server 2 is asked the same question." },
+          { "path": ["app2", "lb"], "label": "503", "kind": "error", "info": "It fails for the same reason." },
+          { "path": ["lb", "app3"], "label": "GET /health", "kind": "internal", "info": "And app server 3." },
+          { "path": ["app3", "lb"], "label": "503", "kind": "error", "info": "All three fail at once." }
+        ]
+      },
+      {
+        "title": "Then nothing serves",
+        "subtitle": "Even product pages, which need no database, now get 503.",
+        "focus": ["client", "lb", "app1", "app2", "app3"],
+        "down": ["db"],
+        "callouts": { "lb": "no server left: answers 503 itself", "app1": "healthy and idle" },
+        "badges": { "lb": "0 of 3 in rotation", "app1": "DOWN", "app2": "DOWN", "app3": "DOWN" },
+        "packets": [
+          { "path": ["client", "lb"], "label": "GET /products/42", "kind": "request", "drop": true, "info": "A product page needs no database. But no server is in rotation." },
+          { "path": ["lb", "client"], "label": "503 Service Unavailable", "kind": "error", "info": "The load balancer answers 503 itself. No app server was asked." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Room for failover",
+    "steps": [
+      {
+        "title": "Three servers, each with room to spare",
+        "subtitle": "12 requests a second: 4 for each server, and each has room for 5.",
+        "badges": { "app1": "4 a second, room for 5", "app2": "4 a second, room for 5", "app3": "4 a second, room for 5" },
+        "packets": [
+          { "path": ["client", "lb", "app3"], "label": "GET /cart", "kind": "request", "info": "A request goes to app server 3, which has room for it." },
+          { "path": ["app3", "lb", "client"], "label": "200 OK", "kind": "response", "info": "Answered. Nothing fails." }
+        ]
+      },
+      {
+        "title": "One dies, and the survivors overflow",
+        "subtitle": "Its traffic lands on the other two: 6 each, with room for 5.",
+        "down": ["app3"],
+        "callouts": { "lb": "app3 is DOWN: use app1 and app2" },
+        "badges": { "app1": "6 a second, room for 5", "app2": "6 a second, room for 5", "app3": "DOWN" },
+        "packets": [
+          { "path": ["client", "lb", "app1"], "label": "GET /cart", "kind": "request", "info": "A request that used to go to app server 3 now goes to app server 1." },
+          { "path": ["app1", "lb", "client"], "label": "200 OK", "kind": "response", "info": "This one still fits." },
+          { "path": ["client", "lb", "app2"], "label": "GET /checkout", "kind": "request", "drop": true, "info": "App server 2 is full. It cannot take this one." },
+          { "path": ["lb", "client"], "label": "503 Service Unavailable", "kind": "error", "info": "The failover is done, and requests still fail." }
+        ]
+      },
+      {
+        "title": "An overloaded server fails its check too",
+        "subtitle": "Each server that falls adds its load to the ones that remain.",
+        "focus": ["client", "lb", "app1", "app2", "app3"],
+        "down": ["app3"],
+        "callouts": { "app1": "full, so its check answer is late", "app2": "now gets all 12 a second, room for 5" },
+        "badges": { "app1": "DOWN, but alive", "app3": "DOWN", "lb": "1 of 3 in rotation" },
+        "packets": [
+          { "path": ["lb", "app1"], "label": "GET /health", "kind": "internal", "drop": true, "info": "App server 1 is too busy to answer in time. The check fails." },
+          { "path": ["client", "lb", "app2"], "label": "GET /cart", "kind": "request", "drop": true, "info": "App server 1 is removed as well. Its requests move to app server 2, which is full." },
+          { "path": ["lb", "client"], "label": "503 Service Unavailable", "kind": "error", "info": "More requests fail than before the second server was removed." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Flapping",
+    "steps": [
+      {
+        "title": "A struggling server goes out, in, out",
+        "subtitle": "It passes some checks and fails others, so it keeps bouncing.",
+        "focus": ["client", "lb", "app2"],
+        "callouts": { "app2": "out, then back, again and again", "lb": "trusts it again after every pass" },
+        "badges": { "app2": "DOWN, but alive" },
+        "packets": [
+          { "path": ["lb", "app2"], "label": "GET /health", "kind": "internal", "drop": true, "info": "App server 2 is busy and answers too late. It is taken out." },
+          { "path": ["lb", "app2"], "label": "GET /health", "kind": "internal", "info": "With no traffic it recovers. The next check reaches it." },
+          { "path": ["app2", "lb"], "label": "200 OK", "kind": "response", "info": "It passes and is put back in, with its full share at once." },
+          { "path": ["client", "lb", "app2"], "label": "GET /orders/export", "kind": "request", "info": "The traffic returns, with a heavy request among it." },
+          { "path": ["lb", "app2"], "label": "GET /health", "kind": "internal", "drop": true, "info": "It is busy again, the check fails, and it is out again." }
+        ]
+      },
+      {
+        "title": "Several passes first, then a slow start",
+        "subtitle": "Trust returns slowly, so the server does not bounce.",
+        "focus": ["client", "lb", "app2"],
+        "callouts": { "lb": "wants 3 passes, then adds traffic slowly", "app2": "back to a full share over 30 s" },
+        "badges": { "app2": "slowstart" },
+        "packets": [
+          { "path": ["lb", "app2"], "label": "GET /health", "kind": "internal", "info": "The load balancer asks, and asks again, before it trusts the server." },
+          { "path": ["app2", "lb"], "label": "200 OK: 1 of 3", "kind": "response", "info": "One pass is not enough." },
+          { "path": ["app2", "lb"], "label": "200 OK: 2 of 3", "kind": "response", "info": "Two passes are not enough either." },
+          { "path": ["app2", "lb"], "label": "200 OK: 3 of 3", "kind": "response", "info": "Three in a row: back in rotation." },
+          { "path": ["client", "lb", "app2"], "label": "GET /cart", "kind": "request", "info": "It gets a small share of the requests at first. The share grows over 30 seconds." },
+          { "path": ["app2", "lb", "client"], "label": "200 OK", "kind": "response", "info": "It keeps up, so it stays in." }
+        ]
+      }
+    ]
+  }
+]

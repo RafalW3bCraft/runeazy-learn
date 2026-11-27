@@ -1,0 +1,1691 @@
+[
+  {
+    "id": "upload-api",
+    "part": "api",
+    "title": "The upload API: a full queue becomes a 503",
+    "summary": "The handler that stores a photo, publishes its job in confirm mode, and turns RabbitMQ's refusal into a 503 the phone can act on.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in the upload handler"
+      },
+      {
+        "id": "queue",
+        "kind": "meter",
+        "label": "photo-jobs: jobs ready (max-length 36,000)",
+        "max": 36000,
+        "unit": "jobs"
+      },
+      {
+        "id": "store",
+        "kind": "table",
+        "label": "Photo store: originals",
+        "cols": [
+          "key",
+          "photo"
+        ]
+      },
+      {
+        "id": "answers",
+        "kind": "list",
+        "label": "Answers sent to phones",
+        "ends": [
+          "first",
+          "latest"
+        ]
+      }
+    ],
+    "code": {
+      "title": "upload.ts",
+      "lang": "ts",
+      "text": "const ch = await conn.createConfirmChannel()\nawait ch.assertQueue('photo-jobs', {\n  durable: true,\n  maxLength: 36000,            // 30 minutes of work\n  overflow: 'reject-publish',  // refuse the newest\n})\n\nfunction publish(job) {        // true once RabbitMQ has it\n  const body = Buffer.from(JSON.stringify(job))\n  return new Promise((resolve) =>\n    ch.sendToQueue('photo-jobs', body, { persistent: true },\n      (err) => resolve(!err)))  // basic.ack or basic.nack\n}\n\napp.post('/v1/reviews/:id/photos', async (req, res) => {\n  const key = `originals/${randomUUID()}.jpg`\n  await pipeline(req, store.uploadStream(key)) // TCP paces it\n  const ok = await publish({ key, review: req.params.id })\n  if (ok) return res.status(202).json({ key })\n\n  await store.delete(key)        // no job will ever read it\n  res.set('Retry-After', '60')\n  res.status(503).end()          // the phone keeps the photo\n})"
+    },
+    "real": {
+      "label": "RabbitMQ docs: Queue Length Limit",
+      "url": "https://www.rabbitmq.com/docs/maxlength",
+      "text": "By default a queue at its limit drops messages from the head. With overflow set to reject-publish the newest is discarded instead, and with publisher confirms on, the publisher is told with basic.nack."
+    },
+    "steps": [
+      {
+        "title": "A queue with a limit",
+        "text": "The API declares `photo-jobs` with `maxLength: 36000` and `overflow: 'reject-publish'`. At 20 jobs a second that is 30 minutes of work. It is 12:30, and 35,999 jobs are ready.",
+        "set": {
+          "vars": [],
+          "queue": 35999,
+          "store": [
+            {
+              "id": "o1",
+              "text": "originals/4b1e.jpg",
+              "sub": "3.0 MB, review 9299"
+            }
+          ],
+          "answers": []
+        },
+        "hi": [
+          "queue"
+        ],
+        "line": [
+          2,
+          6
+        ]
+      },
+      {
+        "title": "A photo for review 9300",
+        "text": "A phone posts a 3.1 MB photo for review 9300. The handler names the original with a random key before it touches anything else.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "req.params.id",
+              "sub": "9300"
+            },
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "originals/9c2f.jpg"
+            }
+          ]
+        },
+        "hi": [
+          "v-key"
+        ],
+        "line": [
+          15,
+          16
+        ]
+      },
+      {
+        "title": "Stream the original to the store",
+        "text": "`pipeline()` copies the upload into the store and reads from the phone only as fast as the store writes. If the store is slow, TCP's window makes the phone pause.",
+        "set": {
+          "store": [
+            {
+              "id": "o1",
+              "text": "originals/4b1e.jpg",
+              "sub": "3.0 MB, review 9299"
+            },
+            {
+              "id": "o2",
+              "text": "originals/9c2f.jpg",
+              "sub": "3.1 MB, review 9300"
+            }
+          ]
+        },
+        "hi": [
+          "o2"
+        ],
+        "line": 17
+      },
+      {
+        "title": "Publish in confirm mode",
+        "text": "The job is about 200 bytes: the key and the review. In confirm mode RabbitMQ answers every publish. There was room for one more, so the job is queued and the answer is `basic.ack`.",
+        "set": {
+          "queue": 36000,
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "req.params.id",
+              "sub": "9300"
+            },
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "originals/9c2f.jpg"
+            },
+            {
+              "id": "v-ok",
+              "text": "ok",
+              "sub": "true"
+            }
+          ]
+        },
+        "hi": [
+          "v-ok",
+          "queue"
+        ],
+        "line": [
+          11,
+          12
+        ]
+      },
+      {
+        "title": "Ack: answer 202",
+        "text": "`ok` is true, so the API answers `202 Accepted`. The phone may forget the photo now: from here on the queue owns the work.",
+        "set": {
+          "answers": [
+            {
+              "id": "a1",
+              "text": "202 Accepted",
+              "sub": "review 9300"
+            }
+          ]
+        },
+        "hi": [
+          "a1"
+        ],
+        "line": 19
+      },
+      {
+        "title": "The next photo meets a full queue",
+        "text": "Review 9301's photo is stored the same way, but 36,000 jobs are now ready. RabbitMQ refuses the job with `basic.nack`, amqplib calls back with an error, and `ok` is false.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "req.params.id",
+              "sub": "9301"
+            },
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "originals/d07a.jpg"
+            },
+            {
+              "id": "v-ok",
+              "text": "ok",
+              "sub": "false"
+            }
+          ],
+          "store": [
+            {
+              "id": "o1",
+              "text": "originals/4b1e.jpg",
+              "sub": "3.0 MB, review 9299"
+            },
+            {
+              "id": "o2",
+              "text": "originals/9c2f.jpg",
+              "sub": "3.1 MB, review 9300"
+            },
+            {
+              "id": "o3",
+              "text": "originals/d07a.jpg",
+              "sub": "2.8 MB, review 9301"
+            }
+          ]
+        },
+        "bad": [
+          "v-ok",
+          "queue"
+        ],
+        "line": 18
+      },
+      {
+        "title": "Delete the orphan original",
+        "text": "No job names this original, so nothing would ever make its thumbnails. The API deletes it rather than keep 2.8 MB that nobody reads.",
+        "set": {
+          "store": [
+            {
+              "id": "o1",
+              "text": "originals/4b1e.jpg",
+              "sub": "3.0 MB, review 9299"
+            },
+            {
+              "id": "o2",
+              "text": "originals/9c2f.jpg",
+              "sub": "3.1 MB, review 9300"
+            }
+          ]
+        },
+        "line": 21
+      },
+      {
+        "title": "503, with a time to come back",
+        "text": "The phone gets `503` and `Retry-After: 60`. The app keeps the photo and sends it again in a minute. The full queue's signal has reached the customer, and nothing was lost.",
+        "set": {
+          "answers": [
+            {
+              "id": "a1",
+              "text": "202 Accepted",
+              "sub": "review 9300"
+            },
+            {
+              "id": "a2",
+              "text": "503, Retry-After: 60",
+              "sub": "review 9301"
+            }
+          ]
+        },
+        "hi": [
+          "a2"
+        ],
+        "line": [
+          22,
+          23
+        ]
+      },
+      {
+        "title": "Why not the default overflow",
+        "text": "Without `overflow`, a full queue drops the oldest job from its head and accepts the new one. Some earlier review's photo would vanish, and its phone had already been told 202.",
+        "hi": [
+          "queue",
+          "a1"
+        ],
+        "line": 5
+      }
+    ]
+  },
+  {
+    "id": "build-credit-queue",
+    "part": "queue",
+    "title": "Build it: a bounded queue that hands out credit",
+    "summary": "A queue with a length limit for publishers and a prefetch credit for its consumer, so neither side can be flooded.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "ready",
+        "kind": "list",
+        "label": "ready: jobs waiting (limit 4)",
+        "ends": [
+          "next out",
+          "newest"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "unacked",
+        "kind": "table",
+        "label": "unacked: out at the thumbnailer",
+        "cols": [
+          "tag",
+          "job"
+        ]
+      },
+      {
+        "id": "credit",
+        "kind": "meter",
+        "label": "credit: jobs we may still send",
+        "max": 2,
+        "unit": "jobs"
+      },
+      {
+        "id": "call",
+        "kind": "vars",
+        "label": "The last call and its answer"
+      }
+    ],
+    "code": {
+      "title": "job-queue.ts",
+      "lang": "ts",
+      "text": "class JobQueue {\n  ready: Job[] = []                  // waiting, oldest first\n  unacked = new Map<number, Job>()   // sent, not done yet\n  credit = 0                         // jobs we may still send\n  constructor(private limit: number) {}\n\n  publish(job: Job): boolean {\n    if (this.ready.length >= this.limit) return false\n    this.ready.push(job)\n    this.dispatch()\n    return true\n  }\n\n  prefetch(n: number) { this.credit = n; this.dispatch() }\n\n  ack(tag: number) {                 // done: a credit back\n    this.unacked.delete(tag)\n    this.credit++\n    this.dispatch()\n  }\n\n  consumerDied() {                   // put back what it held\n    this.ready.unshift(...this.unacked.values())\n    this.unacked.clear()\n    this.credit = 0\n  }\n\n  private dispatch() {\n    while (this.credit > 0 && this.ready.length > 0) {\n      const job = this.ready.shift()!\n      this.unacked.set(job.tag, job)\n      this.credit--\n      deliver(job)                     // to the consumer\n    }\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "An empty queue, limit 4",
+        "text": "Two collections and a counter. `ready` holds jobs nobody has yet, `unacked` the jobs out at a consumer, and `credit` says how many more the queue may send.",
+        "set": {
+          "ready": [],
+          "unacked": [],
+          "credit": 0,
+          "call": []
+        },
+        "line": [
+          1,
+          5
+        ]
+      },
+      {
+        "title": "The consumer asks for 2",
+        "text": "This is the prefetch count. The thumbnailer says how much it has room for, and the queue will never have more than 2 jobs out to it.",
+        "set": {
+          "credit": 2,
+          "call": [
+            {
+              "id": "c1",
+              "text": "prefetch(2)",
+              "sub": "credit is 2"
+            }
+          ]
+        },
+        "hi": [
+          "credit"
+        ],
+        "line": 14
+      },
+      {
+        "title": "Publish two: both go straight out",
+        "text": "Each `publish` lands in `ready`, and `dispatch` sends it on while there is credit. r8812-1 and r8813-1 go out at once, and credit drops to 0.",
+        "set": {
+          "unacked": [
+            {
+              "id": "j1",
+              "text": "tag 1",
+              "sub": "r8812-1"
+            },
+            {
+              "id": "j2",
+              "text": "tag 2",
+              "sub": "r8813-1"
+            }
+          ],
+          "credit": 0,
+          "call": [
+            {
+              "id": "c1",
+              "text": "publish(r8813-1)",
+              "sub": "true"
+            }
+          ]
+        },
+        "hi": [
+          "j1",
+          "j2"
+        ],
+        "line": [
+          28,
+          34
+        ]
+      },
+      {
+        "title": "Four more wait in ready",
+        "text": "With no credit left, `dispatch` sends nothing. The next four jobs wait in `ready`, on the broker, not in the thumbnailer's memory. `ready` is now at its limit.",
+        "set": {
+          "ready": [
+            {
+              "id": "j3",
+              "text": "r8814-1"
+            },
+            {
+              "id": "j4",
+              "text": "r8815-1"
+            },
+            {
+              "id": "j5",
+              "text": "r8816-1"
+            },
+            {
+              "id": "j6",
+              "text": "r8817-1"
+            }
+          ],
+          "call": [
+            {
+              "id": "c1",
+              "text": "publish(r8817-1)",
+              "sub": "true"
+            }
+          ]
+        },
+        "hi": [
+          "ready"
+        ],
+        "line": [
+          7,
+          11
+        ]
+      },
+      {
+        "title": "The seventh is refused",
+        "text": "`ready` is full, so `publish` returns false. In RabbitMQ that is the `basic.nack` the API turns into a 503. The queue never grows past the size it was given.",
+        "set": {
+          "call": [
+            {
+              "id": "c1",
+              "text": "publish(r8818-1)",
+              "sub": "false"
+            }
+          ]
+        },
+        "bad": [
+          "c1"
+        ],
+        "line": 8
+      },
+      {
+        "title": "An ack: one credit back, one job out",
+        "text": "The thumbnailer finishes r8812-1 and acks it. That frees one credit, and `dispatch` spends it at once on the oldest ready job. Jobs leave only as fast as acks come back.",
+        "set": {
+          "unacked": [
+            {
+              "id": "j2",
+              "text": "tag 2",
+              "sub": "r8813-1"
+            },
+            {
+              "id": "j3",
+              "text": "tag 3",
+              "sub": "r8814-1"
+            }
+          ],
+          "ready": [
+            {
+              "id": "j4",
+              "text": "r8815-1"
+            },
+            {
+              "id": "j5",
+              "text": "r8816-1"
+            },
+            {
+              "id": "j6",
+              "text": "r8817-1"
+            }
+          ],
+          "credit": 0,
+          "call": [
+            {
+              "id": "c1",
+              "text": "ack(1)",
+              "sub": "credit 1, then 0"
+            }
+          ]
+        },
+        "hi": [
+          "j3"
+        ],
+        "line": [
+          16,
+          19
+        ]
+      },
+      {
+        "title": "The consumer dies holding two",
+        "text": "The thumbnailer is killed with r8813-1 and r8814-1 unfinished. They were never acked, so they go back to the front of `ready`. Nothing it held is lost.",
+        "set": {
+          "unacked": [],
+          "ready": [
+            {
+              "id": "j2",
+              "text": "r8813-1"
+            },
+            {
+              "id": "j3",
+              "text": "r8814-1"
+            },
+            {
+              "id": "j4",
+              "text": "r8815-1"
+            },
+            {
+              "id": "j5",
+              "text": "r8816-1"
+            },
+            {
+              "id": "j6",
+              "text": "r8817-1"
+            }
+          ],
+          "credit": 0,
+          "call": [
+            {
+              "id": "c1",
+              "text": "consumerDied()",
+              "sub": "2 jobs put back"
+            }
+          ]
+        },
+        "hi": [
+          "j2",
+          "j3"
+        ],
+        "line": [
+          22,
+          26
+        ]
+      },
+      {
+        "title": "Over the limit for a while",
+        "text": "`ready` now holds 5, one over its limit. That is why the check is `>=`: `publish` keeps refusing until a new consumer drains it below 4. With `===` it would accept again and grow without bound.",
+        "set": {
+          "call": [
+            {
+              "id": "c1",
+              "text": "publish(r8818-1)",
+              "sub": "false"
+            }
+          ]
+        },
+        "bad": [
+          "ready"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Two limits, two signals",
+        "text": "The limit on `ready` pushes back on publishers. The credit pushes back on the queue itself: the consumer never holds more than 2 jobs, however many are waiting. Both worst cases are known in advance.",
+        "hi": [
+          "ready",
+          "credit"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rabbitmq-credit-flow",
+    "part": "queue",
+    "title": "Inside RabbitMQ: credit flow between processes",
+    "summary": "RabbitMQ passes credit between its own Erlang processes, so a slow queue slows the connection that feeds it instead of filling memory.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "chain",
+        "kind": "list",
+        "label": "Processes a published message passes",
+        "ends": [
+          "socket side",
+          "queue side"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "credit",
+        "kind": "table",
+        "label": "Credit each sender has left",
+        "cols": [
+          "sender to receiver",
+          "credit"
+        ]
+      },
+      {
+        "id": "grants",
+        "kind": "table",
+        "label": "Messages until the receiver grants 200",
+        "cols": [
+          "receiver, from sender",
+          "left"
+        ]
+      },
+      {
+        "id": "deferred",
+        "kind": "list",
+        "label": "Grants held back (credit_deferred)"
+      }
+    ],
+    "code": {
+      "title": "credit_flow, in short",
+      "lang": "ts",
+      "text": "// credit spec {InitialCredit, MoreCreditAfter}\nconst INITIAL = 400, MORE_AFTER = 200\n\n// a sender, for each message it passes to `to`\nfunction send(to) {\n  const c = creditLeft.get(to) ?? INITIAL\n  if (c === 1) { block(to); creditLeft.set(to, 0) }\n  else creditLeft.set(to, c - 1)\n}\n\n// a receiver, for each message it has handled from `from`\nfunction ack(from) {\n  const c = untilGrant.get(from) ?? MORE_AFTER\n  if (c === 1) {\n    grant(from, MORE_AFTER)          // a bump_credit message\n    untilGrant.set(from, MORE_AFTER)\n  } else untilGrant.set(from, c - 1)\n}\n\n// a sender, when bump_credit arrives\nfunction handleBump(to, more) {\n  const c = creditLeft.get(to) ?? 0\n  if (c <= 0 && c + more > 0) unblock(to)\n  creditLeft.set(to, c + more)\n}\n\nfunction grant(to, n) {\n  if (blocked()) deferred.push([to, n]) // blocked: hold it\n  else to.send({ bump_credit: n })\n}\n\nfunction unblock(to) {\n  blockedBy.delete(to)\n  if (!blocked()) flush(deferred)       // pass credit up\n}"
+    },
+    "real": {
+      "label": "rabbitmq-server: credit_flow.erl",
+      "url": "https://github.com/rabbitmq/rabbitmq-server/blob/main/deps/rabbit_common/src/credit_flow.erl",
+      "text": "A sender starts with InitialCredit and spends one per message; the receiver sends bump_credit after MoreCreditAfter messages. The default, credit_flow_default_credit, is {400, 200}."
+    },
+    "steps": [
+      {
+        "title": "A publish passes three processes",
+        "text": "Inside RabbitMQ a published message goes from the connection's reader process to its channel, then to the classic queue's process. Each pair starts from the default credit spec, `{400, 200}`.",
+        "set": {
+          "chain": [
+            {
+              "id": "p-reader",
+              "text": "reader",
+              "sub": "running"
+            },
+            {
+              "id": "p-channel",
+              "text": "channel",
+              "sub": "running"
+            },
+            {
+              "id": "p-queue",
+              "text": "queue process",
+              "sub": "running"
+            }
+          ],
+          "credit": [
+            {
+              "id": "rc",
+              "text": "reader to channel",
+              "sub": "400"
+            },
+            {
+              "id": "cq",
+              "text": "channel to queue",
+              "sub": "400"
+            }
+          ],
+          "grants": [
+            {
+              "id": "g-rc",
+              "text": "channel, from reader",
+              "sub": "200"
+            },
+            {
+              "id": "g-cq",
+              "text": "queue, from channel",
+              "sub": "200"
+            }
+          ],
+          "deferred": []
+        },
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Every message spends one credit",
+        "text": "After 150 publishes the reader has 250 credit left for the channel, and the channel 250 for the queue. Each receiver counts down from 200 as it handles them.",
+        "set": {
+          "credit": [
+            {
+              "id": "rc",
+              "text": "reader to channel",
+              "sub": "250"
+            },
+            {
+              "id": "cq",
+              "text": "channel to queue",
+              "sub": "250"
+            }
+          ],
+          "grants": [
+            {
+              "id": "g-rc",
+              "text": "channel, from reader",
+              "sub": "50"
+            },
+            {
+              "id": "g-cq",
+              "text": "queue, from channel",
+              "sub": "50"
+            }
+          ]
+        },
+        "hi": [
+          "rc",
+          "cq"
+        ],
+        "line": [
+          5,
+          8
+        ]
+      },
+      {
+        "title": "After 200 messages, 200 more",
+        "text": "When the channel has handled 200 messages from the reader, it sends `bump_credit` with 200 more. While every receiver keeps up, credit comes back as fast as it is spent.",
+        "set": {
+          "credit": [
+            {
+              "id": "rc",
+              "text": "reader to channel",
+              "sub": "400"
+            },
+            {
+              "id": "cq",
+              "text": "channel to queue",
+              "sub": "400"
+            }
+          ],
+          "grants": [
+            {
+              "id": "g-rc",
+              "text": "channel, from reader",
+              "sub": "200"
+            },
+            {
+              "id": "g-cq",
+              "text": "queue, from channel",
+              "sub": "200"
+            }
+          ]
+        },
+        "hi": [
+          "g-rc",
+          "rc"
+        ],
+        "line": [
+          12,
+          17
+        ]
+      },
+      {
+        "title": "The queue falls behind",
+        "text": "The queue process is busy, say writing to disk, and stops handling messages as fast as they come. The channel spends its 400, and on the last one `send` blocks it on the queue.",
+        "set": {
+          "chain": [
+            {
+              "id": "p-reader",
+              "text": "reader",
+              "sub": "running"
+            },
+            {
+              "id": "p-channel",
+              "text": "channel",
+              "sub": "flow"
+            },
+            {
+              "id": "p-queue",
+              "text": "queue process",
+              "sub": "running"
+            }
+          ],
+          "credit": [
+            {
+              "id": "rc",
+              "text": "reader to channel",
+              "sub": "380"
+            },
+            {
+              "id": "cq",
+              "text": "channel to queue",
+              "sub": "0"
+            }
+          ],
+          "grants": [
+            {
+              "id": "g-rc",
+              "text": "channel, from reader",
+              "sub": "180"
+            },
+            {
+              "id": "g-cq",
+              "text": "queue, from channel",
+              "sub": "200"
+            }
+          ]
+        },
+        "bad": [
+          "cq",
+          "p-channel"
+        ],
+        "line": 7
+      },
+      {
+        "title": "A blocked channel holds its grants",
+        "text": "The channel still takes messages and passes them on, so its credit goes below 0. But when it owes the reader 200, `grant` sees it is blocked and puts the grant aside. Credit stops flowing up.",
+        "set": {
+          "credit": [
+            {
+              "id": "rc",
+              "text": "reader to channel",
+              "sub": "200"
+            },
+            {
+              "id": "cq",
+              "text": "channel to queue",
+              "sub": "-180"
+            }
+          ],
+          "grants": [
+            {
+              "id": "g-rc",
+              "text": "channel, from reader",
+              "sub": "200"
+            },
+            {
+              "id": "g-cq",
+              "text": "queue, from channel",
+              "sub": "200"
+            }
+          ],
+          "deferred": [
+            {
+              "id": "d1",
+              "text": "200 for the reader"
+            }
+          ]
+        },
+        "hi": [
+          "d1"
+        ],
+        "line": 28
+      },
+      {
+        "title": "The reader runs out, and stops reading",
+        "text": "With no grants coming, the reader spends its last credit and is blocked. Only processes that read a network socket check `blocked()`: the reader stops reading, and TCP slows the publisher.",
+        "set": {
+          "chain": [
+            {
+              "id": "p-reader",
+              "text": "reader",
+              "sub": "flow"
+            },
+            {
+              "id": "p-channel",
+              "text": "channel",
+              "sub": "flow"
+            },
+            {
+              "id": "p-queue",
+              "text": "queue process",
+              "sub": "running"
+            }
+          ],
+          "credit": [
+            {
+              "id": "rc",
+              "text": "reader to channel",
+              "sub": "0"
+            },
+            {
+              "id": "cq",
+              "text": "channel to queue",
+              "sub": "-380"
+            }
+          ],
+          "deferred": [
+            {
+              "id": "d1",
+              "text": "200 for the reader"
+            },
+            {
+              "id": "d2",
+              "text": "200 for the reader"
+            }
+          ]
+        },
+        "bad": [
+          "p-reader",
+          "rc"
+        ],
+        "line": 7
+      },
+      {
+        "title": "The queue catches up and grants",
+        "text": "The queue works through its backlog and sends the channel `bump_credit` with 200 more each time. Once the channel's credit is back above 0, `handleBump` unblocks it.",
+        "set": {
+          "chain": [
+            {
+              "id": "p-reader",
+              "text": "reader",
+              "sub": "flow"
+            },
+            {
+              "id": "p-channel",
+              "text": "channel",
+              "sub": "running"
+            },
+            {
+              "id": "p-queue",
+              "text": "queue process",
+              "sub": "running"
+            }
+          ],
+          "credit": [
+            {
+              "id": "rc",
+              "text": "reader to channel",
+              "sub": "0"
+            },
+            {
+              "id": "cq",
+              "text": "channel to queue",
+              "sub": "20"
+            }
+          ]
+        },
+        "hi": [
+          "cq",
+          "p-channel"
+        ],
+        "line": [
+          21,
+          24
+        ]
+      },
+      {
+        "title": "Unblocked, it passes credit up",
+        "text": "Blocked by nothing now, the channel sends the two grants it held. The reader's credit goes from 0 to 400, it unblocks, and it reads the publisher's socket again.",
+        "set": {
+          "chain": [
+            {
+              "id": "p-reader",
+              "text": "reader",
+              "sub": "running"
+            },
+            {
+              "id": "p-channel",
+              "text": "channel",
+              "sub": "running"
+            },
+            {
+              "id": "p-queue",
+              "text": "queue process",
+              "sub": "running"
+            }
+          ],
+          "credit": [
+            {
+              "id": "rc",
+              "text": "reader to channel",
+              "sub": "400"
+            },
+            {
+              "id": "cq",
+              "text": "channel to queue",
+              "sub": "20"
+            }
+          ],
+          "deferred": []
+        },
+        "hi": [
+          "rc",
+          "p-reader"
+        ],
+        "line": [
+          32,
+          34
+        ]
+      },
+      {
+        "title": "Slower, not refused",
+        "text": "A process blocked within the last second, 1,000,000 microseconds, still reports `flow`, so the management UI shows a steady state instead of a flicker. Unlike a length limit, nothing is refused: the publisher just goes slower.",
+        "hi": [
+          "p-reader"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "node-stream-drain",
+    "part": "api",
+    "title": "Inside Node.js: write() says wait, 'drain' says go",
+    "summary": "What pipeline() does with one upload: the writable stream counts its buffered bytes, returns false at the highWaterMark, and the request is paused until it drains.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "sock",
+        "kind": "list",
+        "label": "Kernel socket buffer: from the phone, not read yet",
+        "ends": [
+          "read next",
+          "newest"
+        ]
+      },
+      {
+        "id": "wbuf",
+        "kind": "list",
+        "label": "upload stream: chunks counted in state.length",
+        "ends": [
+          "in _write",
+          "newest"
+        ]
+      },
+      {
+        "id": "len",
+        "kind": "meter",
+        "label": "state.length (highWaterMark 64 KiB)",
+        "max": 64,
+        "unit": "KiB"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Stream state"
+      }
+    ],
+    "code": {
+      "title": "streams, in short",
+      "lang": "js",
+      "text": "// stream.pipeline(req, upload) does req.pipe(upload):\nreq.on('data', (chunk) => {\n  const ok = upload.write(chunk)\n  if (ok === false) req.pause()       // stop reading the socket\n})\nupload.on('drain', () => req.resume())\n\n// inside the Writable, here `upload`\nfunction write(chunk) {\n  state.length += chunk.length\n  if (state.writing) state.buffered.push(chunk)\n  else doWrite(chunk)                 // straight to _write\n  const ret = state.length < state.highWaterMark\n  if (!ret) state.needDrain = true\n  return ret\n}\n\nfunction doWrite(chunk) {\n  state.writing = true\n  stream._write(chunk, () => onwrite(chunk.length))\n}\n\nfunction onwrite(len) {               // the store took a chunk\n  state.writing = false\n  state.length -= len\n  const next = state.buffered.shift()\n  if (next) doWrite(next)\n  else if (state.needDrain && state.length === 0) {\n    state.needDrain = false\n    stream.emit('drain')\n  }\n}"
+    },
+    "real": {
+      "label": "nodejs/node: lib/internal/streams/writable.js",
+      "url": "https://github.com/nodejs/node/blob/main/lib/internal/streams/writable.js",
+      "text": "writeOrBuffer() adds each chunk to state.length and returns false once that is no longer below highWaterMark. afterWrite() emits 'drain' when the length is back to 0. The default mark for byte streams is 64 KiB, and 16 KiB on Windows."
+    },
+    "steps": [
+      {
+        "title": "One upload, wired with pipeline()",
+        "text": "A phone posts a 3.1 MB photo. `pipeline(req, upload)` connects the request to the store's upload stream: every chunk Node reads from the socket is written to the store. The first chunks, 16 KiB each here, wait in the kernel.",
+        "set": {
+          "sock": [
+            {
+              "id": "c1",
+              "text": "c1",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c2",
+              "text": "c2",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c3",
+              "text": "c3",
+              "sub": "16 KiB"
+            }
+          ],
+          "wbuf": [],
+          "len": 0,
+          "vars": [
+            {
+              "id": "v-drain",
+              "text": "needDrain",
+              "sub": "false"
+            },
+            {
+              "id": "v-req",
+              "text": "req",
+              "sub": "flowing"
+            }
+          ]
+        },
+        "hi": [
+          "c1"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "write(c1): straight to the store",
+        "text": "Node reads c1 and calls `upload.write(c1)`. Nothing is being written yet, so the chunk goes straight to `_write`, on its way to the store. `state.length` is 16 KiB, under the 64 KiB mark, and `write` returns true.",
+        "set": {
+          "sock": [
+            {
+              "id": "c2",
+              "text": "c2",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c3",
+              "text": "c3",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c4",
+              "text": "c4",
+              "sub": "16 KiB"
+            }
+          ],
+          "wbuf": [
+            {
+              "id": "c1",
+              "text": "c1",
+              "sub": "in _write"
+            }
+          ],
+          "len": 16,
+          "vars": [
+            {
+              "id": "v-ret",
+              "text": "write() returned",
+              "sub": "true"
+            },
+            {
+              "id": "v-drain",
+              "text": "needDrain",
+              "sub": "false"
+            },
+            {
+              "id": "v-req",
+              "text": "req",
+              "sub": "flowing"
+            }
+          ]
+        },
+        "hi": [
+          "c1"
+        ],
+        "line": [
+          10,
+          15
+        ]
+      },
+      {
+        "title": "The store is slow: chunks queue",
+        "text": "The store has not confirmed c1 yet. Node reads c2 and c3, and each `write` puts them in the stream's buffer behind it. `state.length` climbs to 48 KiB. That is still under the mark, so `write` still returns true.",
+        "set": {
+          "sock": [
+            {
+              "id": "c4",
+              "text": "c4",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c5",
+              "text": "c5",
+              "sub": "16 KiB"
+            }
+          ],
+          "wbuf": [
+            {
+              "id": "c1",
+              "text": "c1",
+              "sub": "in _write"
+            },
+            {
+              "id": "c2",
+              "text": "c2",
+              "sub": "buffered"
+            },
+            {
+              "id": "c3",
+              "text": "c3",
+              "sub": "buffered"
+            }
+          ],
+          "len": 48
+        },
+        "hi": [
+          "c2",
+          "c3"
+        ],
+        "line": 11
+      },
+      {
+        "title": "c4 reaches the mark: false",
+        "text": "c4 makes it 64 KiB. That is no longer below `highWaterMark`, so `write` returns false and sets `needDrain`. Note that c4 was still taken: false is a request to stop, not a refusal.",
+        "set": {
+          "sock": [
+            {
+              "id": "c5",
+              "text": "c5",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c6",
+              "text": "c6",
+              "sub": "16 KiB"
+            }
+          ],
+          "wbuf": [
+            {
+              "id": "c1",
+              "text": "c1",
+              "sub": "in _write"
+            },
+            {
+              "id": "c2",
+              "text": "c2",
+              "sub": "buffered"
+            },
+            {
+              "id": "c3",
+              "text": "c3",
+              "sub": "buffered"
+            },
+            {
+              "id": "c4",
+              "text": "c4",
+              "sub": "buffered"
+            }
+          ],
+          "len": 64,
+          "vars": [
+            {
+              "id": "v-ret",
+              "text": "write() returned",
+              "sub": "false"
+            },
+            {
+              "id": "v-drain",
+              "text": "needDrain",
+              "sub": "true"
+            },
+            {
+              "id": "v-req",
+              "text": "req",
+              "sub": "flowing"
+            }
+          ]
+        },
+        "hi": [
+          "len"
+        ],
+        "bad": [
+          "v-ret"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "pipe() pauses the request",
+        "text": "`pipe` sees the false and calls `req.pause()`. Node soon stops reading this connection's socket. Nothing is dropped, and nothing more is copied into the process: the bytes stay where they are, in the kernel.",
+        "set": {
+          "sock": [
+            {
+              "id": "c5",
+              "text": "c5",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c6",
+              "text": "c6",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c7",
+              "text": "c7",
+              "sub": "16 KiB"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-ret",
+              "text": "write() returned",
+              "sub": "false"
+            },
+            {
+              "id": "v-drain",
+              "text": "needDrain",
+              "sub": "true"
+            },
+            {
+              "id": "v-req",
+              "text": "req",
+              "sub": "paused"
+            }
+          ]
+        },
+        "hi": [
+          "v-req"
+        ],
+        "line": 4
+      },
+      {
+        "title": "The kernel buffer fills: window 0",
+        "text": "The phone keeps sending, and the kernel's receive buffer for this connection fills up. The API's TCP stack then advertises a window of 0, and the phone's TCP stops sending. A slow store has slowed a phone, with no code of ours.",
+        "set": {
+          "sock": [
+            {
+              "id": "c5",
+              "text": "c5",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c6",
+              "text": "c6",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c7",
+              "text": "c7",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c8",
+              "text": "c8",
+              "sub": "16 KiB"
+            }
+          ]
+        },
+        "bad": [
+          "sock"
+        ]
+      },
+      {
+        "title": "The store catches up",
+        "text": "The store confirms c1. `onwrite` takes 16 KiB off `state.length` and hands c2 to `_write`, then c3, then c4. There is no `'drain'` yet: Node waits until the buffer is completely empty, not just under the mark.",
+        "set": {
+          "wbuf": [
+            {
+              "id": "c4",
+              "text": "c4",
+              "sub": "in _write"
+            }
+          ],
+          "len": 16
+        },
+        "hi": [
+          "c4"
+        ],
+        "line": [
+          23,
+          27
+        ]
+      },
+      {
+        "title": "Empty: 'drain'",
+        "text": "c4 is confirmed and `state.length` is 0. `needDrain` was set, so the stream emits `'drain'`. `pipe` answers with `req.resume()`, and Node reads the socket again.",
+        "set": {
+          "wbuf": [],
+          "len": 0,
+          "vars": [
+            {
+              "id": "v-drain",
+              "text": "needDrain",
+              "sub": "false"
+            },
+            {
+              "id": "v-req",
+              "text": "req",
+              "sub": "flowing"
+            }
+          ]
+        },
+        "hi": [
+          "v-drain",
+          "v-req"
+        ],
+        "line": [
+          28,
+          30
+        ]
+      },
+      {
+        "title": "The window opens, the phone sends",
+        "text": "Reading empties the kernel buffer, the window opens and the phone sends again. c5 goes to `_write` and the cycle repeats. The upload moves at the store's pace, and the API holds a few chunks of the photo, never all of it.",
+        "set": {
+          "sock": [
+            {
+              "id": "c6",
+              "text": "c6",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c7",
+              "text": "c7",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c8",
+              "text": "c8",
+              "sub": "16 KiB"
+            },
+            {
+              "id": "c9",
+              "text": "c9",
+              "sub": "16 KiB"
+            }
+          ],
+          "wbuf": [
+            {
+              "id": "c5",
+              "text": "c5",
+              "sub": "in _write"
+            }
+          ],
+          "len": 16,
+          "vars": [
+            {
+              "id": "v-ret",
+              "text": "write() returned",
+              "sub": "true"
+            },
+            {
+              "id": "v-drain",
+              "text": "needDrain",
+              "sub": "false"
+            },
+            {
+              "id": "v-req",
+              "text": "req",
+              "sub": "flowing"
+            }
+          ]
+        },
+        "hi": [
+          "c5"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "Ignore the false, and memory pays",
+        "text": "A loop that calls `write` and ignores its result still works, because `write` never refuses. It buffers every chunk: all 3.1 MB of this photo, times every upload in flight. That is the array in memory this lesson warns about.",
+        "bad": [
+          "len"
+        ],
+        "line": 15
+      }
+    ]
+  },
+  {
+    "id": "build-overflow-rules",
+    "part": "analytics",
+    "title": "Build it: one bounded buffer, four overflow rules",
+    "summary": "A buffer with a limit, and a rule for the item that does not fit: make its sender wait, refuse it, push out the oldest, or thin the stream before it gets there.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "items",
+        "kind": "list",
+        "label": "items: view events waiting (limit 4)",
+        "ends": [
+          "oldest",
+          "newest"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "waiters",
+        "kind": "list",
+        "label": "waiters: senders blocked in offer()"
+      },
+      {
+        "id": "lost",
+        "kind": "table",
+        "label": "Never counted: was the sender told?",
+        "cols": [
+          "event",
+          "sender told"
+        ]
+      },
+      {
+        "id": "fill",
+        "kind": "meter",
+        "label": "items.length",
+        "max": 4
+      }
+    ],
+    "code": {
+      "title": "bounded-buffer.ts",
+      "lang": "ts",
+      "text": "type Rule = 'block' | 'drop-newest' | 'drop-oldest'\ntype Waiter<T> = { item: T; done: (ok: boolean) => void }\n\nclass BoundedBuffer<T> {\n  items: T[] = []                      // oldest first\n  waiters: Waiter<T>[] = []            // blocked senders\n  constructor(private limit: number, public rule: Rule) {}\n\n  offer(item: T): boolean | Promise<boolean> {\n    if (this.items.length < this.limit) {\n      this.items.push(item)\n      return true\n    }\n    if (this.rule === 'drop-newest') return false // told\n    if (this.rule === 'drop-oldest') {\n      this.items.shift()               // lost, nobody is told\n      this.items.push(item)\n      return true\n    }\n    return new Promise((done) =>       // block: wait for room\n      this.waiters.push({ item, done }))\n  }\n\n  take(): T | undefined {              // the consumer is ready\n    const item = this.items.shift()\n    const w = this.waiters.shift()     // blocked the longest\n    if (w) { this.items.push(w.item); w.done(true) }\n    return item\n  }\n}\n\n// sample: thin the stream before the buffer, and say so\nfunction report(view: View, n: number) {   // keep 1 in n\n  if (Math.random() * n >= 1) return\n  buffer.offer({ ...view, weight: n })\n}"
+    },
+    "steps": [
+      {
+        "title": "A buffer of 4, and it is full",
+        "text": "The analytics service takes view events through a small buffer. During the campaign 2,000 arrive a second and it counts 500, so the buffer is full almost at once. What happens to the next event is the buffer's rule.",
+        "set": {
+          "items": [
+            {
+              "id": "v1",
+              "text": "view 1",
+              "sub": "product:7"
+            },
+            {
+              "id": "v2",
+              "text": "view 2",
+              "sub": "product:42"
+            },
+            {
+              "id": "v3",
+              "text": "view 3",
+              "sub": "product:13"
+            },
+            {
+              "id": "v4",
+              "text": "view 4",
+              "sub": "product:42"
+            }
+          ],
+          "waiters": [],
+          "lost": [],
+          "fill": 4
+        },
+        "hi": [
+          "fill"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "Block: the sender waits",
+        "text": "With `block`, `offer(view 5)` returns a promise that is not resolved yet. The event and its sender wait in `waiters`. Nothing is lost, but whoever called `offer` now stands still, and so does whoever called them.",
+        "set": {
+          "waiters": [
+            {
+              "id": "v5",
+              "text": "view 5",
+              "sub": "product:88"
+            }
+          ]
+        },
+        "hi": [
+          "v5"
+        ],
+        "line": [
+          20,
+          21
+        ]
+      },
+      {
+        "title": "take() lets one sender in",
+        "text": "The consumer takes view 1. That frees one slot, and `take` gives it to the sender that has waited longest: view 5 moves into `items` and its promise resolves. The sender has been slowed to the consumer's pace.",
+        "set": {
+          "items": [
+            {
+              "id": "v2",
+              "text": "view 2",
+              "sub": "product:42"
+            },
+            {
+              "id": "v3",
+              "text": "view 3",
+              "sub": "product:13"
+            },
+            {
+              "id": "v4",
+              "text": "view 4",
+              "sub": "product:42"
+            },
+            {
+              "id": "v5",
+              "text": "view 5",
+              "sub": "product:88"
+            }
+          ],
+          "waiters": []
+        },
+        "hi": [
+          "v5"
+        ],
+        "line": [
+          25,
+          27
+        ]
+      },
+      {
+        "title": "Drop newest: refuse, and say so",
+        "text": "Now the rule is `drop-newest`. `offer(view 6)` returns false at once. The event never gets in, but its sender knows, and can keep it and try again. This is the choice behind the 503 the upload API gives a photo.",
+        "set": {
+          "lost": [
+            {
+              "id": "v6",
+              "text": "view 6",
+              "sub": "yes: offer() said false"
+            }
+          ]
+        },
+        "bad": [
+          "v6"
+        ],
+        "line": 14
+      },
+      {
+        "title": "Drop oldest: room, at a price",
+        "text": "With `drop-oldest`, `offer(view 7)` pushes view 2 out of the front and returns true. View 2's sender was told true as well, a while ago. Silent loss for a photo, but right for a stock snapshot, where only the newest one matters.",
+        "set": {
+          "items": [
+            {
+              "id": "v3",
+              "text": "view 3",
+              "sub": "product:13"
+            },
+            {
+              "id": "v4",
+              "text": "view 4",
+              "sub": "product:42"
+            },
+            {
+              "id": "v5",
+              "text": "view 5",
+              "sub": "product:88"
+            },
+            {
+              "id": "v7",
+              "text": "view 7",
+              "sub": "product:42"
+            }
+          ],
+          "lost": [
+            {
+              "id": "v6",
+              "text": "view 6",
+              "sub": "yes: offer() said false"
+            },
+            {
+              "id": "v2",
+              "text": "view 2",
+              "sub": "no: was told true"
+            }
+          ]
+        },
+        "hi": [
+          "v7"
+        ],
+        "bad": [
+          "v2"
+        ],
+        "line": [
+          15,
+          18
+        ]
+      },
+      {
+        "title": "Sample: thin the stream first",
+        "text": "Page views only feed charts. `report(view, 10)` lets about 1 view in 10 through and marks it `weight: 10`. Of 2,000 views a second about 200 reach the buffer, fewer than the 500 the service can count, so the buffer drains.",
+        "set": {
+          "items": [
+            {
+              "id": "v7",
+              "text": "view 7",
+              "sub": "product:42"
+            },
+            {
+              "id": "v18",
+              "text": "view 18",
+              "sub": "product:42, weight 10"
+            }
+          ],
+          "fill": 2
+        },
+        "hi": [
+          "v18"
+        ],
+        "line": [
+          33,
+          35
+        ]
+      },
+      {
+        "title": "Count the weight, not the event",
+        "text": "The consumer adds 10 for each sampled view, so the totals stay close: for a product with 10,000 views, a 10% sample is typically off by about 3%. Rare events, such as purchases, should never be sampled.",
+        "set": {
+          "items": [
+            {
+              "id": "v18",
+              "text": "view 18",
+              "sub": "product:42, weight 10"
+            },
+            {
+              "id": "v31",
+              "text": "view 31",
+              "sub": "product:7, weight 10"
+            }
+          ],
+          "fill": 2
+        },
+        "hi": [
+          "v18",
+          "v31"
+        ],
+        "line": 35
+      },
+      {
+        "title": "Who finds out",
+        "text": "Look at what was never counted. View 6's sender was told and can send it again. View 2's sender believes it was accepted. Blocking and refusing tell the sender. Dropping and sampling do not, so use them only where losing items is the plan.",
+        "hi": [
+          "v6"
+        ],
+        "bad": [
+          "v2"
+        ]
+      }
+    ]
+  }
+]

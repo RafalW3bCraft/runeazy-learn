@@ -1,0 +1,1977 @@
+[
+  {
+    "id": "scan-or-index",
+    "part": "db",
+    "title": "The database: read every row, or walk the index",
+    "summary": "The two ways PostgreSQL can find one customer's orders: check every row of the table, or walk down a sorted index to them.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "orders",
+        "kind": "table",
+        "label": "orders table: 8 rows on 4 pages",
+        "cols": [
+          "order",
+          "customer, page"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in the scan"
+      },
+      {
+        "id": "idx",
+        "kind": "tree",
+        "label": "Index on customer_id (a B-tree)"
+      }
+    ],
+    "code": {
+      "title": "two scans, in short",
+      "lang": "ts",
+      "text": "function seqScan(table, custId) {\n  const out = []\n  let removed = 0\n  for (const page of table.pages) {     // every page\n    for (const row of page.rows) {\n      if (row.customer_id === custId) out.push(row)\n      else removed++             // Rows Removed by Filter\n    }\n  }\n  return out\n}\n\nfunction indexScan(index, table, custId) {\n  const out = []\n  let node = index.root\n  while (!node.isLeaf) node = node.childFor(custId)\n  for (const e of node.entriesFrom(custId)) {\n    if (e.key !== custId) break     // past the last 7\n    out.push(table.fetch(e.rowId))  // jump to its page\n  }\n  return out\n}"
+    },
+    "steps": [
+      {
+        "title": "Customer 7's orders",
+        "text": "The app sends `SELECT * FROM orders WHERE customer_id = 7`. Here the table has 8 orders on 4 pages. The real one has 5 million on 46,708 pages.",
+        "set": {
+          "orders": [
+            {
+              "id": "o1",
+              "text": "order 1",
+              "sub": "customer 3, page 0"
+            },
+            {
+              "id": "o2",
+              "text": "order 2",
+              "sub": "customer 7, page 0"
+            },
+            {
+              "id": "o3",
+              "text": "order 3",
+              "sub": "customer 5, page 1"
+            },
+            {
+              "id": "o4",
+              "text": "order 4",
+              "sub": "customer 9, page 1"
+            },
+            {
+              "id": "o5",
+              "text": "order 5",
+              "sub": "customer 7, page 2"
+            },
+            {
+              "id": "o6",
+              "text": "order 6",
+              "sub": "customer 2, page 2"
+            },
+            {
+              "id": "o7",
+              "text": "order 7",
+              "sub": "customer 4, page 3"
+            },
+            {
+              "id": "o8",
+              "text": "order 8",
+              "sub": "customer 8, page 3"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-cust",
+              "text": "custId",
+              "sub": "7"
+            }
+          ],
+          "idx": []
+        },
+        "hi": [
+          "v-cust"
+        ],
+        "line": 1
+      },
+      {
+        "title": "No index: start at page 0",
+        "text": "With no index there is one plan: `seqScan`. It reads page 0 and checks both rows. Order 1 is customer 3 and is thrown away. Order 2 is customer 7 and is kept.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-cust",
+              "text": "custId",
+              "sub": "7"
+            },
+            {
+              "id": "v-pages",
+              "text": "pages read",
+              "sub": "1"
+            },
+            {
+              "id": "v-removed",
+              "text": "removed",
+              "sub": "1"
+            },
+            {
+              "id": "v-out",
+              "text": "out",
+              "sub": "#2"
+            }
+          ]
+        },
+        "hi": [
+          "o2"
+        ],
+        "bad": [
+          "o1"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "Every page, to the last one",
+        "text": "Pages 1, 2 and 3 are read the same way. 2 rows match and 6 are thrown away: the count `EXPLAIN ANALYZE` prints as `Rows Removed by Filter`.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-cust",
+              "text": "custId",
+              "sub": "7"
+            },
+            {
+              "id": "v-pages",
+              "text": "pages read",
+              "sub": "4 of 4"
+            },
+            {
+              "id": "v-removed",
+              "text": "removed",
+              "sub": "6"
+            },
+            {
+              "id": "v-out",
+              "text": "out",
+              "sub": "#2, #5"
+            }
+          ]
+        },
+        "hi": [
+          "o2",
+          "o5",
+          "v-removed"
+        ],
+        "line": [
+          4,
+          9
+        ]
+      },
+      {
+        "title": "Twice the rows, twice the work",
+        "text": "The loop cannot stop early: a match could be on any page. So its time grows with the table. At 5 million rows the same loop throws away 4,999,974 rows to return 26.",
+        "hi": [
+          "v-pages",
+          "v-removed"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "CREATE INDEX: sorted, with pointers",
+        "text": "The engineer adds an index. It holds every `customer_id` in order, each with the order it points at, in a tree of pages. The root says which leaf covers which values.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-cust",
+              "text": "custId",
+              "sub": "7"
+            }
+          ],
+          "idx": [
+            {
+              "id": "root",
+              "text": "root: 5 | 9",
+              "sub": "below 5, 5 to 8, 9 and up"
+            },
+            {
+              "id": "l1",
+              "text": "2, 3, 4",
+              "sub": "→ #6, #1, #7",
+              "parent": "root"
+            },
+            {
+              "id": "l2",
+              "text": "5, 7, 7, 8",
+              "sub": "→ #3, #2, #5, #8",
+              "parent": "root"
+            },
+            {
+              "id": "l3",
+              "text": "9",
+              "sub": "→ #4",
+              "parent": "root"
+            }
+          ]
+        },
+        "hi": [
+          "root"
+        ],
+        "line": 13
+      },
+      {
+        "title": "Walk down to one leaf",
+        "text": "7 is at least 5 and below 9, so the root sends the search to the middle leaf. One page per level: a tree of 3 levels finds a value among millions in 3 reads.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-cust",
+              "text": "custId",
+              "sub": "7"
+            },
+            {
+              "id": "v-node",
+              "text": "node",
+              "sub": "leaf 5 to 8"
+            },
+            {
+              "id": "v-pages",
+              "text": "pages read",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "root",
+          "l2"
+        ],
+        "line": [
+          15,
+          16
+        ]
+      },
+      {
+        "title": "Read the 7s, stop at 8",
+        "text": "The 7s sit side by side in the leaf. The loop takes them in order and stops at the first key that is not 7. Nothing after it can match.",
+        "hi": [
+          "l2"
+        ],
+        "line": [
+          17,
+          18
+        ]
+      },
+      {
+        "title": "Fetch each row from its page",
+        "text": "Each entry points at a row: order 2 on page 0, order 5 on page 2. Only those pages are read. For Ada's 26 orders among 5 million, that is 29 pages.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-cust",
+              "text": "custId",
+              "sub": "7"
+            },
+            {
+              "id": "v-node",
+              "text": "node",
+              "sub": "leaf 5 to 8"
+            },
+            {
+              "id": "v-pages",
+              "text": "pages read",
+              "sub": "4"
+            },
+            {
+              "id": "v-out",
+              "text": "out",
+              "sub": "#2, #5"
+            }
+          ]
+        },
+        "hi": [
+          "o2",
+          "o5",
+          "v-out"
+        ],
+        "line": 19
+      },
+      {
+        "title": "The price: a write updates both",
+        "text": "New order 9, for customer 7, goes on page 4 of the table. Its entry must also go into the leaf, in sorted place. Every index on the table pays this on every insert.",
+        "set": {
+          "orders": [
+            {
+              "id": "o1",
+              "text": "order 1",
+              "sub": "customer 3, page 0"
+            },
+            {
+              "id": "o2",
+              "text": "order 2",
+              "sub": "customer 7, page 0"
+            },
+            {
+              "id": "o3",
+              "text": "order 3",
+              "sub": "customer 5, page 1"
+            },
+            {
+              "id": "o4",
+              "text": "order 4",
+              "sub": "customer 9, page 1"
+            },
+            {
+              "id": "o5",
+              "text": "order 5",
+              "sub": "customer 7, page 2"
+            },
+            {
+              "id": "o6",
+              "text": "order 6",
+              "sub": "customer 2, page 2"
+            },
+            {
+              "id": "o7",
+              "text": "order 7",
+              "sub": "customer 4, page 3"
+            },
+            {
+              "id": "o8",
+              "text": "order 8",
+              "sub": "customer 8, page 3"
+            },
+            {
+              "id": "o9",
+              "text": "order 9",
+              "sub": "customer 7, page 4"
+            }
+          ],
+          "idx": [
+            {
+              "id": "root",
+              "text": "root: 5 | 9",
+              "sub": "below 5, 5 to 8, 9 and up"
+            },
+            {
+              "id": "l1",
+              "text": "2, 3, 4",
+              "sub": "→ #6, #1, #7",
+              "parent": "root"
+            },
+            {
+              "id": "l2",
+              "text": "5, 7, 7, 7, 8",
+              "sub": "→ #3, #2, #5, #9, #8",
+              "parent": "root"
+            },
+            {
+              "id": "l3",
+              "text": "9",
+              "sub": "→ #4",
+              "parent": "root"
+            }
+          ]
+        },
+        "hi": [
+          "o9",
+          "l2"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-btree-split",
+    "part": "db",
+    "title": "Build it: a B-tree that splits a full page",
+    "summary": "The structure behind almost every database index: sorted pages in a tree that stays shallow, because a full page splits in two and the tree grows at the top.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "tree",
+        "kind": "tree",
+        "label": "B-tree on customer_id, 3 keys a page"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in insert"
+      },
+      {
+        "id": "levels",
+        "kind": "meter",
+        "label": "Levels in the tree",
+        "max": 4
+      }
+    ],
+    "code": {
+      "title": "btree.ts",
+      "lang": "ts",
+      "text": "const MAX = 3                       // keys per page\n\nfunction insert(tree, key, rowId) {\n  const path = []\n  let node = tree.root\n  while (!node.isLeaf) {\n    path.push(node)\n    node = node.childFor(key)        // walk down\n  }\n  node.insertSorted(key, rowId)\n  while (node.keys.length > MAX) {\n    const mid = Math.floor(node.keys.length / 2)\n    const { right, sep } = node.splitAt(mid)\n    // leaf: sep is copied up; inner page: it moves up\n    const parent = path.pop() ?? tree.newRoot(node)\n    parent.insertChild(sep, right)   // just after node\n    node = parent                    // too full now?\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "A B-tree, 3 keys a page",
+        "text": "This index allows 3 keys per page, so splits come quickly. The root says where each leaf starts: at 20, 40 and 60. Every leaf is at the same depth.",
+        "set": {
+          "tree": [
+            {
+              "id": "a",
+              "text": "20 | 40 | 60",
+              "sub": "root"
+            },
+            {
+              "id": "l1",
+              "text": "5, 10",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2",
+              "text": "20, 25, 30",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l3",
+              "text": "40, 50",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l4",
+              "text": "60, 70",
+              "sub": "leaf",
+              "parent": "a"
+            }
+          ],
+          "vars": [],
+          "levels": 2
+        },
+        "line": 1
+      },
+      {
+        "title": "Insert 27: walk down",
+        "text": "`insert(27)` starts at the root. 27 is at least 20 and below 40, so it goes to the second leaf. The root is kept on `path`, to come back to.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "27"
+            },
+            {
+              "id": "v-path",
+              "text": "path",
+              "sub": "[root]"
+            }
+          ]
+        },
+        "hi": [
+          "a",
+          "l2"
+        ],
+        "line": [
+          5,
+          9
+        ]
+      },
+      {
+        "title": "Put 27 in sorted order",
+        "text": "The leaf now holds 20, 25, 27 and 30. That is 4 keys, one more than a page may hold.",
+        "set": {
+          "tree": [
+            {
+              "id": "a",
+              "text": "20 | 40 | 60",
+              "sub": "root"
+            },
+            {
+              "id": "l1",
+              "text": "5, 10",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2",
+              "text": "20, 25, 27, 30",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l3",
+              "text": "40, 50",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l4",
+              "text": "60, 70",
+              "sub": "leaf",
+              "parent": "a"
+            }
+          ]
+        },
+        "bad": [
+          "l2"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "Split the leaf in two",
+        "text": "The lower half stays and the upper half moves to a new page: 20, 25 on the left, 27, 30 on the right. The right page's first key, 27, is copied up as the separator.",
+        "set": {
+          "tree": [
+            {
+              "id": "a",
+              "text": "20 | 40 | 60",
+              "sub": "root"
+            },
+            {
+              "id": "l1",
+              "text": "5, 10",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2",
+              "text": "20, 25",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2b",
+              "text": "27, 30",
+              "sub": "new leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l3",
+              "text": "40, 50",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l4",
+              "text": "60, 70",
+              "sub": "leaf",
+              "parent": "a"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "27"
+            },
+            {
+              "id": "v-path",
+              "text": "path",
+              "sub": "[root]"
+            },
+            {
+              "id": "v-mid",
+              "text": "mid",
+              "sub": "2"
+            },
+            {
+              "id": "v-sep",
+              "text": "sep",
+              "sub": "27"
+            }
+          ]
+        },
+        "hi": [
+          "l2b",
+          "v-sep"
+        ],
+        "line": [
+          12,
+          14
+        ]
+      },
+      {
+        "title": "The parent takes the new key",
+        "text": "The root gets 27 and a pointer to the new page. It now holds 20, 27, 40 and 60: too full as well. So the loop goes round again, one level up.",
+        "set": {
+          "tree": [
+            {
+              "id": "a",
+              "text": "20 | 27 | 40 | 60",
+              "sub": "root"
+            },
+            {
+              "id": "l1",
+              "text": "5, 10",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2",
+              "text": "20, 25",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2b",
+              "text": "27, 30",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l3",
+              "text": "40, 50",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l4",
+              "text": "60, 70",
+              "sub": "leaf",
+              "parent": "a"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "27"
+            },
+            {
+              "id": "v-path",
+              "text": "path",
+              "sub": "[]"
+            },
+            {
+              "id": "v-sep",
+              "text": "sep",
+              "sub": "27"
+            }
+          ]
+        },
+        "bad": [
+          "a"
+        ],
+        "line": [
+          15,
+          17
+        ]
+      },
+      {
+        "title": "Split the root page",
+        "text": "The root splits the same way. For an inner page the middle key is not kept below: 40 moves up, with 20 and 27 on the left and 60 on the right.",
+        "set": {
+          "tree": [
+            {
+              "id": "a",
+              "text": "20 | 27",
+              "sub": "inner"
+            },
+            {
+              "id": "l1",
+              "text": "5, 10",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2",
+              "text": "20, 25",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2b",
+              "text": "27, 30",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "b",
+              "text": "60",
+              "sub": "new inner"
+            },
+            {
+              "id": "l3",
+              "text": "40, 50",
+              "sub": "leaf",
+              "parent": "b"
+            },
+            {
+              "id": "l4",
+              "text": "60, 70",
+              "sub": "leaf",
+              "parent": "b"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "27"
+            },
+            {
+              "id": "v-path",
+              "text": "path",
+              "sub": "[]"
+            },
+            {
+              "id": "v-mid",
+              "text": "mid",
+              "sub": "2"
+            },
+            {
+              "id": "v-sep",
+              "text": "sep",
+              "sub": "40"
+            }
+          ]
+        },
+        "hi": [
+          "b",
+          "v-sep"
+        ],
+        "line": [
+          11,
+          13
+        ]
+      },
+      {
+        "title": "A new root: the tree grows up",
+        "text": "`path` is empty, so there is no page above. `newRoot` makes one holding 40. The tree is one level taller, and every leaf is still at the same depth.",
+        "set": {
+          "tree": [
+            {
+              "id": "r",
+              "text": "40",
+              "sub": "new root"
+            },
+            {
+              "id": "a",
+              "text": "20 | 27",
+              "sub": "inner",
+              "parent": "r"
+            },
+            {
+              "id": "b",
+              "text": "60",
+              "sub": "inner",
+              "parent": "r"
+            },
+            {
+              "id": "l1",
+              "text": "5, 10",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2",
+              "text": "20, 25",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l2b",
+              "text": "27, 30",
+              "sub": "leaf",
+              "parent": "a"
+            },
+            {
+              "id": "l3",
+              "text": "40, 50",
+              "sub": "leaf",
+              "parent": "b"
+            },
+            {
+              "id": "l4",
+              "text": "60, 70",
+              "sub": "leaf",
+              "parent": "b"
+            }
+          ],
+          "levels": 3
+        },
+        "hi": [
+          "r",
+          "levels"
+        ],
+        "line": [
+          15,
+          16
+        ]
+      },
+      {
+        "title": "Why 3 or 4 levels are enough",
+        "text": "A real index page is 8 kB and holds hundreds of keys, so splits are rare. Each level multiplies what the tree can reach: hundreds, then tens of thousands, then millions.",
+        "hi": [
+          "r"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "composite-index-order",
+    "part": "db",
+    "title": "Two columns, one sort order: a composite index",
+    "summary": "The same seven index entries sorted two ways, by customer then date and by date then customer, and what each order lets a query skip.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "a",
+        "kind": "list",
+        "label": "Index on (customer_id, created_at)",
+        "ends": [
+          "smallest",
+          "largest"
+        ],
+        "arrows": "both"
+      },
+      {
+        "id": "b",
+        "kind": "list",
+        "label": "Index on (created_at, customer_id)",
+        "ends": [
+          "oldest",
+          "newest"
+        ],
+        "arrows": "both"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "The scan so far"
+      }
+    ],
+    "code": {
+      "title": "composite.ts",
+      "lang": "ts",
+      "text": "// CREATE INDEX ON orders (customer_id, created_at)\nfunction compare(a: Entry, b: Entry) {\n  if (a.customer_id !== b.customer_id)\n    return a.customer_id - b.customer_id  // first column\n  return a.created_at - b.created_at      // then the second\n}\n\n// WHERE customer_id = 7 ORDER BY created_at DESC\nfunction myOrders(index, custId) {\n  const out = []\n  let e = index.lastEntryFor(custId)   // one walk down\n  while (e && e.customer_id === custId) {\n    out.push(e.rowId)                  // newest first\n    e = e.prev                         // one step left\n  }\n  return out                           // nothing to sort\n}\n\n// the same query on (created_at, customer_id)\nfunction myOrdersDateFirst(index, custId) {\n  const out = []\n  for (let e = index.last; e; e = e.prev)   // every entry\n    if (e.customer_id === custId) out.push(e.rowId)\n  return out\n}"
+    },
+    "real": {
+      "label": "PostgreSQL docs: multicolumn indexes",
+      "url": "https://www.postgresql.org/docs/current/indexes-multicolumn.html",
+      "text": "Equality constraints on leading columns, plus an inequality on the first column without one, always limit the part of the index that is scanned. With no constraint on a leading column of many distinct values, the planner mostly prefers a sequential scan."
+    },
+    "steps": [
+      {
+        "title": "One customer's orders, newest first",
+        "text": "My orders runs `WHERE customer_id = 7 ORDER BY created_at DESC`. The index on `(customer_id, created_at)` has one entry per order, each pointing at its row. Here it holds 7 entries. The real one holds 5 million.",
+        "set": {
+          "a": [
+            {
+              "id": "e1",
+              "text": "3, 5 Jan",
+              "sub": "→ #12"
+            },
+            {
+              "id": "e2",
+              "text": "5, 9 Mar",
+              "sub": "→ #31"
+            },
+            {
+              "id": "e3",
+              "text": "7, 2 Feb",
+              "sub": "→ #18"
+            },
+            {
+              "id": "e4",
+              "text": "7, 14 Jun",
+              "sub": "→ #51"
+            },
+            {
+              "id": "e5",
+              "text": "7, 20 Nov",
+              "sub": "→ #94"
+            },
+            {
+              "id": "e6",
+              "text": "8, 1 Apr",
+              "sub": "→ #40"
+            },
+            {
+              "id": "e7",
+              "text": "9, 12 Nov",
+              "sub": "→ #90"
+            }
+          ],
+          "b": [],
+          "vars": [
+            {
+              "id": "v-q",
+              "text": "query",
+              "sub": "customer 7, newest first"
+            }
+          ]
+        },
+        "hi": [
+          "v-q"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      },
+      {
+        "title": "Sorted by customer, then by date",
+        "text": "`compare` looks at `customer_id` first. Only when two entries share a customer does `created_at` decide. So all of customer 7's entries sit side by side, oldest to newest.",
+        "hi": [
+          "e3",
+          "e4",
+          "e5"
+        ],
+        "line": [
+          2,
+          6
+        ]
+      },
+      {
+        "title": "Walk down to her newest order",
+        "text": "One walk down the tree lands on the last entry for customer 7: 20 Nov, order 94. No entry of any other customer was looked at on the way.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-q",
+              "text": "query",
+              "sub": "customer 7, newest first"
+            },
+            {
+              "id": "v-read",
+              "text": "entries read",
+              "sub": "1"
+            },
+            {
+              "id": "v-out",
+              "text": "out",
+              "sub": "#94"
+            }
+          ]
+        },
+        "hi": [
+          "e5"
+        ],
+        "line": 11
+      },
+      {
+        "title": "Step left until the 7s end",
+        "text": "`prev` leads to 14 Jun, then 2 Feb, then an entry for customer 5, and there the loop stops. 4 entries read, 3 orders found, already newest first. PostgreSQL has nothing left to sort.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-q",
+              "text": "query",
+              "sub": "customer 7, newest first"
+            },
+            {
+              "id": "v-read",
+              "text": "entries read",
+              "sub": "4"
+            },
+            {
+              "id": "v-out",
+              "text": "out",
+              "sub": "#94, #51, #18"
+            }
+          ]
+        },
+        "hi": [
+          "e4",
+          "e3",
+          "e2"
+        ],
+        "line": [
+          12,
+          16
+        ]
+      },
+      {
+        "title": "The same entries, sorted by date first",
+        "text": "Now build the index the other way round: `(created_at, customer_id)`. The same 7 entries, in date order. Customer 7's are in places 2, 5 and 7, with other customers in between.",
+        "set": {
+          "b": [
+            {
+              "id": "d1",
+              "text": "5 Jan, 3",
+              "sub": "→ #12"
+            },
+            {
+              "id": "d3",
+              "text": "2 Feb, 7",
+              "sub": "→ #18"
+            },
+            {
+              "id": "d2",
+              "text": "9 Mar, 5",
+              "sub": "→ #31"
+            },
+            {
+              "id": "d6",
+              "text": "1 Apr, 8",
+              "sub": "→ #40"
+            },
+            {
+              "id": "d4",
+              "text": "14 Jun, 7",
+              "sub": "→ #51"
+            },
+            {
+              "id": "d7",
+              "text": "12 Nov, 9",
+              "sub": "→ #90"
+            },
+            {
+              "id": "d5",
+              "text": "20 Nov, 7",
+              "sub": "→ #94"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-q",
+              "text": "query",
+              "sub": "customer 7, newest first"
+            }
+          ]
+        },
+        "hi": [
+          "e3",
+          "e4",
+          "e5",
+          "d3",
+          "d4",
+          "d5"
+        ],
+        "line": [
+          19,
+          20
+        ]
+      },
+      {
+        "title": "No place to start, no place to stop",
+        "text": "A 7 can be anywhere in this order. There is no entry to walk down to and no point where the 7s end, so the loop checks every entry: 7 here, 5 million on the real table, to find Ada's 26 orders.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-q",
+              "text": "query",
+              "sub": "customer 7, newest first"
+            },
+            {
+              "id": "v-read",
+              "text": "entries read",
+              "sub": "7 of 7"
+            },
+            {
+              "id": "v-out",
+              "text": "out",
+              "sub": "#94, #51, #18"
+            }
+          ]
+        },
+        "bad": [
+          "d1",
+          "d2",
+          "d6",
+          "d7"
+        ],
+        "line": [
+          22,
+          23
+        ]
+      },
+      {
+        "title": "What date first is good for",
+        "text": "A report asks for all orders since 1 November. In the date-first index they are the last 2 entries, side by side. In the customer-first index they are not neighbours. An index serves the queries that pin down its first column.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-q",
+              "text": "query",
+              "sub": "all orders since 1 Nov"
+            },
+            {
+              "id": "v-read",
+              "text": "entries read",
+              "sub": "2"
+            },
+            {
+              "id": "v-out",
+              "text": "out",
+              "sub": "#90, #94"
+            }
+          ]
+        },
+        "hi": [
+          "d7",
+          "d5",
+          "e5",
+          "e7"
+        ]
+      },
+      {
+        "title": "Equals first, then the range",
+        "text": "Now ask for customer 7 since 1 June. The customer-first index walks down to her first entry from June on and reads to the end of her 7s: 14 Jun and 20 Nov. The rule: the column compared with `=` goes first, the range or sort column after it.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-q",
+              "text": "query",
+              "sub": "customer 7, since 1 Jun"
+            },
+            {
+              "id": "v-read",
+              "text": "entries read",
+              "sub": "3"
+            },
+            {
+              "id": "v-out",
+              "text": "out",
+              "sub": "#51, #94"
+            }
+          ]
+        },
+        "hi": [
+          "e4",
+          "e5",
+          "e6"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-connection-pool",
+    "part": "app",
+    "title": "Build it: a connection pool with a waiting line",
+    "summary": "The pool in the app server: a few open connections, a first-in first-out line of requests waiting for one, and a timer that gives up for each waiter.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "busy",
+        "kind": "table",
+        "label": "Connections in use: who holds one",
+        "cols": [
+          "request",
+          "query"
+        ]
+      },
+      {
+        "id": "waiters",
+        "kind": "list",
+        "label": "waiters: requests in line",
+        "ends": [
+          "next",
+          "last"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "used",
+        "kind": "meter",
+        "label": "Connections in use",
+        "max": 3,
+        "unit": "connections"
+      },
+      {
+        "id": "clock",
+        "kind": "vars",
+        "label": "Clock, from 12:00:00"
+      }
+    ],
+    "code": {
+      "title": "pool.ts",
+      "lang": "ts",
+      "text": "class Pool {\n  idle: Conn[] = []                // open, not in use\n  waiters: Waiter[] = []           // first in, first out\n  open = 0\n  constructor(private max = 10, private waitMs = 2000) {}\n\n  async acquire(): Promise<Conn> {\n    const conn = this.idle.pop()\n    if (conn) return conn\n    if (this.open < this.max) {\n      this.open++\n      return connect()             // room for one more\n    }\n    return new Promise((resolve, reject) => {\n      const w: Waiter = { resolve }\n      w.timer = setTimeout(() => {   // waited too long\n        this.waiters.splice(this.waiters.indexOf(w), 1)\n        reject(new Error('timeout: no free connection'))\n      }, this.waitMs)\n      this.waiters.push(w)           // join the line\n    })\n  }\n\n  release(conn: Conn) {\n    const w = this.waiters.shift()   // waited the longest\n    if (!w) {\n      this.idle.push(conn)           // nobody is waiting\n      return\n    }\n    clearTimeout(w.timer)\n    w.resolve(conn)                  // straight to the waiter\n  }\n}"
+    },
+    "real": {
+      "label": "node-postgres: packages/pg-pool/index.js",
+      "url": "https://github.com/brianc/node-postgres/blob/master/packages/pg-pool/index.js",
+      "text": "The pool of Node's pg driver keeps `_idle` and `_pendingQueue` arrays, and `max` is 10 unless set. With `connectionTimeoutMillis` set, a waiter's timer takes it out of the queue with a timeout error. The default, 0, waits for ever."
+    },
+    "steps": [
+      {
+        "title": "A pool of 3 connections",
+        "text": "The app server opens a few connections to PostgreSQL and shares them. Every query borrows one with `acquire` and hands it back with `release`. The shop's pool has 10. This small picture has 3.",
+        "set": {
+          "busy": [],
+          "waiters": [],
+          "used": 0,
+          "clock": [
+            {
+              "id": "t",
+              "text": "time",
+              "sub": "0 ms"
+            },
+            {
+              "id": "f",
+              "text": "timed out",
+              "sub": "0"
+            }
+          ]
+        },
+        "line": [
+          1,
+          5
+        ]
+      },
+      {
+        "title": "Three My orders pages take all three",
+        "text": "At 12:00 the newsletter lands. Three customers open My orders, at 0, 200 and 400 ms. With 10 million rows and no index, each query is a `Seq Scan` that holds its connection for 2,000 ms.",
+        "set": {
+          "busy": [
+            {
+              "id": "o1",
+              "text": "o1: My orders",
+              "sub": "Seq Scan, since 0 ms"
+            },
+            {
+              "id": "o2",
+              "text": "o2: My orders",
+              "sub": "Seq Scan, since 200 ms"
+            },
+            {
+              "id": "o3",
+              "text": "o3: My orders",
+              "sub": "Seq Scan, since 400 ms"
+            }
+          ],
+          "used": 3,
+          "clock": [
+            {
+              "id": "t",
+              "text": "time",
+              "sub": "400 ms"
+            },
+            {
+              "id": "f",
+              "text": "timed out",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "used"
+        ],
+        "line": [
+          8,
+          12
+        ]
+      },
+      {
+        "title": "A product page finds none free",
+        "text": "A visitor opens a product page. Its query needs 1 ms. But `idle` is empty and all 3 connections are open, so the request becomes a waiter, with a timer set for 2,000 ms.",
+        "set": {
+          "waiters": [
+            {
+              "id": "p1",
+              "text": "p1: product page",
+              "sub": "since 600 ms"
+            }
+          ],
+          "clock": [
+            {
+              "id": "t",
+              "text": "time",
+              "sub": "600 ms"
+            },
+            {
+              "id": "f",
+              "text": "timed out",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "p1"
+        ],
+        "line": [
+          14,
+          20
+        ]
+      },
+      {
+        "title": "The line grows",
+        "text": "Requests arrive faster than connections come back: three more My orders pages and another product page. They wait in the order they came, each with its own timer.",
+        "set": {
+          "waiters": [
+            {
+              "id": "p1",
+              "text": "p1: product page",
+              "sub": "since 600 ms"
+            },
+            {
+              "id": "o4",
+              "text": "o4: My orders",
+              "sub": "since 800 ms"
+            },
+            {
+              "id": "o5",
+              "text": "o5: My orders",
+              "sub": "since 900 ms"
+            },
+            {
+              "id": "o6",
+              "text": "o6: My orders",
+              "sub": "since 1,000 ms"
+            },
+            {
+              "id": "p2",
+              "text": "p2: product page",
+              "sub": "since 1,100 ms"
+            }
+          ],
+          "clock": [
+            {
+              "id": "t",
+              "text": "time",
+              "sub": "1,100 ms"
+            },
+            {
+              "id": "f",
+              "text": "timed out",
+              "sub": "0"
+            }
+          ]
+        },
+        "line": 20
+      },
+      {
+        "title": "A scan ends: hand the connection on",
+        "text": "o1's scan is done at 2,000 ms. `release` does not park the connection in `idle`. It takes the first waiter, p1, stops its timer and hands the connection straight over. p1 waited 1,400 ms to run a 1 ms query.",
+        "set": {
+          "busy": [
+            {
+              "id": "p1",
+              "text": "p1: product page",
+              "sub": "by key, 1 ms"
+            },
+            {
+              "id": "o2",
+              "text": "o2: My orders",
+              "sub": "Seq Scan, since 200 ms"
+            },
+            {
+              "id": "o3",
+              "text": "o3: My orders",
+              "sub": "Seq Scan, since 400 ms"
+            }
+          ],
+          "waiters": [
+            {
+              "id": "o4",
+              "text": "o4: My orders",
+              "sub": "since 800 ms"
+            },
+            {
+              "id": "o5",
+              "text": "o5: My orders",
+              "sub": "since 900 ms"
+            },
+            {
+              "id": "o6",
+              "text": "o6: My orders",
+              "sub": "since 1,000 ms"
+            },
+            {
+              "id": "p2",
+              "text": "p2: product page",
+              "sub": "since 1,100 ms"
+            }
+          ],
+          "clock": [
+            {
+              "id": "t",
+              "text": "time",
+              "sub": "2,000 ms"
+            },
+            {
+              "id": "f",
+              "text": "timed out",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "p1"
+        ],
+        "line": [
+          24,
+          31
+        ]
+      },
+      {
+        "title": "p1 is done 1 ms later",
+        "text": "p1 gives its connection back at 2,001 ms, and it goes to the next in line, o4: another `Seq Scan`, another 2,000 ms. The line is served in order, slow queries and fast ones alike.",
+        "set": {
+          "busy": [
+            {
+              "id": "o4",
+              "text": "o4: My orders",
+              "sub": "Seq Scan, since 2,001 ms"
+            },
+            {
+              "id": "o2",
+              "text": "o2: My orders",
+              "sub": "Seq Scan, since 200 ms"
+            },
+            {
+              "id": "o3",
+              "text": "o3: My orders",
+              "sub": "Seq Scan, since 400 ms"
+            }
+          ],
+          "waiters": [
+            {
+              "id": "o5",
+              "text": "o5: My orders",
+              "sub": "since 900 ms"
+            },
+            {
+              "id": "o6",
+              "text": "o6: My orders",
+              "sub": "since 1,000 ms"
+            },
+            {
+              "id": "p2",
+              "text": "p2: product page",
+              "sub": "since 1,100 ms"
+            }
+          ],
+          "clock": [
+            {
+              "id": "t",
+              "text": "time",
+              "sub": "2,001 ms"
+            },
+            {
+              "id": "f",
+              "text": "timed out",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "o4"
+        ],
+        "line": [
+          25,
+          31
+        ]
+      },
+      {
+        "title": "All three are scanning again",
+        "text": "At 2,200 and 2,400 ms the scans of o2 and o3 end, and o5 and o6 take their connections. p2 is now first in line, but no connection will come back before 4,001 ms.",
+        "set": {
+          "busy": [
+            {
+              "id": "o4",
+              "text": "o4: My orders",
+              "sub": "Seq Scan, since 2,001 ms"
+            },
+            {
+              "id": "o5",
+              "text": "o5: My orders",
+              "sub": "Seq Scan, since 2,200 ms"
+            },
+            {
+              "id": "o6",
+              "text": "o6: My orders",
+              "sub": "Seq Scan, since 2,400 ms"
+            }
+          ],
+          "waiters": [
+            {
+              "id": "p2",
+              "text": "p2: product page",
+              "sub": "since 1,100 ms"
+            }
+          ],
+          "clock": [
+            {
+              "id": "t",
+              "text": "time",
+              "sub": "2,400 ms"
+            },
+            {
+              "id": "f",
+              "text": "timed out",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "p2"
+        ]
+      },
+      {
+        "title": "p2's timer fires",
+        "text": "p2 joined the line at 1,100 ms with a 2,000 ms timer. At 3,100 ms it fires: p2 is taken out of the line and `acquire` rejects. The visitor gets `503` for a query that needs 1 ms and never touches `orders`.",
+        "set": {
+          "clock": [
+            {
+              "id": "t",
+              "text": "time",
+              "sub": "3,100 ms"
+            },
+            {
+              "id": "f",
+              "text": "timed out",
+              "sub": "1"
+            }
+          ]
+        },
+        "bad": [
+          "p2",
+          "f"
+        ],
+        "line": [
+          16,
+          19
+        ]
+      },
+      {
+        "title": "The fix is the index, not a bigger pool",
+        "text": "With an index on `customer_id`, My orders takes 1 ms too. Connections come back as fast as they are taken, and the line never forms. A bigger pool would only have run more slow scans at once, each of them slower.",
+        "set": {
+          "busy": [
+            {
+              "id": "o7",
+              "text": "o7: My orders",
+              "sub": "Index Scan, 1 ms"
+            }
+          ],
+          "waiters": [],
+          "used": 1,
+          "clock": [
+            {
+              "id": "t",
+              "text": "time",
+              "sub": "after the index"
+            },
+            {
+              "id": "f",
+              "text": "timed out",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "o7"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      }
+    ]
+  },
+  {
+    "id": "postgres-bitmap-scan",
+    "part": "db",
+    "title": "Inside PostgreSQL: the bitmap in a Bitmap Heap Scan",
+    "summary": "How PostgreSQL turns index entries into one visit per table page, in page order, and what it gives up when the bitmap outgrows work_mem.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "tids",
+        "kind": "list",
+        "label": "Bitmap Index Scan: row locations, key order",
+        "ends": [
+          "first",
+          "last"
+        ]
+      },
+      {
+        "id": "tbm",
+        "kind": "table",
+        "label": "TIDBitmap: a hash table, page to rows",
+        "cols": [
+          "page",
+          "rows"
+        ]
+      },
+      {
+        "id": "heap",
+        "kind": "list",
+        "label": "Table pages read",
+        "ends": [
+          "first",
+          "last"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Counters EXPLAIN ANALYZE prints"
+      }
+    ],
+    "code": {
+      "title": "bitmap scan, in short",
+      "lang": "ts",
+      "text": "// Bitmap Index Scan: collect row locations\nconst tbm = tbmCreate(workMem)          // page -> rows\nfor (const tid of index.scan(7, 8)) {   // key order\n  tbm.addTuple(tid.page, tid.row)\n  if (tbm.nentries > tbm.maxentries)\n    tbm.lossify()               // some pages: page only\n}\n\n// Bitmap Heap Scan: one visit per page, in order\nfor (const entry of tbm.iterate()) {    // sorted by page\n  const page = heap.read(entry.page)\n  const rows = entry.lossy\n    ? page.allRows()                    // no row numbers\n    : page.rowsAt(entry.rows)\n  for (const row of rows) {\n    if (entry.lossy && !matches(row)) continue // recheck\n    emit(row)\n  }\n}"
+    },
+    "real": {
+      "label": "postgres/src/backend/nodes/tidbitmap.c",
+      "url": "https://github.com/postgres/postgres/blob/master/src/backend/nodes/tidbitmap.c",
+      "text": "A hash table keyed by page number. When nentries passes maxentries (sized from work_mem), tbm_lossify() makes pages lossy, aiming for half the limit. Lossy storage is one bit per page, in chunks of 256 pages. Pages come out in numerical order."
+    },
+    "steps": [
+      {
+        "title": "Two customers, rows all over",
+        "text": "`WHERE customer_id BETWEEN 7 AND 8`. The index returns 6 row locations, each a page and a row number, in key order. Their pages jump around: 40, 140, 301, 12, 77, 140.",
+        "set": {
+          "tids": [
+            {
+              "id": "t1",
+              "text": "(40, 2)",
+              "sub": "customer 7"
+            },
+            {
+              "id": "t2",
+              "text": "(140, 6)",
+              "sub": "customer 7"
+            },
+            {
+              "id": "t3",
+              "text": "(301, 3)",
+              "sub": "customer 7"
+            },
+            {
+              "id": "t4",
+              "text": "(12, 4)",
+              "sub": "customer 8"
+            },
+            {
+              "id": "t5",
+              "text": "(77, 1)",
+              "sub": "customer 8"
+            },
+            {
+              "id": "t6",
+              "text": "(140, 2)",
+              "sub": "customer 8"
+            }
+          ],
+          "tbm": [],
+          "heap": [],
+          "vars": [
+            {
+              "id": "v-ent",
+              "text": "entries",
+              "sub": "0"
+            },
+            {
+              "id": "v-exact",
+              "text": "Heap Blocks exact",
+              "sub": "0"
+            },
+            {
+              "id": "v-lossy",
+              "text": "Heap Blocks lossy",
+              "sub": "0"
+            },
+            {
+              "id": "v-rm",
+              "text": "Removed by Recheck",
+              "sub": "0"
+            }
+          ]
+        },
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "One entry per page",
+        "text": "`addTuple` files each location under its page number in a hash table, with one bit per row. The first three locations make three entries.",
+        "set": {
+          "tbm": [
+            {
+              "id": "p40",
+              "text": "page 40",
+              "sub": "row 2"
+            },
+            {
+              "id": "p140",
+              "text": "page 140",
+              "sub": "row 6"
+            },
+            {
+              "id": "p301",
+              "text": "page 301",
+              "sub": "row 3"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-ent",
+              "text": "entries",
+              "sub": "3"
+            },
+            {
+              "id": "v-exact",
+              "text": "Heap Blocks exact",
+              "sub": "0"
+            },
+            {
+              "id": "v-lossy",
+              "text": "Heap Blocks lossy",
+              "sub": "0"
+            },
+            {
+              "id": "v-rm",
+              "text": "Removed by Recheck",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "t1",
+          "t2",
+          "t3"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Page 140 again: the same entry",
+        "text": "Customer 8 adds pages 12 and 77, and row 2 of page 140 joins the entry that is already there. That page will be read once, not twice. The bitmap now has 5 entries.",
+        "set": {
+          "tbm": [
+            {
+              "id": "p40",
+              "text": "page 40",
+              "sub": "row 2"
+            },
+            {
+              "id": "p140",
+              "text": "page 140",
+              "sub": "rows 2, 6"
+            },
+            {
+              "id": "p301",
+              "text": "page 301",
+              "sub": "row 3"
+            },
+            {
+              "id": "p12",
+              "text": "page 12",
+              "sub": "row 4"
+            },
+            {
+              "id": "p77",
+              "text": "page 77",
+              "sub": "row 1"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-ent",
+              "text": "entries",
+              "sub": "5"
+            },
+            {
+              "id": "v-exact",
+              "text": "Heap Blocks exact",
+              "sub": "0"
+            },
+            {
+              "id": "v-lossy",
+              "text": "Heap Blocks lossy",
+              "sub": "0"
+            },
+            {
+              "id": "v-rm",
+              "text": "Removed by Recheck",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "t6",
+          "p140"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Over the limit set by work_mem",
+        "text": "The bitmap may only use about `work_mem` of memory, which sets `maxentries`. In this small picture the limit is 4 entries, and there are 5.",
+        "bad": [
+          "v-ent"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Go lossy: keep the page only",
+        "text": "`tbm_lossify()` forgets row numbers and keeps one bit per page: visit it. Pages 12, 40, 77 and 140 share the chunk for pages 0 to 255, so 2 entries are left: half the limit.",
+        "set": {
+          "tbm": [
+            {
+              "id": "c0",
+              "text": "pages 0 to 255 (lossy)",
+              "sub": "12, 40, 77, 140: all rows"
+            },
+            {
+              "id": "p301",
+              "text": "page 301",
+              "sub": "row 3"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-ent",
+              "text": "entries",
+              "sub": "2"
+            },
+            {
+              "id": "v-exact",
+              "text": "Heap Blocks exact",
+              "sub": "0"
+            },
+            {
+              "id": "v-lossy",
+              "text": "Heap Blocks lossy",
+              "sub": "0"
+            },
+            {
+              "id": "v-rm",
+              "text": "Removed by Recheck",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "c0"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Read pages in page order",
+        "text": "`iterate()` hands out pages in numerical order: 12, 40, 77, 140, then 301. Each page is read once, front to back, instead of hopping as the index order did.",
+        "set": {
+          "heap": [
+            {
+              "id": "h12",
+              "text": "page 12",
+              "sub": "lossy"
+            }
+          ]
+        },
+        "hi": [
+          "h12",
+          "c0"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "A lossy page: test every row",
+        "text": "The bitmap no longer knows which rows of page 12 matched. So all 107 rows on it are tested again, the `Recheck Cond` in the plan: 1 is kept, 106 are thrown away.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-ent",
+              "text": "entries",
+              "sub": "2"
+            },
+            {
+              "id": "v-exact",
+              "text": "Heap Blocks exact",
+              "sub": "0"
+            },
+            {
+              "id": "v-lossy",
+              "text": "Heap Blocks lossy",
+              "sub": "1"
+            },
+            {
+              "id": "v-rm",
+              "text": "Removed by Recheck",
+              "sub": "106"
+            }
+          ]
+        },
+        "bad": [
+          "v-rm"
+        ],
+        "line": [
+          12,
+          16
+        ]
+      },
+      {
+        "title": "Three more lossy, then one exact",
+        "text": "Pages 40, 77 and 140 are tested row by row too. Page 301 kept its row numbers, so only row 3 is read there. 6 rows come back, after looking at 429.",
+        "set": {
+          "heap": [
+            {
+              "id": "h12",
+              "text": "page 12",
+              "sub": "lossy"
+            },
+            {
+              "id": "h40",
+              "text": "page 40",
+              "sub": "lossy"
+            },
+            {
+              "id": "h77",
+              "text": "page 77",
+              "sub": "lossy"
+            },
+            {
+              "id": "h140",
+              "text": "page 140",
+              "sub": "lossy"
+            },
+            {
+              "id": "h301",
+              "text": "page 301",
+              "sub": "exact"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-ent",
+              "text": "entries",
+              "sub": "2"
+            },
+            {
+              "id": "v-exact",
+              "text": "Heap Blocks exact",
+              "sub": "1"
+            },
+            {
+              "id": "v-lossy",
+              "text": "Heap Blocks lossy",
+              "sub": "4"
+            },
+            {
+              "id": "v-rm",
+              "text": "Removed by Recheck",
+              "sub": "423"
+            }
+          ]
+        },
+        "hi": [
+          "h301",
+          "p301"
+        ],
+        "line": 14
+      },
+      {
+        "title": "What EXPLAIN shows",
+        "text": "The plan says `Heap Blocks: exact=1 lossy=4` and `Rows Removed by Index Recheck: 423`. A large `lossy=` count means the bitmap did not fit in `work_mem`. With more of it, every page stays exact.",
+        "hi": [
+          "v-exact",
+          "v-lossy",
+          "v-rm"
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,1781 @@
+[
+  {
+    "id": "fan-out-on-write",
+    "part": "worker",
+    "title": "The fan-out worker: one post into many feeds",
+    "summary": "The code that stores a post once, queues a job, and lets a worker push the post id onto the ready-made feed of each follower.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in fanOut"
+      },
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "RabbitMQ: the fanout queue",
+        "ends": [
+          "next out",
+          "last in"
+        ]
+      },
+      {
+        "id": "feeds",
+        "kind": "table",
+        "label": "Redis: ready-made feeds (post ids)",
+        "cols": [
+          "key",
+          "newest ids, length"
+        ]
+      },
+      {
+        "id": "posts",
+        "kind": "table",
+        "label": "PostgreSQL: posts",
+        "cols": [
+          "id",
+          "post"
+        ]
+      }
+    ],
+    "code": {
+      "title": "feed.ts",
+      "lang": "ts",
+      "text": "// the feed service: POST /api/posts\nasync function createPost(userId: number, body: string) {\n  const post = await db.insertPost(userId, body)  // 1 row\n  await queue.publish('fanout', { postId: post.id, userId })\n  return { id: post.id }                // 201, at once\n}\n\n// a fan-out worker: one job off the queue\nasync function fanOut(job: { postId: number, userId: number }) {\n  const followers = await db.followerIds(job.userId)\n  for (const f of followers) {\n    const n = await redis.lpushx(`feed:${f}`, job.postId)\n    if (n === 0) continue        // away: no ready-made feed\n    await redis.ltrim(`feed:${f}`, 0, 799)   // keep 800\n  }\n}\n\n// the feed service: GET /api/feed\nasync function getFeed(userId: number) {\n  const ids = await redis.lrange(`feed:${userId}`, 0, 19)\n  if (ids.length === 0) return buildByPull(userId)  // away\n  return redis.mget(ids.map((id) => `post:${id}`))\n}"
+    },
+    "real": {
+      "label": "Redis docs: LPUSHX",
+      "url": "https://redis.io/docs/latest/commands/lpushx/",
+      "text": "LPUSHX adds values at the head of a list only if the key already exists. Unlike LPUSH, it does nothing when the key does not exist yet."
+    },
+    "steps": [
+      {
+        "title": "Ana posts",
+        "text": "Ana, user 1042, posts \"Fresh bread at 7 tomorrow\". The feed service stores it once in PostgreSQL, as post 41288214. That row is the only copy of the post that is kept for good.",
+        "set": {
+          "vars": [],
+          "queue": [],
+          "posts": [
+            {
+              "id": "p41236950",
+              "text": "41236950",
+              "sub": "dev: Rain again. Bus it is"
+            },
+            {
+              "id": "p41288214",
+              "text": "41288214",
+              "sub": "ana: Fresh bread at 7"
+            }
+          ],
+          "feeds": [
+            {
+              "id": "f2077",
+              "text": "feed:2077",
+              "sub": "41236950, ... (800)"
+            },
+            {
+              "id": "f2078",
+              "text": "feed:2078",
+              "sub": "41236950, ... (800)"
+            }
+          ]
+        },
+        "hi": [
+          "p41288214"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "Queue a job, answer at once",
+        "text": "Ana has 200 followers, and writing 200 feeds would make her wait. So the service puts one small job on the `fanout` queue and answers `201` straight away.",
+        "set": {
+          "queue": [
+            {
+              "id": "job",
+              "text": "fan-out 41288214",
+              "sub": "followers of 1042"
+            }
+          ]
+        },
+        "hi": [
+          "job"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "A worker takes the job",
+        "text": "A worker takes the job and asks PostgreSQL who follows user 1042. We follow three of them here: Ben (2077), user 2078 and user 3051.",
+        "set": {
+          "queue": [],
+          "vars": [
+            {
+              "id": "v-post",
+              "text": "job.postId",
+              "sub": "41288214"
+            },
+            {
+              "id": "v-fol",
+              "text": "followers",
+              "sub": "2077, 2078, 3051"
+            }
+          ]
+        },
+        "hi": [
+          "v-fol"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Push onto Ben's feed",
+        "text": "`LPUSHX feed:2077 41288214` puts the id at the head of Ben's list, which now holds 801 ids. `LTRIM 0 799` cuts the oldest one, so a feed never grows past 800.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-post",
+              "text": "job.postId",
+              "sub": "41288214"
+            },
+            {
+              "id": "v-f",
+              "text": "f",
+              "sub": "2077"
+            },
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "801"
+            }
+          ],
+          "feeds": [
+            {
+              "id": "f2077",
+              "text": "feed:2077",
+              "sub": "41288214, ... (800)"
+            },
+            {
+              "id": "f2078",
+              "text": "feed:2078",
+              "sub": "41236950, ... (800)"
+            }
+          ]
+        },
+        "hi": [
+          "f2077",
+          "v-n"
+        ],
+        "line": [
+          12,
+          14
+        ]
+      },
+      {
+        "title": "And onto the next feed",
+        "text": "The same two commands for user 2078. Each follower costs two quick Redis writes, in the background. Nobody is waiting for them.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-post",
+              "text": "job.postId",
+              "sub": "41288214"
+            },
+            {
+              "id": "v-f",
+              "text": "f",
+              "sub": "2078"
+            },
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "801"
+            }
+          ],
+          "feeds": [
+            {
+              "id": "f2077",
+              "text": "feed:2077",
+              "sub": "41288214, ... (800)"
+            },
+            {
+              "id": "f2078",
+              "text": "feed:2078",
+              "sub": "41288214, ... (800)"
+            }
+          ]
+        },
+        "hi": [
+          "f2078"
+        ],
+        "line": [
+          11,
+          14
+        ]
+      },
+      {
+        "title": "User 3051 is away",
+        "text": "User 3051 has not opened the app for weeks, so there is no `feed:3051`. `LPUSHX` pushes only onto a list that exists: it returns 0, and no feed is made for a user who may never read it.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-post",
+              "text": "job.postId",
+              "sub": "41288214"
+            },
+            {
+              "id": "v-f",
+              "text": "f",
+              "sub": "3051"
+            },
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "0"
+            }
+          ]
+        },
+        "bad": [
+          "v-n"
+        ],
+        "line": [
+          12,
+          13
+        ]
+      },
+      {
+        "title": "Ben opens his feed",
+        "text": "Ben opens the app. `LRANGE feed:2077 0 19` returns his newest 20 ids in one read, Ana's post first. Nothing is merged or sorted while he waits.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-ids",
+              "text": "ids",
+              "sub": "41288214, 41236950, ..."
+            }
+          ]
+        },
+        "hi": [
+          "f2077",
+          "v-ids"
+        ],
+        "line": 20
+      },
+      {
+        "title": "Load the posts by id",
+        "text": "The feed holds ids only. One `MGET` fetches the posts themselves from their cached copies, `post:41288214` and the rest. A user who was away gets a feed built by pulling instead.",
+        "hi": [
+          "p41288214"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      }
+    ]
+  },
+  {
+    "id": "celebrity-queue",
+    "part": "queue",
+    "title": "The fan-out queue: a celebrity's post in line",
+    "summary": "What one post by an account with 2 million followers does to a first in, first out queue, and the one line of code that keeps it out.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "createPost, and what the team measures"
+      },
+      {
+        "id": "q",
+        "kind": "list",
+        "label": "RabbitMQ: the fanout queue",
+        "ends": [
+          "next out",
+          "last in"
+        ]
+      },
+      {
+        "id": "run",
+        "kind": "list",
+        "label": "Workers: jobs running now (2 of 24 shown)"
+      },
+      {
+        "id": "wait",
+        "kind": "meter",
+        "label": "Jobs waiting in the queue",
+        "max": 10000,
+        "unit": "jobs"
+      }
+    ],
+    "code": {
+      "title": "fanout.ts",
+      "lang": "ts",
+      "text": "const BATCH = 200        // followers in one job\nlet BIG = Infinity       // above this: no fan-out\n\n// the feed service: POST /api/posts\nasync function createPost(author: User, body: string) {\n  const post = await db.insertPost(author.id, body)\n  if (author.followers > BIG) return post // readers pull it\n  const jobs = Math.ceil(author.followers / BATCH)\n  for (let n = 0; n < jobs; n++) {\n    queue.publish('fanout', {            // joins at the back\n      postId: post.id, authorId: author.id, part: n })\n  }\n  return post               // 201: the fan-out comes later\n}\n\n// each of the 24 workers: the oldest job first\nasync function work() {\n  for await (const job of queue.consume('fanout')) {\n    const ids = await db.followerIds(\n      job.authorId, job.part * BATCH, BATCH)\n    for (const f of ids) await pushToFeed(f, job.postId)\n    queue.ack(job)\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "A normal minute: the queue is short",
+        "text": "About 230 posts a second arrive, each one a job of up to 200 feed writes. The 24 workers finish 300 jobs a second, so a job waits a fraction of a second. `BIG` sets no limit yet.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-big",
+              "text": "BIG",
+              "sub": "Infinity"
+            }
+          ],
+          "q": [
+            {
+              "id": "o1",
+              "text": "Omar's post",
+              "sub": "200 feeds"
+            }
+          ],
+          "run": [
+            {
+              "id": "o0a",
+              "text": "Li's post",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "o0b",
+              "text": "Sam's post",
+              "sub": "200 feeds"
+            }
+          ],
+          "wait": 1
+        },
+        "hi": [
+          "o1"
+        ],
+        "line": [
+          17,
+          23
+        ]
+      },
+      {
+        "title": "12:00:07: Mia posts",
+        "text": "Mia has 2 million followers. Her post is stored like any other, as one row. Then `createPost` counts the jobs: 2,000,000 followers in batches of 200 is 10,000 jobs.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-big",
+              "text": "BIG",
+              "sub": "Infinity"
+            },
+            {
+              "id": "v-fol",
+              "text": "author.followers",
+              "sub": "2,000,000"
+            },
+            {
+              "id": "v-jobs",
+              "text": "jobs",
+              "sub": "10,000"
+            }
+          ]
+        },
+        "hi": [
+          "v-fol",
+          "v-jobs"
+        ],
+        "line": [
+          6,
+          8
+        ]
+      },
+      {
+        "title": "10,000 jobs join the back",
+        "text": "Each job is one small message. All 10,000 land in the same queue as everyone else's posts. That is as much fan-out as all the other users create in 43 seconds.",
+        "set": {
+          "q": [
+            {
+              "id": "m0",
+              "text": "Mia's post, part 0",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "m1",
+              "text": "Mia's post, part 1",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "mrest",
+              "text": "Mia: 9,998 more parts",
+              "sub": "1,999,600 feeds"
+            }
+          ],
+          "run": [
+            {
+              "id": "o0b",
+              "text": "Sam's post",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "o1",
+              "text": "Omar's post",
+              "sub": "200 feeds"
+            }
+          ],
+          "wait": 10000
+        },
+        "hi": [
+          "m0",
+          "m1",
+          "mrest"
+        ],
+        "line": [
+          9,
+          12
+        ]
+      },
+      {
+        "title": "12:00:10: Ana posts",
+        "text": "Three seconds later Ana posts. She has 200 followers, so her post is one job. It joins the queue behind 9,794 others, nearly all of them parts of Mia's post.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-big",
+              "text": "BIG",
+              "sub": "Infinity"
+            },
+            {
+              "id": "v-fol",
+              "text": "author.followers",
+              "sub": "200"
+            },
+            {
+              "id": "v-jobs",
+              "text": "jobs",
+              "sub": "1"
+            }
+          ],
+          "q": [
+            {
+              "id": "m896",
+              "text": "Mia's post, part 896",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "mrest",
+              "text": "Mia: 9,103 more parts",
+              "sub": "1,820,600 feeds"
+            },
+            {
+              "id": "others",
+              "text": "690 other posts",
+              "sub": "one job each"
+            },
+            {
+              "id": "ana",
+              "text": "Ana's post",
+              "sub": "200 feeds"
+            }
+          ],
+          "run": [
+            {
+              "id": "m894",
+              "text": "Mia's post, part 894",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "m895",
+              "text": "Mia's post, part 895",
+              "sub": "200 feeds"
+            }
+          ],
+          "wait": 9795
+        },
+        "hi": [
+          "ana"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "Workers take the oldest job first",
+        "text": "The queue is first in, first out, and a worker does not look at whose post a job belongs to. At 300 jobs a second, the 9,794 jobs ahead of Ana's take about 33 seconds.",
+        "set": {
+          "q": [
+            {
+              "id": "m898",
+              "text": "Mia's post, part 898",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "mrest",
+              "text": "Mia: 9,101 more parts",
+              "sub": "1,820,200 feeds"
+            },
+            {
+              "id": "others",
+              "text": "690 other posts",
+              "sub": "one job each"
+            },
+            {
+              "id": "ana",
+              "text": "Ana's post",
+              "sub": "200 feeds"
+            }
+          ],
+          "run": [
+            {
+              "id": "m896",
+              "text": "Mia's post, part 896",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "m897",
+              "text": "Mia's post, part 897",
+              "sub": "200 feeds"
+            }
+          ],
+          "wait": 9793
+        },
+        "hi": [
+          "m896"
+        ],
+        "bad": [
+          "ana"
+        ],
+        "line": [
+          18,
+          22
+        ]
+      },
+      {
+        "title": "12:00:40: the oldest job is 33 s old",
+        "text": "Mia's last parts are still at the head. No request failed and no error was logged, so the usual dashboards are flat. Two numbers show the trouble: the length of this queue, and the age of its oldest job.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-big",
+              "text": "BIG",
+              "sub": "Infinity"
+            },
+            {
+              "id": "v-age",
+              "text": "oldest job waited",
+              "sub": "33 s"
+            }
+          ],
+          "q": [
+            {
+              "id": "m9900",
+              "text": "Mia's post, part 9,900",
+              "sub": "queued 33 s ago"
+            },
+            {
+              "id": "mrest",
+              "text": "Mia: 99 more parts",
+              "sub": "19,800 feeds"
+            },
+            {
+              "id": "others",
+              "text": "690 other posts",
+              "sub": "one job each"
+            },
+            {
+              "id": "ana",
+              "text": "Ana's post",
+              "sub": "queued 30 s ago"
+            },
+            {
+              "id": "newer",
+              "text": "6,900 newer posts",
+              "sub": "one job each"
+            }
+          ],
+          "run": [
+            {
+              "id": "m9898",
+              "text": "Mia's post, part 9,898",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "m9899",
+              "text": "Mia's post, part 9,899",
+              "sub": "200 feeds"
+            }
+          ],
+          "wait": 7691
+        },
+        "hi": [
+          "wait"
+        ],
+        "bad": [
+          "v-age"
+        ]
+      },
+      {
+        "title": "12:00:43: Ana's job, 33 seconds late",
+        "text": "A worker takes Ana's job at last. The queue is still long: it shrinks only by spare capacity, 300 jobs done less 230 arriving, so 70 a second. It is empty again at 12:02:33.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-big",
+              "text": "BIG",
+              "sub": "Infinity"
+            },
+            {
+              "id": "v-age",
+              "text": "oldest job waited",
+              "sub": "33 s"
+            },
+            {
+              "id": "v-spare",
+              "text": "spare capacity",
+              "sub": "70 jobs / s"
+            }
+          ],
+          "q": [
+            {
+              "id": "newer",
+              "text": "7,480 newer posts",
+              "sub": "one job each"
+            }
+          ],
+          "run": [
+            {
+              "id": "ana",
+              "text": "Ana's post",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "o690",
+              "text": "A post from 12:00:10",
+              "sub": "200 feeds"
+            }
+          ],
+          "wait": 7480
+        },
+        "hi": [
+          "ana",
+          "v-spare"
+        ],
+        "line": 18
+      },
+      {
+        "title": "The fix: a limit for big accounts",
+        "text": "The team sets `BIG` to 100,000 followers. A post by an account above it is stored, and nothing more. An ordinary post is still one job, and on a normal day the queue is short again.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-big",
+              "text": "BIG",
+              "sub": "100,000"
+            }
+          ],
+          "q": [
+            {
+              "id": "ana2",
+              "text": "Ana's next post",
+              "sub": "200 feeds"
+            }
+          ],
+          "run": [
+            {
+              "id": "x1",
+              "text": "Li's next post",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "x2",
+              "text": "Sam's next post",
+              "sub": "200 feeds"
+            }
+          ],
+          "wait": 1
+        },
+        "hi": [
+          "v-big"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Mia posts again: no jobs at all",
+        "text": "Mia's next post reaches line 7 and returns: one row, no jobs. Ana's job is taken at once. Mia's followers now get her post when they open the feed: one small query, merged with their ready-made list.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-big",
+              "text": "BIG",
+              "sub": "100,000"
+            },
+            {
+              "id": "v-fol",
+              "text": "author.followers",
+              "sub": "2,000,000"
+            },
+            {
+              "id": "v-jobs",
+              "text": "jobs",
+              "sub": "0"
+            }
+          ],
+          "q": [],
+          "run": [
+            {
+              "id": "x2",
+              "text": "Sam's next post",
+              "sub": "200 feeds"
+            },
+            {
+              "id": "ana2",
+              "text": "Ana's next post",
+              "sub": "200 feeds"
+            }
+          ],
+          "wait": 0
+        },
+        "hi": [
+          "v-jobs",
+          "ana2"
+        ],
+        "line": 7
+      }
+    ]
+  },
+  {
+    "id": "build-feed-merge",
+    "part": "app",
+    "title": "Build it: merge a hybrid feed with a heap",
+    "summary": "The read path of a hybrid feed: merge the pushed list with the newest posts of a few big accounts, using a max-heap of list heads.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "l0",
+        "kind": "list",
+        "label": "Ben's pushed feed, feed:2077",
+        "ends": [
+          "newest",
+          "older"
+        ]
+      },
+      {
+        "id": "l1",
+        "kind": "list",
+        "label": "Pulled: Mia's newest posts",
+        "ends": [
+          "newest",
+          "older"
+        ]
+      },
+      {
+        "id": "l2",
+        "kind": "list",
+        "label": "Pulled: Leo's newest posts",
+        "ends": [
+          "newest",
+          "older"
+        ]
+      },
+      {
+        "id": "heap",
+        "kind": "tree",
+        "label": "Max-heap: the head of each list"
+      },
+      {
+        "id": "feed",
+        "kind": "list",
+        "label": "The merged feed (n = 5)",
+        "ends": [
+          "newest",
+          "older"
+        ]
+      }
+    ],
+    "code": {
+      "title": "read-feed.ts",
+      "lang": "ts",
+      "text": "// hybrid read: the pushed feed plus a few big accounts\nasync function readFeed(userId: number, n = 20) {\n  const lists: number[][] = [await pushedIds(userId, n)]\n  for (const star of await bigAccountsFollowed(userId)) {\n    lists.push(await newestPostIds(star, n)) // newest first\n  }\n  // max-heap of [post id, which list, position in that list]\n  const heap = new MaxHeap<[number, number, number]>()\n  lists.forEach((l, i) => l.length && heap.push([l[0], i, 0]))\n  const feed: number[] = []\n  while (feed.length < n && heap.size > 0) {\n    const [id, i, pos] = heap.pop()      // newest of all heads\n    feed.push(id)\n    if (pos + 1 < lists[i].length) {\n      heap.push([lists[i][pos + 1], i, pos + 1]) // its next\n    }\n  }\n  return feed                            // ids, newest first\n}"
+    },
+    "steps": [
+      {
+        "title": "Three lists, each newest first",
+        "text": "Ben follows 200 ordinary accounts, pushed into his feed, and two big ones, Mia and Leo, which are pulled. Post ids grow with time, so a bigger id is newer. Each list here holds just a few ids, and we want the newest 5.",
+        "set": {
+          "l0": [
+            {
+              "id": "p41288214",
+              "text": "41288214",
+              "sub": "pushed: ana"
+            },
+            {
+              "id": "p41236950",
+              "text": "41236950",
+              "sub": "pushed: dev"
+            },
+            {
+              "id": "p41180422",
+              "text": "41180422",
+              "sub": "pushed: kim"
+            }
+          ],
+          "l1": [
+            {
+              "id": "p41291111",
+              "text": "41291111",
+              "sub": "Mia"
+            },
+            {
+              "id": "p41150002",
+              "text": "41150002",
+              "sub": "Mia"
+            }
+          ],
+          "l2": [
+            {
+              "id": "p41260500",
+              "text": "41260500",
+              "sub": "Leo"
+            },
+            {
+              "id": "p41100007",
+              "text": "41100007",
+              "sub": "Leo"
+            }
+          ],
+          "heap": [],
+          "feed": []
+        },
+        "line": [
+          3,
+          6
+        ]
+      },
+      {
+        "title": "Put each list's head in a heap",
+        "text": "Only the first id of each list can be the newest overall. The three heads go into a max-heap, which always keeps the biggest id at its root.",
+        "set": {
+          "heap": [
+            {
+              "id": "p41291111",
+              "text": "41291111",
+              "sub": "Mia"
+            },
+            {
+              "id": "p41288214",
+              "text": "41288214",
+              "sub": "ana",
+              "parent": "p41291111"
+            },
+            {
+              "id": "p41260500",
+              "text": "41260500",
+              "sub": "Leo",
+              "parent": "p41291111"
+            }
+          ]
+        },
+        "hi": [
+          "p41291111",
+          "p41288214",
+          "p41260500"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      },
+      {
+        "title": "Take the root: Mia's post",
+        "text": "`pop` removes the root, 41291111, Mia's newest post. It is the first post of the feed. The heap moves the next biggest, Ana's post, up to the root.",
+        "set": {
+          "heap": [
+            {
+              "id": "p41288214",
+              "text": "41288214",
+              "sub": "ana"
+            },
+            {
+              "id": "p41260500",
+              "text": "41260500",
+              "sub": "Leo",
+              "parent": "p41288214"
+            }
+          ],
+          "feed": [
+            {
+              "id": "p41291111",
+              "text": "41291111",
+              "sub": "Mia"
+            }
+          ]
+        },
+        "hi": [
+          "p41291111"
+        ],
+        "line": [
+          12,
+          13
+        ]
+      },
+      {
+        "title": "Refill from the same list",
+        "text": "The id we took came from Mia's list, so her next post, 41150002, joins the heap. The heap always holds one id per list that still has posts.",
+        "set": {
+          "heap": [
+            {
+              "id": "p41288214",
+              "text": "41288214",
+              "sub": "ana"
+            },
+            {
+              "id": "p41260500",
+              "text": "41260500",
+              "sub": "Leo",
+              "parent": "p41288214"
+            },
+            {
+              "id": "p41150002",
+              "text": "41150002",
+              "sub": "Mia",
+              "parent": "p41288214"
+            }
+          ]
+        },
+        "hi": [
+          "p41150002"
+        ],
+        "line": [
+          14,
+          16
+        ]
+      },
+      {
+        "title": "Ana's post, then Leo's",
+        "text": "Pop 41288214 from the pushed list and add 41236950. Pop 41260500 from Leo and add 41100007. Each pop and push costs about log k steps, for k lists.",
+        "set": {
+          "heap": [
+            {
+              "id": "p41236950",
+              "text": "41236950",
+              "sub": "dev"
+            },
+            {
+              "id": "p41150002",
+              "text": "41150002",
+              "sub": "Mia",
+              "parent": "p41236950"
+            },
+            {
+              "id": "p41100007",
+              "text": "41100007",
+              "sub": "Leo",
+              "parent": "p41236950"
+            }
+          ],
+          "feed": [
+            {
+              "id": "p41291111",
+              "text": "41291111",
+              "sub": "Mia"
+            },
+            {
+              "id": "p41288214",
+              "text": "41288214",
+              "sub": "pushed: ana"
+            },
+            {
+              "id": "p41260500",
+              "text": "41260500",
+              "sub": "Leo"
+            }
+          ]
+        },
+        "hi": [
+          "p41288214",
+          "p41260500"
+        ],
+        "line": [
+          11,
+          16
+        ]
+      },
+      {
+        "title": "Pop 41236950, add 41180422",
+        "text": "The root is 41236950 from the pushed list. Its next id, 41180422, is bigger than Mia's 41150002, so it rises to the root as soon as it is added.",
+        "set": {
+          "heap": [
+            {
+              "id": "p41180422",
+              "text": "41180422",
+              "sub": "kim"
+            },
+            {
+              "id": "p41100007",
+              "text": "41100007",
+              "sub": "Leo",
+              "parent": "p41180422"
+            },
+            {
+              "id": "p41150002",
+              "text": "41150002",
+              "sub": "Mia",
+              "parent": "p41180422"
+            }
+          ],
+          "feed": [
+            {
+              "id": "p41291111",
+              "text": "41291111",
+              "sub": "Mia"
+            },
+            {
+              "id": "p41288214",
+              "text": "41288214",
+              "sub": "pushed: ana"
+            },
+            {
+              "id": "p41260500",
+              "text": "41260500",
+              "sub": "Leo"
+            },
+            {
+              "id": "p41236950",
+              "text": "41236950",
+              "sub": "pushed: dev"
+            }
+          ]
+        },
+        "hi": [
+          "p41180422"
+        ],
+        "line": [
+          12,
+          15
+        ]
+      },
+      {
+        "title": "Five posts: stop",
+        "text": "Pop 41180422, and the feed has 5 ids, so the loop ends. Mia's 41150002 and Leo's 41100007 were never needed: the heap looked only as deep as it had to.",
+        "set": {
+          "heap": [
+            {
+              "id": "p41150002",
+              "text": "41150002",
+              "sub": "Mia"
+            },
+            {
+              "id": "p41100007",
+              "text": "41100007",
+              "sub": "Leo",
+              "parent": "p41150002"
+            }
+          ],
+          "feed": [
+            {
+              "id": "p41291111",
+              "text": "41291111",
+              "sub": "Mia"
+            },
+            {
+              "id": "p41288214",
+              "text": "41288214",
+              "sub": "pushed: ana"
+            },
+            {
+              "id": "p41260500",
+              "text": "41260500",
+              "sub": "Leo"
+            },
+            {
+              "id": "p41236950",
+              "text": "41236950",
+              "sub": "pushed: dev"
+            },
+            {
+              "id": "p41180422",
+              "text": "41180422",
+              "sub": "pushed: kim"
+            }
+          ]
+        },
+        "hi": [
+          "feed"
+        ],
+        "line": [
+          11,
+          18
+        ]
+      },
+      {
+        "title": "Why a heap, and not a sort",
+        "text": "Sorting every id costs O(m log m) for m ids in all the lists. The heap costs O(n log k): 20 posts from a handful of lists. It needs ids that sort by time, made by the server, not by phones.",
+        "hi": [
+          "heap"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rabbitmq-celery-acks",
+    "part": "queue",
+    "title": "Inside RabbitMQ and Celery: when a job is acked",
+    "summary": "What prefetch and acknowledgements do to a fan-out job when its worker dies halfway, and why the job must be safe to run twice.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "ready",
+        "kind": "list",
+        "label": "fanout queue: ready jobs",
+        "ends": [
+          "next out",
+          "last in"
+        ]
+      },
+      {
+        "id": "unacked",
+        "kind": "list",
+        "label": "Delivered to worker 1, not acked yet"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Worker 1"
+      },
+      {
+        "id": "feeds",
+        "kind": "table",
+        "label": "Redis: the feeds this job writes",
+        "cols": [
+          "key",
+          "head of the list"
+        ]
+      }
+    ],
+    "code": {
+      "title": "acks, in short",
+      "lang": "ts",
+      "text": "// RabbitMQ: deliver while unacked < prefetch count\n// Celery asks for concurrency x worker_prefetch_multiplier\nconst prefetch = 1 * 4               // 1 process, default 4\n\n// Celery worker, for each message it starts to run\nfunction run(msg: Delivery, acksLate = false) {\n  if (!acksLate) channel.ack(msg)    // the default: ack first\n  fanOut(msg.body)                   // many feed writes\n  if (acksLate) channel.ack(msg)     // ack once it is done\n}\n\n// RabbitMQ, when the worker's connection is lost\nfunction onConnectionLost(unacked: Delivery[]) {\n  for (const msg of unacked) {\n    msg.redeliver = true             // the redeliver flag\n    queue.requeue(msg)               // any worker may get it\n  }\n}"
+    },
+    "real": {
+      "label": "RabbitMQ docs: Consumer Acknowledgements",
+      "url": "https://www.rabbitmq.com/docs/confirms",
+      "text": "basic.qos sets the prefetch count: the most unacked deliveries on a channel. With manual acks, a delivery not acked is requeued when its channel or connection closes, and comes back with redeliver set to true."
+    },
+    "steps": [
+      {
+        "title": "Prefetch: 4 jobs at a time",
+        "text": "Worker 1 runs one process. Celery's `worker_prefetch_multiplier` is 4 by default, so it asks RabbitMQ for 4. RabbitMQ sends 4 jobs and holds the rest until one is acked.",
+        "set": {
+          "ready": [
+            {
+              "id": "j41288218",
+              "text": "post 41288218"
+            },
+            {
+              "id": "j41288219",
+              "text": "post 41288219"
+            }
+          ],
+          "unacked": [
+            {
+              "id": "j41288214",
+              "text": "post 41288214"
+            },
+            {
+              "id": "j41288215",
+              "text": "post 41288215"
+            },
+            {
+              "id": "j41288216",
+              "text": "post 41288216"
+            },
+            {
+              "id": "j41288217",
+              "text": "post 41288217"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-late",
+              "text": "task_acks_late",
+              "sub": "False (default)"
+            }
+          ],
+          "feeds": [
+            {
+              "id": "f2077",
+              "text": "feed:2077",
+              "sub": "41236950"
+            },
+            {
+              "id": "f2078",
+              "text": "feed:2078",
+              "sub": "41236950"
+            },
+            {
+              "id": "f2079",
+              "text": "feed:2079",
+              "sub": "41236950"
+            },
+            {
+              "id": "f2080",
+              "text": "feed:2080",
+              "sub": "41236950"
+            }
+          ]
+        },
+        "hi": [
+          "unacked"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "The default: ack, then run",
+        "text": "Celery acks a job just before it runs it. The docs call this the default. Job 41288214 is acked, and RabbitMQ forgets it.",
+        "set": {
+          "unacked": [
+            {
+              "id": "j41288215",
+              "text": "post 41288215"
+            },
+            {
+              "id": "j41288216",
+              "text": "post 41288216"
+            },
+            {
+              "id": "j41288217",
+              "text": "post 41288217"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-late",
+              "text": "task_acks_late",
+              "sub": "False (default)"
+            },
+            {
+              "id": "v-run",
+              "text": "running",
+              "sub": "post 41288214"
+            }
+          ]
+        },
+        "hi": [
+          "v-run"
+        ],
+        "line": 7
+      },
+      {
+        "title": "The fan-out starts",
+        "text": "The job pushes post 41288214 onto feeds 2077 and 2078. Two more followers, 2079 and 2080, are still to come.",
+        "set": {
+          "feeds": [
+            {
+              "id": "f2077",
+              "text": "feed:2077",
+              "sub": "41288214"
+            },
+            {
+              "id": "f2078",
+              "text": "feed:2078",
+              "sub": "41288214"
+            },
+            {
+              "id": "f2079",
+              "text": "feed:2079",
+              "sub": "41236950"
+            },
+            {
+              "id": "f2080",
+              "text": "feed:2080",
+              "sub": "41236950"
+            }
+          ]
+        },
+        "hi": [
+          "f2077",
+          "f2078"
+        ],
+        "line": 8
+      },
+      {
+        "title": "The machine loses power",
+        "text": "Worker 1 dies in the middle of the job. Feeds 2079 and 2080 never get the post. The job is not in RabbitMQ any more: it was acked before it ran.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-late",
+              "text": "task_acks_late",
+              "sub": "False (default)"
+            },
+            {
+              "id": "v-run",
+              "text": "running",
+              "sub": "dead"
+            }
+          ]
+        },
+        "bad": [
+          "f2079",
+          "f2080",
+          "v-run"
+        ]
+      },
+      {
+        "title": "RabbitMQ requeues what was not acked",
+        "text": "Once RabbitMQ notices the lost connection, it puts the 3 unacked jobs back with `redeliver` set to true, and another worker gets them. Job 41288214 is not among them: half of its fan-out is lost.",
+        "set": {
+          "unacked": [],
+          "ready": [
+            {
+              "id": "j41288215",
+              "text": "post 41288215",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288216",
+              "text": "post 41288216",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288217",
+              "text": "post 41288217",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288218",
+              "text": "post 41288218"
+            },
+            {
+              "id": "j41288219",
+              "text": "post 41288219"
+            }
+          ]
+        },
+        "hi": [
+          "j41288215",
+          "j41288216",
+          "j41288217"
+        ],
+        "line": [
+          13,
+          18
+        ]
+      },
+      {
+        "title": "With acks_late: ack at the end",
+        "text": "Set `task_acks_late = True` and Celery acks only after the job has run. Now job 41288214 stays unacked while it runs, and the same crash sends it back to the queue too.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-late",
+              "text": "task_acks_late",
+              "sub": "True"
+            },
+            {
+              "id": "v-run",
+              "text": "running",
+              "sub": "dead"
+            }
+          ],
+          "ready": [
+            {
+              "id": "j41288214",
+              "text": "post 41288214",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288215",
+              "text": "post 41288215",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288216",
+              "text": "post 41288216",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288217",
+              "text": "post 41288217",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288218",
+              "text": "post 41288218"
+            },
+            {
+              "id": "j41288219",
+              "text": "post 41288219"
+            }
+          ]
+        },
+        "hi": [
+          "j41288214"
+        ],
+        "line": 9
+      },
+      {
+        "title": "The job runs again, from the start",
+        "text": "Another worker runs 41288214 again. Feeds 2079 and 2080 get the post at last. But feeds 2077 and 2078 get it a second time: with `LPUSH`, Ben now sees the same post twice.",
+        "set": {
+          "ready": [
+            {
+              "id": "j41288215",
+              "text": "post 41288215",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288216",
+              "text": "post 41288216",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288217",
+              "text": "post 41288217",
+              "sub": "redeliver"
+            },
+            {
+              "id": "j41288218",
+              "text": "post 41288218"
+            },
+            {
+              "id": "j41288219",
+              "text": "post 41288219"
+            }
+          ],
+          "feeds": [
+            {
+              "id": "f2077",
+              "text": "feed:2077",
+              "sub": "41288214, 41288214"
+            },
+            {
+              "id": "f2078",
+              "text": "feed:2078",
+              "sub": "41288214, 41288214"
+            },
+            {
+              "id": "f2079",
+              "text": "feed:2079",
+              "sub": "41288214"
+            },
+            {
+              "id": "f2080",
+              "text": "feed:2080",
+              "sub": "41288214"
+            }
+          ]
+        },
+        "bad": [
+          "f2077",
+          "f2078"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Make the job safe to run twice",
+        "text": "Celery's FAQ says to combine acks_late with tasks that are idempotent. One way: keep each feed as a sorted set with the post id as score. `ZADD` of a member already there only updates its score, so a rerun adds nothing.",
+        "set": {
+          "feeds": [
+            {
+              "id": "f2077",
+              "text": "feed:2077",
+              "sub": "41288214"
+            },
+            {
+              "id": "f2078",
+              "text": "feed:2078",
+              "sub": "41288214"
+            },
+            {
+              "id": "f2079",
+              "text": "feed:2079",
+              "sub": "41288214"
+            },
+            {
+              "id": "f2080",
+              "text": "feed:2080",
+              "sub": "41288214"
+            }
+          ]
+        },
+        "hi": [
+          "f2077",
+          "f2078",
+          "f2079",
+          "f2080"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rebuild-by-pull",
+    "part": "posts",
+    "title": "The post store: rebuild a feed that Redis lost",
+    "summary": "Redis comes back empty: the feed service builds Ben's feed again from PostgreSQL, and a job that waited in the queue must not add a post twice.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "pg",
+        "kind": "table",
+        "label": "PostgreSQL: newest posts of accounts Ben follows",
+        "cols": [
+          "post id",
+          "author"
+        ]
+      },
+      {
+        "id": "load",
+        "kind": "meter",
+        "label": "Post store: reads a second",
+        "max": 1600,
+        "unit": "/ s"
+      },
+      {
+        "id": "feed",
+        "kind": "list",
+        "label": "Redis: feed:2077, Ben's ready-made feed",
+        "ends": [
+          "newest",
+          "oldest"
+        ]
+      },
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "RabbitMQ: a fan-out job that waited"
+      }
+    ],
+    "code": {
+      "title": "feed.ts",
+      "lang": "ts",
+      "text": "// the feed service: GET /api/feed\nasync function getFeed(userId: number) {\n  let ids = await redis.lrange(`feed:${userId}`, 0, 19)\n  if (ids.length === 0) ids = await buildByPull(userId)\n  return loadPosts(ids.slice(0, 20))\n}\n\n// the slow way: build the feed from the post store\nasync function buildByPull(userId: number) {\n  const authors = await db.followeeIds(userId)   // 1 query\n  const lists = await Promise.all(             // 200 lookups\n    authors.map((a) => db.newestPostIds(a, 20)))\n  const ids = lists.flat().sort((x, y) => y - x).slice(0, 800)\n  if (ids.length > 0) {\n    await redis.rpush(`feed:${userId}`, ...ids) // head: newest\n  }\n  return ids\n}\n\n// the worker, when a job that waited runs at last\nasync function pushToFeed(follower: number, postId: number) {\n  await redis.lpushx(`feed:${follower}`, postId)  // a copy?\n}\n\n// safe to repeat: the feed as a sorted set, scored by id\nasync function pushToFeedSafe(follower: number, id: number) {\n  if (!(await isActive(follower))) return    // away: no feed\n  await redis.zadd(`feed:${follower}`, id, id) // there: same\n  await redis.zremrangebyrank(`feed:${follower}`, 0, -801)\n}"
+    },
+    "real": {
+      "label": "mastodon/app/lib/feed_manager.rb",
+      "url": "https://github.com/mastodon/mastodon/blob/main/app/lib/feed_manager.rb",
+      "text": "Mastodon keeps a home feed as a sorted set: add_to_feed calls zadd with the status id as score and member, and trim keeps MAX_ITEMS, 800. populate_home fills a feed from accounts a user follows. Fan-out on write skips followers who have not signed in lately."
+    },
+    "steps": [
+      {
+        "title": "Redis restarts with nothing in it",
+        "text": "The feed cache was lost and comes back empty: there is no `feed:2077`. Every post is safe in PostgreSQL. One of them, 41290077, was written during the outage, and its fan-out job is still waiting in the queue.",
+        "set": {
+          "pg": [
+            {
+              "id": "p5",
+              "text": "41290077",
+              "sub": "Omar, in the outage"
+            },
+            {
+              "id": "p4",
+              "text": "41288214",
+              "sub": "Ana"
+            },
+            {
+              "id": "p3",
+              "text": "41236950",
+              "sub": "Omar"
+            },
+            {
+              "id": "p2",
+              "text": "41180422",
+              "sub": "Li"
+            },
+            {
+              "id": "p1",
+              "text": "41102233",
+              "sub": "Ana"
+            }
+          ],
+          "load": 0,
+          "feed": [],
+          "queue": [
+            {
+              "id": "j5",
+              "text": "Job: post 41290077",
+              "sub": "Omar's 200 followers"
+            }
+          ]
+        },
+        "hi": [
+          "p5",
+          "j5"
+        ]
+      },
+      {
+        "title": "Ben opens his feed: no list",
+        "text": "`LRANGE feed:2077 0 19` returns an empty list, because the key is gone. The service does not fail. It builds the feed the slow way, as it does for a user who was away for weeks.",
+        "hi": [
+          "feed"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Pull: 1 query, then 200 lookups",
+        "text": "One query lists the 200 accounts Ben follows. Then one index lookup per account returns its newest post ids. With 4 feed opens a second all missing, that is about 800 reads a second: half of what this post store can do.",
+        "set": {
+          "load": 800
+        },
+        "hi": [
+          "p5",
+          "p4",
+          "p3",
+          "p2",
+          "p1"
+        ],
+        "line": [
+          10,
+          12
+        ]
+      },
+      {
+        "title": "Sort, cut to 800, store the list",
+        "text": "The ids are sorted, biggest first: a bigger id is a newer post. `RPUSH` writes them as Ben's new list, newest at the head. Post 41290077 is in it, because the post store has every post, fanned out or not.",
+        "set": {
+          "feed": [
+            {
+              "id": "p5",
+              "text": "41290077",
+              "sub": "Omar"
+            },
+            {
+              "id": "p4",
+              "text": "41288214",
+              "sub": "Ana"
+            },
+            {
+              "id": "p3",
+              "text": "41236950",
+              "sub": "Omar"
+            },
+            {
+              "id": "p2",
+              "text": "41180422",
+              "sub": "Li"
+            },
+            {
+              "id": "p1",
+              "text": "41102233",
+              "sub": "Ana"
+            }
+          ]
+        },
+        "hi": [
+          "p5"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "The next open is one read again",
+        "text": "Ben got this feed after about 125 ms. His next open finds `feed:2077` and never touches PostgreSQL. Each feed is rebuilt once, when its owner comes back, so the load on the post store falls as the readers return.",
+        "set": {
+          "load": 0
+        },
+        "hi": [
+          "feed"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "The job that waited runs now",
+        "text": "The worker gets the job for 41290077 at last. `LPUSHX` pushes onto any list that exists, and Ben's list exists again: the id goes in a second time. Had the job run before Ben opened the app, it would have found no list and done nothing.",
+        "set": {
+          "feed": [
+            {
+              "id": "j5",
+              "text": "41290077",
+              "sub": "a second copy"
+            },
+            {
+              "id": "p5",
+              "text": "41290077",
+              "sub": "Omar"
+            },
+            {
+              "id": "p4",
+              "text": "41288214",
+              "sub": "Ana"
+            },
+            {
+              "id": "p3",
+              "text": "41236950",
+              "sub": "Omar"
+            },
+            {
+              "id": "p2",
+              "text": "41180422",
+              "sub": "Li"
+            },
+            {
+              "id": "p1",
+              "text": "41102233",
+              "sub": "Ana"
+            }
+          ],
+          "queue": []
+        },
+        "bad": [
+          "j5"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      },
+      {
+        "title": "Safe to repeat: a sorted set",
+        "text": "Keep each feed as a sorted set with the post id as score. `ZADD` of an id that is already there changes nothing, and the set stays in id order whatever order the writes come in. A missing key no longer means \"away\", so the worker asks that itself.",
+        "set": {
+          "feed": [
+            {
+              "id": "p5",
+              "text": "41290077",
+              "sub": "Omar"
+            },
+            {
+              "id": "p4",
+              "text": "41288214",
+              "sub": "Ana"
+            },
+            {
+              "id": "p3",
+              "text": "41236950",
+              "sub": "Omar"
+            },
+            {
+              "id": "p2",
+              "text": "41180422",
+              "sub": "Li"
+            },
+            {
+              "id": "p1",
+              "text": "41102233",
+              "sub": "Ana"
+            }
+          ]
+        },
+        "hi": [
+          "p5"
+        ],
+        "line": [
+          26,
+          29
+        ]
+      }
+    ]
+  }
+]

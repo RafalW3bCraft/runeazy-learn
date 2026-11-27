@@ -1,0 +1,935 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Every night at 02:00, one big job",
+        "subtitle": "Copy the day's orders out, add them up, load the totals.",
+        "callouts": {
+          "sched": "starts nightly_sales at 02:00",
+          "lake": "the day's raw files land here"
+        },
+        "packets": [
+          {
+            "path": [
+              "sched",
+              "pg"
+            ],
+            "label": "extract 2026-11-16",
+            "kind": "request",
+            "info": "Airflow starts the night: read one day of orders from the database's replica."
+          },
+          {
+            "path": [
+              "pg",
+              "lake"
+            ],
+            "label": "30 million order lines",
+            "kind": "internal",
+            "info": "The day's orders land as files in the data lake, under dt=2026-11-16."
+          },
+          {
+            "path": [
+              "lake",
+              "w1"
+            ],
+            "label": "piece 0 of 12",
+            "kind": "internal",
+            "info": "Spark workers each read one piece of the files."
+          },
+          {
+            "path": [
+              "lake",
+              "w3"
+            ],
+            "label": "piece 2 of 12",
+            "kind": "internal",
+            "info": "Another worker reads another piece at the same time."
+          }
+        ]
+      },
+      {
+        "title": "The totals go to the warehouse",
+        "subtitle": "The dashboard reads the warehouse, never the production database.",
+        "callouts": {
+          "wh": "built for reading millions of rows",
+          "dash": "sales by category, last 7 days"
+        },
+        "packets": [
+          {
+            "path": [
+              "w2",
+              "wh"
+            ],
+            "label": "totals for 2026-11-16",
+            "kind": "request",
+            "info": "The job's result replaces the day's partition in ClickHouse."
+          },
+          {
+            "path": [
+              "dash",
+              "wh"
+            ],
+            "label": "SELECT ... last 7 days",
+            "kind": "request",
+            "info": "A buyer opens the morning report."
+          },
+          {
+            "path": [
+              "wh",
+              "dash"
+            ],
+            "label": "5 categories",
+            "kind": "response",
+            "info": "The warehouse answers with yesterday included."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "OLTP and OLAP",
+    "steps": [
+      {
+        "title": "OLTP: many small queries by key",
+        "subtitle": "Checkout reads and writes a few rows at a time, all day.",
+        "show": [
+          "shop"
+        ],
+        "focus": [
+          "shop",
+          "pg"
+        ],
+        "callouts": {
+          "pg": "a few rows each, by primary key"
+        },
+        "badges": {
+          "shop": "2,400 queries / s"
+        },
+        "packets": [
+          {
+            "path": [
+              "shop",
+              "pg"
+            ],
+            "label": "INSERT order 88412",
+            "kind": "request",
+            "info": "Checkout saves one order: a handful of rows."
+          },
+          {
+            "path": [
+              "pg",
+              "shop"
+            ],
+            "label": "COMMIT 2 ms",
+            "kind": "response",
+            "info": "Small and fast, by key, through an index."
+          },
+          {
+            "path": [
+              "shop",
+              "pg"
+            ],
+            "label": "SELECT order 88412",
+            "kind": "request",
+            "info": "Reading it back is one index lookup."
+          }
+        ]
+      },
+      {
+        "title": "OLAP on production slows checkout",
+        "subtitle": "A year-long GROUP BY reads every row, every column.",
+        "show": [
+          "shop"
+        ],
+        "focus": [
+          "shop",
+          "pg",
+          "sched"
+        ],
+        "callouts": {
+          "pg": "busy scanning 11 billion rows",
+          "shop": "checkout waits"
+        },
+        "badges": {
+          "pg": "Seq Scan, 9.5 min"
+        },
+        "packets": [
+          {
+            "path": [
+              "sched",
+              "pg"
+            ],
+            "label": "SUM(amount) GROUP BY",
+            "kind": "request",
+            "info": "An old report job runs a whole-year query on the production database."
+          },
+          {
+            "path": [
+              "shop",
+              "pg"
+            ],
+            "label": "INSERT order 88413",
+            "kind": "retry",
+            "info": "Checkout's small writes now queue behind the scan."
+          },
+          {
+            "path": [
+              "pg",
+              "shop"
+            ],
+            "label": "COMMIT 900 ms",
+            "kind": "error",
+            "info": "A 2 ms commit takes 900 ms while the scan runs."
+          }
+        ]
+      },
+      {
+        "title": "So copy the data to an OLAP store",
+        "subtitle": "Reports run on a warehouse built for reading, not on production.",
+        "show": [
+          "shop"
+        ],
+        "callouts": {
+          "wh": "OLAP: few queries, millions of rows",
+          "pg": "OLTP: left to checkout"
+        },
+        "packets": [
+          {
+            "path": [
+              "pg",
+              "lake"
+            ],
+            "label": "one day, once a night",
+            "kind": "internal",
+            "info": "The night copy reads one day, from a replica, at 02:00."
+          },
+          {
+            "path": [
+              "dash",
+              "wh"
+            ],
+            "label": "SUM(amount) GROUP BY",
+            "kind": "request",
+            "info": "The report's big query goes to the warehouse instead."
+          },
+          {
+            "path": [
+              "wh",
+              "dash"
+            ],
+            "label": "answer in 0.4 s",
+            "kind": "response",
+            "info": "Columnar and partitioned, it reads only what the query needs."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Nightly ETL",
+    "steps": [
+      {
+        "title": "Extract: one day, into the lake",
+        "subtitle": "Raw rows land as files in a folder per day, and stay there.",
+        "focus": [
+          "sched",
+          "pg",
+          "lake"
+        ],
+        "callouts": {
+          "lake": "s3://lake/raw/orders/dt=2026-11-16/"
+        },
+        "packets": [
+          {
+            "path": [
+              "sched",
+              "pg"
+            ],
+            "label": "COPY one day",
+            "kind": "request",
+            "info": "The extract task asks the read replica for one day of order lines."
+          },
+          {
+            "path": [
+              "pg",
+              "lake"
+            ],
+            "label": "part-00000.csv",
+            "kind": "internal",
+            "info": "The rows are written as files into the object store."
+          },
+          {
+            "path": [
+              "pg",
+              "lake"
+            ],
+            "label": "part-00011.csv",
+            "kind": "internal",
+            "info": "Twelve files for the night, kept so the night can be computed again."
+          }
+        ]
+      },
+      {
+        "title": "Transform: clean and add up",
+        "subtitle": "Spark reads the files and sums sales by category.",
+        "focus": [
+          "lake",
+          "w1",
+          "w2",
+          "w3",
+          "w4"
+        ],
+        "callouts": {
+          "w2": "group by category, sum amount"
+        },
+        "packets": [
+          {
+            "path": [
+              "lake",
+              "w1"
+            ],
+            "label": "read piece 0",
+            "kind": "internal",
+            "info": "Each worker reads its own piece of the night's files."
+          },
+          {
+            "path": [
+              "lake",
+              "w4"
+            ],
+            "label": "read piece 3",
+            "kind": "internal",
+            "info": "All four read at once."
+          },
+          {
+            "path": [
+              "w1",
+              "w2"
+            ],
+            "label": "Kitchen: 4,210.50",
+            "kind": "internal",
+            "info": "Partial sums move to the worker that adds up that category."
+          }
+        ]
+      },
+      {
+        "title": "Load: replace the day in the warehouse",
+        "subtitle": "The result lands in one partition of the sales table.",
+        "focus": [
+          "w1",
+          "w2",
+          "w3",
+          "w4",
+          "wh",
+          "dash"
+        ],
+        "callouts": {
+          "wh": "REPLACE PARTITION 2026-11-16"
+        },
+        "packets": [
+          {
+            "path": [
+              "w3",
+              "wh"
+            ],
+            "label": "totals 2026-11-16",
+            "kind": "request",
+            "info": "The load writes the day's totals into the warehouse."
+          },
+          {
+            "path": [
+              "wh",
+              "dash"
+            ],
+            "label": "report refreshed",
+            "kind": "response",
+            "info": "The dashboard now shows yesterday."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Map, shuffle, reduce",
+    "steps": [
+      {
+        "title": "Map: each worker reads one piece",
+        "subtitle": "12 pieces of the files, one map task each, four at a time.",
+        "focus": [
+          "sched",
+          "lake",
+          "w1",
+          "w2",
+          "w3",
+          "w4"
+        ],
+        "badges": {
+          "w1": "map 0",
+          "w2": "map 1",
+          "w3": "map 2",
+          "w4": "map 3"
+        },
+        "packets": [
+          {
+            "path": [
+              "sched",
+              "w1"
+            ],
+            "label": "map task 0",
+            "kind": "request",
+            "info": "The driver hands each free worker one map task."
+          },
+          {
+            "path": [
+              "sched",
+              "w2"
+            ],
+            "label": "map task 1",
+            "kind": "request",
+            "info": "One task per worker at a time."
+          },
+          {
+            "path": [
+              "lake",
+              "w1"
+            ],
+            "label": "piece 0, 5 GB",
+            "kind": "internal",
+            "info": "The map task reads its piece and writes (category, amount) pairs."
+          },
+          {
+            "path": [
+              "lake",
+              "w2"
+            ],
+            "label": "piece 1, 5 GB",
+            "kind": "internal",
+            "info": "Its output stays on that worker's local disk."
+          }
+        ]
+      },
+      {
+        "title": "Shuffle: each key to one place",
+        "subtitle": "hash(category) picks the reduce task that gets all of it.",
+        "focus": [
+          "w1",
+          "w2",
+          "w3",
+          "w4"
+        ],
+        "callouts": {
+          "w3": "reduce 5: every Garden pair"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "w2",
+              "w3"
+            ],
+            "label": "Garden pairs",
+            "kind": "internal",
+            "info": "Every worker sends its Garden pairs to the one reduce task for Garden."
+          },
+          {
+            "path": [
+              "w4",
+              "w3"
+            ],
+            "label": "Garden pairs",
+            "kind": "internal",
+            "info": "No matter which map task read them."
+          },
+          {
+            "path": [
+              "w2",
+              "w1"
+            ],
+            "label": "Kitchen pairs",
+            "kind": "internal",
+            "info": "Kitchen goes to another reduce task, on another worker."
+          }
+        ]
+      },
+      {
+        "title": "Reduce: add up, write out",
+        "subtitle": "Each reduce task sums its keys. Nobody needed all the data.",
+        "focus": [
+          "w1",
+          "w2",
+          "w3",
+          "w4",
+          "wh"
+        ],
+        "badges": {
+          "w3": "Garden: 1,203,377.10"
+        },
+        "packets": [
+          {
+            "path": [
+              "w3",
+              "wh"
+            ],
+            "label": "Garden 1,203,377.10",
+            "kind": "request",
+            "info": "One total per category goes to the warehouse."
+          },
+          {
+            "path": [
+              "w1",
+              "wh"
+            ],
+            "label": "Kitchen 2,184,630.55",
+            "kind": "request",
+            "info": "Twice the workers would take about half the time."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Retrying a failed task",
+    "steps": [
+      {
+        "title": "A worker dies mid-job",
+        "subtitle": "Its running task is lost, and the map output on its disk.",
+        "focus": [
+          "sched",
+          "w1",
+          "w2",
+          "w3",
+          "w4"
+        ],
+        "down": [
+          "w2"
+        ],
+        "callouts": {
+          "sched": "executor 2 lost: 1 task, 3 outputs"
+        },
+        "packets": [
+          {
+            "path": [
+              "sched",
+              "w2"
+            ],
+            "label": "heartbeat?",
+            "kind": "request",
+            "drop": true,
+            "info": "The driver hears nothing from worker 2 and marks its executor lost."
+          },
+          {
+            "path": [
+              "w3",
+              "w2"
+            ],
+            "label": "fetch map 1 output",
+            "kind": "error",
+            "drop": true,
+            "info": "A reduce task cannot fetch map output stored on the dead worker."
+          }
+        ]
+      },
+      {
+        "title": "Run just those tasks again",
+        "subtitle": "The lost map tasks run on the other workers. The job goes on.",
+        "focus": [
+          "sched",
+          "lake",
+          "w1",
+          "w3",
+          "w4"
+        ],
+        "down": [
+          "w2"
+        ],
+        "callouts": {
+          "sched": "resubmit map 1, 5, 9 only"
+        },
+        "badges": {
+          "w1": "map 1, attempt 1",
+          "w4": "map 5, attempt 1"
+        },
+        "packets": [
+          {
+            "path": [
+              "sched",
+              "w1"
+            ],
+            "label": "map 1, attempt 1",
+            "kind": "retry",
+            "info": "The same task, same piece of input, on another worker."
+          },
+          {
+            "path": [
+              "sched",
+              "w4"
+            ],
+            "label": "map 5, attempt 1",
+            "kind": "retry",
+            "info": "Same input, same output: running it twice is harmless."
+          },
+          {
+            "path": [
+              "lake",
+              "w1"
+            ],
+            "label": "piece 1 again",
+            "kind": "internal",
+            "info": "The input is still in the lake, so nothing is lost for good."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Stragglers and speculative execution",
+    "steps": [
+      {
+        "title": "Three done, one still crawling",
+        "subtitle": "A failing disk makes worker 4 six times slower.",
+        "focus": [
+          "sched",
+          "w1",
+          "w2",
+          "w3",
+          "w4"
+        ],
+        "badges": {
+          "w1": "idle",
+          "w2": "idle",
+          "w3": "idle",
+          "w4": "map 3: 14 min"
+        },
+        "callouts": {
+          "w4": "slow disk: the job waits for it"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "sched"
+            ],
+            "label": "map 8 done, 2.4 min",
+            "kind": "response",
+            "info": "The other workers finish their tasks in 2.4 minutes each."
+          },
+          {
+            "path": [
+              "w2",
+              "sched"
+            ],
+            "label": "map 9 done, 2.4 min",
+            "kind": "response",
+            "info": "Then they have nothing left to do but wait."
+          }
+        ]
+      },
+      {
+        "title": "A copy on a free worker wins",
+        "subtitle": "Past 1.5 times the median, the driver starts a second attempt.",
+        "focus": [
+          "sched",
+          "w1",
+          "w2",
+          "w3",
+          "w4"
+        ],
+        "callouts": {
+          "sched": "task 3 is speculatable",
+          "w4": "attempt 0 killed"
+        },
+        "packets": [
+          {
+            "path": [
+              "sched",
+              "w1"
+            ],
+            "label": "map 3, copy",
+            "kind": "retry",
+            "info": "A speculative copy of the slow task starts on worker 1."
+          },
+          {
+            "path": [
+              "w1",
+              "sched"
+            ],
+            "label": "map 3 done, 2.4 min",
+            "kind": "response",
+            "info": "The copy finishes first and its output is used."
+          },
+          {
+            "path": [
+              "sched",
+              "w4"
+            ],
+            "label": "kill attempt 0",
+            "kind": "internal",
+            "info": "The original attempt on the slow worker is killed."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Data skew",
+    "steps": [
+      {
+        "title": "One product is 70% of the night",
+        "subtitle": "The kettle sale: every kettle line goes to one reduce task.",
+        "focus": [
+          "w1",
+          "w2",
+          "w3",
+          "w4"
+        ],
+        "badges": {
+          "w4": "reduce 3: 11 min",
+          "w1": "idle",
+          "w2": "idle"
+        },
+        "callouts": {
+          "w4": "every kettle line, alone"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "w2",
+              "w3",
+              "w4"
+            ],
+            "label": "product 4417 lines",
+            "kind": "internal",
+            "info": "Every map task's kettle lines go to reduce task 3, to be joined with the kettle's product row."
+          },
+          {
+            "path": [
+              "w3",
+              "w4"
+            ],
+            "label": "product 4417 lines",
+            "kind": "internal",
+            "info": "Most of the night's data lands on one worker."
+          }
+        ]
+      },
+      {
+        "title": "Salting splits the hot key",
+        "subtitle": "4417#0 to 4417#7: the kettle is joined in 8 pieces, on 8 tasks.",
+        "focus": [
+          "w1",
+          "w2",
+          "w3",
+          "w4",
+          "wh"
+        ],
+        "callouts": {
+          "w1": "the kettle's row, copied 8 times"
+        },
+        "badges": {
+          "w2": "4417#2",
+          "w3": "4417#5",
+          "w4": "4417#7"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "w2"
+            ],
+            "label": "product 4417, salt 2",
+            "kind": "internal",
+            "info": "Each kettle line got a random salt, so its pieces go to different tasks."
+          },
+          {
+            "path": [
+              "w1",
+              "w2",
+              "w3",
+              "w4"
+            ],
+            "label": "product 4417, salt 7",
+            "kind": "internal",
+            "info": "Every task gets a copy of the kettle's product row to join with."
+          },
+          {
+            "path": [
+              "w4",
+              "wh"
+            ],
+            "label": "Kitchen total",
+            "kind": "request",
+            "info": "Same answer, but the work was spread over every worker."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Columns and partitions",
+    "steps": [
+      {
+        "title": "Parquet: read only the columns used",
+        "subtitle": "CSV makes the job read all 20 columns; Parquet reads 4.",
+        "focus": [
+          "lake",
+          "w1",
+          "w2",
+          "w3",
+          "w4"
+        ],
+        "badges": {
+          "lake": "60 GB CSV, 15 GB Parquet"
+        },
+        "callouts": {
+          "lake": "each column stored on its own"
+        },
+        "packets": [
+          {
+            "path": [
+              "lake",
+              "w1"
+            ],
+            "label": "category, amount",
+            "kind": "internal",
+            "info": "The map task asks for 4 columns and reads only their pages."
+          },
+          {
+            "path": [
+              "lake",
+              "w2"
+            ],
+            "label": "3 GB, not 60 GB",
+            "kind": "internal",
+            "info": "Compressed column by column, the job reads a twentieth of the CSV."
+          }
+        ]
+      },
+      {
+        "title": "A partition per day: skip the year",
+        "subtitle": "The last 7 days are 7 partitions out of 365.",
+        "focus": [
+          "wh",
+          "dash"
+        ],
+        "badges": {
+          "wh": "reads 1.7 GB, not 88 GB"
+        },
+        "callouts": {
+          "wh": "PARTITION BY day: 358 days skipped"
+        },
+        "packets": [
+          {
+            "path": [
+              "dash",
+              "wh"
+            ],
+            "label": "WHERE day >= today()-7",
+            "kind": "request",
+            "info": "The filter on day lets ClickHouse skip every other partition."
+          },
+          {
+            "path": [
+              "wh",
+              "dash"
+            ],
+            "label": "5 rows, 0.47 s",
+            "kind": "response",
+            "info": "Unpartitioned, the same query read the whole year in 22 seconds."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "DAGs and backfills",
+    "steps": [
+      {
+        "title": "A DAG: each task after the last",
+        "subtitle": "extract, then transform, then load, then refresh.",
+        "focus": [
+          "sched",
+          "pg",
+          "lake",
+          "wh"
+        ],
+        "callouts": {
+          "sched": "extract >> transform >> load"
+        },
+        "down": [
+          "pg"
+        ],
+        "badges": {
+          "pg": "down at 02:00"
+        },
+        "packets": [
+          {
+            "path": [
+              "sched",
+              "pg"
+            ],
+            "label": "extract, try 1",
+            "kind": "request",
+            "drop": true,
+            "info": "The database is down: the extract fails."
+          },
+          {
+            "path": [
+              "sched",
+              "pg"
+            ],
+            "label": "extract, try 3",
+            "kind": "retry",
+            "drop": true,
+            "info": "Two retries, 3 minutes apart, fail too: the night is marked failed."
+          }
+        ]
+      },
+      {
+        "title": "Backfill: run the missed night later",
+        "subtitle": "The same tasks, for the same date, once the database is back.",
+        "focus": [
+          "sched",
+          "pg",
+          "lake",
+          "w1",
+          "wh"
+        ],
+        "callouts": {
+          "sched": "backfill__2026-11-06",
+          "wh": "REPLACE PARTITION: run twice, count once"
+        },
+        "packets": [
+          {
+            "path": [
+              "sched",
+              "pg"
+            ],
+            "label": "extract 2026-11-06",
+            "kind": "retry",
+            "info": "The backfill runs the DAG again for the missed date."
+          },
+          {
+            "path": [
+              "pg",
+              "lake"
+            ],
+            "label": "dt=2026-11-06",
+            "kind": "internal",
+            "info": "Files for that day land in that day's folder, replacing any half-written ones."
+          },
+          {
+            "path": [
+              "w1",
+              "wh"
+            ],
+            "label": "totals 2026-11-06",
+            "kind": "request",
+            "info": "The load replaces the day's partition, so a second run never doubles a sale."
+          }
+        ]
+      }
+    ]
+  }
+]

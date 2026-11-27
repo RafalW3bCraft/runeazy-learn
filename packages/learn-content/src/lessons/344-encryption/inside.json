@@ -1,0 +1,560 @@
+[
+  {
+    "id": "handshake",
+    "part": "edge",
+    "title": "Inside Envoy: a TLS 1.3 handshake",
+    "level": "beginner",
+    "summary": "The key share travels in the first message, so keys are agreed in one round trip, and every message after ServerHello is encrypted.",
+    "boxes": [
+      {
+        "id": "msgs",
+        "kind": "list",
+        "label": "Handshake messages",
+        "ends": [
+          "first",
+          "last"
+        ]
+      },
+      {
+        "id": "st",
+        "kind": "vars",
+        "label": "Connection"
+      }
+    ],
+    "code": {
+      "title": "envoy.yaml (listener)",
+      "lang": "yaml",
+      "text": "transport_socket:\n  name: envoy.transport_sockets.tls\n  typed_config:\n    # @type: ...tls.v3.DownstreamTlsContext\n    common_tls_context:\n      tls_params:\n        tls_minimum_protocol_version: TLSv1_3\n      tls_certificates:\n        - certificate_chain: {filename: /certs/tls.crt}\n          private_key: {filename: /certs/tls.key}"
+    },
+    "steps": [
+      {
+        "title": "ClientHello",
+        "text": "The browser offers TLS 1.3, its cipher suites and an X25519 key share, guessing the group Envoy will pick.",
+        "set": {
+          "msgs": [
+            {
+              "id": "ch",
+              "text": "ClientHello + key_share"
+            }
+          ],
+          "st": [
+            {
+              "id": "ver",
+              "text": "version",
+              "sub": "-"
+            },
+            {
+              "id": "enc",
+              "text": "encrypted",
+              "sub": "no"
+            }
+          ]
+        },
+        "hi": [
+          "ch"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Only 1.3 accepted",
+        "text": "tls_minimum_protocol_version TLSv1_3: a ClientHello that tops out at 1.2 would be answered with a protocol_version alert here.",
+        "set": {
+          "st": [
+            {
+              "id": "ver",
+              "text": "version",
+              "sub": "1.3"
+            },
+            {
+              "id": "enc",
+              "text": "encrypted",
+              "sub": "no"
+            }
+          ]
+        },
+        "hi": [
+          "ver"
+        ],
+        "line": 7
+      },
+      {
+        "title": "ServerHello",
+        "text": "Envoy picks TLS_AES_128_GCM_SHA256 and sends its own key share. Both sides now derive the handshake keys.",
+        "set": {
+          "msgs": [
+            {
+              "id": "ch",
+              "text": "ClientHello + key_share"
+            },
+            {
+              "id": "sh",
+              "text": "ServerHello + key_share"
+            }
+          ],
+          "st": [
+            {
+              "id": "ver",
+              "text": "version",
+              "sub": "1.3"
+            },
+            {
+              "id": "enc",
+              "text": "encrypted",
+              "sub": "from here"
+            }
+          ]
+        },
+        "hi": [
+          "sh",
+          "enc"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Certificate, encrypted",
+        "text": "EncryptedExtensions, Certificate and CertificateVerify follow under the handshake keys, so an observer cannot even see which certificate was sent.",
+        "set": {
+          "msgs": [
+            {
+              "id": "ch",
+              "text": "ClientHello + key_share"
+            },
+            {
+              "id": "sh",
+              "text": "ServerHello + key_share"
+            },
+            {
+              "id": "cert",
+              "text": "Certificate, Verify"
+            }
+          ]
+        },
+        "hi": [
+          "cert"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "Finished: one round trip",
+        "text": "Envoy’s Finished arrives with its first flight; the browser answers with Finished and its first request in the same flight.",
+        "set": {
+          "msgs": [
+            {
+              "id": "ch",
+              "text": "ClientHello + key_share"
+            },
+            {
+              "id": "sh",
+              "text": "ServerHello + key_share"
+            },
+            {
+              "id": "cert",
+              "text": "Certificate, Verify"
+            },
+            {
+              "id": "fin",
+              "text": "Finished, POST /records"
+            }
+          ],
+          "st": [
+            {
+              "id": "ver",
+              "text": "version",
+              "sub": "1.3"
+            },
+            {
+              "id": "enc",
+              "text": "round trips",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "fin",
+          "enc"
+        ],
+        "line": 1
+      }
+    ]
+  },
+  {
+    "id": "row",
+    "part": "db",
+    "title": "Inside a row: the envelope",
+    "level": "associate",
+    "summary": "Each row stores the GCM output and the wrapped data key. Nothing in it can be read without Vault.",
+    "boxes": [
+      {
+        "id": "cols",
+        "kind": "table",
+        "label": "records row rec-1001",
+        "cols": [
+          "field",
+          "value"
+        ]
+      },
+      {
+        "id": "sz",
+        "kind": "vars",
+        "label": "Sizes"
+      }
+    ],
+    "code": {
+      "title": "schema.sql and the Go encrypt",
+      "lang": "go",
+      "text": "CREATE TABLE records (\n  id          text PRIMARY KEY,\n  ciphertext  bytea NOT NULL,  -- nonce | data | tag\n  wrapped_dek text  NOT NULL   -- vault:v4:...\n);\n-- in the API, per record:\nblock, _ := aes.NewCipher(dek)      // 32-byte key\ngcm, _ := cipher.NewGCM(block)      // 12-byte nonce\nnonce := make([]byte, gcm.NonceSize())\nrand.Read(nonce)\nct := gcm.Seal(nonce, nonce, plain, nil) // + 16-byte tag"
+    },
+    "steps": [
+      {
+        "title": "The plaintext",
+        "text": "rec-1001 is {\"iban\":\"GB33BUKB20201555555555\"}: 33 bytes of compact JSON.",
+        "set": {
+          "sz": [
+            {
+              "id": "pl",
+              "text": "plaintext",
+              "sub": "33 B"
+            },
+            {
+              "id": "st",
+              "text": "stored",
+              "sub": "-"
+            }
+          ]
+        },
+        "hi": [
+          "pl"
+        ],
+        "line": 6
+      },
+      {
+        "title": "A fresh nonce",
+        "text": "Each encryption draws a random 12-byte nonce. Reusing a nonce with the same key breaks GCM, so it is never derived from the record.",
+        "set": {
+          "cols": [
+            {
+              "id": "nonce",
+              "text": "nonce",
+              "sub": "12 B"
+            }
+          ]
+        },
+        "hi": [
+          "nonce"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "Seal",
+        "text": "gcm.Seal writes the ciphertext, the same length as the plaintext, and appends a 16-byte tag; the nonce is prefixed so it is stored with them.",
+        "set": {
+          "cols": [
+            {
+              "id": "nonce",
+              "text": "nonce",
+              "sub": "12 B"
+            },
+            {
+              "id": "data",
+              "text": "ciphertext",
+              "sub": "33 B"
+            },
+            {
+              "id": "tag",
+              "text": "GCM tag",
+              "sub": "16 B"
+            }
+          ]
+        },
+        "hi": [
+          "data",
+          "tag"
+        ],
+        "line": 11
+      },
+      {
+        "title": "61 bytes in bytea",
+        "text": "12 + 33 + 16 = 61 bytes go into the ciphertext column.",
+        "set": {
+          "sz": [
+            {
+              "id": "pl",
+              "text": "plaintext",
+              "sub": "33 B"
+            },
+            {
+              "id": "st",
+              "text": "stored",
+              "sub": "61 B"
+            }
+          ]
+        },
+        "hi": [
+          "st"
+        ],
+        "line": 3
+      },
+      {
+        "title": "And the wrapped key",
+        "text": "wrapped_dek holds the data key as Vault returned it, vault:v4: followed by base64. The version prefix is what the rewrap job searches for.",
+        "set": {
+          "cols": [
+            {
+              "id": "nonce",
+              "text": "nonce",
+              "sub": "12 B"
+            },
+            {
+              "id": "data",
+              "text": "ciphertext",
+              "sub": "33 B"
+            },
+            {
+              "id": "tag",
+              "text": "GCM tag",
+              "sub": "16 B"
+            },
+            {
+              "id": "wk",
+              "text": "wrapped_dek",
+              "sub": "vault:v4:"
+            }
+          ]
+        },
+        "hi": [
+          "wk"
+        ],
+        "line": 4
+      }
+    ]
+  },
+  {
+    "id": "transit",
+    "part": "kms",
+    "title": "Inside Vault Transit: one key, many versions",
+    "level": "professional",
+    "summary": "A Transit key is a ring of versions. New wraps use the latest; min_decryption_version decides which old ones still decrypt.",
+    "boxes": [
+      {
+        "id": "ring",
+        "kind": "list",
+        "label": "transit/keys/records",
+        "ends": [
+          "first",
+          "last"
+        ]
+      },
+      {
+        "id": "cfg",
+        "kind": "vars",
+        "label": "Key config"
+      }
+    ],
+    "code": {
+      "title": "vault CLI",
+      "lang": "bash",
+      "text": "$ vault secrets enable transit\n$ vault write -f transit/keys/records\n$ vault write -f transit/datakey/plaintext/records\n$ vault write -f transit/keys/records/rotate\n$ vault write transit/rewrap/records ciphertext=vault:v3:...\n$ vault write transit/keys/records/config \\\n    min_decryption_version=4 auto_rotate_period=2160h\n$ vault read transit/keys/records"
+    },
+    "steps": [
+      {
+        "title": "Create the key",
+        "text": "A new Transit key is aes256-gcm96 by default and starts at version 1. Its material never leaves Vault unless it is created exportable.",
+        "set": {
+          "ring": [
+            {
+              "id": "v1",
+              "text": "version 1",
+              "sub": "decrypts"
+            }
+          ],
+          "cfg": [
+            {
+              "id": "lat",
+              "text": "latest",
+              "sub": "1"
+            },
+            {
+              "id": "min",
+              "text": "min decrypt",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "v1"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Issue data keys",
+        "text": "datakey/plaintext returns a new 256-bit key and its wrapped copy. Vault does not remember the data key; the wrapped copy is the only record of it.",
+        "set": {
+          "cfg": [
+            {
+              "id": "lat",
+              "text": "latest",
+              "sub": "1"
+            },
+            {
+              "id": "min",
+              "text": "min decrypt",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "lat"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Rotate to 3, then 4",
+        "text": "Each rotate adds a version. Wrapping always uses the latest; every version at or above the minimum can still unwrap.",
+        "set": {
+          "ring": [
+            {
+              "id": "v1",
+              "text": "version 1",
+              "sub": "decrypts"
+            },
+            {
+              "id": "v2",
+              "text": "version 2",
+              "sub": "decrypts"
+            },
+            {
+              "id": "v3",
+              "text": "version 3",
+              "sub": "decrypts"
+            },
+            {
+              "id": "v4",
+              "text": "version 4",
+              "sub": "decrypts"
+            }
+          ],
+          "cfg": [
+            {
+              "id": "lat",
+              "text": "latest",
+              "sub": "4"
+            },
+            {
+              "id": "min",
+              "text": "min decrypt",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "v4",
+          "lat"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Rewrap the old keys",
+        "text": "rewrap unwraps inside Vault and wraps again with the latest version, returning only the new ciphertext.",
+        "set": {
+          "cfg": [
+            {
+              "id": "lat",
+              "text": "latest",
+              "sub": "4"
+            },
+            {
+              "id": "min",
+              "text": "min decrypt",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "lat"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Retire old versions",
+        "text": "With no wrapped keys left below v4, min_decryption_version 4 retires versions 1 to 3. auto_rotate_period 2160h rotates every 90 days.",
+        "set": {
+          "ring": [
+            {
+              "id": "v1",
+              "text": "version 1",
+              "sub": "retired"
+            },
+            {
+              "id": "v2",
+              "text": "version 2",
+              "sub": "retired"
+            },
+            {
+              "id": "v3",
+              "text": "version 3",
+              "sub": "retired"
+            },
+            {
+              "id": "v4",
+              "text": "version 4",
+              "sub": "decrypts"
+            }
+          ],
+          "cfg": [
+            {
+              "id": "lat",
+              "text": "latest",
+              "sub": "4"
+            },
+            {
+              "id": "min",
+              "text": "min decrypt",
+              "sub": "4"
+            }
+          ]
+        },
+        "bad": [
+          "v1",
+          "v2",
+          "v3"
+        ],
+        "line": [
+          6,
+          7
+        ]
+      },
+      {
+        "title": "Check it",
+        "text": "vault read shows latest_version and min_decryption_version, the two numbers to watch after every rotation.",
+        "set": {
+          "cfg": [
+            {
+              "id": "lat",
+              "text": "latest",
+              "sub": "4"
+            },
+            {
+              "id": "min",
+              "text": "min decrypt",
+              "sub": "4"
+            }
+          ]
+        },
+        "hi": [
+          "lat",
+          "min"
+        ],
+        "line": 8
+      }
+    ]
+  }
+]

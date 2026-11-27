@@ -1,0 +1,1938 @@
+[
+  {
+    "id": "guarded-calls",
+    "part": "api",
+    "title": "The product page API: guard every call",
+    "summary": "The code around each call the API makes: ask the breaker, take a bulkhead slot, wait at most 10 seconds, and fall back when anything fails.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "workers",
+        "kind": "meter",
+        "label": "Tomcat workers busy",
+        "max": 20
+      },
+      {
+        "id": "bulk",
+        "kind": "table",
+        "label": "Bulkheads: calls in progress",
+        "cols": [
+          "service",
+          "in flight"
+        ]
+      },
+      {
+        "id": "brk",
+        "kind": "table",
+        "label": "Circuit breakers",
+        "cols": [
+          "service",
+          "state"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "This call, inside guarded"
+      }
+    ],
+    "code": {
+      "title": "ProductPage.ts",
+      "lang": "ts",
+      "text": "const limit = { reviews: 10, recs: 10, prices: 10 }\nconst inFlight = { reviews: 0, recs: 0, prices: 0 }\n\nasync function guarded(svc, call, fallback) {\n  if (!breaker[svc].allow()) return fallback() // open\n  if (inFlight[svc] >= limit[svc]) {\n    breaker[svc].failure()           // refused counts too\n    return fallback()                // full: refuse now\n  }\n  inFlight[svc]++\n  try {\n    const res = await withTimeout(call(), 10_000)\n    breaker[svc].success()\n    return res\n  } catch (err) {\n    breaker[svc].failure()           // error or timeout\n    return fallback()\n  } finally {\n    inFlight[svc]--                  // the slot is free\n  }\n}\n\nasync function productPage(id, customer) {\n  const [reviews, recs, price] = await Promise.all([\n    guarded('reviews', () => getReviews(id), () => []),\n    guarded('recs', () => getRecs(customer), bestsellers),\n    guarded('prices', () => getPrice(id), () => {\n      throw new PriceUnavailable(id)  // no honest guess\n    }),\n  ])\n  return render(id, reviews, recs, price)\n}"
+    },
+    "steps": [
+      {
+        "title": "One page, three guarded calls",
+        "text": "A customer opens product 42. `productPage` makes three calls side by side, and each one goes through `guarded` with its own fallback. The page holds one worker until all three are over.",
+        "set": {
+          "workers": 3,
+          "bulk": [
+            {
+              "id": "b-rev",
+              "text": "reviews",
+              "sub": "3 of 10"
+            },
+            {
+              "id": "b-recs",
+              "text": "recs",
+              "sub": "2 of 10"
+            },
+            {
+              "id": "b-pri",
+              "text": "prices",
+              "sub": "1 of 10"
+            }
+          ],
+          "brk": [
+            {
+              "id": "k-rev",
+              "text": "reviews",
+              "sub": "closed"
+            },
+            {
+              "id": "k-recs",
+              "text": "recs",
+              "sub": "closed"
+            },
+            {
+              "id": "k-pri",
+              "text": "prices",
+              "sub": "closed"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-svc",
+              "text": "svc",
+              "sub": "'reviews'"
+            }
+          ]
+        },
+        "hi": [
+          "b-rev",
+          "b-recs",
+          "b-pri"
+        ],
+        "line": [
+          24,
+          27
+        ]
+      },
+      {
+        "title": "Ask the breaker first",
+        "text": "The reviews breaker is closed, so `allow()` says yes. An open breaker would answer no here, and the call would end before it used anything.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-svc",
+              "text": "svc",
+              "sub": "'reviews'"
+            },
+            {
+              "id": "v-allow",
+              "text": "allow()",
+              "sub": "true"
+            }
+          ]
+        },
+        "hi": [
+          "k-rev",
+          "v-allow"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Take a slot in the bulkhead",
+        "text": "Reviews has 3 calls in progress and a limit of 10, so there is room. The call takes a slot, and the count goes up to 4 before the request leaves.",
+        "set": {
+          "bulk": [
+            {
+              "id": "b-rev",
+              "text": "reviews",
+              "sub": "4 of 10"
+            },
+            {
+              "id": "b-recs",
+              "text": "recs",
+              "sub": "2 of 10"
+            },
+            {
+              "id": "b-pri",
+              "text": "prices",
+              "sub": "1 of 10"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-svc",
+              "text": "svc",
+              "sub": "'reviews'"
+            },
+            {
+              "id": "v-allow",
+              "text": "allow()",
+              "sub": "true"
+            },
+            {
+              "id": "v-in",
+              "text": "inFlight.reviews",
+              "sub": "4"
+            }
+          ]
+        },
+        "hi": [
+          "b-rev",
+          "v-in"
+        ],
+        "line": [
+          6,
+          10
+        ]
+      },
+      {
+        "title": "Reviews gets slow",
+        "text": "A slow query makes reviews answer after 15 seconds. Each call now waits the full 10 second timeout, holding its slot and its worker. Slots fill: 10 of 10.",
+        "set": {
+          "workers": 13,
+          "bulk": [
+            {
+              "id": "b-rev",
+              "text": "reviews",
+              "sub": "10 of 10"
+            },
+            {
+              "id": "b-recs",
+              "text": "recs",
+              "sub": "2 of 10"
+            },
+            {
+              "id": "b-pri",
+              "text": "prices",
+              "sub": "1 of 10"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-svc",
+              "text": "svc",
+              "sub": "'reviews'"
+            },
+            {
+              "id": "v-allow",
+              "text": "allow()",
+              "sub": "true"
+            },
+            {
+              "id": "v-in",
+              "text": "inFlight.reviews",
+              "sub": "10"
+            }
+          ]
+        },
+        "bad": [
+          "b-rev"
+        ],
+        "line": 12
+      },
+      {
+        "title": "The 11th call is refused at once",
+        "text": "The next page finds 10 of 10. `guarded` does not wait for a slot: it counts a failure and returns the fallback, an empty list. The page goes out at once, without reviews.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-svc",
+              "text": "svc",
+              "sub": "'reviews'"
+            },
+            {
+              "id": "v-allow",
+              "text": "allow()",
+              "sub": "true"
+            },
+            {
+              "id": "v-in",
+              "text": "inFlight.reviews",
+              "sub": "10"
+            },
+            {
+              "id": "v-res",
+              "text": "result",
+              "sub": "[] (fallback)"
+            }
+          ]
+        },
+        "hi": [
+          "v-res"
+        ],
+        "bad": [
+          "b-rev"
+        ],
+        "line": [
+          6,
+          9
+        ]
+      },
+      {
+        "title": "A timeout frees a slot",
+        "text": "After 10 seconds `withTimeout` throws. The breaker records one more failure, the page gets the fallback, and `finally` gives the slot back. The bulkhead capped the damage at 10 workers.",
+        "set": {
+          "workers": 12,
+          "bulk": [
+            {
+              "id": "b-rev",
+              "text": "reviews",
+              "sub": "9 of 10"
+            },
+            {
+              "id": "b-recs",
+              "text": "recs",
+              "sub": "2 of 10"
+            },
+            {
+              "id": "b-pri",
+              "text": "prices",
+              "sub": "1 of 10"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-svc",
+              "text": "svc",
+              "sub": "'reviews'"
+            },
+            {
+              "id": "v-in",
+              "text": "inFlight.reviews",
+              "sub": "9"
+            },
+            {
+              "id": "v-res",
+              "text": "result",
+              "sub": "[] (fallback)"
+            }
+          ]
+        },
+        "hi": [
+          "b-rev"
+        ],
+        "line": [
+          15,
+          19
+        ]
+      },
+      {
+        "title": "Enough failures: the breaker opens",
+        "text": "Half of the last 10 calls failed, so the reviews breaker opens. `allow()` now says no, and calls end on line 5 without a slot or a request. The slots drain, and workers fall back to 4.",
+        "set": {
+          "workers": 4,
+          "bulk": [
+            {
+              "id": "b-rev",
+              "text": "reviews",
+              "sub": "0 of 10"
+            },
+            {
+              "id": "b-recs",
+              "text": "recs",
+              "sub": "2 of 10"
+            },
+            {
+              "id": "b-pri",
+              "text": "prices",
+              "sub": "1 of 10"
+            }
+          ],
+          "brk": [
+            {
+              "id": "k-rev",
+              "text": "reviews",
+              "sub": "open"
+            },
+            {
+              "id": "k-recs",
+              "text": "recs",
+              "sub": "closed"
+            },
+            {
+              "id": "k-pri",
+              "text": "prices",
+              "sub": "closed"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-svc",
+              "text": "svc",
+              "sub": "'reviews'"
+            },
+            {
+              "id": "v-allow",
+              "text": "allow()",
+              "sub": "false"
+            },
+            {
+              "id": "v-res",
+              "text": "result",
+              "sub": "[] (fallback)"
+            }
+          ]
+        },
+        "hi": [
+          "k-rev",
+          "v-allow"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Recs and prices never noticed",
+        "text": "All this time recs and prices kept their own slots and their own breakers. Reviews could use 10 workers at most, so 10 were always left for everything else.",
+        "hi": [
+          "b-recs",
+          "b-pri",
+          "k-recs",
+          "k-pri"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Prices has no honest fallback",
+        "text": "Now the price service goes down. Its breaker opens too, but its fallback throws: a price cannot be guessed. `Promise.all` rejects, and the page fails fast with a clear error.",
+        "set": {
+          "bulk": [
+            {
+              "id": "b-rev",
+              "text": "reviews",
+              "sub": "0 of 10"
+            },
+            {
+              "id": "b-recs",
+              "text": "recs",
+              "sub": "2 of 10"
+            },
+            {
+              "id": "b-pri",
+              "text": "prices",
+              "sub": "0 of 10"
+            }
+          ],
+          "brk": [
+            {
+              "id": "k-rev",
+              "text": "reviews",
+              "sub": "closed"
+            },
+            {
+              "id": "k-recs",
+              "text": "recs",
+              "sub": "closed"
+            },
+            {
+              "id": "k-pri",
+              "text": "prices",
+              "sub": "open"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-svc",
+              "text": "svc",
+              "sub": "'prices'"
+            },
+            {
+              "id": "v-allow",
+              "text": "allow()",
+              "sub": "false"
+            },
+            {
+              "id": "v-res",
+              "text": "result",
+              "sub": "PriceUnavailable"
+            }
+          ]
+        },
+        "bad": [
+          "k-pri",
+          "v-res"
+        ],
+        "line": [
+          27,
+          29
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-breaker",
+    "part": "api",
+    "title": "Build it: a circuit breaker state machine",
+    "summary": "The classic interview answer: three states, a window of the last 10 results, a timer, and a few trial calls before trusting a service again.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "win",
+        "kind": "list",
+        "label": "Sliding window: the last 10 results",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Breaker fields (recs)"
+      },
+      {
+        "id": "rate",
+        "kind": "meter",
+        "label": "Failures in the window",
+        "max": 100,
+        "unit": "%"
+      }
+    ],
+    "code": {
+      "title": "breaker.ts",
+      "lang": "ts",
+      "text": "class CircuitBreaker {\n  state: 'closed' | 'open' | 'half-open' = 'closed'\n  window: boolean[] = []       // last calls, true = failed\n  openedAt = 0\n  trials = 0                   // trial calls let through\n\n  constructor(private size = 10, private wait = 5000,\n              private maxTrials = 3) {}\n\n  allow(now: number) {\n    if (this.state === 'open') {\n      if (now - this.openedAt < this.wait) return false\n      this.state = 'half-open'   // the wait is over\n      this.window = []\n      this.trials = 0\n    }\n    if (this.state === 'half-open') {\n      if (this.trials >= this.maxTrials) return false\n      this.trials++\n    }\n    return true\n  }\n\n  record(failed: boolean, now: number) {\n    this.window.push(failed)\n    if (this.window.length > this.size) this.window.shift()\n    const need = this.state === 'half-open'\n      ? this.maxTrials : this.size\n    if (this.window.length < need) return // too few to judge\n    const fails = this.window.filter(Boolean).length\n    if (fails / this.window.length >= 0.5) {\n      this.state = 'open'\n      this.openedAt = now\n    } else if (this.state === 'half-open') this.state = 'closed'\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "Closed, with 10 good calls",
+        "text": "A breaker is a small state machine with a memory. It starts **closed**: every call is allowed, and each result goes into a window that keeps the last 10.",
+        "set": {
+          "win": [
+            {
+              "id": "w1",
+              "text": "ok",
+              "sub": "call 1"
+            },
+            {
+              "id": "w2",
+              "text": "ok",
+              "sub": "call 2"
+            },
+            {
+              "id": "w3",
+              "text": "ok",
+              "sub": "call 3"
+            },
+            {
+              "id": "w4",
+              "text": "ok",
+              "sub": "call 4"
+            },
+            {
+              "id": "w5",
+              "text": "ok",
+              "sub": "call 5"
+            },
+            {
+              "id": "w6",
+              "text": "ok",
+              "sub": "call 6"
+            },
+            {
+              "id": "w7",
+              "text": "ok",
+              "sub": "call 7"
+            },
+            {
+              "id": "w8",
+              "text": "ok",
+              "sub": "call 8"
+            },
+            {
+              "id": "w9",
+              "text": "ok",
+              "sub": "call 9"
+            },
+            {
+              "id": "w10",
+              "text": "ok",
+              "sub": "call 10"
+            }
+          ],
+          "vars": [
+            {
+              "id": "s-state",
+              "text": "state",
+              "sub": "'closed'"
+            },
+            {
+              "id": "s-opened",
+              "text": "openedAt",
+              "sub": "0"
+            },
+            {
+              "id": "s-trials",
+              "text": "trials",
+              "sub": "0"
+            }
+          ],
+          "rate": 0
+        },
+        "hi": [
+          "s-state"
+        ],
+        "line": [
+          2,
+          5
+        ]
+      },
+      {
+        "title": "One failure is not enough",
+        "text": "At 12:00:05 recs answers `500`. `record(true)` pushes it and drops the oldest result, so the window still holds 10. One in 10 is 10%, under the 50% threshold.",
+        "set": {
+          "win": [
+            {
+              "id": "w2",
+              "text": "ok",
+              "sub": "call 2"
+            },
+            {
+              "id": "w3",
+              "text": "ok",
+              "sub": "call 3"
+            },
+            {
+              "id": "w4",
+              "text": "ok",
+              "sub": "call 4"
+            },
+            {
+              "id": "w5",
+              "text": "ok",
+              "sub": "call 5"
+            },
+            {
+              "id": "w6",
+              "text": "ok",
+              "sub": "call 6"
+            },
+            {
+              "id": "w7",
+              "text": "ok",
+              "sub": "call 7"
+            },
+            {
+              "id": "w8",
+              "text": "ok",
+              "sub": "call 8"
+            },
+            {
+              "id": "w9",
+              "text": "ok",
+              "sub": "call 9"
+            },
+            {
+              "id": "w10",
+              "text": "ok",
+              "sub": "call 10"
+            },
+            {
+              "id": "w11",
+              "text": "fail",
+              "sub": "call 11"
+            }
+          ],
+          "rate": 10
+        },
+        "bad": [
+          "w11"
+        ],
+        "line": [
+          25,
+          26
+        ]
+      },
+      {
+        "title": "Five of ten: the breaker opens",
+        "text": "Every call fails now. At 12:00:06 five of the last 10 failed: 50%. The window is full, the share reaches the threshold, and the state becomes **open**, with the time noted.",
+        "set": {
+          "win": [
+            {
+              "id": "w6",
+              "text": "ok",
+              "sub": "call 6"
+            },
+            {
+              "id": "w7",
+              "text": "ok",
+              "sub": "call 7"
+            },
+            {
+              "id": "w8",
+              "text": "ok",
+              "sub": "call 8"
+            },
+            {
+              "id": "w9",
+              "text": "ok",
+              "sub": "call 9"
+            },
+            {
+              "id": "w10",
+              "text": "ok",
+              "sub": "call 10"
+            },
+            {
+              "id": "w11",
+              "text": "fail",
+              "sub": "call 11"
+            },
+            {
+              "id": "w12",
+              "text": "fail",
+              "sub": "call 12"
+            },
+            {
+              "id": "w13",
+              "text": "fail",
+              "sub": "call 13"
+            },
+            {
+              "id": "w14",
+              "text": "fail",
+              "sub": "call 14"
+            },
+            {
+              "id": "w15",
+              "text": "fail",
+              "sub": "call 15"
+            }
+          ],
+          "vars": [
+            {
+              "id": "s-state",
+              "text": "state",
+              "sub": "'open'"
+            },
+            {
+              "id": "s-opened",
+              "text": "openedAt",
+              "sub": "12:00:06"
+            },
+            {
+              "id": "s-trials",
+              "text": "trials",
+              "sub": "0"
+            }
+          ],
+          "rate": 50
+        },
+        "hi": [
+          "s-state",
+          "s-opened"
+        ],
+        "bad": [
+          "w11",
+          "w12",
+          "w13",
+          "w14",
+          "w15"
+        ],
+        "line": [
+          30,
+          33
+        ]
+      },
+      {
+        "title": "Open: say no, at once",
+        "text": "For the next 5 seconds `allow()` returns false. The caller skips the network and uses its fallback. Recs gets no calls, which gives it room to recover.",
+        "hi": [
+          "s-state"
+        ],
+        "line": [
+          11,
+          12
+        ]
+      },
+      {
+        "title": "The wait is over: half-open",
+        "text": "At 12:00:11.6 a call comes and 5 seconds have passed. The breaker moves to **half-open** and clears its window, so old failures do not judge the new tries.",
+        "set": {
+          "win": [],
+          "vars": [
+            {
+              "id": "s-state",
+              "text": "state",
+              "sub": "'half-open'"
+            },
+            {
+              "id": "s-opened",
+              "text": "openedAt",
+              "sub": "12:00:06"
+            },
+            {
+              "id": "s-trials",
+              "text": "trials",
+              "sub": "0"
+            }
+          ],
+          "rate": 0
+        },
+        "hi": [
+          "s-state"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "Three trials, the rest refused",
+        "text": "Half-open lets `maxTrials` calls through: 3. Each one bumps `trials`. A fourth call that comes while they are out gets false, and the fallback, like before.",
+        "set": {
+          "vars": [
+            {
+              "id": "s-state",
+              "text": "state",
+              "sub": "'half-open'"
+            },
+            {
+              "id": "s-opened",
+              "text": "openedAt",
+              "sub": "12:00:06"
+            },
+            {
+              "id": "s-trials",
+              "text": "trials",
+              "sub": "3"
+            }
+          ]
+        },
+        "hi": [
+          "s-trials"
+        ],
+        "line": [
+          17,
+          20
+        ]
+      },
+      {
+        "title": "All three succeed: closed",
+        "text": "The 3 trial results arrive: all good. In half-open the breaker judges after `maxTrials` results, not 10. 0% failed, so the state goes back to **closed**.",
+        "set": {
+          "win": [
+            {
+              "id": "w16",
+              "text": "ok",
+              "sub": "call 16"
+            },
+            {
+              "id": "w17",
+              "text": "ok",
+              "sub": "call 17"
+            },
+            {
+              "id": "w18",
+              "text": "ok",
+              "sub": "call 18"
+            }
+          ],
+          "vars": [
+            {
+              "id": "s-state",
+              "text": "state",
+              "sub": "'closed'"
+            },
+            {
+              "id": "s-opened",
+              "text": "openedAt",
+              "sub": "12:00:06"
+            },
+            {
+              "id": "s-trials",
+              "text": "trials",
+              "sub": "3"
+            }
+          ]
+        },
+        "hi": [
+          "s-state",
+          "w16",
+          "w17",
+          "w18"
+        ],
+        "line": 34
+      },
+      {
+        "title": "Why it waits for a full window",
+        "text": "Line 29 returns while the window has too few results. Without it, one failed call after a quiet spell would be 1 in 1, 100%, and the breaker would open on a single error.",
+        "hi": [
+          "win"
+        ],
+        "line": 29
+      }
+    ]
+  },
+  {
+    "id": "build-pool-bulkhead",
+    "part": "api",
+    "title": "Build it: a bulkhead with its own thread pool",
+    "summary": "The other kind of bulkhead: each service gets a few threads and a short queue of its own, so a Tomcat worker can stop waiting for a call that hangs.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "tomcat",
+        "kind": "meter",
+        "label": "Tomcat workers waiting on reviews",
+        "max": 20
+      },
+      {
+        "id": "q",
+        "kind": "list",
+        "label": "reviewsPool.queue: room for 2",
+        "ends": [
+          "next",
+          "last in"
+        ]
+      },
+      {
+        "id": "pool",
+        "kind": "list",
+        "label": "reviewsPool: 4 threads, one call each"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "The pool, and the newest call"
+      }
+    ],
+    "code": {
+      "title": "pool-bulkhead.ts",
+      "lang": "ts",
+      "text": "class PoolBulkhead {\n  busy = 0                      // pool threads in use\n  queue: Task[] = []            // calls waiting for one\n  constructor(private threads = 4, private room = 2) {}\n\n  submit<T>(call: () => T): Future<T> {\n    const task = new Task(call)\n    if (this.busy < this.threads) {\n      this.busy++\n      this.runOnPoolThread(task)  // not the caller's thread\n    } else if (this.queue.length < this.room) {\n      this.queue.push(task)       // wait for a pool thread\n    } else {\n      throw new BulkheadFull()    // refuse at once\n    }\n    return task.future\n  }\n\n  onDone() {                      // a pool thread is free\n    let next = this.queue.shift()\n    while (next?.future.cancelled) next = this.queue.shift()\n    if (next) this.runOnPoolThread(next)\n    else this.busy--\n  }\n}\n\nfunction reviewsFor(id: number) { // on a Tomcat worker\n  let future: Future<Review[]> | undefined\n  try {\n    future = reviewsPool.submit(() => getReviews(id))\n    return future.get(1000)       // wait 1 s at most\n  } catch (err) {                 // full, or too slow\n    future?.cancel()              // nobody waits for it now\n    return []                     // fallback: hide the reviews\n  }\n}"
+    },
+    "real": {
+      "label": "resilience4j FixedThreadPoolBulkhead.java",
+      "url": "https://github.com/resilience4j/resilience4j/blob/master/resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/FixedThreadPoolBulkhead.java",
+      "text": "Resilience4j's thread pool bulkhead wraps a ThreadPoolExecutor with an ArrayBlockingQueue of queueCapacity, 100 by default. submit runs the task with CompletableFuture.supplyAsync on it, and a task the executor rejects becomes a BulkheadFullException."
+    },
+    "steps": [
+      {
+        "title": "Reviews gets 4 threads of its own",
+        "text": "With a semaphore, the Tomcat worker makes the call itself and is stuck for as long as it lasts. Here reviews gets 4 threads and a queue with room for 2. A normal call takes 0.03 s, so the pool is mostly idle.",
+        "set": {
+          "tomcat": 1,
+          "q": [],
+          "pool": [
+            {
+              "id": "c1",
+              "text": "call 1",
+              "sub": "thread 1, 0.03 s"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-busy",
+              "text": "busy",
+              "sub": "1 of 4"
+            },
+            {
+              "id": "v-q",
+              "text": "queue.length",
+              "sub": "0 of 2"
+            }
+          ]
+        },
+        "line": [
+          1,
+          4
+        ]
+      },
+      {
+        "title": "Hand over the call, wait on a future",
+        "text": "A page needs reviews. Its Tomcat worker calls `submit` and gets a future back. A pool thread sends the request, and the worker waits on the future for 1 second at most.",
+        "set": {
+          "pool": [
+            {
+              "id": "c2",
+              "text": "call 2",
+              "sub": "thread 2, 0.03 s"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-busy",
+              "text": "busy",
+              "sub": "1 of 4"
+            },
+            {
+              "id": "v-q",
+              "text": "queue.length",
+              "sub": "0 of 2"
+            },
+            {
+              "id": "v-get",
+              "text": "future.get(1000)",
+              "sub": "waiting"
+            }
+          ]
+        },
+        "hi": [
+          "c2",
+          "v-get"
+        ],
+        "line": [
+          30,
+          31
+        ]
+      },
+      {
+        "title": "Reviews gets slow: 4 of 4 threads",
+        "text": "A slow query makes reviews answer after 15 seconds. Calls 3 to 6 take the 4 threads and stay on them. `busy` is 4 of 4, and four Tomcat workers wait on their futures.",
+        "set": {
+          "tomcat": 4,
+          "pool": [
+            {
+              "id": "c3",
+              "text": "call 3",
+              "sub": "thread 1, stuck"
+            },
+            {
+              "id": "c4",
+              "text": "call 4",
+              "sub": "thread 2, stuck"
+            },
+            {
+              "id": "c5",
+              "text": "call 5",
+              "sub": "thread 3, stuck"
+            },
+            {
+              "id": "c6",
+              "text": "call 6",
+              "sub": "thread 4, stuck"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-busy",
+              "text": "busy",
+              "sub": "4 of 4"
+            },
+            {
+              "id": "v-q",
+              "text": "queue.length",
+              "sub": "0 of 2"
+            }
+          ]
+        },
+        "hi": [
+          "v-busy"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "No free thread: wait in the queue",
+        "text": "Calls 7 and 8 find every thread busy. There is room in the queue, so they wait there for a thread. Their Tomcat workers wait on a future, like the others.",
+        "set": {
+          "tomcat": 6,
+          "q": [
+            {
+              "id": "c7",
+              "text": "call 7",
+              "sub": "waiting"
+            },
+            {
+              "id": "c8",
+              "text": "call 8",
+              "sub": "waiting"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-busy",
+              "text": "busy",
+              "sub": "4 of 4"
+            },
+            {
+              "id": "v-q",
+              "text": "queue.length",
+              "sub": "2 of 2"
+            }
+          ]
+        },
+        "hi": [
+          "c7",
+          "c8"
+        ],
+        "line": [
+          11,
+          12
+        ]
+      },
+      {
+        "title": "Full: call 9 is refused at once",
+        "text": "4 threads busy and 2 calls waiting: the bulkhead is full. `submit` throws, and the page goes out without reviews after microseconds. Its worker never waited.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-busy",
+              "text": "busy",
+              "sub": "4 of 4"
+            },
+            {
+              "id": "v-q",
+              "text": "queue.length",
+              "sub": "2 of 2"
+            },
+            {
+              "id": "v-c9",
+              "text": "call 9",
+              "sub": "BulkheadFull"
+            }
+          ]
+        },
+        "bad": [
+          "v-c9"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "After 1 s, the worker walks away",
+        "text": "Call 3's worker has waited 1 second. `get` throws, the worker cancels the future and sends the page without reviews. The worker is free. Thread 1 is still stuck on call 3, but it is the pool's thread, not Tomcat's.",
+        "set": {
+          "tomcat": 5,
+          "pool": [
+            {
+              "id": "c3",
+              "text": "call 3",
+              "sub": "thread 1, cancelled"
+            },
+            {
+              "id": "c4",
+              "text": "call 4",
+              "sub": "thread 2, stuck"
+            },
+            {
+              "id": "c5",
+              "text": "call 5",
+              "sub": "thread 3, stuck"
+            },
+            {
+              "id": "c6",
+              "text": "call 6",
+              "sub": "thread 4, stuck"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-busy",
+              "text": "busy",
+              "sub": "4 of 4"
+            },
+            {
+              "id": "v-q",
+              "text": "queue.length",
+              "sub": "2 of 2"
+            }
+          ]
+        },
+        "hi": [
+          "c3",
+          "tomcat"
+        ],
+        "line": [
+          31,
+          34
+        ]
+      },
+      {
+        "title": "At most 6 workers, for 1 second each",
+        "text": "The workers behind calls 4 to 8 give up the same way, and new pages are refused at once while the pool is full. Reviews can hold 6 workers for 1 second each. With a 10 second timeout alone, 6 pages a second wanted 60 workers, and Tomcat has 20.",
+        "set": {
+          "tomcat": 0,
+          "pool": [
+            {
+              "id": "c3",
+              "text": "call 3",
+              "sub": "thread 1, cancelled"
+            },
+            {
+              "id": "c4",
+              "text": "call 4",
+              "sub": "thread 2, cancelled"
+            },
+            {
+              "id": "c5",
+              "text": "call 5",
+              "sub": "thread 3, cancelled"
+            },
+            {
+              "id": "c6",
+              "text": "call 6",
+              "sub": "thread 4, cancelled"
+            }
+          ],
+          "q": [
+            {
+              "id": "c7",
+              "text": "call 7",
+              "sub": "cancelled"
+            },
+            {
+              "id": "c8",
+              "text": "call 8",
+              "sub": "cancelled"
+            }
+          ]
+        },
+        "hi": [
+          "tomcat"
+        ]
+      },
+      {
+        "title": "A thread is free: skip the cancelled",
+        "text": "After 10 seconds call 3's request times out and thread 1 is free. `onDone` takes call 7 from the queue, sees that nobody waits for it, and drops it. Call 8 goes the same way. Running them would be work for nobody.",
+        "set": {
+          "pool": [
+            {
+              "id": "c4",
+              "text": "call 4",
+              "sub": "thread 2, cancelled"
+            },
+            {
+              "id": "c5",
+              "text": "call 5",
+              "sub": "thread 3, cancelled"
+            },
+            {
+              "id": "c6",
+              "text": "call 6",
+              "sub": "thread 4, cancelled"
+            }
+          ],
+          "q": [],
+          "vars": [
+            {
+              "id": "v-busy",
+              "text": "busy",
+              "sub": "3 of 4"
+            },
+            {
+              "id": "v-q",
+              "text": "queue.length",
+              "sub": "0 of 2"
+            }
+          ]
+        },
+        "bad": [
+          "c7",
+          "c8"
+        ],
+        "line": [
+          19,
+          23
+        ]
+      },
+      {
+        "title": "The price of a pool",
+        "text": "The other threads are free moments later, and the pool is ready for the day reviews is fast again. A pool costs idle threads and a handover on every call. In return, a caller can leave a call that hangs, whatever the call's own timeout does.",
+        "set": {
+          "pool": [],
+          "vars": [
+            {
+              "id": "v-busy",
+              "text": "busy",
+              "sub": "0 of 4"
+            },
+            {
+              "id": "v-q",
+              "text": "queue.length",
+              "sub": "0 of 2"
+            }
+          ]
+        },
+        "hi": [
+          "v-busy"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "resilience4j-window",
+    "part": "api",
+    "title": "Inside Resilience4j: a ring of 10 and one total",
+    "summary": "Resilience4j does not count the window again on every call. It keeps a ring of buckets and a running total, and subtracts each bucket as it is overwritten.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "ring",
+        "kind": "ring",
+        "label": "measurements: a circular array of 10"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Head and running total"
+      },
+      {
+        "id": "rate",
+        "kind": "meter",
+        "label": "Failure rate",
+        "max": 100,
+        "unit": "%"
+      }
+    ],
+    "code": {
+      "title": "count-based window, in short",
+      "lang": "ts",
+      "text": "// FixedSizeSlidingWindowMetrics, in short\nconst measurements = Array.from({ length: 10 }, newBucket)\nlet headIndex = 0\nconst total = { calls: 0, failed: 0 }  // TotalAggregation\n\nfunction record(outcome) {           // under a lock\n  total.calls++\n  if (outcome === 'ERROR') total.failed++\n  headIndex = (headIndex + 1) % 10   // moveHeadIndexByOne\n  const latest = measurements[headIndex]\n  total.calls -= latest.calls        // removeBucket:\n  total.failed -= latest.failed      // subtract on evict\n  latest.reset()\n  latest.record(outcome)\n  return snapshot(total)\n}\n\n// CircuitBreakerMetrics.checkIfThresholdsExceeded\nfunction check(snap) {\n  if (snap.calls < minimumNumberOfCalls) {\n    return 'BELOW_MINIMUM_CALLS_THRESHOLD'\n  }\n  const rate = snap.failed * 100 / snap.calls\n  if (rate >= failureRateThreshold) {\n    return 'FAILURE_RATE_ABOVE_THRESHOLDS' // closed: open\n  }\n  return 'BELOW_THRESHOLDS'\n}"
+    },
+    "real": {
+      "label": "resilience4j FixedSizeSlidingWindowMetrics.java",
+      "url": "https://github.com/resilience4j/resilience4j/blob/master/resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/FixedSizeSlidingWindowMetrics.java",
+      "text": "A circular array of windowSize measurements and a total updated on every call. The oldest bucket is subtracted as it is evicted, so a snapshot costs O(1). CircuitBreakerMetrics compares its failure rate with failureRateThreshold."
+    },
+    "steps": [
+      {
+        "title": "A ring, not a list",
+        "text": "With `slidingWindowType: COUNT_BASED` and a size of 10, the window is a fixed array of 10 buckets, one per call. `headIndex` points at the newest: slot 3, after many calls. Nothing is ever shifted.",
+        "set": {
+          "ring": [
+            {
+              "id": "s0",
+              "text": "0: ok",
+              "at": 0
+            },
+            {
+              "id": "s1",
+              "text": "1: fail",
+              "at": 36
+            },
+            {
+              "id": "s2",
+              "text": "2: fail",
+              "at": 72
+            },
+            {
+              "id": "s3",
+              "text": "3: fail",
+              "at": 108
+            },
+            {
+              "id": "s4",
+              "text": "4: ok",
+              "at": 144
+            },
+            {
+              "id": "s5",
+              "text": "5: ok",
+              "at": 180
+            },
+            {
+              "id": "s6",
+              "text": "6: fail",
+              "at": 216
+            },
+            {
+              "id": "s7",
+              "text": "7: ok",
+              "at": 252
+            },
+            {
+              "id": "s8",
+              "text": "8: ok",
+              "at": 288
+            },
+            {
+              "id": "s9",
+              "text": "9: ok",
+              "at": 324
+            }
+          ],
+          "vars": [
+            {
+              "id": "t-head",
+              "text": "headIndex",
+              "sub": "3"
+            },
+            {
+              "id": "t-calls",
+              "text": "total.calls",
+              "sub": "10"
+            },
+            {
+              "id": "t-failed",
+              "text": "total.failed",
+              "sub": "4"
+            }
+          ],
+          "rate": 40
+        },
+        "hi": [
+          "s3",
+          "t-head"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "A running total beside it",
+        "text": "A `TotalAggregation` holds the sums for the whole window: 10 calls, 4 failed. Reading the failure rate never walks the array.",
+        "hi": [
+          "t-calls",
+          "t-failed"
+        ],
+        "line": 4
+      },
+      {
+        "title": "A call fails: add it first",
+        "text": "A call to recs answers `500`. `record` takes the lock and adds the outcome to the total straight away: for a moment it counts 11 calls, 5 failed.",
+        "set": {
+          "vars": [
+            {
+              "id": "t-head",
+              "text": "headIndex",
+              "sub": "3"
+            },
+            {
+              "id": "t-calls",
+              "text": "total.calls",
+              "sub": "11"
+            },
+            {
+              "id": "t-failed",
+              "text": "total.failed",
+              "sub": "5"
+            }
+          ]
+        },
+        "hi": [
+          "t-calls",
+          "t-failed"
+        ],
+        "line": [
+          6,
+          8
+        ]
+      },
+      {
+        "title": "Move the head by one",
+        "text": "The head moves to the next slot, wrapping at 10. Slot 4 holds the oldest call in the window, the one about to be forgotten. It was a success.",
+        "set": {
+          "vars": [
+            {
+              "id": "t-head",
+              "text": "headIndex",
+              "sub": "4"
+            },
+            {
+              "id": "t-calls",
+              "text": "total.calls",
+              "sub": "11"
+            },
+            {
+              "id": "t-failed",
+              "text": "total.failed",
+              "sub": "5"
+            }
+          ]
+        },
+        "hi": [
+          "t-head"
+        ],
+        "bad": [
+          "s4"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "Subtract on evict",
+        "text": "The old bucket is subtracted from the total, so the sums cover exactly 10 calls again: 10, with 5 failed. Then the bucket is cleared and gets the new outcome.",
+        "set": {
+          "ring": [
+            {
+              "id": "s0",
+              "text": "0: ok",
+              "at": 0
+            },
+            {
+              "id": "s1",
+              "text": "1: fail",
+              "at": 36
+            },
+            {
+              "id": "s2",
+              "text": "2: fail",
+              "at": 72
+            },
+            {
+              "id": "s3",
+              "text": "3: fail",
+              "at": 108
+            },
+            {
+              "id": "s4",
+              "text": "4: fail",
+              "at": 144
+            },
+            {
+              "id": "s5",
+              "text": "5: ok",
+              "at": 180
+            },
+            {
+              "id": "s6",
+              "text": "6: fail",
+              "at": 216
+            },
+            {
+              "id": "s7",
+              "text": "7: ok",
+              "at": 252
+            },
+            {
+              "id": "s8",
+              "text": "8: ok",
+              "at": 288
+            },
+            {
+              "id": "s9",
+              "text": "9: ok",
+              "at": 324
+            }
+          ],
+          "vars": [
+            {
+              "id": "t-head",
+              "text": "headIndex",
+              "sub": "4"
+            },
+            {
+              "id": "t-calls",
+              "text": "total.calls",
+              "sub": "10"
+            },
+            {
+              "id": "t-failed",
+              "text": "total.failed",
+              "sub": "5"
+            }
+          ]
+        },
+        "hi": [
+          "s4",
+          "t-calls",
+          "t-failed"
+        ],
+        "line": [
+          11,
+          14
+        ]
+      },
+      {
+        "title": "Enough calls to judge?",
+        "text": "Before any rate counts, the window must hold `minimumNumberOfCalls`. For a count window it is the smaller of that and the window size. This one holds 10 of 10.",
+        "hi": [
+          "t-calls"
+        ],
+        "line": [
+          20,
+          22
+        ]
+      },
+      {
+        "title": "50%: at the threshold",
+        "text": "5 failed of 10 is 50%, and `failureRateThreshold` is 50. The check says the threshold is exceeded, and the closed state turns the breaker to open.",
+        "set": {
+          "vars": [
+            {
+              "id": "t-head",
+              "text": "headIndex",
+              "sub": "4"
+            },
+            {
+              "id": "t-calls",
+              "text": "total.calls",
+              "sub": "10"
+            },
+            {
+              "id": "t-failed",
+              "text": "total.failed",
+              "sub": "5"
+            },
+            {
+              "id": "t-rate",
+              "text": "rate",
+              "sub": "50.0"
+            }
+          ],
+          "rate": 50
+        },
+        "hi": [
+          "t-rate"
+        ],
+        "line": [
+          23,
+          26
+        ]
+      },
+      {
+        "title": "The same cost at 100 slots",
+        "text": "Resilience4j's default window is 100 calls. Each call still does one add, one subtract and one division, whatever the size: O(1) time, and O(n) memory for the ring.",
+        "hi": [
+          "ring",
+          "t-calls"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "resilience4j-half-open",
+    "part": "api",
+    "title": "Inside Resilience4j: half-open, and trials that fail",
+    "summary": "How Resilience4j hands out exactly 3 trial permits with one atomic counter, and what it does when the service has not recovered yet.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "The breaker for recs"
+      },
+      {
+        "id": "permits",
+        "kind": "meter",
+        "label": "permittedNumberOfCalls",
+        "max": 3
+      },
+      {
+        "id": "trial",
+        "kind": "list",
+        "label": "Trial calls out to recs"
+      },
+      {
+        "id": "win",
+        "kind": "list",
+        "label": "Half-open window: made for 3 results"
+      }
+    ],
+    "code": {
+      "title": "CircuitBreakerStateMachine, in short",
+      "lang": "ts",
+      "text": "// CircuitBreakerStateMachine, in short\nclass OpenState {\n  constructor(attempts) {\n    this.attempts = attempts\n    const wait = waitIntervalFunctionInOpenState(attempts)\n    this.retryAfterWaitDuration = clock.instant().plus(wait)\n  }\n  tryAcquirePermission() {\n    if (clock.instant().isAfter(this.retryAfterWaitDuration)) {\n      toHalfOpenState()            // a new HalfOpenState\n      return state.tryAcquirePermission()\n    }\n    metrics.onCallNotPermitted()   // count it\n    return false                   // CallNotPermittedException\n  }\n}\n\nclass HalfOpenState {\n  permittedNumberOfCalls = new AtomicInteger(3)\n  metrics = CircuitBreakerMetrics.forHalfOpen(3, config)\n  tryAcquirePermission() {\n    const before = this.permittedNumberOfCalls.getAndUpdate(\n      (current) => (current === 0 ? current : current - 1))\n    if (before > 0) return true    // a trial call\n    this.metrics.onCallNotPermitted()\n    return false\n  }\n  onError(duration) {              // onSuccess: the same\n    const result = this.metrics.onError(duration)\n    if (hasExceededThresholds(result)) {\n      transitionToOpenState()      // OpenState(attempts + 1)\n    } else if (result === 'BELOW_THRESHOLDS') {\n      transitionToClosedState()    // attempts back to 0\n    }                              // else: too few results\n  }\n}"
+    },
+    "real": {
+      "label": "resilience4j CircuitBreakerStateMachine.java",
+      "url": "https://github.com/resilience4j/resilience4j/blob/master/resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+      "text": "HalfOpenState keeps an AtomicInteger permittedNumberOfCalls and metrics made by forHalfOpen. When a round exceeds the thresholds, transitionToOpenState makes an OpenState with attempts + 1, and waitIntervalFunctionInOpenState turns attempts into the next wait."
+    },
+    "steps": [
+      {
+        "title": "Open until 12:00:11",
+        "text": "The recs breaker opened at 12:00:06. An `OpenState` holds two things: how many times in a row the breaker has opened, and the moment its wait ends. `waitDurationInOpenState` is 5 seconds here.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-state",
+              "text": "state",
+              "sub": "OPEN"
+            },
+            {
+              "id": "v-att",
+              "text": "attempts",
+              "sub": "1"
+            },
+            {
+              "id": "v-until",
+              "text": "retryAfterWaitDuration",
+              "sub": "12:00:11.0"
+            },
+            {
+              "id": "v-np",
+              "text": "calls not permitted, total",
+              "sub": "18"
+            }
+          ],
+          "permits": 0,
+          "trial": [],
+          "win": []
+        },
+        "hi": [
+          "v-att",
+          "v-until"
+        ],
+        "line": [
+          3,
+          6
+        ]
+      },
+      {
+        "title": "A call during the wait: refused",
+        "text": "At 12:00:09 a page asks for permission. The wait is not over, so the answer is no: a counter goes up, and the caller gets `CallNotPermittedException` and its fallback. Unless automatic transition is switched on, no timer runs: the clock is read when a call comes.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-state",
+              "text": "state",
+              "sub": "OPEN"
+            },
+            {
+              "id": "v-att",
+              "text": "attempts",
+              "sub": "1"
+            },
+            {
+              "id": "v-until",
+              "text": "retryAfterWaitDuration",
+              "sub": "12:00:11.0"
+            },
+            {
+              "id": "v-np",
+              "text": "calls not permitted, total",
+              "sub": "19"
+            }
+          ]
+        },
+        "hi": [
+          "v-np"
+        ],
+        "line": [
+          13,
+          14
+        ]
+      },
+      {
+        "title": "12:00:11.6: the first call after the wait",
+        "text": "The next call finds the wait over. It swaps in a new `HalfOpenState`, with 3 permits and a fresh window made for 3 results, so old failures are forgotten. Then it asks that new state for permission.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-state",
+              "text": "state",
+              "sub": "HALF_OPEN"
+            },
+            {
+              "id": "v-att",
+              "text": "attempts",
+              "sub": "1"
+            },
+            {
+              "id": "v-np",
+              "text": "calls not permitted, total",
+              "sub": "33"
+            }
+          ],
+          "permits": 3
+        },
+        "hi": [
+          "v-state",
+          "permits"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "Three callers, three permits",
+        "text": "`getAndUpdate` takes 1 from the counter unless it is 0, as one atomic step. That call and two more, arriving together, see 3, 2 and 1 and go out as trial calls. Handing out permits takes no lock, and there is never a fourth trial.",
+        "set": {
+          "permits": 0,
+          "trial": [
+            {
+              "id": "t1",
+              "text": "trial 1",
+              "sub": "in flight"
+            },
+            {
+              "id": "t2",
+              "text": "trial 2",
+              "sub": "in flight"
+            },
+            {
+              "id": "t3",
+              "text": "trial 3",
+              "sub": "in flight"
+            }
+          ]
+        },
+        "hi": [
+          "t1",
+          "t2",
+          "t3"
+        ],
+        "line": [
+          22,
+          24
+        ]
+      },
+      {
+        "title": "The fourth call is refused",
+        "text": "The counter is at 0, so the fourth call gets false and takes the fallback, as in the open state. A trial that ends with a result does not hand its permit back: this round is 3 calls and no more.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-state",
+              "text": "state",
+              "sub": "HALF_OPEN"
+            },
+            {
+              "id": "v-att",
+              "text": "attempts",
+              "sub": "1"
+            },
+            {
+              "id": "v-np",
+              "text": "calls not permitted, total",
+              "sub": "34"
+            }
+          ]
+        },
+        "hi": [
+          "v-np",
+          "permits"
+        ],
+        "line": [
+          25,
+          26
+        ]
+      },
+      {
+        "title": "Two results: too few to judge",
+        "text": "Trial 1 fails with a `500` and trial 2 succeeds. The window was made for 3 results, so with 2 there is no failure rate yet: the check answers BELOW_MINIMUM_CALLS_THRESHOLD, and the state stays half-open.",
+        "set": {
+          "trial": [
+            {
+              "id": "t3",
+              "text": "trial 3",
+              "sub": "in flight"
+            }
+          ],
+          "win": [
+            {
+              "id": "t1",
+              "text": "trial 1",
+              "sub": "500: failed"
+            },
+            {
+              "id": "t2",
+              "text": "trial 2",
+              "sub": "200: ok"
+            }
+          ]
+        },
+        "bad": [
+          "t1"
+        ],
+        "line": [
+          28,
+          34
+        ]
+      },
+      {
+        "title": "The third result: 2 of 3 failed",
+        "text": "Trial 3 fails too. Three results, two failures: 66.7%, over the `failureRateThreshold` of 50. `hasExceededThresholds` is true. In the real code one compare-and-set makes sure only one thread acts on it.",
+        "set": {
+          "trial": [],
+          "win": [
+            {
+              "id": "t1",
+              "text": "trial 1",
+              "sub": "500: failed"
+            },
+            {
+              "id": "t2",
+              "text": "trial 2",
+              "sub": "200: ok"
+            },
+            {
+              "id": "t3",
+              "text": "trial 3",
+              "sub": "500: failed"
+            }
+          ]
+        },
+        "bad": [
+          "t1",
+          "t3"
+        ],
+        "line": [
+          29,
+          31
+        ]
+      },
+      {
+        "title": "Open again: attempts is 2",
+        "text": "The breaker makes a new `OpenState` with `attempts` 2 and a new deadline, 5 seconds away. `attempts` goes to the wait function, so a breaker can be set up to wait longer after each failed round.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-state",
+              "text": "state",
+              "sub": "OPEN"
+            },
+            {
+              "id": "v-att",
+              "text": "attempts",
+              "sub": "2"
+            },
+            {
+              "id": "v-until",
+              "text": "retryAfterWaitDuration",
+              "sub": "12:00:16.7"
+            },
+            {
+              "id": "v-np",
+              "text": "calls not permitted, total",
+              "sub": "34"
+            }
+          ],
+          "win": []
+        },
+        "hi": [
+          "v-att",
+          "v-until"
+        ],
+        "line": [
+          3,
+          6
+        ]
+      },
+      {
+        "title": "The next round: all three succeed",
+        "text": "At 12:00:16.9 a call starts a second half-open round. By now recs has recovered and all 3 trials succeed: 0% failed, BELOW_THRESHOLDS. The breaker closes, and a closed state counts `attempts` from 0 again.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-state",
+              "text": "state",
+              "sub": "CLOSED"
+            },
+            {
+              "id": "v-att",
+              "text": "attempts",
+              "sub": "0"
+            },
+            {
+              "id": "v-np",
+              "text": "calls not permitted, total",
+              "sub": "65"
+            }
+          ],
+          "win": [
+            {
+              "id": "u1",
+              "text": "trial 1",
+              "sub": "200: ok"
+            },
+            {
+              "id": "u2",
+              "text": "trial 2",
+              "sub": "200: ok"
+            },
+            {
+              "id": "u3",
+              "text": "trial 3",
+              "sub": "200: ok"
+            }
+          ]
+        },
+        "hi": [
+          "v-state",
+          "u1",
+          "u2",
+          "u3"
+        ],
+        "line": [
+          32,
+          33
+        ]
+      }
+    ]
+  }
+]

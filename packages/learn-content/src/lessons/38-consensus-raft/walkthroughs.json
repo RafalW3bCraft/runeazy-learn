@@ -1,0 +1,1550 @@
+[
+  {
+    "id": "one-write-majority",
+    "title": "One write, committed by a majority",
+    "level": "expert",
+    "kind": "normal",
+    "summary": "Follow one write through a five-member etcd cluster: the leader's log, the AppendEntries check, the moment three of five hold it, and why that makes it permanent.",
+    "overview": {
+      "text": "The shop's API marks order 6117 as paid by writing one key to etcd: `/shop/orders/6117`. etcd runs on five machines, and node-1 has been the leader since term 7.\n\nYou follow that one write through **Raft**: where it goes, what each follower checks before it accepts it, the moment it becomes committed, and why answers from three machines out of five are enough to make it permanent.",
+      "facts": [
+        [
+          "Cluster",
+          "5 etcd members, node-1 to node-5"
+        ],
+        [
+          "Leader",
+          "node-1, term 7"
+        ],
+        [
+          "Write",
+          "put /shop/orders/6117 paid"
+        ],
+        [
+          "Committed when",
+          "3 of 5 members hold it"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Five copies of one log",
+        "subtitle": "12:00:00: the cluster before the write",
+        "show": [
+          "client",
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "text": "Each of the five etcd members keeps a **log**: a numbered list of every write the cluster has accepted. Each member applies the entries in order to its own copy of the keys, so five equal logs give five equal copies of the data.\n\nRaft keeps those logs equal while machines crash and messages are lost. One member, the **leader**, decides the order of the entries, and the others, the **followers**, copy it. Here node-1 leads, and the newest entry on all five is index 4120.\n\nEvery entry also records the **term** in which the leader received it. Terms are numbered periods of leadership: term 7 began when node-1 won an election, and it lasts until another election starts.",
+        "facts": [
+          [
+            "Members",
+            "node-1 to node-5, 10.0.3.11 to .15"
+          ],
+          [
+            "Leader",
+            "node-1, since term 7"
+          ],
+          [
+            "Newest entry",
+            "index 4120, term 7, on all five"
+          ]
+        ],
+        "callouts": {
+          "n1": "leader: decides the order of entries",
+          "client": "the shop's API, an etcd client"
+        },
+        "badges": {
+          "n1": "log 4120 · commit 4120",
+          "n2": "log 4120 · commit 4120",
+          "n3": "log 4120 · commit 4120",
+          "n4": "log 4120 · commit 4120",
+          "n5": "log 4120 · commit 4120"
+        },
+        "packets": [
+          {
+            "path": [
+              "n1",
+              "n2"
+            ],
+            "label": "heartbeat · term 7",
+            "kind": "internal",
+            "info": "node-1 → node-2: an empty AppendEntries, term 7"
+          },
+          {
+            "path": [
+              "n2",
+              "n1"
+            ],
+            "label": "ok · term 7",
+            "kind": "response",
+            "info": "node-2 → node-1: still following you in term 7"
+          }
+        ],
+        "artefact": {
+          "title": "etcdctl endpoint status --cluster -w table   (4 columns kept)",
+          "text": "+------------------------+-----------+-----------+------------+\n|        ENDPOINT        | IS LEADER | RAFT TERM | RAFT INDEX |\n+------------------------+-----------+-----------+------------+\n| https://10.0.3.11:2379 |      true |         7 |       4120 |\n| https://10.0.3.12:2379 |     false |         7 |       4120 |\n| https://10.0.3.13:2379 |     false |         7 |       4120 |\n| https://10.0.3.14:2379 |     false |         7 |       4120 |\n| https://10.0.3.15:2379 |     false |         7 |       4120 |\n+------------------------+-----------+-----------+------------+"
+        }
+      },
+      {
+        "title": "Heartbeats keep the leader in charge",
+        "subtitle": "Every 100 ms, an empty AppendEntries",
+        "focus": [
+          "n1",
+          "n3",
+          "n4"
+        ],
+        "text": "A leader keeps its job by being heard. Every 100 ms node-1 sends each follower an **AppendEntries** message, empty when there is nothing new: a heartbeat. Each one carries node-1's term, 7.\n\nA follower that receives it restarts its **election timeout**. In etcd that is 1,000 ms by default, made random for each wait: somewhere from 1,000 to 1,999 ms. If that time passes in silence, the follower assumes the leader is gone and stands for election itself. The second example shows it happen.\n\nThe term in every message is how stale news is caught. A node that sees a higher term than its own takes that term at once and becomes a follower, and a message with a lower term than the receiver's is refused.",
+        "facts": [
+          [
+            "heartbeat-interval",
+            "100 ms (etcd's default)"
+          ],
+          [
+            "election-timeout",
+            "1000 ms (etcd's default)"
+          ],
+          [
+            "Actual wait",
+            "random, 1,000 to 1,999 ms"
+          ]
+        ],
+        "callouts": {
+          "n1": "a heartbeat to each follower",
+          "n3": "heard term 7: restart the timer"
+        },
+        "packets": [
+          {
+            "path": [
+              "n1",
+              "n3"
+            ],
+            "label": "heartbeat · term 7",
+            "kind": "internal",
+            "info": "node-1 → node-3: an empty AppendEntries, term 7"
+          },
+          {
+            "path": [
+              "n3",
+              "n1"
+            ],
+            "label": "ok · term 7",
+            "kind": "response",
+            "info": "node-3 → node-1: heard you, timer restarted"
+          },
+          {
+            "path": [
+              "n1",
+              "n4"
+            ],
+            "label": "heartbeat · term 7",
+            "kind": "internal",
+            "info": "node-1 → node-4: an empty AppendEntries, term 7"
+          },
+          {
+            "path": [
+              "n4",
+              "n1"
+            ],
+            "label": "ok · term 7",
+            "kind": "response",
+            "info": "node-4 → node-1: heard you, timer restarted"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/etcd/etcd.conf.yml   (node-1, trimmed)",
+          "text": "name: node-1\ndata-dir: /var/lib/etcd\nlisten-peer-urls: https://10.0.3.11:2380\nlisten-client-urls: https://10.0.3.11:2379\nheartbeat-interval: 100     # ms, the default\nelection-timeout: 1000      # ms, the default"
+        }
+      },
+      {
+        "title": "The API sends the write to the leader",
+        "subtitle": "12:00:03.200: put /shop/orders/6117 paid",
+        "focus": [
+          "client",
+          "n1"
+        ],
+        "text": "The customer pays, and the API records it with one **put** to etcd. The API's etcd client knows all five members' addresses, and this request reaches node-1, the leader.\n\nHad it reached a follower, nothing would break. In the Raft paper a follower turns the client away and names the leader it knows. etcd's followers save the client the trip: they forward the request to their leader themselves.\n\nOnly the leader adds entries to the log. That is what makes the order of writes one agreed order: one member decides it, and the others copy it.",
+        "facts": [
+          [
+            "Request",
+            "put /shop/orders/6117 paid"
+          ],
+          [
+            "Sent to",
+            "node-1, 10.0.3.11:2379"
+          ],
+          [
+            "At a follower (paper)",
+            "refused, with the leader's name"
+          ],
+          [
+            "At a follower (etcd)",
+            "forwarded to the leader"
+          ]
+        ],
+        "callouts": {
+          "client": "put /shop/orders/6117 paid",
+          "n1": "only the leader adds to the log"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "n1"
+            ],
+            "label": "put /shop/orders/6117",
+            "kind": "request",
+            "info": "API → node-1: put /shop/orders/6117 paid"
+          }
+        ]
+      },
+      {
+        "title": "The leader appends entry 4121 and sends it out",
+        "subtitle": "AppendEntries, with the entry before it as a check",
+        "focus": [
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "text": "node-1 appends the write to its own log as **entry 4121, term 7**, and sends it to all four followers, one AppendEntries each.\n\nEvery AppendEntries carries a check: the index and term of the entry just before the new one, here 4120 and 7. A follower accepts the new entry only if its own log holds that same entry. Raft guarantees that two logs with an entry of the same index and term are identical up to it, so one check vouches for the whole history.\n\nThe message also says how far the leader knows the log is committed (`leaderCommit`). It still says 4120: the new entry is not committed yet.",
+        "facts": [
+          [
+            "New entry",
+            "index 4121, term 7"
+          ],
+          [
+            "Check",
+            "prevLogIndex 4120, prevLogTerm 7"
+          ],
+          [
+            "leaderCommit",
+            "4120"
+          ]
+        ],
+        "callouts": {
+          "n1": "appends 4121, sends it to all four"
+        },
+        "badges": {
+          "n1": "log 4121 · commit 4120"
+        },
+        "packets": [
+          {
+            "path": [
+              "n1",
+              "n2"
+            ],
+            "label": "AppendEntries 4121",
+            "kind": "internal",
+            "info": "node-1 → node-2: entry 4121, if your 4120 has term 7"
+          },
+          {
+            "path": [
+              "n1",
+              "n5"
+            ],
+            "label": "AppendEntries 4121",
+            "kind": "internal",
+            "info": "node-1 → node-5: entry 4121, if your 4120 has term 7"
+          },
+          {
+            "path": [
+              "n1",
+              "n3"
+            ],
+            "label": "AppendEntries 4121",
+            "kind": "internal",
+            "info": "node-1 → node-3: entry 4121, if your 4120 has term 7"
+          },
+          {
+            "path": [
+              "n1",
+              "n4"
+            ],
+            "label": "AppendEntries 4121",
+            "kind": "internal",
+            "info": "node-1 → node-4: entry 4121, if your 4120 has term 7"
+          }
+        ],
+        "artefact": {
+          "title": "AppendEntries from node-1 to node-2   (fields as in the Raft paper)",
+          "text": "term:          7\nleaderId:      node-1\nprevLogIndex:  4120\nprevLogTerm:   7\nentries:       [ 4121 (term 7): put /shop/orders/6117 paid ]\nleaderCommit:  4120"
+        }
+      },
+      {
+        "title": "Two followers answer: that is a majority",
+        "subtitle": "12:00:03.204: node-2 and node-5 reply first",
+        "focus": [
+          "n1",
+          "n2",
+          "n5"
+        ],
+        "text": "node-2 and node-5 find entry 4120 with term 7 in their logs, write entry 4121 to disk and answer **success**. Now node-1, node-2 and node-5 hold it: **3 of 5**, a majority, and entry 4121 is **committed**.\n\nnode-1 does not wait for node-3 and node-4. Their answers will come, and the leader keeps sending to any follower that is behind until it catches up, but the write no longer depends on them. So one slow follower, or two dead ones, does not hold writes up.\n\nA follower writes the entry to disk before it answers. \"Held by a majority\" means on disk, so the entry survives even if all five machines restart.",
+        "facts": [
+          [
+            "Hold entry 4121",
+            "node-1, node-2, node-5"
+          ],
+          [
+            "Needed",
+            "3 of 5"
+          ],
+          [
+            "The leader waits for",
+            "the 2 fastest followers"
+          ],
+          [
+            "node-3, node-4",
+            "answer later, not needed"
+          ]
+        ],
+        "callouts": {
+          "n1": "3 of 5 hold 4121: committed",
+          "n2": "4120 matches: stored 4121"
+        },
+        "badges": {
+          "n1": "log 4121 · commit 4121",
+          "n2": "log 4121",
+          "n5": "log 4121"
+        },
+        "packets": [
+          {
+            "path": [
+              "n2",
+              "n1"
+            ],
+            "label": "success · 4121",
+            "kind": "response",
+            "info": "node-2 → node-1: entry 4121 is on my disk"
+          },
+          {
+            "path": [
+              "n5",
+              "n1"
+            ],
+            "label": "success · 4121",
+            "kind": "response",
+            "info": "node-5 → node-1: entry 4121 is on my disk. That makes 3 of 5"
+          }
+        ]
+      },
+      {
+        "title": "Applied, answered, and passed on",
+        "subtitle": "The API gets OK; followers learn the commit next",
+        "focus": [
+          "client",
+          "n1",
+          "n3"
+        ],
+        "text": "node-1 applies entry 4121 to its copy of the keys: `/shop/orders/6117` is now `paid`. Then it answers the API: **OK**.\n\nThe followers learn that 4121 is committed from the next AppendEntries, whose `leaderCommit` now says 4121, and each applies it too. node-3 and node-4 already hold the entry: their answers to the earlier message simply arrived after the commit.\n\nThe API was told OK only after a majority held the write. A read from any member now returns `paid`: etcd's reads are linearizable by default, so a follower first checks with the leader how far the log is committed.",
+        "facts": [
+          [
+            "Applied on node-1",
+            "/shop/orders/6117 = paid"
+          ],
+          [
+            "API's answer",
+            "OK, 4 ms after the put"
+          ],
+          [
+            "Followers learn it",
+            "leaderCommit 4121, next message"
+          ]
+        ],
+        "callouts": {
+          "client": "OK: the order is saved",
+          "n3": "leaderCommit 4121: apply it"
+        },
+        "packets": [
+          {
+            "path": [
+              "n1",
+              "client"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "node-1 → API: OK, the put is committed"
+          },
+          {
+            "path": [
+              "n1",
+              "n3"
+            ],
+            "label": "leaderCommit 4121",
+            "kind": "internal",
+            "info": "node-1 → node-3: AppendEntries, everything up to 4121 is committed"
+          },
+          {
+            "path": [
+              "n3",
+              "n1"
+            ],
+            "label": "success",
+            "kind": "response",
+            "info": "node-3 → node-1: up to date"
+          }
+        ],
+        "artefact": {
+          "title": "The write, and a read from another member   (TLS flags left out)",
+          "text": "$ etcdctl --endpoints=https://10.0.3.11:2379 \\\n    put /shop/orders/6117 paid\nOK\n$ etcdctl --endpoints=https://10.0.3.14:2379 \\\n    get /shop/orders/6117\n/shop/orders/6117\npaid"
+        }
+      },
+      {
+        "title": "Why three of five is enough",
+        "subtitle": "Any two majorities share a member",
+        "text": "A committed entry stays because of one piece of counting: **any two majorities of the same cluster overlap**. Any three of five and any other three of five share at least one member.\n\nA future leader needs votes from three members, so at least one voter holds entry 4121. That voter refuses a candidate whose log is less **up-to-date** than its own: one whose last entry has an older term, or the same term and a lower index. So whoever wins the next election already holds 4121, and everything committed before it.\n\nThe same counting sets the size. Five members survive 2 failures, since 3 are left. Four survive only 1: they need 3 for a majority, and are no safer than three.",
+        "facts": [
+          [
+            "3 members",
+            "majority 2, survive 1 failure"
+          ],
+          [
+            "4 members",
+            "majority 3, survive 1 failure"
+          ],
+          [
+            "5 members",
+            "majority 3, survive 2 failures"
+          ]
+        ],
+        "callouts": {
+          "n2": "holds 4121: votes only for logs as new",
+          "n5": "holds 4121 too"
+        },
+        "artefact": {
+          "title": "etcd FAQ: cluster size and failure tolerance",
+          "text": "size   majority   failures tolerated\n1      1          0\n3      2          1\n4      3          1\n5      3          2\n6      4          2\n7      4          3"
+        }
+      }
+    ]
+  },
+  {
+    "id": "split-strands-leader",
+    "title": "A network split strands the old leader",
+    "level": "expert",
+    "kind": "failure",
+    "summary": "A switch fails between two of five etcd members and the other three. The old leader takes writes it can never commit, the API times out, and its entries are overwritten when the network heals.",
+    "overview": {
+      "text": "At 12:00:00 a switch fails in the rack that holds node-1 and node-2. They can still reach each other and the API, but not node-3, node-4 or node-5. node-1 is the leader, in term 7.\n\nYou follow both sides: the old leader taking a write it can never commit, the three on the other side electing a new leader, the API's requests hanging on the small side, and the old leader's entries being thrown away when the switch returns. No write the API was told about is lost. Customers still see errors, and the fix is in the client.",
+      "facts": [
+        [
+          "Split",
+          "node-1, node-2 | node-3, node-4, node-5"
+        ],
+        [
+          "Old leader",
+          "node-1, term 7, on the side of 2"
+        ],
+        [
+          "Client timeout",
+          "5 s (etcdctl's --command-timeout)"
+        ],
+        [
+          "Committed writes lost",
+          "none"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The switch fails: two on one side, three on the other",
+        "subtitle": "12:00:00.000: node-1 and node-2 are cut off from the rest",
+        "show": [
+          "client",
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "cut": [
+          [
+            "n1",
+            "n3"
+          ],
+          [
+            "n1",
+            "n4"
+          ],
+          [
+            "n1",
+            "n5"
+          ],
+          [
+            "n2",
+            "n3"
+          ],
+          [
+            "n2",
+            "n4"
+          ],
+          [
+            "n2",
+            "n5"
+          ]
+        ],
+        "text": "A switch fails and the cluster is split in two: **node-1 and node-2** on one side, **node-3, node-4 and node-5** on the other. All five are running, and the API can reach every one of them. Only the links between the two sides are gone.\n\nnode-1 is still the leader of term 7, and nothing has told it otherwise. Its heartbeats reach node-2, which answers as before. The ones to node-3, node-4 and node-5 are lost.\n\nWhich side can go on? Only a side with a majority, 3 of 5. The side of two can neither commit nor elect a leader. The side of three can do both.",
+        "facts": [
+          [
+            "Side A",
+            "node-1 (leader), node-2"
+          ],
+          [
+            "Side B",
+            "node-3, node-4, node-5"
+          ],
+          [
+            "Majority",
+            "3: only side B has it"
+          ]
+        ],
+        "callouts": {
+          "n1": "still leader of term 7, as far as it knows",
+          "n4": "no heartbeat from node-1"
+        },
+        "badges": {
+          "n1": "leader · term 7",
+          "n2": "follower · term 7"
+        },
+        "packets": [
+          {
+            "path": [
+              "n1",
+              "n2"
+            ],
+            "label": "heartbeat · term 7",
+            "kind": "internal",
+            "info": "node-1 → node-2: heartbeat. It arrives"
+          },
+          {
+            "path": [
+              "n2",
+              "n1"
+            ],
+            "label": "ok · term 7",
+            "kind": "response",
+            "info": "node-2 → node-1: still following you"
+          },
+          {
+            "path": [
+              "n1",
+              "n4"
+            ],
+            "label": "heartbeat · term 7",
+            "kind": "internal",
+            "info": "node-1 → node-4: heartbeat, lost at the broken switch",
+            "drop": true
+          }
+        ]
+      },
+      {
+        "title": "The old leader takes a write it cannot commit",
+        "subtitle": "12:00:00.300: put /shop/orders/6118 paid",
+        "focus": [
+          "client",
+          "n1",
+          "n2",
+          "n3"
+        ],
+        "cut": [
+          [
+            "n1",
+            "n3"
+          ],
+          [
+            "n1",
+            "n4"
+          ],
+          [
+            "n1",
+            "n5"
+          ],
+          [
+            "n2",
+            "n3"
+          ],
+          [
+            "n2",
+            "n4"
+          ],
+          [
+            "n2",
+            "n5"
+          ]
+        ],
+        "text": "The API writes order 6118 and the request lands on node-1. node-1 believes it leads, so it does what a leader does: it appends **entry 4122, term 7** and sends it out.\n\nnode-2 stores it and answers. node-3, node-4 and node-5 never see it. Two copies out of five is not a majority, so 4122 is **not committed**, and node-1 does not answer the API. It cannot tell a slow follower from an unreachable one, so it keeps trying.\n\nRaft as the paper describes it sets no limit here: a cut-off leader goes on taking writes that wait for ever, until it hears of a higher term. etcd adds one rule, **Check Quorum**, which a later step shows.",
+        "facts": [
+          [
+            "Entry",
+            "4122, term 7: put /shop/orders/6118"
+          ],
+          [
+            "Held by",
+            "node-1, node-2: 2 of 5"
+          ],
+          [
+            "Committed",
+            "no"
+          ],
+          [
+            "Answer to the API",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "n1": "appends 4122, but only 2 of 5 hold it",
+          "client": "waiting for an answer"
+        },
+        "badges": {
+          "n1": "log 4122 · commit 4121",
+          "n2": "log 4122 · commit 4121"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "n1"
+            ],
+            "label": "put /shop/orders/6118",
+            "kind": "request",
+            "info": "API → node-1: put /shop/orders/6118 paid"
+          },
+          {
+            "path": [
+              "n1",
+              "n2"
+            ],
+            "label": "AppendEntries 4122",
+            "kind": "internal",
+            "info": "node-1 → node-2: entry 4122, term 7"
+          },
+          {
+            "path": [
+              "n2",
+              "n1"
+            ],
+            "label": "success · 4122",
+            "kind": "response",
+            "info": "node-2 → node-1: stored. Only 2 of 5 hold it"
+          },
+          {
+            "path": [
+              "n1",
+              "n3"
+            ],
+            "label": "AppendEntries 4122",
+            "kind": "internal",
+            "info": "node-1 → node-3: entry 4122, lost at the broken switch",
+            "drop": true
+          }
+        ]
+      },
+      {
+        "title": "The other three elect a new leader in term 8",
+        "subtitle": "12:00:01.400: node-3's timer runs out first",
+        "focus": [
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "cut": [
+          [
+            "n1",
+            "n3"
+          ],
+          [
+            "n1",
+            "n4"
+          ],
+          [
+            "n1",
+            "n5"
+          ],
+          [
+            "n2",
+            "n3"
+          ],
+          [
+            "n2",
+            "n4"
+          ],
+          [
+            "n2",
+            "n5"
+          ]
+        ],
+        "text": "node-3, node-4 and node-5 hear nothing from node-1. Each waits its own random election timeout, and node-3's runs out first.\n\netcd first runs a **pre-vote**, on by default in etcd 3.5: node-3 asks whether the others would vote for it, without changing its term. They have not heard from a leader either, so they say yes. Then node-3 moves to **term 8**, votes for itself and sends **RequestVote**. Its log ends at 4121, term 7, as up-to-date as theirs, so node-4 and node-5 vote for it. 3 of 5: node-3 leads term 8.\n\nIts first act is to append an empty entry for term 8, at **index 4122**. The same index now holds different entries on the two sides.",
+        "facts": [
+          [
+            "New leader",
+            "node-3, term 8"
+          ],
+          [
+            "Votes",
+            "node-3, node-4, node-5: 3 of 5"
+          ],
+          [
+            "4122 on node-3",
+            "empty entry, term 8"
+          ],
+          [
+            "4122 on node-1",
+            "put 6118, term 7"
+          ]
+        ],
+        "callouts": {
+          "n3": "term 8: votes from 3 of 5",
+          "n5": "node-3's log is as new as mine: yes"
+        },
+        "badges": {
+          "n3": "leader · term 8",
+          "n4": "follower · term 8",
+          "n5": "follower · term 8"
+        },
+        "packets": [
+          {
+            "path": [
+              "n3",
+              "n4"
+            ],
+            "label": "RequestVote · term 8",
+            "kind": "request",
+            "info": "node-3 → node-4: vote for me in term 8, my log ends at 4121, term 7"
+          },
+          {
+            "path": [
+              "n4",
+              "n3"
+            ],
+            "label": "vote granted",
+            "kind": "response",
+            "info": "node-4 → node-3: yes, your log is as up-to-date as mine"
+          },
+          {
+            "path": [
+              "n3",
+              "n5"
+            ],
+            "label": "RequestVote · term 8",
+            "kind": "request",
+            "info": "node-3 → node-5: vote for me in term 8"
+          },
+          {
+            "path": [
+              "n5",
+              "n3"
+            ],
+            "label": "vote granted",
+            "kind": "response",
+            "info": "node-5 → node-3: yes. With its own vote, node-3 has 3 of 5"
+          },
+          {
+            "path": [
+              "n3",
+              "n1"
+            ],
+            "label": "RequestVote · term 8",
+            "kind": "request",
+            "info": "node-3 → node-1: lost at the broken switch",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "journalctl -u etcd on node-3   (the msg of each JSON line)",
+          "text": "a8266ecf031671f3 is starting a new election at term 7\na8266ecf031671f3 became pre-candidate at term 7\na8266ecf031671f3 received MsgPreVoteResp from c47e92b05d1a8f36 at term 7\na8266ecf031671f3 became candidate at term 8\na8266ecf031671f3 received MsgVoteResp from e19b6d73f0c2a458 at term 8\na8266ecf031671f3 has received 3 MsgVoteResp votes and 0 vote rejections\na8266ecf031671f3 became leader at term 8\nraft.node: a8266ecf031671f3 elected leader a8266ecf031671f3 at term 8"
+        }
+      },
+      {
+        "title": "On the small side, requests hang and fail",
+        "subtitle": "12:00:01 to 12:00:30: the API's writes to node-1 and node-2",
+        "focus": [
+          "client",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "cut": [
+          [
+            "n1",
+            "n3"
+          ],
+          [
+            "n1",
+            "n4"
+          ],
+          [
+            "n1",
+            "n5"
+          ],
+          [
+            "n2",
+            "n3"
+          ],
+          [
+            "n2",
+            "n4"
+          ],
+          [
+            "n2",
+            "n5"
+          ]
+        ],
+        "text": "node-1 has not heard from a majority for a whole election timeout, and etcd's **Check Quorum** makes it step down. node-1 and node-2 now have no leader, and cannot get one: a candidate there gets two votes at most.\n\nThe API does not know about the split. Its etcd client spreads requests over all five members, and every request that lands on node-1 or node-2 just waits. After 5 s the client gives up with `context deadline exceeded`, and the checkout behind it answers `503`. The same put sent to node-3 is committed in a few milliseconds.\n\nThe put for order 6118 timed out the same way. The customer was never told that order was saved.",
+        "facts": [
+          [
+            "node-1",
+            "stepped down: quorum not active"
+          ],
+          [
+            "Puts to node-1, node-2",
+            "wait 5 s, then fail"
+          ],
+          [
+            "Puts to node-3, -4, -5",
+            "committed as normal"
+          ]
+        ],
+        "callouts": {
+          "n2": "no leader: the put just waits",
+          "n3": "leads term 8: commits with 3 of 5"
+        },
+        "badges": {
+          "n1": "follower · no leader",
+          "n2": "follower · no leader",
+          "n3": "leader · term 8"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "n2"
+            ],
+            "label": "put /shop/orders/6119",
+            "kind": "request",
+            "info": "API → node-2: put /shop/orders/6119 paid"
+          },
+          {
+            "path": [
+              "n2",
+              "client"
+            ],
+            "label": "deadline exceeded (5 s)",
+            "kind": "error",
+            "info": "node-2 → API: no answer in 5 s, the client gives up"
+          },
+          {
+            "path": [
+              "client",
+              "n3"
+            ],
+            "label": "put /shop/orders/6120",
+            "kind": "request",
+            "info": "API → node-3: put /shop/orders/6120 paid"
+          },
+          {
+            "path": [
+              "n3",
+              "n4"
+            ],
+            "label": "AppendEntries 4123",
+            "kind": "internal",
+            "info": "node-3 → node-4: entry 4123, term 8"
+          },
+          {
+            "path": [
+              "n4",
+              "n3"
+            ],
+            "label": "success · 4123",
+            "kind": "response",
+            "info": "node-4 → node-3: stored. With node-5, 3 of 5"
+          },
+          {
+            "path": [
+              "n3",
+              "client"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "node-3 → API: OK, committed in term 8"
+          }
+        ],
+        "artefact": {
+          "title": "etcdctl from the API host   (TLS flags and a warning left out)",
+          "text": "$ etcdctl --endpoints=https://10.0.3.12:2379 \\\n    put /shop/orders/6119 paid\nError: context deadline exceeded\n$ etcdctl --endpoints=https://10.0.3.13:2379 \\\n    put /shop/orders/6119 paid\nOK"
+        }
+      },
+      {
+        "title": "The switch returns, and entry 4122 is replaced",
+        "subtitle": "12:00:30: node-1 and node-2 hear of term 8",
+        "focus": [
+          "n1",
+          "n2",
+          "n3"
+        ],
+        "text": "The switch comes back. node-3's next AppendEntries reaches node-1 with **term 8**. node-1 is on term 7, so it takes term 8 and follows node-3.\n\nThe consistency check fails first: node-3 sends its entries with a check on the entry before them, and node-1's log disagrees, so it rejects. node-3 steps back until the check matches, at **4121, term 7**. node-1 then deletes its own entry 4122 and everything after it, and copies node-3's entries. node-2 goes through the same.\n\nThe put for order 6118 is gone, and that is safe: it was never committed, and the API was never told OK. A leader only ever overwrites entries that were not committed.",
+        "facts": [
+          [
+            "Last shared entry",
+            "4121, term 7"
+          ],
+          [
+            "Deleted on node-1",
+            "4122, term 7: order 6118"
+          ],
+          [
+            "Deleted on node-2",
+            "4122, term 7"
+          ],
+          [
+            "Committed writes lost",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "n1": "term 8 is newer: follow node-3",
+          "n3": "steps back to 4121, where logs agree"
+        },
+        "badges": {
+          "n1": "follower · term 8",
+          "n2": "follower · term 8"
+        },
+        "packets": [
+          {
+            "path": [
+              "n3",
+              "n1"
+            ],
+            "label": "AppendEntries · term 8",
+            "kind": "internal",
+            "info": "node-3 → node-1: new entries, term 8, with a check on the entry before them"
+          },
+          {
+            "path": [
+              "n1",
+              "n3"
+            ],
+            "label": "reject: logs differ",
+            "kind": "error",
+            "info": "node-1 → node-3: my log does not have that entry"
+          },
+          {
+            "path": [
+              "n3",
+              "n1"
+            ],
+            "label": "AppendEntries from 4122",
+            "kind": "internal",
+            "info": "node-3 → node-1: everything after 4121, term 7"
+          },
+          {
+            "path": [
+              "n1",
+              "n3"
+            ],
+            "label": "success",
+            "kind": "response",
+            "info": "node-1 → node-3: old 4122 deleted, your entries copied"
+          },
+          {
+            "path": [
+              "n3",
+              "n2"
+            ],
+            "label": "AppendEntries from 4122",
+            "kind": "internal",
+            "info": "node-3 → node-2: the same repair"
+          }
+        ],
+        "artefact": {
+          "title": "The logs around the split   (index, term, entry)",
+          "text": "index  node-3, leader      node-1 before         node-1 after\n4121   7  put .../6117     7  put .../6117       7  put .../6117\n4122   8  (empty)          7  put .../6118       8  (empty)\n4123   8  put .../6120     -                     8  put .../6120"
+        }
+      },
+      {
+        "title": "What customers and the operator saw",
+        "subtitle": "30 seconds of slow failures, and no lost data",
+        "focus": [
+          "client",
+          "n1",
+          "n2"
+        ],
+        "text": "For 30 seconds, every checkout whose put went to node-1 or node-2 spun for 5 seconds and then failed. Those that went to the other three worked normally. Nothing was lost: no write the API had been told about disappeared.\n\nThe operator saw the split in etcd's own metrics. `etcd_server_has_leader` dropped to 0 on node-1 and node-2, the members that knew no leader, and `etcd_server_leader_changes_seen_total` rose by one on the members that saw node-3 take over.\n\nRaft did its job. There were never two leaders able to commit: node-1's term 7 and node-3's term 8 overlapped in time, but only term 8 had a majority behind it.",
+        "facts": [
+          [
+            "Failed checkouts",
+            "those sent to node-1 or node-2"
+          ],
+          [
+            "Each failure took",
+            "5 s"
+          ],
+          [
+            "Acknowledged writes lost",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "client": "5 s timeouts on 2 of 5 members",
+          "n1": "etcd_server_has_leader 0"
+        },
+        "artefact": {
+          "title": "Prometheus at 12:00:15   (etcd's own metrics)",
+          "text": "etcd_server_has_leader\n  {instance=\"node-1\"}  0\n  {instance=\"node-2\"}  0\n  {instance=\"node-3\"}  1\nincrease(etcd_server_leader_changes_seen_total[1m])\n  {instance=\"node-4\"}  1\n  {instance=\"node-5\"}  1"
+        }
+      },
+      {
+        "title": "The fix: refuse at once where there is no leader",
+        "subtitle": "The same split again, with the fixed client",
+        "text": "The cluster behaved correctly. The damage came from requests that waited 5 seconds on a member that could never answer.\n\nThe first change is in the API's client. etcd's Go client has `WithRequireLeader`: a request made with it fails at once on a member that has no leader, with `etcdserver: no leader`, and the client moves to another member in milliseconds. The second change is to retry a put that timed out. A timeout never says whether the write was committed, and that is fine here, because a put sets a value and is safe to send twice (see Idempotency).\n\nPlacement helps too: five members spread over three zones, 2 + 2 + 1, so that losing any one zone still leaves a majority.",
+        "facts": [
+          [
+            "Client option",
+            "clientv3.WithRequireLeader"
+          ],
+          [
+            "On a member with no leader",
+            "etcdserver: no leader, at once"
+          ],
+          [
+            "A timed-out put",
+            "retried: setting a value is safe twice"
+          ],
+          [
+            "Placement",
+            "3 zones, 2 + 2 + 1 members"
+          ]
+        ],
+        "callouts": {
+          "client": "require a leader, then retry elsewhere",
+          "n2": "no leader: refuses at once"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "n2"
+            ],
+            "label": "put + require leader",
+            "kind": "request",
+            "info": "API → node-2: put, but only if you have a leader"
+          },
+          {
+            "path": [
+              "n2",
+              "client"
+            ],
+            "label": "etcdserver: no leader",
+            "kind": "error",
+            "info": "node-2 → API: refused at once, no 5 s wait"
+          },
+          {
+            "path": [
+              "client",
+              "n4"
+            ],
+            "label": "put /shop/orders/6121",
+            "kind": "retry",
+            "info": "API → node-4: the same put, sent to another member"
+          },
+          {
+            "path": [
+              "n4",
+              "client"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "node-4 → API: OK, forwarded to node-3 and committed"
+          }
+        ],
+        "artefact": {
+          "title": "orders/etcd.go   (the API's write, fixed)",
+          "text": "ctx, cancel := context.WithTimeout(\n    clientv3.WithRequireLeader(context.Background()), 2*time.Second)\ndefer cancel()\n// put sets a value, so a retry after a timeout is harmless\n_, err := cli.Put(ctx, \"/shop/orders/\"+id, \"paid\")"
+        },
+        "cut": [
+          [
+            "n1",
+            "n3"
+          ],
+          [
+            "n1",
+            "n4"
+          ],
+          [
+            "n1",
+            "n5"
+          ],
+          [
+            "n2",
+            "n3"
+          ],
+          [
+            "n2",
+            "n4"
+          ],
+          [
+            "n2",
+            "n5"
+          ]
+        ]
+      }
+    ]
+  },
+  {
+    "id": "short-timeout-false-elections",
+    "title": "A short election timeout and a slow disk",
+    "level": "expert",
+    "kind": "tradeoff",
+    "summary": "The team cuts etcd's election timeout to fail over faster. A disk that stalls for a few hundred milliseconds then starts elections with nothing broken, and each one costs writes.",
+    "overview": {
+      "text": "With etcd's defaults, a crashed leader leaves the cluster without a leader for one to two seconds, and writes wait. The shop's team wants that shorter, so it lowers the heartbeat to 50 ms and the election timeout to 300 ms.\n\nFailover gets faster. Then a backup job starts sharing the leader's disk, a single disk write sometimes takes 400 ms, and the cluster begins to elect new leaders with nothing broken. You follow one such false election, what it costs, and how to pick the timeout.",
+      "facts": [
+        [
+          "Defaults",
+          "100 ms heartbeat, 1000 ms timeout"
+        ],
+        [
+          "Lowered to",
+          "50 ms heartbeat, 300 ms timeout"
+        ],
+        [
+          "Disk stall",
+          "about 400 ms, a few times an hour"
+        ],
+        [
+          "etcd FAQ",
+          "WAL fsync p99 should be under 10 ms"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Why lower the election timeout",
+        "subtitle": "The time without a leader after a crash is about one timeout",
+        "show": [
+          "client",
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "text": "When a leader crashes, nobody announces it. The followers only notice when their election timeout runs out, so the cluster spends **about one election timeout** without a leader, as etcd's docs put it. With the default of 1,000 ms, randomised to 1,000 to 1,999 ms, writes wait up to two seconds.\n\nThe team lowers both settings: heartbeat 50 ms, election timeout 300 ms. That keeps the timeout six heartbeats long, above the FAQ's advice of at least five, and a crash should now cost 300 to 600 ms.\n\nThe settings are per member, and the tuning guide warns that different values on different members can disturb the cluster, so all five change together.",
+        "facts": [
+          [
+            "Before",
+            "heartbeat 100 ms, timeout 1000 ms"
+          ],
+          [
+            "After",
+            "heartbeat 50 ms, timeout 300 ms"
+          ],
+          [
+            "Without a leader, before",
+            "about 1 to 2 s"
+          ],
+          [
+            "Without a leader, after",
+            "about 0.3 to 0.6 s"
+          ]
+        ],
+        "callouts": {
+          "n1": "leader, term 8",
+          "n3": "new timeout: 300 to 599 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "n1",
+              "n3"
+            ],
+            "label": "heartbeat · term 8",
+            "kind": "internal",
+            "info": "node-1 → node-3: heartbeat, now every 50 ms"
+          },
+          {
+            "path": [
+              "n3",
+              "n1"
+            ],
+            "label": "ok · term 8",
+            "kind": "response",
+            "info": "node-3 → node-1: heard you"
+          }
+        ],
+        "artefact": {
+          "title": "git diff etcd.conf.yml   (the same change on all five)",
+          "text": "-heartbeat-interval: 100\n-election-timeout: 1000\n+heartbeat-interval: 50\n+election-timeout: 300"
+        }
+      },
+      {
+        "title": "A real crash now costs half a second",
+        "subtitle": "A failover test: node-1 is stopped",
+        "focus": [
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "down": [
+          "n1"
+        ],
+        "text": "The team tests it by stopping node-1. node-4's timer runs out first, about 0.4 s after the last heartbeat. It asks for votes in **term 9**, node-2 and node-5 grant theirs, and node-4 leads.\n\nWrites that arrived during that gap waited, then went on. The test passes: about half a second without a leader, where before it was well over one second.\n\nThis is the side of the trade-off the team was looking at. The other side shows up in production, on a day when nothing has crashed.",
+        "facts": [
+          [
+            "Stopped",
+            "node-1"
+          ],
+          [
+            "New leader",
+            "node-4, term 9"
+          ],
+          [
+            "Without a leader",
+            "about 0.5 s"
+          ]
+        ],
+        "callouts": {
+          "n4": "timer ran out first: term 9",
+          "n2": "vote granted"
+        },
+        "badges": {
+          "n4": "leader · term 9"
+        },
+        "packets": [
+          {
+            "path": [
+              "n4",
+              "n2"
+            ],
+            "label": "RequestVote · term 9",
+            "kind": "request",
+            "info": "node-4 → node-2: vote for me in term 9"
+          },
+          {
+            "path": [
+              "n2",
+              "n4"
+            ],
+            "label": "vote granted",
+            "kind": "response",
+            "info": "node-2 → node-4: yes"
+          },
+          {
+            "path": [
+              "n4",
+              "n5"
+            ],
+            "label": "RequestVote · term 9",
+            "kind": "request",
+            "info": "node-4 → node-5: vote for me in term 9"
+          },
+          {
+            "path": [
+              "n5",
+              "n4"
+            ],
+            "label": "vote granted",
+            "kind": "response",
+            "info": "node-5 → node-4: yes. 3 of 5"
+          }
+        ]
+      },
+      {
+        "title": "The leader's disk stalls for 400 ms",
+        "subtitle": "12:00:07: a backup job shares the disk",
+        "focus": [
+          "n4",
+          "n2",
+          "n3"
+        ],
+        "text": "node-4 is the leader now, and node-1 is back as a follower. node-4's virtual machine shares a disk with a backup job. etcd writes each batch of entries to its log on disk and waits for the disk to confirm (`fdatasync`) before it handles the next batch, heartbeats included. One of those writes takes 400 ms.\n\nWhile it waits, node-4's heartbeats leave late. etcd notices and warns: the heartbeat that should have gone within two intervals left 350 ms late. The etcd FAQ names a slow disk as the usual cause of this warning, and says the 99th percentile of the WAL fsync time should be under 10 ms.\n\nWith a 300 ms timeout, 400 ms of silence is longer than some followers will wait.",
+        "facts": [
+          [
+            "Disk write took",
+            "about 400 ms"
+          ],
+          [
+            "Heartbeats",
+            "every 50 ms, now none for 400 ms"
+          ],
+          [
+            "FAQ target",
+            "WAL fsync p99 under 10 ms"
+          ]
+        ],
+        "callouts": {
+          "n4": "waiting on the disk: no heartbeats",
+          "n3": "silence: timer running out"
+        },
+        "packets": [
+          {
+            "path": [
+              "n4",
+              "n3"
+            ],
+            "label": "heartbeat (350 ms late)",
+            "kind": "internal",
+            "info": "node-4 → node-3: a heartbeat that left 350 ms late"
+          }
+        ],
+        "artefact": {
+          "title": "journalctl -u etcd on node-4   (one JSON line, fields trimmed)",
+          "text": "{\"level\":\"warn\",\"ts\":\"2026-11-13T12:00:07.912Z\",\n    \"msg\":\"leader failed to send out heartbeat on time; took too long,\n    leader is overloaded likely from slow disk\",\"to\":\"5b8d01e6a7c3f942\",\n    \"heartbeat-interval\":\"50ms\",\"expected-duration\":\"100ms\",\n    \"exceeded-duration\":\"350ms\"}"
+        }
+      },
+      {
+        "title": "An election with nothing broken",
+        "subtitle": "12:00:07.9: node-2 stands, node-4 is deposed",
+        "focus": [
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "text": "node-2's timer, 330 ms this time, runs out during the stall. Its pre-vote succeeds, because node-3 and node-5 have not heard from the leader for longer than the timeout either. It moves to **term 10** and wins the vote.\n\nThen node-4's disk write finishes. Its next AppendEntries carries term 9. node-3 answers with term 10, and node-4 steps down to follower at once.\n\nPre-vote did not help here, and it is not meant to. It stops a node that was cut off from disturbing a healthy cluster when it returns. A leader that is silent to everyone looks exactly like a dead one.",
+        "facts": [
+          [
+            "Real failure",
+            "none"
+          ],
+          [
+            "New term",
+            "10, leader node-2"
+          ],
+          [
+            "Old leader",
+            "node-4, deposed when it woke"
+          ]
+        ],
+        "callouts": {
+          "n2": "timer ran out: term 10",
+          "n4": "back from the disk: sees term 10"
+        },
+        "badges": {
+          "n2": "leader · term 10",
+          "n4": "follower · term 10"
+        },
+        "packets": [
+          {
+            "path": [
+              "n2",
+              "n3"
+            ],
+            "label": "RequestVote · term 10",
+            "kind": "request",
+            "info": "node-2 → node-3: vote for me in term 10"
+          },
+          {
+            "path": [
+              "n3",
+              "n2"
+            ],
+            "label": "vote granted",
+            "kind": "response",
+            "info": "node-3 → node-2: yes, I have not heard from node-4"
+          },
+          {
+            "path": [
+              "n2",
+              "n5"
+            ],
+            "label": "RequestVote · term 10",
+            "kind": "request",
+            "info": "node-2 → node-5: vote for me in term 10"
+          },
+          {
+            "path": [
+              "n5",
+              "n2"
+            ],
+            "label": "vote granted",
+            "kind": "response",
+            "info": "node-5 → node-2: yes. 3 of 5"
+          },
+          {
+            "path": [
+              "n4",
+              "n3"
+            ],
+            "label": "AppendEntries · term 9",
+            "kind": "internal",
+            "info": "node-4 → node-3: back from the disk, still on term 9"
+          },
+          {
+            "path": [
+              "n3",
+              "n4"
+            ],
+            "label": "reject · term 10",
+            "kind": "error",
+            "info": "node-3 → node-4: my term is 10. node-4 steps down"
+          }
+        ],
+        "artefact": {
+          "title": "journalctl -u etcd on node-4   (the msg of each JSON line)",
+          "text": "c47e92b05d1a8f36 [term: 9] received a MsgAppResp message with higher\n    term from a8266ecf031671f3 [term: 10]\nc47e92b05d1a8f36 became follower at term 10\nraft.node: c47e92b05d1a8f36 changed leader from c47e92b05d1a8f36 to\n    5b8d01e6a7c3f942 at term 10"
+        }
+      },
+      {
+        "title": "Each false election costs writes",
+        "subtitle": "What a week of it looked like",
+        "focus": [
+          "client",
+          "n4",
+          "n2"
+        ],
+        "text": "Every election is a moment with no leader. Puts that node-4 had taken but not yet committed get no OK: some reach the new leader's log, others are overwritten, and the API cannot tell which. Its 2 s timeout fires and it sends them again, so customers mostly see a slow checkout, not an error.\n\nIt happens whenever the backup job runs: the leader changes about 40 times a day, where it used to change a few times a month. The 99th percentile of the WAL fsync time is 380 ms, nearly forty times the FAQ's 10 ms.\n\nThe shorter timeout did not cause the slow disk. It turned a slow disk into elections.",
+        "facts": [
+          [
+            "Leader changes",
+            "about 40 a day"
+          ],
+          [
+            "WAL fsync p99",
+            "380 ms (FAQ: under 10 ms)"
+          ],
+          [
+            "Puts in flight at each change",
+            "no OK: retried after 2 s"
+          ]
+        ],
+        "callouts": {
+          "client": "no OK in 2 s: send it again",
+          "n4": "deposed with puts in flight"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "n4"
+            ],
+            "label": "put /shop/orders/7310",
+            "kind": "request",
+            "info": "API → node-4: a put, just before the stall"
+          },
+          {
+            "path": [
+              "n4",
+              "client"
+            ],
+            "label": "deadline exceeded (2 s)",
+            "kind": "error",
+            "info": "node-4 → API: no OK. The entry was not committed before node-4 was deposed"
+          },
+          {
+            "path": [
+              "client",
+              "n2"
+            ],
+            "label": "put /shop/orders/7310",
+            "kind": "retry",
+            "info": "API → node-2: the same put again. Setting a value twice is harmless"
+          },
+          {
+            "path": [
+              "n2",
+              "client"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "node-2 → API: committed in term 10"
+          }
+        ],
+        "artefact": {
+          "title": "Prometheus   (two queries, one week after the change)",
+          "text": "increase(etcd_server_leader_changes_seen_total[1d])\n  => 41\nhistogram_quantile(0.99,\n  rate(etcd_disk_wal_fsync_duration_seconds_bucket[5m]))\n  => 0.38"
+        }
+      },
+      {
+        "title": "Set the timeout above the longest normal pause",
+        "subtitle": "Then fix the pause",
+        "focus": [
+          "n1",
+          "n2",
+          "n3",
+          "n4",
+          "n5"
+        ],
+        "text": "The Raft paper states the rule as **broadcastTime ≪ electionTimeout ≪ MTBF**: the timeout must be far longer than the time to reach every member, and far shorter than the time between real failures. etcd's tuning guide puts numbers on the first part: a heartbeat near one round trip between members, and an election timeout of at least ten round trips.\n\nHere the round trip was under a millisecond. The pause that mattered was the disk. So the team does two things: it puts the defaults back, and it gives the WAL its own SSD with `wal-dir`, which brings the fsync p99 back under 10 ms.\n\nThe price is the one they started with: a real crash again costs one to two seconds.",
+        "facts": [
+          [
+            "Raft paper",
+            "broadcastTime ≪ electionTimeout ≪ MTBF"
+          ],
+          [
+            "etcd tuning",
+            "election timeout ≥ 10 round trips"
+          ],
+          [
+            "etcd FAQ",
+            "election timeout ≥ 5 heartbeats"
+          ],
+          [
+            "Back to",
+            "100 ms, 1000 ms, WAL on its own disk"
+          ]
+        ],
+        "callouts": {
+          "n2": "WAL on its own SSD",
+          "n3": "a 1,000 to 1,999 ms wait again"
+        },
+        "packets": [
+          {
+            "path": [
+              "n2",
+              "n3"
+            ],
+            "label": "heartbeat · term 10",
+            "kind": "internal",
+            "info": "node-2 → node-3: heartbeat, every 100 ms again"
+          },
+          {
+            "path": [
+              "n3",
+              "n2"
+            ],
+            "label": "ok · term 10",
+            "kind": "response",
+            "info": "node-3 → node-2: heard you"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/etcd/etcd.conf.yml   (trimmed)",
+          "text": "heartbeat-interval: 100\nelection-timeout: 1000\nwal-dir: /var/lib/etcd-wal     # its own SSD, nothing else on it"
+        }
+      },
+      {
+        "title": "Fast failover or false alarms",
+        "subtitle": "The same trade-off as a health check",
+        "text": "An election timeout is a health check that every follower runs on the leader. Too short, and a pause that would have passed becomes an election, with writes failing at each one. Too long, and a real crash leaves the cluster without a leader for longer.\n\nPick it from the longest pause you expect in normal running, disk, garbage collection or network, plus a margin, and not from how fast you would like failover to be. Then go after the pauses themselves.\n\nCluster size is a trade-off of the same kind. Seven members survive three failures, but every write then waits for the third-fastest follower instead of the second, and the etcd FAQ advises no more than seven.",
+        "facts": [
+          [
+            "Timeout too short",
+            "elections with nothing broken"
+          ],
+          [
+            "Timeout too long",
+            "longer without a leader after a crash"
+          ],
+          [
+            "5 members",
+            "survive 2, wait for 2nd-fastest follower"
+          ],
+          [
+            "7 members",
+            "survive 3, wait for 3rd-fastest follower"
+          ]
+        ],
+        "callouts": {
+          "n2": "leader: heard every 100 ms",
+          "client": "puts commit in milliseconds again"
+        }
+      }
+    ]
+  }
+]

@@ -1,0 +1,1386 @@
+[
+  {
+    "id": "order-saga",
+    "title": "One order, three services, and an undo",
+    "level": "professional",
+    "kind": "normal",
+    "summary": "Follow order 6117 through stock, payment and shipping: why one transaction cannot hold it, why two-phase commit blocks, and how a saga undoes its steps when shipping says no.",
+    "overview": {
+      "text": "A customer orders one mug for 25.00. Three services must each change their own database: the stock service sets a mug aside, the payment service charges the card, the shipping service books a courier.\n\nYou follow that order twice. First with **two-phase commit**, the textbook way to commit in several databases at once, and the place where it gets stuck. Then as a **saga**: three local transactions, each with an undo, run by an orchestrator. Shipping refuses, and the saga takes back what it did.",
+      "facts": [
+        [
+          "Order",
+          "6117: one mug, 25.00"
+        ],
+        [
+          "Steps",
+          "reserve, charge, book a courier"
+        ],
+        [
+          "Databases",
+          "3, one per service"
+        ],
+        [
+          "Fails at",
+          "step 3: no courier"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One order, three databases",
+        "subtitle": "12:00:03: the customer taps Buy",
+        "show": [
+          "customer",
+          "order",
+          "stock",
+          "payment",
+          "shipping"
+        ],
+        "text": "The order touches three databases that belong to three services, so no single `BEGIN ... COMMIT` can hold it.\n\nThe order service saves order `6117` as `PENDING`. The work that remains is split: the **stock service** owns the stock table, the **payment service** owns payments and talks to the card provider, the **shipping service** owns shipments. Each has its own PostgreSQL database, and the others reach it only through its API (see API gateway).\n\nA transaction lives inside one database connection. The order service cannot lock a row in the stock database, or roll back a charge in the payments database. Something else has to make the three changes agree.",
+        "facts": [
+          [
+            "Stock service",
+            "stock database: reserve MUG-42"
+          ],
+          [
+            "Payment service",
+            "payments database: charge 25.00"
+          ],
+          [
+            "Shipping service",
+            "shipping database: book a courier"
+          ],
+          [
+            "One transaction for all",
+            "not possible"
+          ]
+        ],
+        "callouts": {
+          "order": "saves 6117 as PENDING",
+          "stock": "its own database: only it writes there"
+        },
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "order"
+            ],
+            "label": "POST /v1/orders",
+            "kind": "request",
+            "info": "Phone → order service: POST /v1/orders, one mug, 25.00"
+          }
+        ],
+        "artefact": {
+          "title": "docs/services.md   (who owns what)",
+          "text": "service    database      table       what order 6117 needs there\norder      orders        orders      a row, status PENDING\nstock      stock         stock       MUG-42: on_hand - 1\npayment    payments      payments    a charge of 25.00 on the card\nshipping   shipping      shipments   a courier for the parcel"
+        }
+      },
+      {
+        "title": "Two-phase commit: everyone prepares first",
+        "subtitle": "The textbook way to commit in several databases at once",
+        "show": [
+          "orch"
+        ],
+        "focus": [
+          "orch",
+          "stock",
+          "payment",
+          "shipping"
+        ],
+        "text": "In **two-phase commit**, a coordinator first asks every database to prepare, and tells them to commit only when all have said yes.\n\nFor this step, put a 2PC coordinator where the orchestrator stands. It runs each change in its database, then sends `PREPARE TRANSACTION`. PostgreSQL writes the whole transaction to disk, keeps every lock it holds, and promises it can commit. All three vote yes. Phase two would be `COMMIT PREPARED` in each, and one no would mean `ROLLBACK PREPARED` in each.\n\nPostgreSQL ships with this switched off: `max_prepared_transactions` is 0 by default, and its manual advises leaving it at zero unless an external transaction manager tracks every prepared transaction.",
+        "facts": [
+          [
+            "Phase 1",
+            "PREPARE: write to disk, keep locks, vote"
+          ],
+          [
+            "Phase 2",
+            "COMMIT PREPARED everywhere"
+          ],
+          [
+            "Between the phases",
+            "the rows stay locked"
+          ],
+          [
+            "max_prepared_transactions",
+            "0 by default: off"
+          ]
+        ],
+        "callouts": {
+          "orch": "here: a 2PC coordinator",
+          "stock": "prepared: locked until told"
+        },
+        "packets": [
+          {
+            "path": [
+              "orch",
+              "stock"
+            ],
+            "label": "PREPARE TRANSACTION",
+            "kind": "request",
+            "info": "Coordinator → stock database: prepare transaction 'order-6117'"
+          },
+          {
+            "path": [
+              "stock",
+              "orch"
+            ],
+            "label": "yes",
+            "kind": "response",
+            "info": "Stock → coordinator: prepared, ready to commit"
+          },
+          {
+            "path": [
+              "orch",
+              "payment"
+            ],
+            "label": "PREPARE TRANSACTION",
+            "kind": "request",
+            "info": "Coordinator → payments database: prepare 'order-6117'"
+          },
+          {
+            "path": [
+              "payment",
+              "orch"
+            ],
+            "label": "yes",
+            "kind": "response",
+            "info": "Payment → coordinator: prepared, ready to commit"
+          },
+          {
+            "path": [
+              "orch",
+              "shipping"
+            ],
+            "label": "PREPARE TRANSACTION",
+            "kind": "request",
+            "info": "Coordinator → shipping database: prepare 'order-6117'"
+          },
+          {
+            "path": [
+              "shipping",
+              "orch"
+            ],
+            "label": "yes",
+            "kind": "response",
+            "info": "Shipping → coordinator: prepared, ready to commit"
+          }
+        ],
+        "artefact": {
+          "title": "psql stock   (phase 1 on the stock database)",
+          "text": "stock=> BEGIN;\nBEGIN\nstock=*> UPDATE stock SET on_hand = on_hand - 1 WHERE sku = 'MUG-42';\nUPDATE 1\nstock=*> PREPARE TRANSACTION 'order-6117';\nPREPARE TRANSACTION"
+        }
+      },
+      {
+        "title": "The coordinator dies after prepare",
+        "subtitle": "12:00:04: three yes votes, and nobody says commit",
+        "focus": [
+          "orch",
+          "stock",
+          "payment"
+        ],
+        "down": [
+          "orch"
+        ],
+        "text": "If the coordinator dies between the two phases, every database is stuck holding its locks, and none of them may decide alone.\n\nEach database promised to commit if told, so it may not roll back. It has not been told, so it may not commit either. The prepared transaction even survives a database restart. The row for `MUG-42` stays locked, and the next customer who buys a mug waits on that lock until its `lock_timeout`, 5 seconds here, cancels the statement.\n\nOnly the coordinator, once it is back, or a person running `COMMIT PREPARED` or `ROLLBACK PREPARED` by hand, can end it. This is why 2PC is called **blocking**, and why services that each own a database rarely use it: one service's crash would hold locks in all the others.",
+        "facts": [
+          [
+            "Votes",
+            "3 of 3 yes"
+          ],
+          [
+            "Decision",
+            "none: the coordinator is down"
+          ],
+          [
+            "MUG-42 row",
+            "locked until someone decides"
+          ],
+          [
+            "Next order for a mug",
+            "waits, then fails"
+          ]
+        ],
+        "callouts": {
+          "stock": "voted yes: may not decide alone",
+          "payment": "prepared, waiting for a verdict"
+        },
+        "badges": {
+          "stock": "prepared · row locked",
+          "payment": "prepared · row locked",
+          "shipping": "prepared · row locked"
+        },
+        "artefact": {
+          "title": "psql stock   (two minutes later)",
+          "text": "stock=> SELECT gid, prepared, owner FROM pg_prepared_xacts;\n    gid     |           prepared            | owner\n------------+-------------------------------+-------\n order-6117 | 2026-11-13 12:00:04.112381+00 | stock\n(1 row)\n\n-- meanwhile, in the stock service's log, the next order for a mug:\nERROR:  canceling statement due to lock timeout"
+        }
+      },
+      {
+        "title": "A saga: commit each step, keep its undo",
+        "subtitle": "12:00:03 again, this time run as a saga",
+        "focus": [
+          "order",
+          "orch",
+          "stock"
+        ],
+        "text": "A saga gives up on one big commit: each service commits its own step at once, and the orchestrator remembers how to undo it.\n\nThe order service hands order `6117` to the **saga orchestrator**, which writes a row in its own `sagas` table and asks the stock service to reserve a mug. The stock service runs one short local transaction, takes 1 off `on_hand`, records reservation `r-881` and commits. Its lock lasted a few milliseconds.\n\nThe orchestrator saves the result, and with it the undo for this step: release `r-881`. The call carried the key `6117:reserve`, so if it times out and is sent again, the stock service reserves once (see Idempotency).",
+        "facts": [
+          [
+            "Step 1",
+            "reserve MUG-42: committed"
+          ],
+          [
+            "Lock held",
+            "a few milliseconds"
+          ],
+          [
+            "Undo saved",
+            "release r-881"
+          ],
+          [
+            "Key",
+            "6117:reserve"
+          ]
+        ],
+        "callouts": {
+          "orch": "saves each step and its undo",
+          "stock": "reserved and committed at once"
+        },
+        "badges": {
+          "stock": "1 mug reserved"
+        },
+        "packets": [
+          {
+            "path": [
+              "order",
+              "orch"
+            ],
+            "label": "start saga 6117",
+            "kind": "request",
+            "info": "Order service → orchestrator: run the place-order saga for 6117"
+          },
+          {
+            "path": [
+              "orch",
+              "stock"
+            ],
+            "label": "reserve MUG-42",
+            "kind": "request",
+            "info": "Orchestrator → stock service: reserve 1 of MUG-42, key 6117:reserve"
+          },
+          {
+            "path": [
+              "stock",
+              "orch"
+            ],
+            "label": "reserved r-881",
+            "kind": "response",
+            "info": "Stock service → orchestrator: reserved, reservation r-881"
+          }
+        ],
+        "artefact": {
+          "title": "sagas/place-order.yaml   (the orchestrator's plan)",
+          "text": "steps:\n  - call: stock.reserve      # sku, quantity\n    undo: stock.release      # the reservation id\n  - call: payment.charge     # card, 25.00\n    undo: payment.refund     # the charge id\n  - call: shipping.book      # address\n    undo: none               # last step: nothing after it can fail\non_failure: run the undos of the steps that succeeded, newest first"
+        }
+      },
+      {
+        "title": "Step 2 charges the card",
+        "subtitle": "12:00:04: money has moved, and the order is still pending",
+        "focus": [
+          "customer",
+          "orch",
+          "payment"
+        ],
+        "text": "After step 2 the order is half done, and anyone who looks can see it: the mug is reserved and the card charged, with no courier yet.\n\nThe orchestrator calls the payment service with the key `6117:charge`. It charges 25.00 at the card provider, commits payment `ch-5521`, and answers. The orchestrator adds the refund to its list of undos.\n\nA saga gives no **isolation**. Between its steps the order is visible in this in-between state. The order service keeps it `PENDING`, and the app shows **Processing**. Nothing else may treat the order as paid and done: the confirmation email waits for the end of the saga.",
+        "facts": [
+          [
+            "Card",
+            "charged 25.00, payment ch-5521"
+          ],
+          [
+            "Order status",
+            "PENDING"
+          ],
+          [
+            "Customer sees",
+            "Processing"
+          ],
+          [
+            "Undos saved",
+            "release r-881, refund ch-5521"
+          ]
+        ],
+        "callouts": {
+          "payment": "charged 25.00 and committed",
+          "customer": "sees Processing"
+        },
+        "badges": {
+          "stock": "1 mug reserved",
+          "payment": "25.00 charged"
+        },
+        "packets": [
+          {
+            "path": [
+              "orch",
+              "payment"
+            ],
+            "label": "charge 25.00",
+            "kind": "request",
+            "info": "Orchestrator → payment service: charge 25.00, key 6117:charge"
+          },
+          {
+            "path": [
+              "payment",
+              "orch"
+            ],
+            "label": "charged ch-5521",
+            "kind": "response",
+            "info": "Payment service → orchestrator: charged, payment ch-5521"
+          }
+        ],
+        "artefact": {
+          "title": "psql orchestrator",
+          "text": "orchestrator=> SELECT id, step, status, undo FROM sagas WHERE id = 6117;\n  id  | step | status  |                undo\n------+------+---------+------------------------------------\n 6117 |    2 | RUNNING | {\"release r-881\",\"refund ch-5521\"}\n(1 row)"
+        }
+      },
+      {
+        "title": "Shipping says no: undo, newest first",
+        "subtitle": "12:00:05: no courier serves this address",
+        "text": "Shipping refuses, so the orchestrator runs the undos of the steps that succeeded, in reverse: first the refund, then the release.\n\nThe answer is `422`: no courier delivers to this address. That is a business answer, not an outage, and trying again will not change it. The saga's status becomes `COMPENSATING`.\n\nEach undo is a local transaction of its own, sent with its own key: `6117:refund`, then `6117:release`. An undo must succeed in the end, so it is retried until it does. When both are done, the orchestrator tells the order service, which marks the order `CANCELLED`. The customer sees \"Order cancelled, your refund is on its way\".",
+        "facts": [
+          [
+            "Step 3",
+            "refused: 422, no courier"
+          ],
+          [
+            "Undo 1",
+            "refund 25.00"
+          ],
+          [
+            "Undo 2",
+            "release the mug"
+          ],
+          [
+            "Order",
+            "CANCELLED"
+          ]
+        ],
+        "callouts": {
+          "shipping": "no courier: a no, not an outage",
+          "orch": "runs the undos in reverse"
+        },
+        "badges": {
+          "payment": "charged · refunded",
+          "stock": "reserved · released"
+        },
+        "packets": [
+          {
+            "path": [
+              "orch",
+              "shipping"
+            ],
+            "label": "book courier",
+            "kind": "request",
+            "info": "Orchestrator → shipping service: book a courier, key 6117:ship"
+          },
+          {
+            "path": [
+              "shipping",
+              "orch"
+            ],
+            "label": "422 no courier",
+            "kind": "error",
+            "info": "Shipping service → orchestrator: 422, no courier for this address"
+          },
+          {
+            "path": [
+              "orch",
+              "payment"
+            ],
+            "label": "refund ch-5521",
+            "kind": "request",
+            "info": "Orchestrator → payment service: refund ch-5521, key 6117:refund"
+          },
+          {
+            "path": [
+              "payment",
+              "orch"
+            ],
+            "label": "refunded",
+            "kind": "response",
+            "info": "Payment service → orchestrator: 25.00 refunded"
+          },
+          {
+            "path": [
+              "orch",
+              "stock"
+            ],
+            "label": "release r-881",
+            "kind": "request",
+            "info": "Orchestrator → stock service: release r-881, key 6117:release"
+          },
+          {
+            "path": [
+              "stock",
+              "orch"
+            ],
+            "label": "released",
+            "kind": "response",
+            "info": "Stock service → orchestrator: the mug is back in stock"
+          },
+          {
+            "path": [
+              "orch",
+              "order"
+            ],
+            "label": "cancel 6117",
+            "kind": "internal",
+            "info": "Orchestrator → order service: the saga is over, cancel 6117"
+          },
+          {
+            "path": [
+              "order",
+              "customer"
+            ],
+            "label": "Order cancelled",
+            "kind": "error",
+            "info": "Order service → phone: order cancelled, refund on its way"
+          }
+        ],
+        "artefact": {
+          "title": "orchestrator.log",
+          "text": "2026-11-13T12:00:05.204Z saga=6117 step=book failed\n    reason=\"422 no courier for this address\"\n2026-11-13T12:00:05.207Z saga=6117 status=COMPENSATING undos=2\n2026-11-13T12:00:05.391Z saga=6117 undo=refund ch-5521 ok\n2026-11-13T12:00:05.520Z saga=6117 undo=release r-881 ok\n2026-11-13T12:00:05.523Z saga=6117 status=COMPENSATED order=CANCELLED"
+        }
+      },
+      {
+        "title": "What the saga gave, and what it did not",
+        "subtitle": "No locks across services, and no isolation either",
+        "text": "The saga never locked anything across services, and it still left every database consistent: the mug is back, the money is back, the order is cancelled.\n\nIf the orchestrator had crashed halfway, it would have read its `sagas` table on restart and carried on where it stopped. That is the one thing it must never lose.\n\nThe price is plain. For two seconds the order was half done and visible. And an undo is not \"it never happened\": the customer's statement shows a charge and a refund. The rules: every step has an undo or comes last, every step and undo is idempotent and retried, and the order shows its in-between state honestly. The next example is the shop before it had undos.",
+        "facts": [
+          [
+            "Locks across services",
+            "none"
+          ],
+          [
+            "Customer saw",
+            "Processing, then Cancelled"
+          ],
+          [
+            "Card statement",
+            "25.00 charged, 25.00 refunded"
+          ],
+          [
+            "Rules",
+            "an undo per step, keys, retries"
+          ]
+        ],
+        "callouts": {
+          "orch": "keeps the plan and the progress",
+          "payment": "a refund, not an erased charge"
+        }
+      }
+    ]
+  },
+  {
+    "id": "charged-no-stock",
+    "title": "Charged for a mug that was not there",
+    "level": "professional",
+    "kind": "failure",
+    "summary": "The first checkout charged the card before it reserved stock, and had no undo. When the mugs sold out, customers were told the order failed and kept paying. How it was found, and the fix.",
+    "overview": {
+      "text": "This is the shop's first checkout, written before the saga in the first example. It calls the services in the order that felt natural: charge the card, reserve the mug, book the courier. If any call fails, it marks the order `FAILED` and shows an error. Nobody wrote a refund.\n\nOn Friday evening a mug is in a sale and sells out. Follow one order through the gap, then see how finance finds the other 37, and what changes in the code.",
+      "facts": [
+        [
+          "Steps, in order",
+          "charge, reserve, book"
+        ],
+        [
+          "On any error",
+          "mark FAILED, nothing else"
+        ],
+        [
+          "Orders hit",
+          "38 in one evening"
+        ],
+        [
+          "Money kept",
+          "950.00 for orders that failed"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Checkout as first written",
+        "subtitle": "Charge first, then reserve, then book",
+        "show": [
+          "customer",
+          "order",
+          "orch",
+          "stock",
+          "payment",
+          "shipping"
+        ],
+        "text": "The first checkout charged the card before it knew whether there was a mug to sell, and its error handler only changed the order's status.\n\nThe code below runs where the orchestrator stands. It reads well: pay, take the item, ship it. Each call is to another service, and each service commits its own change when it answers.\n\nLook at the `catch`. A failure at any step marks the order `FAILED`. It does not ask what the earlier steps already did. A transaction would have undone them by itself. Here there is no transaction around the three calls, so nothing does.",
+        "facts": [
+          [
+            "Step 1",
+            "charge the card"
+          ],
+          [
+            "Step 2",
+            "reserve the mug"
+          ],
+          [
+            "Step 3",
+            "book a courier"
+          ],
+          [
+            "Undo of step 1",
+            "none written"
+          ]
+        ],
+        "callouts": {
+          "orch": "charges first, then reserves"
+        },
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "order"
+            ],
+            "label": "POST /v1/orders",
+            "kind": "request",
+            "info": "Phone → order service: POST /v1/orders, one mug, 25.00"
+          },
+          {
+            "path": [
+              "order",
+              "orch"
+            ],
+            "label": "place order 7342",
+            "kind": "request",
+            "info": "Order service → checkout: place order 7342"
+          }
+        ],
+        "artefact": {
+          "title": "checkout.js   (the first version)",
+          "text": "async function placeOrder(order) {\n  try {\n    await payment.charge(order.id, order.card, order.total);\n    await stock.reserve(order.id, order.sku, 1);\n    await shipping.book(order.id, order.address);\n    await orders.setStatus(order.id, 'CONFIRMED');\n  } catch (err) {\n    await orders.setStatus(order.id, 'FAILED');   // and that is all\n    throw err;\n  }\n}"
+        }
+      },
+      {
+        "title": "The card is charged",
+        "subtitle": "Friday 19:42:10: order 7342, during the sale",
+        "focus": [
+          "orch",
+          "payment"
+        ],
+        "text": "Step 1 succeeds: the payment service charges 25.00 and commits, and from now on that money has left the customer's account.\n\nThe payment service has done its job exactly. It has no idea that a mug is involved, or that the next step may fail. It returns payment `ch-6630` and moves on to the next request.\n\nIn a single database this would still be a draft: an uncommitted row that a `ROLLBACK` removes. Across services, \"committed in the payment service\" is final. Only another action, a refund, can take it back.",
+        "facts": [
+          [
+            "Payment",
+            "ch-6630, 25.00, succeeded"
+          ],
+          [
+            "Committed in",
+            "the payments database, alone"
+          ],
+          [
+            "Can be taken back by",
+            "a refund only"
+          ]
+        ],
+        "callouts": {
+          "payment": "charged and committed: final"
+        },
+        "badges": {
+          "payment": "25.00 charged"
+        },
+        "packets": [
+          {
+            "path": [
+              "orch",
+              "payment"
+            ],
+            "label": "charge 25.00",
+            "kind": "request",
+            "info": "Checkout → payment service: charge 25.00 for order 7342"
+          },
+          {
+            "path": [
+              "payment",
+              "orch"
+            ],
+            "label": "charged ch-6630",
+            "kind": "response",
+            "info": "Payment service → checkout: succeeded, payment ch-6630"
+          }
+        ],
+        "artefact": {
+          "title": "payment-service.log",
+          "text": "2026-11-13T19:42:10.881Z POST /v1/charges 201 742ms\n    order=7342 payment=ch-6630 amount=2500 status=succeeded"
+        }
+      },
+      {
+        "title": "Stock says no: the last mug is gone",
+        "subtitle": "19:42:11: another customer took it a second ago",
+        "focus": [
+          "orch",
+          "stock"
+        ],
+        "text": "Step 2 fails for a good reason: there is no mug left, and the stock service says so.\n\nIt reserves with one atomic statement, the pattern from Transactions and locks: take one off `on_hand` only if one is there. PostgreSQL answers `UPDATE 0`, no row changed, so the stock service answers `409 Conflict`, out of stock. Nothing is wrong with the stock service. It refused to oversell, which is its job.\n\nThe failure is ordinary. During a sale, the last items always run out while other customers are still paying for them.",
+        "facts": [
+          [
+            "MUG-42 on_hand",
+            "0"
+          ],
+          [
+            "UPDATE",
+            "0 rows: nothing to reserve"
+          ],
+          [
+            "Answer",
+            "409 Conflict, out of stock"
+          ]
+        ],
+        "callouts": {
+          "stock": "refuses to oversell: correct"
+        },
+        "badges": {
+          "stock": "MUG-42 · 0 left",
+          "payment": "25.00 charged"
+        },
+        "packets": [
+          {
+            "path": [
+              "orch",
+              "stock"
+            ],
+            "label": "reserve MUG-42",
+            "kind": "request",
+            "info": "Checkout → stock service: reserve 1 of MUG-42 for order 7342"
+          },
+          {
+            "path": [
+              "stock",
+              "orch"
+            ],
+            "label": "409 out of stock",
+            "kind": "error",
+            "info": "Stock service → checkout: 409, none left"
+          }
+        ],
+        "artefact": {
+          "title": "psql stock   (what the stock service ran)",
+          "text": "stock=> UPDATE stock SET on_hand = on_hand - 1\nstock->  WHERE sku = 'MUG-42' AND on_hand >= 1;\nUPDATE 0"
+        }
+      },
+      {
+        "title": "Marked failed, and the money stays taken",
+        "subtitle": "The catch block does exactly what it says",
+        "focus": [
+          "customer",
+          "order",
+          "orch",
+          "payment"
+        ],
+        "text": "The checkout marks the order failed and shows an error, and the 25.00 charge stays on the card with no order behind it.\n\nThe customer reads \"Sorry, this item is out of stock\" and leaves, believing nothing happened. The order service says `FAILED`. The payment service says `succeeded`. Both are right about their own data, and nobody owns the gap between them.\n\nNo log shows an error worth an alarm: an out-of-stock answer is routine, and the charge went through. The bug lives only in the combination.",
+        "facts": [
+          [
+            "Customer read",
+            "Sorry, out of stock"
+          ],
+          [
+            "Order 7342",
+            "FAILED"
+          ],
+          [
+            "Payment ch-6630",
+            "succeeded, 25.00"
+          ],
+          [
+            "Alarms",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "customer": "told it failed, was charged",
+          "order": "FAILED, with a paid charge"
+        },
+        "badges": {
+          "payment": "25.00 kept"
+        },
+        "packets": [
+          {
+            "path": [
+              "orch",
+              "order"
+            ],
+            "label": "status FAILED",
+            "kind": "internal",
+            "info": "Checkout → order service: mark order 7342 FAILED"
+          },
+          {
+            "path": [
+              "order",
+              "customer"
+            ],
+            "label": "Sorry, out of stock",
+            "kind": "error",
+            "info": "Order service → phone: the order failed, out of stock"
+          }
+        ]
+      },
+      {
+        "title": "Finance finds 38 of them",
+        "subtitle": "The weekly check of payouts against orders",
+        "focus": [
+          "order",
+          "orch",
+          "payment"
+        ],
+        "text": "Finance finds the bug a week later: the card provider paid out 950.00 more than the shop's confirmed sales were worth.\n\nNo single database can answer the question, because orders and payments live in different services. A nightly job copies both tables into the reporting database, and one query joins them: successful payments whose order is `FAILED`. It finds 38 since Friday, all during the sale. Support already had tickets: \"You said out of stock and charged me\". Some customers had asked their bank for the money back, and each of those costs the shop a fee as well.\n\nThe first repair is by hand: 38 refunds and 38 emails.",
+        "facts": [
+          [
+            "Charged, order failed",
+            "38 orders"
+          ],
+          [
+            "Money kept",
+            "950.00"
+          ],
+          [
+            "Found by",
+            "finance, a week later"
+          ],
+          [
+            "First repair",
+            "38 refunds by hand"
+          ]
+        ],
+        "callouts": {
+          "payment": "38 charges with no order behind them"
+        },
+        "packets": [
+          {
+            "path": [
+              "orch",
+              "payment"
+            ],
+            "label": "refund ch-6630",
+            "kind": "request",
+            "info": "Checkout admin tool, run by support → payment service: refund ch-6630"
+          },
+          {
+            "path": [
+              "payment",
+              "orch"
+            ],
+            "label": "refunded",
+            "kind": "response",
+            "info": "Payment service → admin tool: 25.00 refunded"
+          }
+        ],
+        "artefact": {
+          "title": "psql reports   (both tables, copied nightly)",
+          "text": "reports=> SELECT count(*), sum(p.amount_cents) AS kept_cents\nreports->   FROM payments p JOIN orders o ON o.id = p.order_id\nreports->  WHERE p.status = 'succeeded' AND o.status = 'FAILED'\nreports->    AND p.created_at >= '2026-11-13';\n count | kept_cents\n-------+------------\n    38 |      95000\n(1 row)"
+        }
+      },
+      {
+        "title": "The fix: an undo per step, in a better order",
+        "subtitle": "Reserve first, charge second, refund on any later failure",
+        "focus": [
+          "orch",
+          "stock",
+          "payment"
+        ],
+        "text": "The fix has two halves: give every step that changes something an undo, and order the steps so the likely failure comes first.\n\n**Order.** Reserving stock is the step most likely to fail in a sale, and its undo, a release, costs nothing. So it goes first. The charge goes second, and the courier last.\n\n**Undo.** Each step that succeeds adds its undo to a list. On any failure, the undos run newest first, each retried until it succeeds and each with its own key, so a retry never refunds twice. The real version saves the list in the `sagas` table before each call, as in the first example, so a crash in the middle does not forget a refund. The sketch keeps it in memory to stay short.",
+        "facts": [
+          [
+            "New order",
+            "reserve, charge, book"
+          ],
+          [
+            "Undo of reserve",
+            "release"
+          ],
+          [
+            "Undo of charge",
+            "refund, key 7342:refund"
+          ],
+          [
+            "Undos",
+            "newest first, retried until done"
+          ]
+        ],
+        "callouts": {
+          "orch": "an undo for every step that succeeds",
+          "stock": "now first: fails before any charge"
+        },
+        "packets": [
+          {
+            "path": [
+              "orch",
+              "stock"
+            ],
+            "label": "reserve MUG-42",
+            "kind": "request",
+            "info": "Checkout → stock service: reserve first, before any money moves"
+          },
+          {
+            "path": [
+              "stock",
+              "orch"
+            ],
+            "label": "reserved r-912",
+            "kind": "response",
+            "info": "Stock service → checkout: reserved, r-912"
+          }
+        ],
+        "artefact": {
+          "title": "checkout.js   (fixed, trimmed)",
+          "text": "const undo = [];\ntry {\n  const r = await stock.reserve(order.id, order.sku, 1);\n  undo.push(() => stock.release(r.id, { key: `${order.id}:release` }));\n  const c = await payment.charge(order.id, order.card, order.total);\n  undo.push(() => payment.refund(c.id, { key: `${order.id}:refund` }));\n  await shipping.book(order.id, order.address);\n  await orders.setStatus(order.id, 'CONFIRMED');\n} catch (err) {\n  for (const u of undo.reverse()) await retryUntilDone(u);\n  await orders.setStatus(order.id, 'CANCELLED');\n}"
+        }
+      },
+      {
+        "title": "The same sell-out, after the fix",
+        "subtitle": "Out of stock now costs the customer nothing",
+        "text": "At the next sale the mug sells out again, and this time the customers who miss it are never charged.\n\nThe stock service refuses at step 1, before any money moves. The order is cancelled and the card is untouched. When a later step fails, which is rarer, the refund goes out within a second, without anyone at support.\n\nThe reconciliation query stays, as a nightly alarm that should always find 0. **The rule:** every step that changes something needs an undo, or must come last. And order the steps so the failures you expect come before the effects that are expensive to take back.",
+        "facts": [
+          [
+            "Charged, order failed",
+            "0"
+          ],
+          [
+            "Out-of-stock orders",
+            "cancelled before any charge"
+          ],
+          [
+            "Nightly check",
+            "expects 0 rows"
+          ]
+        ],
+        "callouts": {
+          "stock": "says no before any money moves",
+          "payment": "not asked"
+        },
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "order"
+            ],
+            "label": "POST /v1/orders",
+            "kind": "request",
+            "info": "Phone → order service: one mug, 25.00"
+          },
+          {
+            "path": [
+              "order",
+              "orch"
+            ],
+            "label": "place order 7519",
+            "kind": "request",
+            "info": "Order service → checkout: place order 7519"
+          },
+          {
+            "path": [
+              "orch",
+              "stock"
+            ],
+            "label": "reserve MUG-42",
+            "kind": "request",
+            "info": "Checkout → stock service: reserve 1 of MUG-42"
+          },
+          {
+            "path": [
+              "stock",
+              "orch"
+            ],
+            "label": "409 out of stock",
+            "kind": "error",
+            "info": "Stock service → checkout: 409, none left"
+          },
+          {
+            "path": [
+              "orch",
+              "order"
+            ],
+            "label": "status CANCELLED",
+            "kind": "internal",
+            "info": "Checkout → order service: cancel order 7519"
+          },
+          {
+            "path": [
+              "order",
+              "customer"
+            ],
+            "label": "Sorry, out of stock",
+            "kind": "error",
+            "info": "Order service → phone: out of stock, nothing was charged"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "orchestrate-or-choreograph",
+    "title": "Orchestrator or events: who runs the saga?",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "The same order saga run two ways: by events on Kafka with nobody in charge, and by one orchestrator. What each costs when a step fails, when a step is added, and when support asks where an order is.",
+    "overview": {
+      "text": "The platform team proposes removing the orchestrator. Each service would react to the others' events on Kafka: one service fewer to run, and no centre that can fail. This is called **choreography**, against the **orchestration** of the first example.\n\nYou run order 6117 that way, with the same refusal from shipping. Then you put the orchestrator back and compare: who knows the flow, who runs the undos, and who can say where an order is. The customer's in-between state comes up in both.",
+      "facts": [
+        [
+          "Choreography",
+          "services react to each other's events"
+        ],
+        [
+          "Orchestration",
+          "one program calls each step"
+        ],
+        [
+          "Same saga",
+          "reserve, charge, book"
+        ],
+        [
+          "Same failure",
+          "no courier for the address"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Choreography: nobody in charge",
+        "subtitle": "Each service waits for the event before its step",
+        "show": [
+          "customer",
+          "order",
+          "bus",
+          "stock",
+          "payment",
+          "shipping"
+        ],
+        "text": "In choreography there is no orchestrator: each service listens for the event that comes before its step, does its step, and publishes what it did.\n\nThe order service saves order 6117 and publishes `OrderPlaced` to Kafka. The stock service is subscribed to it: it reserves a mug and publishes `StockReserved`. The payment service is subscribed to that, and so on down the line. Each service publishes to its own topic, and each event carries the order's id as its key.\n\nNobody sends commands. Each service decides by itself what an event means for it.",
+        "facts": [
+          [
+            "Broker",
+            "Kafka, 4 topics"
+          ],
+          [
+            "Stock listens for",
+            "OrderPlaced"
+          ],
+          [
+            "Payment listens for",
+            "StockReserved"
+          ],
+          [
+            "Shipping listens for",
+            "PaymentCharged"
+          ]
+        ],
+        "callouts": {
+          "bus": "carries events, gives no orders",
+          "stock": "reacts to OrderPlaced"
+        },
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "order"
+            ],
+            "label": "POST /v1/orders",
+            "kind": "request",
+            "info": "Phone → order service: one mug, 25.00"
+          },
+          {
+            "path": [
+              "order",
+              "bus"
+            ],
+            "label": "OrderPlaced 6117",
+            "kind": "internal",
+            "info": "Order service → Kafka: OrderPlaced, on the orders topic"
+          },
+          {
+            "path": [
+              "bus",
+              "stock"
+            ],
+            "label": "OrderPlaced 6117",
+            "kind": "internal",
+            "info": "Kafka → stock service: OrderPlaced for 6117"
+          },
+          {
+            "path": [
+              "stock",
+              "bus"
+            ],
+            "label": "StockReserved 6117",
+            "kind": "internal",
+            "info": "Stock service → Kafka: StockReserved, on the stock topic"
+          },
+          {
+            "path": [
+              "bus",
+              "payment"
+            ],
+            "label": "StockReserved 6117",
+            "kind": "internal",
+            "info": "Kafka → payment service: StockReserved for 6117"
+          }
+        ],
+        "artefact": {
+          "title": "kafka-topics.sh --list",
+          "text": "$ kafka-topics.sh --bootstrap-server 10.0.3.10:9092 --list\norders\npayments\nshipments\nstock"
+        }
+      },
+      {
+        "title": "The chain goes on, event by event",
+        "subtitle": "12:00:05: shipping publishes a refusal",
+        "focus": [
+          "bus",
+          "payment",
+          "shipping"
+        ],
+        "text": "The happy path works the same as with an orchestrator, and shipping refuses the same way: it publishes `CourierRefused`.\n\nThe payment service charges on `StockReserved` and publishes `PaymentCharged`. Shipping hears it, finds no courier for the address, and publishes `CourierRefused`.\n\nNow the question that choreography has to answer in every service: who undoes what? There is no list of undos anywhere. Each service must know which failure events concern it, and that knowledge is written into its own code.",
+        "facts": [
+          [
+            "Payment",
+            "charged 25.00, published PaymentCharged"
+          ],
+          [
+            "Shipping",
+            "no courier, published CourierRefused"
+          ],
+          [
+            "List of undos",
+            "nowhere: each service knows its own"
+          ]
+        ],
+        "callouts": {
+          "shipping": "publishes a refusal, not a command"
+        },
+        "badges": {
+          "payment": "25.00 charged",
+          "stock": "1 mug reserved"
+        },
+        "packets": [
+          {
+            "path": [
+              "payment",
+              "bus"
+            ],
+            "label": "PaymentCharged 6117",
+            "kind": "internal",
+            "info": "Payment service → Kafka: PaymentCharged, on the payments topic"
+          },
+          {
+            "path": [
+              "bus",
+              "shipping"
+            ],
+            "label": "PaymentCharged 6117",
+            "kind": "internal",
+            "info": "Kafka → shipping service: PaymentCharged for 6117"
+          },
+          {
+            "path": [
+              "shipping",
+              "bus"
+            ],
+            "label": "CourierRefused 6117",
+            "kind": "error",
+            "info": "Shipping service → Kafka: CourierRefused, no courier for the address"
+          }
+        ],
+        "artefact": {
+          "title": "The event on the shipments topic",
+          "text": "{\n  \"type\": \"CourierRefused\",\n  \"order_id\": 6117,\n  \"reason\": \"no courier for this address\",\n  \"at\": \"2026-11-13T12:00:05.204Z\"\n}"
+        }
+      },
+      {
+        "title": "Undo by events: each must know whom to hear",
+        "subtitle": "Payment refunds on CourierRefused, stock releases after it",
+        "focus": [
+          "bus",
+          "stock",
+          "payment",
+          "order"
+        ],
+        "text": "The undos run as a second chain of events, backwards, and each service has to be wired to the right failure event.\n\nThe payment service listens for `CourierRefused` and refunds. The stock service listens for `PaymentRefunded` and releases the mug. The order service listens for `StockReleased` and cancels the order. It works, and it is spread over three code bases.\n\nNow add a fraud check between payment and shipping. Shipping must listen for a new event, payment must refund on a new failure, and the three changes must be deployed in the right order. The flow is not written down anywhere. It exists only as the sum of everyone's subscriptions.",
+        "facts": [
+          [
+            "Payment refunds on",
+            "CourierRefused"
+          ],
+          [
+            "Stock releases on",
+            "PaymentRefunded"
+          ],
+          [
+            "Order cancels on",
+            "StockReleased"
+          ],
+          [
+            "Adding a step",
+            "3 services change"
+          ]
+        ],
+        "callouts": {
+          "payment": "must know shipping comes after it",
+          "stock": "must know payment comes after it"
+        },
+        "badges": {
+          "payment": "charged · refunded",
+          "stock": "reserved · released"
+        },
+        "packets": [
+          {
+            "path": [
+              "bus",
+              "payment"
+            ],
+            "label": "CourierRefused 6117",
+            "kind": "error",
+            "info": "Kafka → payment service: CourierRefused for 6117"
+          },
+          {
+            "path": [
+              "payment",
+              "bus"
+            ],
+            "label": "PaymentRefunded 6117",
+            "kind": "internal",
+            "info": "Payment service → Kafka: refunded 25.00, PaymentRefunded"
+          },
+          {
+            "path": [
+              "bus",
+              "stock"
+            ],
+            "label": "PaymentRefunded 6117",
+            "kind": "internal",
+            "info": "Kafka → stock service: PaymentRefunded for 6117"
+          },
+          {
+            "path": [
+              "stock",
+              "bus"
+            ],
+            "label": "StockReleased 6117",
+            "kind": "internal",
+            "info": "Stock service → Kafka: the mug is released, StockReleased"
+          },
+          {
+            "path": [
+              "bus",
+              "order"
+            ],
+            "label": "StockReleased 6117",
+            "kind": "internal",
+            "info": "Kafka → order service: StockReleased, so cancel 6117"
+          }
+        ],
+        "artefact": {
+          "title": "payment-service/events.js   (trimmed)",
+          "text": "await consumer.subscribe({ topics: ['stock', 'shipments'] });\n\nconst handlers = {\n  StockReserved:  (e) => charge(e.order_id),   // its step\n  CourierRefused: (e) => refund(e.order_id),   // its undo\n};"
+        }
+      },
+      {
+        "title": "Where is order 6117?",
+        "subtitle": "12:30: a customer asks, and no one place knows",
+        "focus": [
+          "customer",
+          "order",
+          "bus"
+        ],
+        "text": "When a customer asks what happened to their order, the answer is spread across four topics, and nobody is watching for an order that stops halfway.\n\nThe order service says `CANCELLED`, but not why or whether the refund went out. To tell the story, support reads every topic for events about 6117, or follows a trace through the services.\n\nWorse is the order that simply stops. If the payment service is down when `StockReserved` arrives, Kafka keeps the event until it is back, and that is fine. But if a bug makes it skip the event, nothing happens next and nothing times out: the order sits in `PENDING` and the mug stays reserved. Choreography needs a separate job that looks for orders pending too long.",
+        "facts": [
+          [
+            "Order service knows",
+            "CANCELLED, not why"
+          ],
+          [
+            "The story",
+            "in 4 topics"
+          ],
+          [
+            "A stalled order",
+            "PENDING, with no timer"
+          ],
+          [
+            "Needed",
+            "a job that finds stuck orders"
+          ]
+        ],
+        "callouts": {
+          "customer": "asks: was I refunded?",
+          "bus": "the story is spread over 4 topics"
+        },
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "order"
+            ],
+            "label": "GET /v1/orders/6117",
+            "kind": "request",
+            "info": "Phone → order service: what happened to order 6117?"
+          },
+          {
+            "path": [
+              "order",
+              "customer"
+            ],
+            "label": "200 CANCELLED",
+            "kind": "response",
+            "info": "Order service → phone: cancelled, and nothing more"
+          }
+        ],
+        "artefact": {
+          "title": "One order's story, read from four topics",
+          "text": "$ for t in orders stock payments shipments; do\n>   kafka-console-consumer.sh --bootstrap-server 10.0.3.10:9092 \\\n>     --topic $t --from-beginning --timeout-ms 5000 | grep '6117'\n> done"
+        }
+      },
+      {
+        "title": "The same saga with an orchestrator",
+        "subtitle": "One program holds the list, the progress and the undos",
+        "show": [
+          "orch"
+        ],
+        "focus": [
+          "order",
+          "orch",
+          "stock",
+          "payment",
+          "shipping"
+        ],
+        "text": "With an orchestrator, the flow is written down in one place, and so is where every order stands.\n\nIt calls each service in turn, and when shipping refuses it runs the undos from its own list. Adding a fraud check is one new entry in that list. \"Where is 6117?\" is one row in its `sagas` table. A step that never answers hits the orchestrator's timeout and is retried or compensated, so no order is forgotten.\n\nThe cost: one more service to run and keep available, and it must never lose its state. It saves progress before every call and resumes after a crash. That is the job workflow engines such as Cadence do, as the Real world step shows.",
+        "facts": [
+          [
+            "Flow",
+            "one list, in one place"
+          ],
+          [
+            "Where is 6117?",
+            "one row in sagas"
+          ],
+          [
+            "A step that never answers",
+            "timeout, retry or undo"
+          ],
+          [
+            "Cost",
+            "one more service, with durable state"
+          ]
+        ],
+        "callouts": {
+          "orch": "flow, progress and undos in one place",
+          "shipping": "refuses: the orchestrator decides"
+        },
+        "packets": [
+          {
+            "path": [
+              "order",
+              "orch"
+            ],
+            "label": "start saga 6117",
+            "kind": "request",
+            "info": "Order service → orchestrator: run the saga for 6117"
+          },
+          {
+            "path": [
+              "orch",
+              "shipping"
+            ],
+            "label": "book courier",
+            "kind": "request",
+            "info": "Orchestrator → shipping service: book a courier"
+          },
+          {
+            "path": [
+              "shipping",
+              "orch"
+            ],
+            "label": "422 no courier",
+            "kind": "error",
+            "info": "Shipping service → orchestrator: 422, no courier"
+          },
+          {
+            "path": [
+              "orch",
+              "payment"
+            ],
+            "label": "refund ch-5521",
+            "kind": "request",
+            "info": "Orchestrator → payment service: refund, key 6117:refund"
+          },
+          {
+            "path": [
+              "orch",
+              "stock"
+            ],
+            "label": "release r-881",
+            "kind": "request",
+            "info": "Orchestrator → stock service: release, key 6117:release"
+          }
+        ],
+        "artefact": {
+          "title": "psql orchestrator",
+          "text": "orchestrator=> SELECT id, status, step, updated_at FROM sagas\norchestrator->  WHERE id = 6117;\n  id  |   status    | step |         updated_at\n------+-------------+------+----------------------------\n 6117 | COMPENSATED |    3 | 2026-11-13 12:00:05.523+00\n(1 row)"
+        }
+      },
+      {
+        "title": "Which one, and what customers see either way",
+        "subtitle": "A rule of thumb, and the PENDING state",
+        "text": "Choose by how much the flow has to undo and explain: short chains of reactions suit events, long flows with undos suit an orchestrator.\n\nEvents fit two or three steps, often owned by one team, where each reaction is natural: \"when an order is paid, send the receipt\". An orchestrator fits flows with undos, timeouts and people asking where things are. Many shops use both: an orchestrator runs the order saga, and the order service publishes `OrderConfirmed` for everything that needs no undo, such as emails and analytics.\n\nEither way the customer sees the in-between state. The order stays `PENDING` with a **Processing** screen, and nothing may act on half a saga: no \"your order is on its way\" email on `PaymentCharged`.",
+        "facts": [
+          [
+            "Events fit",
+            "short chains, no undos, one team"
+          ],
+          [
+            "An orchestrator fits",
+            "undos, timeouts, many steps"
+          ],
+          [
+            "Both need",
+            "idempotent steps and retries"
+          ],
+          [
+            "Customers see",
+            "PENDING: Processing"
+          ]
+        ],
+        "callouts": {
+          "orch": "runs the saga",
+          "bus": "announces results that need no undo",
+          "customer": "sees Processing until the end"
+        },
+        "packets": [
+          {
+            "path": [
+              "orch",
+              "order"
+            ],
+            "label": "confirm 6120",
+            "kind": "internal",
+            "info": "Orchestrator → order service: saga 6120 done, confirm it"
+          },
+          {
+            "path": [
+              "order",
+              "bus"
+            ],
+            "label": "OrderConfirmed 6120",
+            "kind": "internal",
+            "info": "Order service → Kafka: OrderConfirmed, for emails and analytics"
+          }
+        ]
+      }
+    ]
+  }
+]

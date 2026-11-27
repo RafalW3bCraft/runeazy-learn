@@ -1,0 +1,418 @@
+[
+  {
+    "id": "one-page-three-models",
+    "title": "One order page, three data models",
+    "level": "associate",
+    "kind": "normal",
+    "summary": "Follow customer 318's Your orders page through normalised PostgreSQL tables, an embedded MongoDB document and a Cassandra wide row, and count what each read costs.",
+    "overview": {
+      "text": "Customer 318 opens **Your orders** on shop.example.com: her last 10 orders, three lines each, with each product's name. The data is the same in every model. What changes is its shape, and so how much work one page view is.\n\nYou follow that one page three times: put together from four normalised tables, read as ten documents that embed their lines, and read as one partition of a table keyed by customer. Then you see what each shape asks of a rename.",
+      "facts": [
+        ["Page", "last 10 orders, 3 lines each"],
+        ["Source of truth", "PostgreSQL, four tables"],
+        ["Read copies", "MongoDB documents, Cassandra wide row"],
+        ["Page views", "about 500 a second"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The question: a customer's last 10 orders",
+        "subtitle": "12:00:03: customer 318 opens Your orders",
+        "show": ["shoppers", "app", "pg"],
+        "focus": ["shoppers", "app"],
+        "text": "Before any table, write down the question. This one is asked about 500 times a second: given a customer, return her 10 newest orders with their lines and product names, in under 20 ms.\n\nIt is not the only question. Staff rename products a few times a minute, and the finance team wants orders by country once a day. But this page is the hot one, and it is the one the model has to make cheap.",
+        "facts": [
+          ["Asked by", "customer_id"],
+          ["Order", "placed_at, newest first"],
+          ["Size", "10 orders, about 30 lines"],
+          ["Target", "under 20 ms"]
+        ],
+        "callouts": { "shoppers": "orders of one customer, newest first" },
+        "packets": [
+          { "path": ["shoppers", "app"], "label": "GET /account/orders", "kind": "request", "info": "Customer 318 opens Your orders." }
+        ],
+        "artefact": {
+          "title": "The access patterns, written down first",
+          "text": "1. Your orders     by customer_id, newest 10    ~500/s   < 20 ms\n2. Rename product  by product_id                ~6/min\n3. Orders by country, this week                1/day   minutes OK"
+        }
+      },
+      {
+        "title": "Normalised: four tables, three joins",
+        "subtitle": "Each fact once, put back together on every view",
+        "focus": ["app", "pg"],
+        "text": "In PostgreSQL each fact is stored once: the customer's name in `customers`, each order in `orders`, each line in `order_items` (the many-to-many between orders and products), and each product's name in `products`.\n\nThe page is one SQL statement with three joins. The planner walks the index on `orders (customer_id, placed_at)`, then looks up the lines of each order and the product of each line. That is 71 rows, each found through an index: about 4.8 ms of work for PostgreSQL, 14 ms for the page.",
+        "facts": [
+          ["Tables", "4"],
+          ["Rows touched", "71: 1 + 10 + 30 + 30"],
+          ["Database work", "about 4.8 ms per page"]
+        ],
+        "callouts": { "pg": "nested loop: one index lookup per row" },
+        "badges": { "app": "4 tables · 71 rows" },
+        "packets": [
+          { "path": ["app", "pg"], "label": "SELECT … 3 JOINs", "kind": "request", "info": "App to PostgreSQL: one statement joining four tables." },
+          { "path": ["pg", "app"], "label": "30 lines", "kind": "response", "info": "PostgreSQL to app: the joined lines, newest order first." },
+          { "path": ["app", "shoppers"], "label": "200 · 14 ms", "kind": "response", "info": "The page, with every product's current name." }
+        ],
+        "artefact": {
+          "title": "sql/your_orders.sql",
+          "text": "SELECT o.id, o.placed_at, i.qty, i.price_cents, p.name\n  FROM orders o\n  JOIN order_items i ON i.order_id = o.id\n  JOIN products p    ON p.id = i.product_id\n  JOIN customers c   ON c.id = o.customer_id\n WHERE o.customer_id = 318\n ORDER BY o.placed_at DESC\n LIMIT 30;"
+        }
+      },
+      {
+        "title": "The cost is paid on every view",
+        "subtitle": "500 pages a second keeps four cores 60% busy",
+        "focus": ["shoppers", "app", "pg"],
+        "text": "4.8 ms is cheap once. At 500 pages a second it is 2.4 seconds of CPU every second, 60% of a four-core database, spent joining the same rows into the same shape again and again.\n\nAnd the joins only work while all four tables are on one machine. Shard orders by customer and products by id, and the page becomes several queries joined in the app. This is where a read model shaped like the page starts to pay.",
+        "facts": [
+          ["Pages", "500 a second"],
+          ["CPU", "about 60% of 4 cores"],
+          ["Page latency", "about 14 ms"]
+        ],
+        "callouts": { "pg": "same join, 500 times a second" },
+        "badges": { "pg": "CPU 60%" },
+        "packets": [
+          { "path": ["shoppers", "app", "pg"], "label": "orders of 318", "kind": "request", "info": "One page view." },
+          { "path": ["shoppers", "app", "pg"], "label": "orders of 907", "kind": "request", "info": "Another, joining the same four tables." },
+          { "path": ["pg", "app", "shoppers"], "label": "200 · 14 ms", "kind": "response", "info": "Answered, at 60% CPU." }
+        ]
+      },
+      {
+        "title": "Embedded: one document per order",
+        "subtitle": "The lines live inside the order, with a copy of each name",
+        "show": ["mongo"],
+        "focus": ["app", "mongo"],
+        "text": "In MongoDB each order is one document. Its lines are **embedded**: an array inside it, each with the product id, a copy of the product's name, the quantity and the price paid. The customer is **referenced** by `customer_id`, because she is shared by all her orders and changes on her own.\n\nAn index on `{customer_id: 1, placed_at: -1}` finds the ten documents, and each carries everything the page shows: 10 documents, no join, about 1.1 ms.",
+        "facts": [
+          ["Embedded", "lines, with product name copies"],
+          ["Referenced", "customer, by customer_id"],
+          ["Read", "10 documents, 1 index"]
+        ],
+        "callouts": { "mongo": "items embedded, customer referenced" },
+        "badges": { "app": "10 documents" },
+        "packets": [
+          { "path": ["app", "mongo"], "label": "find customer 318", "kind": "request", "info": "App to MongoDB: newest 10 orders of customer 318." },
+          { "path": ["mongo", "app"], "label": "10 documents", "kind": "response", "info": "Each order with its lines inside." }
+        ],
+        "artefact": {
+          "title": "One order document",
+          "text": "{ _id: 7731, customer_id: 318,\n  placed_at: ISODate(\"2026-11-02T09:14:00Z\"),\n  items: [\n    { product_id: 42, name: \"Stoneware mug, blue\",\n      qty: 2, price_cents: 1200 },\n    { product_id: 43, name: \"Enamel kettle 1.7 l\",\n      qty: 1, price_cents: 4200 } ] }"
+        }
+      },
+      {
+        "title": "Wide row: the page is one partition",
+        "subtitle": "Keyed by customer, sorted by time",
+        "show": ["cass"],
+        "focus": ["app", "cass"],
+        "text": "In Cassandra the table is designed for this one question. The **partition key** is `customer_id`, so all of 318's lines sit together on the same replicas. The **clustering key** starts with `placed_at` descending, so they are stored newest first.\n\nThe page is a single-partition read of the first 30 rows, already in the order the page shows them: about 0.9 ms of work, 2.4 ms for the page. Nothing is joined because everything was put together when the order was written.",
+        "facts": [
+          ["Partition key", "customer_id"],
+          ["Clustering", "placed_at DESC, order_id, line"],
+          ["Read", "1 partition, 30 rows"]
+        ],
+        "callouts": { "cass": "one partition, already sorted" },
+        "badges": { "app": "1 table · 30 rows" },
+        "packets": [
+          { "path": ["app", "cass"], "label": "WHERE customer_id = 318", "kind": "request", "info": "App to Cassandra: one partition, first 30 rows." },
+          { "path": ["cass", "app"], "label": "30 rows", "kind": "response", "info": "Rows in clustering order: newest first." },
+          { "path": ["app", "shoppers"], "label": "200 · 2.4 ms", "kind": "response", "info": "The page, about six times faster." }
+        ],
+        "artefact": {
+          "title": "/srv/shop/db/orders.cql",
+          "text": "CREATE TABLE shop.orders_by_customer (\n  customer_id bigint, placed_at timestamp,\n  order_id bigint, line int,\n  product_id bigint, product_name text, qty int,\n  PRIMARY KEY ((customer_id), placed_at, order_id, line)\n) WITH CLUSTERING ORDER BY (placed_at DESC, order_id ASC, line ASC);"
+        }
+      },
+      {
+        "title": "What each shape asks of a rename",
+        "subtitle": "One row, or one row and 1,000 copies",
+        "show": ["merchant", "kafka", "updater"],
+        "text": "Staff rename product 42. In the normalised model that is one `UPDATE` of one row, and the next page shows the new name.\n\nIn both read models the name was copied into every order that holds the product, here 1,000 of them. PostgreSQL stays the source of truth: the rename is committed there, Debezium publishes it to Kafka, and the copy updater rewrites the 1,000 copies in the read store. The reads got six times cheaper; every rename got a thousand times dearer, and for a second or two some pages show the old name.",
+        "facts": [
+          ["Normalised", "1 row per rename"],
+          ["Denormalised", "1 row + 1,000 copies"],
+          ["Copies stale", "until the updater has run"]
+        ],
+        "callouts": { "updater": "1,000 copies to rewrite", "pg": "still the source of truth" },
+        "packets": [
+          { "path": ["merchant", "app", "pg"], "label": "rename product 42", "kind": "request", "info": "One UPDATE in PostgreSQL." },
+          { "path": ["pg", "kafka", "updater"], "label": "product.renamed 42", "kind": "internal", "info": "CDC event to the copy updater." },
+          { "path": ["updater", "cass"], "label": "1,000 copies", "kind": "internal", "info": "Every order line holding product 42 is rewritten." }
+        ],
+        "artefact": {
+          "title": "What the copy updater runs, in batches of 250",
+          "text": "UPDATE shop.orders_by_customer\n   SET product_name = 'Stoneware mug, blue'\n WHERE customer_id = ? AND placed_at = ?\n   AND order_id = ? AND line = ?;"
+        }
+      }
+    ]
+  },
+  {
+    "id": "updater-down-stale-names",
+    "title": "The copy updater stops: old names stay",
+    "level": "associate",
+    "kind": "failure",
+    "summary": "A deploy breaks the copy updater for 40 minutes. Renames keep succeeding, pages stay fast, and thousands of order documents quietly keep the old product names.",
+    "overview": {
+      "text": "The order page reads embedded documents from MongoDB, and a copy updater keeps the product names in them in step with PostgreSQL. At 14:02 a deploy of the updater fails on start-up, and nobody notices: nothing on the order page errors.\n\nYou follow the next 40 minutes: renames that succeed, events that wait, copies that drift, a customer who notices before the team does, and the catch-up that fixes it. It is the update anomaly of a denormalised model, seen from production.",
+      "facts": [
+        ["Read model", "MongoDB order documents"],
+        ["Updater down", "14:02 to 14:42"],
+        ["Renames meanwhile", "about 12 a minute"],
+        ["Copies per rename", "about 1,000"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A deploy, and the updater does not start",
+        "subtitle": "14:02: the new version crashes on a missing setting",
+        "show": ["shoppers", "merchant", "app", "pg", "mongo", "kafka", "updater"],
+        "focus": ["kafka", "updater"],
+        "down": ["updater"],
+        "text": "A new version of the copy updater is deployed. It reads a setting that was renamed in the same change, throws on start-up, and the orchestrator keeps restarting it. No copies are written.\n\nNothing else notices. The order page reads MongoDB, which is healthy. Renames go to PostgreSQL, which is healthy. The only part that knows the two must agree is the one that is down.",
+        "facts": [
+          ["Time", "14:02"],
+          ["Updater", "crash-looping"],
+          ["Order page", "healthy, 3 ms"]
+        ],
+        "callouts": { "updater": "restarting, writes nothing" },
+        "packets": [
+          { "path": ["kafka", "updater"], "label": "poll", "kind": "request", "drop": true, "info": "No consumer is running: nothing reads the topic." }
+        ],
+        "artefact": {
+          "title": "kubectl get pods -l app=copy-updater",
+          "text": "NAME                            READY   STATUS             RESTARTS\ncopy-updater-6d9c7f5b8-x2kqp    0/1     CrashLoopBackOff   7"
+        }
+      },
+      {
+        "title": "Renames still succeed",
+        "subtitle": "The source of truth changes; events wait in Kafka",
+        "focus": ["merchant", "app", "pg", "kafka"],
+        "text": "Staff keep fixing product names, about 12 a minute. Each is an `UPDATE` in PostgreSQL that commits and returns at once, and Debezium publishes a `product.renamed` event to Kafka for each.\n\nKafka keeps the events. That is the good news: nothing is lost, the updater can read them later. The bad news is that nobody is reading them now, and each one stands for about 1,000 order documents that still carry the old name.",
+        "facts": [
+          ["Renames", "about 12 a minute"],
+          ["Events waiting", "grows by 12 a minute"],
+          ["Stale copies", "grows by about 200 a second"]
+        ],
+        "callouts": { "kafka": "events kept, nobody reading", "pg": "renames commit as normal" },
+        "badges": { "kafka": "lag 480" },
+        "packets": [
+          { "path": ["merchant", "app", "pg"], "label": "rename product 42", "kind": "request", "info": "One row updated in PostgreSQL." },
+          { "path": ["pg", "app", "merchant"], "label": "UPDATE 1", "kind": "response", "info": "The catalogue shows the new name." },
+          { "path": ["pg", "kafka"], "label": "product.renamed 42", "kind": "internal", "info": "The event is published, and waits." }
+        ],
+        "artefact": {
+          "title": "kafka-consumer-groups.sh --describe --group copy-updater",
+          "text": "GROUP         TOPIC                  PARTITION  CURRENT-OFFSET  LOG-END  LAG\ncopy-updater  shop.products.renamed  0          18412           18892    480\nConsumer group 'copy-updater' has no active members."
+        }
+      },
+      {
+        "title": "Pages fast, and wrong",
+        "subtitle": "Order documents still carry the old names",
+        "focus": ["shoppers", "app", "mongo"],
+        "text": "The order page reads documents that embed a copy of each product's name. Nothing rewrote those copies, so they still say \"Stonware mug\" while the catalogue says \"Stoneware mug, blue\".\n\nEvery check the team has is green: latency 3 ms, no errors, MongoDB healthy. A stale copy is not an error to any system, only a disagreement between two of them. Thirty minutes in, about 360,000 copies disagree with the source of truth.",
+        "facts": [
+          ["Page latency", "about 3 ms"],
+          ["Errors", "none"],
+          ["Stale copies at 14:32", "about 360,000"]
+        ],
+        "callouts": { "mongo": "old names in the documents", "app": "every health check green" },
+        "badges": { "app": "200 OK, old names" },
+        "packets": [
+          { "path": ["shoppers", "app", "mongo"], "label": "orders of 318", "kind": "request", "info": "A customer opens Your orders." },
+          { "path": ["mongo", "app", "shoppers"], "label": "\"Stonware mug\"", "kind": "response", "info": "Fast, and with the name the shop fixed half an hour ago." }
+        ]
+      },
+      {
+        "title": "A customer notices first",
+        "subtitle": "14:38: a support ticket about the wrong name",
+        "focus": ["shoppers", "merchant"],
+        "text": "A customer writes to support: the order page shows a product name the shop's own catalogue no longer uses. Support checks the catalogue, sees the right name, and passes it on.\n\nThe on-call engineer looks at the consumer group and finds a lag of 480 events and no members. The alert that should have caught it was on the updater's error rate, and a process that never starts reports no errors at all. The fix to the monitoring is to alert on consumer lag.",
+        "facts": [
+          ["Found by", "a customer, after 36 minutes"],
+          ["Signal that showed it", "consumer lag"],
+          ["Signal that did not", "error rate"]
+        ],
+        "callouts": { "shoppers": "sees the old name", "merchant": "the catalogue has the new one" },
+        "packets": [
+          { "path": ["shoppers", "app"], "label": "support ticket", "kind": "request", "info": "The customer reports the wrong name." },
+          { "path": ["merchant", "app", "pg"], "label": "check product 42", "kind": "request", "info": "The source of truth has the right name." },
+          { "path": ["pg", "app", "merchant"], "label": "Stoneware mug, blue", "kind": "response", "info": "So the copies are what is wrong." }
+        ],
+        "artefact": {
+          "title": "The alert that would have fired at 14:07",
+          "text": "- alert: CopyUpdaterLagging\n  expr: kafka_consumergroup_lag{group=\"copy-updater\"} > 50\n  for: 5m\n  labels: { severity: page }"
+        }
+      },
+      {
+        "title": "Roll back, and the updater catches up",
+        "subtitle": "14:42: it reads the waiting events from where it stopped",
+        "focus": ["kafka", "updater", "mongo"],
+        "text": "The deploy is rolled back and the updater starts. Its committed offset in Kafka still points at the first event it never handled, so it begins there and works forward: 480 events, about 480,000 copies, at 1,500 copies a second.\n\nEach rewrite sets the name to the event's value, so a copy rewritten twice is still right: the job is safe to repeat. A little over five minutes later the lag is 0, and the pages show the catalogue's names again.",
+        "facts": [
+          ["Events to process", "480"],
+          ["Copies to rewrite", "about 480,000"],
+          ["At 1,500 a second", "about 5 minutes 20 s"]
+        ],
+        "callouts": { "updater": "starts from its committed offset", "mongo": "names rewritten, batch by batch" },
+        "packets": [
+          { "path": ["kafka", "updater"], "label": "events 18413..", "kind": "internal", "info": "The updater reads from its last committed offset." },
+          { "path": ["updater", "mongo"], "label": "updateMany product 42", "kind": "internal", "info": "Every document holding product 42 gets the new name." },
+          { "path": ["updater", "mongo"], "label": "updateMany product 43", "kind": "internal", "info": "And the next product, and so on." }
+        ],
+        "artefact": {
+          "title": "One rewrite, in mongosh terms",
+          "text": "db.orders.updateMany(\n  { \"items.product_id\": 42 },\n  { $set: { \"items.$[i].name\": \"Stoneware mug, blue\" } },\n  { arrayFilters: [ { \"i.product_id\": 42 } ] })\n{ acknowledged: true, matchedCount: 1000, modifiedCount: 1000 }"
+        }
+      },
+      {
+        "title": "What the incident teaches",
+        "subtitle": "Copies need an owner, a lag alert and a repair",
+        "text": "Nothing was lost, because the source of truth and the event log both kept every rename. What failed was the promise that the copies follow the original, and nothing measured that promise.\n\nThree things make a denormalised model safe to run: one process that owns each kind of copy, an alert on how far behind it is, and a way to rebuild the copies from the source when something slips through, such as a nightly job that compares names and fixes the ones that differ.",
+        "facts": [
+          ["Lost data", "none"],
+          ["Wrong data", "about 40 minutes"],
+          ["Fixes", "lag alert, repair job"]
+        ],
+        "callouts": { "updater": "the owner of the copies", "kafka": "watch the lag, not the errors" },
+        "packets": [
+          { "path": ["kafka", "updater"], "label": "lag 0", "kind": "response", "info": "The updater has caught up with every event." },
+          { "path": ["shoppers", "app", "mongo"], "label": "orders of 318", "kind": "request", "info": "The page again." },
+          { "path": ["mongo", "app", "shoppers"], "label": "Stoneware mug, blue", "kind": "response", "info": "Copies and catalogue agree." }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "wrong-partition-key",
+    "title": "Keyed by order id, asked by customer",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "A Cassandra table keyed by order id cannot answer the order page without scanning every partition. The fix is a second table keyed by the question, and a second write for every order.",
+    "overview": {
+      "text": "A team moves orders to Cassandra to take load off PostgreSQL. They key the table the way they think of an order, by `order_id`, and the order detail page is fast. Then they point Your orders at it, which asks by customer.\n\nYou follow the query Cassandra refuses, the `ALLOW FILTERING` that makes it run, the timeouts that follow, and the fix used everywhere in key-based stores: one table per question. It costs a second write for every order, and a choice about keeping the two tables in step.",
+      "facts": [
+        ["Table", "shop.orders, key (order_id)"],
+        ["Question", "orders of one customer"],
+        ["Orders stored", "120,000 rows"],
+        ["Read timeout", "5,000 ms"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A table keyed the way people think",
+        "subtitle": "PRIMARY KEY ((order_id), line): perfect for one order",
+        "show": ["shoppers", "app", "cass"],
+        "focus": ["app", "cass"],
+        "text": "The first table is keyed by `order_id`, with each line as a clustering row. Showing one order is a single-partition read: the coordinator hashes 7731 to a token, goes to the replicas that own it, and reads three rows.\n\nIt looks like a good design because it mirrors the entity. But a key-based store has no general query engine behind it: it can only find rows by the key you give it. The question decides whether the key is right.",
+        "facts": [
+          ["Partition key", "order_id"],
+          ["Order detail page", "1 partition, 3 rows"],
+          ["Rows in table", "120,000"]
+        ],
+        "callouts": { "cass": "finds rows only by order_id" },
+        "packets": [
+          { "path": ["app", "cass"], "label": "WHERE order_id = 7731", "kind": "request", "info": "One order: one partition." },
+          { "path": ["cass", "app"], "label": "3 rows", "kind": "response", "info": "Fast: the key matches the question." }
+        ],
+        "artefact": {
+          "title": "The first table",
+          "text": "CREATE TABLE shop.orders (\n  order_id bigint, line int,\n  customer_id bigint, placed_at timestamp,\n  product_id bigint, product_name text, qty int,\n  PRIMARY KEY ((order_id), line));"
+        }
+      },
+      {
+        "title": "Asked by customer: refused",
+        "subtitle": "customer_id is just a column here",
+        "focus": ["app", "cass"],
+        "text": "Your orders asks for `WHERE customer_id = 318`. That column is not part of the key, so Cassandra cannot know which partitions hold the answer. It refuses the query rather than silently reading everything.\n\nThe error message offers a way out, `ALLOW FILTERING`. It is honest about the price: the query \"might involve data filtering and thus may have unpredictable performance\".",
+        "facts": [
+          ["Filter column", "customer_id, not in the key"],
+          ["Cassandra's answer", "InvalidRequest, code 2200"],
+          ["Offered way out", "ALLOW FILTERING"]
+        ],
+        "callouts": { "cass": "refuses: which partitions hold 318?" },
+        "packets": [
+          { "path": ["app", "cass"], "label": "WHERE customer_id = 318", "kind": "request", "info": "The order page's question." },
+          { "path": ["cass", "app"], "label": "InvalidRequest 2200", "kind": "error", "info": "Refused: the query would have to filter every partition." }
+        ],
+        "artefact": {
+          "title": "cqlsh",
+          "text": "cqlsh> SELECT * FROM shop.orders WHERE customer_id = 318;\nInvalidRequest: Error from server: code=2200 [Invalid query]\nmessage=\"Cannot execute this query as it might involve data\nfiltering and thus may have unpredictable performance. If you\nwant to execute this query despite the performance\nunpredictability, use ALLOW FILTERING\""
+        }
+      },
+      {
+        "title": "ALLOW FILTERING: every partition, every page",
+        "subtitle": "120,000 rows read to return 30",
+        "focus": ["shoppers", "app", "cass"],
+        "text": "With `ALLOW FILTERING` the query runs, by reading every partition on every node and keeping the rows where `customer_id = 318`. In a test with a few hundred orders it took 40 ms, and so it shipped.\n\nIn production the table holds 120,000 rows. Each page reads all of them to return 30, about 480 ms of work, and at 500 pages a second that is many times what the cluster has. Reads queue, the coordinator gives up at its read timeout, and almost every page fails.",
+        "facts": [
+          ["Rows read per page", "120,000"],
+          ["Rows returned", "30"],
+          ["Result at 500 pages/s", "CPU 100%, ReadTimeout"]
+        ],
+        "callouts": { "cass": "reads every partition for 30 rows" },
+        "badges": { "cass": "CPU 100%", "app": "5000 ms, then 504" },
+        "packets": [
+          { "path": ["shoppers", "app", "cass"], "label": "… ALLOW FILTERING", "kind": "request", "info": "Every page now scans the whole table." },
+          { "path": ["cass", "app", "shoppers"], "label": "ReadTimeout", "kind": "error", "info": "The coordinator times out waiting for the replicas." }
+        ],
+        "artefact": {
+          "title": "Cassandra's system.log",
+          "text": "INFO  [ScheduledTasks:1] 2026-11-17 12:04:10,118\nMessagingService.java:1278 - READ messages were dropped in\nlast 5000 ms: 2000 internal and 0 cross node. Mean internal\ndropped latency: 5127 ms"
+        }
+      },
+      {
+        "title": "One table per question",
+        "subtitle": "orders_by_customer: the key is what the page gives",
+        "focus": ["app", "cass"],
+        "text": "The fix is not a bigger cluster: more nodes only spread the same full scan. It is a second table whose key is what the question supplies: partition by `customer_id`, cluster by `placed_at` descending. The same data, stored a second time in the shape of this question.\n\nThe page is a single-partition read again: 30 rows, already sorted, about 2.4 ms. Each question the app asks by a different value gets a table keyed by that value.",
+        "facts": [
+          ["New table", "orders_by_customer"],
+          ["Key", "(customer_id), placed_at DESC"],
+          ["Rows read per page", "30"]
+        ],
+        "callouts": { "cass": "one table keyed for each question" },
+        "badges": { "app": "1 partition · 2.4 ms" },
+        "packets": [
+          { "path": ["app", "cass"], "label": "orders_by_customer 318", "kind": "request", "info": "The same question, now matching the key." },
+          { "path": ["cass", "app"], "label": "30 rows", "kind": "response", "info": "One partition, newest first." },
+          { "path": ["app", "shoppers"], "label": "200 · 2.4 ms", "kind": "response", "info": "The page is fast again." }
+        ]
+      },
+      {
+        "title": "The price: every order written twice",
+        "subtitle": "Two tables must agree, so writes go to both",
+        "show": ["pg"],
+        "focus": ["app", "cass", "pg"],
+        "text": "Every new order now goes into both tables. Cassandra's **logged batch** makes the two inserts all-or-nothing in the end: if the coordinator fails part-way, the batch log replays it. It is slower than two plain writes and is not isolated, so a reader may briefly see one table updated before the other.\n\nAnd every value copied into both tables, such as the product name, is now two copies to keep in step on a rename. One table per question multiplies the reads you can serve fast, and the writes you owe.",
+        "facts": [
+          ["Writes per order", "2 tables, one logged batch"],
+          ["Guarantee", "both applied eventually"],
+          ["Not given", "isolation between the two"]
+        ],
+        "callouts": { "cass": "BEGIN BATCH: both tables, or replay", "pg": "orders still land here first" },
+        "packets": [
+          { "path": ["shoppers", "app"], "label": "POST /orders", "kind": "request", "info": "Customer 318 places order 7732." },
+          { "path": ["app", "cass"], "label": "BATCH: 2 inserts", "kind": "request", "info": "One logged batch writes orders and orders_by_customer." },
+          { "path": ["cass", "app"], "label": "applied", "kind": "response", "info": "Both tables have the order." }
+        ],
+        "artefact": {
+          "title": "The write path, as a logged batch",
+          "text": "BEGIN BATCH\n  INSERT INTO shop.orders (order_id, line, customer_id, ...)\n    VALUES (7732, 1, 318, ...);\n  INSERT INTO shop.orders_by_customer (customer_id, placed_at, ...)\n    VALUES (318, '2026-11-17 12:05:00', ...);\nAPPLY BATCH;"
+        }
+      },
+      {
+        "title": "Choosing the key: the rule of thumb",
+        "subtitle": "Start from the queries, check the partition sizes",
+        "text": "Write down each question with the values it gives and the order it wants. The values become the partition key, the order becomes the clustering key. Then check two things: a partition should stay bounded (a customer with 100,000 orders may need a time bucket in the key), and the writes per change must be affordable.\n\nThe relational model let you ask anything and paid at read time. The key-based model answers only what it was built for and pays at write time. Neither is wrong; picking one without listing the questions is.",
+        "facts": [
+          ["Partition key", "the values the question gives"],
+          ["Clustering key", "the order it wants"],
+          ["Check", "partition size, writes per change"]
+        ],
+        "callouts": { "cass": "a table for each question", "pg": "any question, at read time" },
+        "packets": [
+          { "path": ["app", "cass"], "label": "orders_by_customer", "kind": "request", "info": "Fast, because it was built for this." },
+          { "path": ["app", "pg"], "label": "orders by country", "kind": "request", "info": "The ad hoc question still goes to the relational copy." }
+        ]
+      }
+    ]
+  }
+]

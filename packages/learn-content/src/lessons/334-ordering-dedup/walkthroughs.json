@@ -1,0 +1,833 @@
+[
+  {
+    "id": "baseline",
+    "title": "Two lost acks, idempotence on",
+    "summary": "6 ledger events for account-42, 2 acks lost on the network. The broker recognises both retries and the log holds no duplicates.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "6 ledger events for account-42, 2 acks lost on the network. The broker recognises both retries and the log holds no duplicates. Kafka keeps order per partition; the idempotent producer tags batches with a producer id and sequence number; the consumer dedups by event_id.",
+      "facts": [
+        [
+          "Lost acks",
+          "2"
+        ],
+        [
+          "Idempotence",
+          "on"
+        ],
+        [
+          "Duplicates",
+          "0"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Events keyed by account",
+        "subtitle": "All to ledger-2.",
+        "show": [
+          "app",
+          "api",
+          "kafka"
+        ],
+        "focus": [
+          "app",
+          "api",
+          "kafka"
+        ],
+        "text": "A transfer in the **mobile app** makes the **payments API** produce 6 ledger events for **account-42**. The key goes through murmur2 and modulo 6: every one of them lands in partition **ledger-2**, which is the only place Kafka keeps order. The producer runs with acks=all and enable.idempotence=true.",
+        "callouts": {
+          "kafka": "ledger-2"
+        },
+        "facts": [
+          [
+            "Partition",
+            "ledger-2"
+          ],
+          [
+            "Events",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Producer config",
+          "text": "acks=all\nenable.idempotence=true\nmax.in.flight.requests.per.connection=5"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "api"
+            ],
+            "label": "transfer",
+            "kind": "request",
+            "info": "One customer action."
+          },
+          {
+            "path": [
+              "api",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "Keyed by account-42."
+          }
+        ]
+      },
+      {
+        "title": "2 acks lost",
+        "subtitle": "Appended, but the producer never hears.",
+        "show": [],
+        "focus": [
+          "api",
+          "kafka"
+        ],
+        "text": "For **2** of the batches the broker appends the records and sends a response that never arrives. The producer cannot tell this from a failed write, so it retries each one after its request times out. Each retry carries producer id 4071, epoch 0 and the original sequence; the broker has that sequence among the last 5 it kept for this producer and partition, so it returns success with the original offset and appends nothing.",
+        "callouts": {
+          "api": "2 retries"
+        },
+        "facts": [
+          [
+            "Lost acks",
+            "2"
+          ],
+          [
+            "Duplicates",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Producer log",
+          "text": "Retrying batch ledger-2 seq=3 (attempt 2): timeout\nRetrying batch ledger-2 seq=4 (attempt 2): timeout"
+        },
+        "packets": [
+          {
+            "path": [
+              "api",
+              "kafka"
+            ],
+            "label": "retry",
+            "kind": "retry",
+            "info": "Same batch again."
+          },
+          {
+            "path": [
+              "kafka",
+              "api"
+            ],
+            "label": "ok",
+            "kind": "response",
+            "info": "Answered. Not appended twice."
+          }
+        ]
+      },
+      {
+        "title": "What the partition holds",
+        "subtitle": "6 records for 6 events.",
+        "show": [
+          "consumer"
+        ],
+        "focus": [
+          "kafka",
+          "consumer"
+        ],
+        "text": "ledger-2 now holds **6** records for 6 events: **0** duplicates. The **ledger consumer** fetches them in offset order and sees every record the partition holds, copies included. Order within the partition is intact either way here, because the lost acks only caused repeats, not gaps.",
+        "callouts": {
+          "consumer": "6 read"
+        },
+        "facts": [
+          [
+            "Records",
+            "6"
+          ],
+          [
+            "Duplicates",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "kafka-console-consumer, keys",
+          "text": "offset 7120 account-42 event 90311\noffset 7121 account-42 event 90312\noffset 7122 account-42 event 90313"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumer",
+              "kafka"
+            ],
+            "label": "Fetch",
+            "kind": "request",
+            "info": "In offset order."
+          },
+          {
+            "path": [
+              "kafka",
+              "consumer"
+            ],
+            "label": "6 records",
+            "kind": "response",
+            "info": "Copies included, if any."
+          }
+        ]
+      },
+      {
+        "title": "Applied once",
+        "subtitle": "ON CONFLICT (event_id) DO NOTHING.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "consumer",
+          "postgres"
+        ],
+        "text": "The consumer writes each event with **INSERT ... ON CONFLICT (event_id) DO NOTHING** in the transaction that updates the balance, then commits its offset. The 6 originals insert; **0** copies hit the unique key and change nothing. The customer’s balance is right whether the copy came from a producer retry or a consumer restart.",
+        "callouts": {
+          "postgres": "0 skipped"
+        },
+        "facts": [
+          [
+            "Applied",
+            "6"
+          ],
+          [
+            "Skipped",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "INSERT INTO ledger_entries (event_id, account, amount)\nVALUES ($1, $2, $3)\nON CONFLICT (event_id) DO NOTHING;"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumer",
+              "postgres"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Once per event_id."
+          },
+          {
+            "path": [
+              "postgres",
+              "consumer"
+            ],
+            "label": "ok",
+            "kind": "response",
+            "info": "Inserted or skipped."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Key for order, sequence for the log, event_id for the effect.",
+        "text": "The key kept account-42’s events in one partition and in order. 2 lost acks became **0** duplicates in the log because the idempotent producer’s sequence numbers let the broker drop the retries, and the unique event_id made sure the ledger booked each event once. Each layer covers a failure the others cannot see.",
+        "callouts": {
+          "kafka": "0 dups"
+        },
+        "facts": [
+          [
+            "Duplicates",
+            "0"
+          ],
+          [
+            "Booked twice",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "api",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "The next transfer."
+          },
+          {
+            "path": [
+              "consumer",
+              "postgres"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Applied once."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "off",
+    "title": "The same failures with idempotence off",
+    "summary": "The same 2 lost acks with enable.idempotence=false. Both retries are appended, and the database’s unique key has to catch them.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The same 2 lost acks with enable.idempotence=false. Both retries are appended, and the database’s unique key has to catch them. Kafka keeps order per partition; the idempotent producer tags batches with a producer id and sequence number; the consumer dedups by event_id.",
+      "facts": [
+        [
+          "Lost acks",
+          "2"
+        ],
+        [
+          "Idempotence",
+          "off"
+        ],
+        [
+          "Duplicates",
+          "2"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Events keyed by account",
+        "subtitle": "All to ledger-2.",
+        "show": [
+          "app",
+          "api",
+          "kafka"
+        ],
+        "focus": [
+          "app",
+          "api",
+          "kafka"
+        ],
+        "text": "A transfer in the **mobile app** makes the **payments API** produce 6 ledger events for **account-42**. The key goes through murmur2 and modulo 6: every one of them lands in partition **ledger-2**, which is the only place Kafka keeps order. The producer runs with acks=all and enable.idempotence=false.",
+        "callouts": {
+          "kafka": "ledger-2"
+        },
+        "facts": [
+          [
+            "Partition",
+            "ledger-2"
+          ],
+          [
+            "Events",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Producer config",
+          "text": "acks=all\nenable.idempotence=false\nmax.in.flight.requests.per.connection=5"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "api"
+            ],
+            "label": "transfer",
+            "kind": "request",
+            "info": "One customer action."
+          },
+          {
+            "path": [
+              "api",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "Keyed by account-42."
+          }
+        ]
+      },
+      {
+        "title": "2 acks lost",
+        "subtitle": "Appended, but the producer never hears.",
+        "show": [],
+        "focus": [
+          "api",
+          "kafka"
+        ],
+        "text": "For **2** of the batches the broker appends the records and sends a response that never arrives. The producer cannot tell this from a failed write, so it retries each one after its request times out. Without idempotence the retries carry nothing the broker checks, so each one is appended as new records.",
+        "callouts": {
+          "api": "2 retries"
+        },
+        "facts": [
+          [
+            "Lost acks",
+            "2"
+          ],
+          [
+            "Duplicates",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Producer log",
+          "text": "Retrying batch ledger-2 seq=3 (attempt 2): timeout\nRetrying batch ledger-2 seq=4 (attempt 2): timeout"
+        },
+        "packets": [
+          {
+            "path": [
+              "api",
+              "kafka"
+            ],
+            "label": "retry",
+            "kind": "retry",
+            "info": "Same batch again."
+          },
+          {
+            "path": [
+              "kafka",
+              "api"
+            ],
+            "label": "ok",
+            "kind": "response",
+            "info": "Appended again."
+          }
+        ]
+      },
+      {
+        "title": "What the partition holds",
+        "subtitle": "8 records for 6 events.",
+        "show": [
+          "consumer"
+        ],
+        "focus": [
+          "kafka",
+          "consumer"
+        ],
+        "text": "ledger-2 now holds **8** records for 6 events: **2** duplicates. The **ledger consumer** fetches them in offset order and sees every record the partition holds, copies included. Order within the partition is intact either way here, because the lost acks only caused repeats, not gaps.",
+        "callouts": {
+          "consumer": "8 read"
+        },
+        "facts": [
+          [
+            "Records",
+            "8"
+          ],
+          [
+            "Duplicates",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "kafka-console-consumer, keys",
+          "text": "offset 7120 account-42 event 90311\noffset 7121 account-42 event 90312\noffset 7122 account-42 event 90313"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumer",
+              "kafka"
+            ],
+            "label": "Fetch",
+            "kind": "request",
+            "info": "In offset order."
+          },
+          {
+            "path": [
+              "kafka",
+              "consumer"
+            ],
+            "label": "8 records",
+            "kind": "response",
+            "info": "Copies included, if any."
+          }
+        ]
+      },
+      {
+        "title": "Applied once",
+        "subtitle": "ON CONFLICT (event_id) DO NOTHING.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "consumer",
+          "postgres"
+        ],
+        "text": "The consumer writes each event with **INSERT ... ON CONFLICT (event_id) DO NOTHING** in the transaction that updates the balance, then commits its offset. The 6 originals insert; **2** copies hit the unique key and change nothing. The customer’s balance is right whether the copy came from a producer retry or a consumer restart.",
+        "callouts": {
+          "postgres": "2 skipped"
+        },
+        "facts": [
+          [
+            "Applied",
+            "6"
+          ],
+          [
+            "Skipped",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "INSERT INTO ledger_entries (event_id, account, amount)\nVALUES ($1, $2, $3)\nON CONFLICT (event_id) DO NOTHING;"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumer",
+              "postgres"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Once per event_id."
+          },
+          {
+            "path": [
+              "postgres",
+              "consumer"
+            ],
+            "label": "ok",
+            "kind": "response",
+            "info": "Inserted or skipped."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Key for order, sequence for the log, event_id for the effect.",
+        "text": "The key kept account-42’s events in one partition and in order. 2 lost acks became **2** duplicates in the log because nothing let the broker recognise a retry, and the unique event_id made sure the ledger booked each event once. Each layer covers a failure the others cannot see.",
+        "callouts": {
+          "kafka": "2 dups"
+        },
+        "facts": [
+          [
+            "Duplicates",
+            "2"
+          ],
+          [
+            "Booked twice",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "api",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "The next transfer."
+          },
+          {
+            "path": [
+              "consumer",
+              "postgres"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Applied once."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "restart",
+    "title": "A consumer restart on top",
+    "summary": "Idempotence on and 2 lost acks, then the ledger consumer is killed before committing. The log has no copies, but the consumer still sees events twice.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Idempotence on and 2 lost acks, then the ledger consumer is killed before committing. The log has no copies, but the consumer still sees events twice. Kafka keeps order per partition; the idempotent producer tags batches with a producer id and sequence number; the consumer dedups by event_id.",
+      "facts": [
+        [
+          "Lost acks",
+          "2"
+        ],
+        [
+          "Idempotence",
+          "on"
+        ],
+        [
+          "Duplicates",
+          "0"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Events keyed by account",
+        "subtitle": "All to ledger-2.",
+        "show": [
+          "app",
+          "api",
+          "kafka"
+        ],
+        "focus": [
+          "app",
+          "api",
+          "kafka"
+        ],
+        "text": "A transfer in the **mobile app** makes the **payments API** produce 6 ledger events for **account-42**. The key goes through murmur2 and modulo 6: every one of them lands in partition **ledger-2**, which is the only place Kafka keeps order. The producer runs with acks=all and enable.idempotence=true.",
+        "callouts": {
+          "kafka": "ledger-2"
+        },
+        "facts": [
+          [
+            "Partition",
+            "ledger-2"
+          ],
+          [
+            "Events",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Producer config",
+          "text": "acks=all\nenable.idempotence=true\nmax.in.flight.requests.per.connection=5"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "api"
+            ],
+            "label": "transfer",
+            "kind": "request",
+            "info": "One customer action."
+          },
+          {
+            "path": [
+              "api",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "Keyed by account-42."
+          }
+        ]
+      },
+      {
+        "title": "2 acks lost",
+        "subtitle": "Appended, but the producer never hears.",
+        "show": [],
+        "focus": [
+          "api",
+          "kafka"
+        ],
+        "text": "For **2** of the batches the broker appends the records and sends a response that never arrives. The producer cannot tell this from a failed write, so it retries each one after its request times out. Each retry carries producer id 4071, epoch 0 and the original sequence; the broker has that sequence among the last 5 it kept for this producer and partition, so it returns success with the original offset and appends nothing.",
+        "callouts": {
+          "api": "2 retries"
+        },
+        "facts": [
+          [
+            "Lost acks",
+            "2"
+          ],
+          [
+            "Duplicates",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Producer log",
+          "text": "Retrying batch ledger-2 seq=3 (attempt 2): timeout\nRetrying batch ledger-2 seq=4 (attempt 2): timeout"
+        },
+        "packets": [
+          {
+            "path": [
+              "api",
+              "kafka"
+            ],
+            "label": "retry",
+            "kind": "retry",
+            "info": "Same batch again."
+          },
+          {
+            "path": [
+              "kafka",
+              "api"
+            ],
+            "label": "ok",
+            "kind": "response",
+            "info": "Answered. Not appended twice."
+          }
+        ]
+      },
+      {
+        "title": "What the partition holds",
+        "subtitle": "6 records for 6 events.",
+        "show": [
+          "consumer"
+        ],
+        "focus": [
+          "kafka",
+          "consumer"
+        ],
+        "text": "ledger-2 now holds **6** records for 6 events: **0** duplicates. The **ledger consumer** fetches them in offset order and sees every record the partition holds, copies included. Order within the partition is intact either way here, because the lost acks only caused repeats, not gaps.",
+        "callouts": {
+          "consumer": "6 read"
+        },
+        "facts": [
+          [
+            "Records",
+            "6"
+          ],
+          [
+            "Duplicates",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "kafka-console-consumer, keys",
+          "text": "offset 7120 account-42 event 90311\noffset 7121 account-42 event 90312\noffset 7122 account-42 event 90313"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumer",
+              "kafka"
+            ],
+            "label": "Fetch",
+            "kind": "request",
+            "info": "In offset order."
+          },
+          {
+            "path": [
+              "kafka",
+              "consumer"
+            ],
+            "label": "6 records",
+            "kind": "response",
+            "info": "Copies included, if any."
+          }
+        ]
+      },
+      {
+        "title": "Applied once",
+        "subtitle": "ON CONFLICT (event_id) DO NOTHING.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "consumer",
+          "postgres"
+        ],
+        "text": "The consumer writes each event with **INSERT ... ON CONFLICT (event_id) DO NOTHING** in the transaction that updates the balance, then commits its offset. The 6 originals insert; **0** copies hit the unique key and change nothing. The customer’s balance is right whether the copy came from a producer retry or a consumer restart.",
+        "callouts": {
+          "postgres": "0 skipped"
+        },
+        "facts": [
+          [
+            "Applied",
+            "6"
+          ],
+          [
+            "Skipped",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "INSERT INTO ledger_entries (event_id, account, amount)\nVALUES ($1, $2, $3)\nON CONFLICT (event_id) DO NOTHING;"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumer",
+              "postgres"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Once per event_id."
+          },
+          {
+            "path": [
+              "postgres",
+              "consumer"
+            ],
+            "label": "ok",
+            "kind": "response",
+            "info": "Inserted or skipped."
+          }
+        ]
+      },
+      {
+        "title": "Killed before commitSync",
+        "subtitle": "At-least-once on the read side.",
+        "show": [],
+        "focus": [
+          "consumer",
+          "kafka",
+          "postgres"
+        ],
+        "text": "The consumer pod is killed after inserting offsets 7120 to 7125 and before **commitSync**. Its partition moves to another member, which starts from the committed offset, **7120**, and reads all six events again. The idempotent producer cannot help here: the log has one copy of each, the consumer simply read it twice. The six INSERTs hit ON CONFLICT (event_id) and do nothing.",
+        "callouts": {
+          "consumer": "restarted"
+        },
+        "facts": [
+          [
+            "Committed offset",
+            "7120"
+          ],
+          [
+            "Re-read",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Consumer log",
+          "text": "Setting offset for partition ledger-2 to the committed offset 7120\nskipped 6 events already in ledger_entries"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumer",
+              "kafka"
+            ],
+            "label": "Fetch 7120",
+            "kind": "retry",
+            "info": "From the committed offset."
+          },
+          {
+            "path": [
+              "consumer",
+              "postgres"
+            ],
+            "label": "no-op",
+            "kind": "response",
+            "info": "Already booked, skipped."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Key for order, sequence for the log, event_id for the effect.",
+        "text": "The key kept account-42’s events in one partition and in order. 2 lost acks became **0** duplicates in the log because the idempotent producer’s sequence numbers let the broker drop the retries, and the unique event_id made sure the ledger booked each event once. Each layer covers a failure the others cannot see.",
+        "callouts": {
+          "kafka": "0 dups"
+        },
+        "facts": [
+          [
+            "Duplicates",
+            "0"
+          ],
+          [
+            "Booked twice",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "api",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "The next transfer."
+          },
+          {
+            "path": [
+              "consumer",
+              "postgres"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "Applied once."
+          }
+        ]
+      }
+    ]
+  }
+]

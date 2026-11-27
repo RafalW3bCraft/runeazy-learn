@@ -1,0 +1,765 @@
+[
+  {
+    "id": "rate-limit-counter",
+    "part": "pop1",
+    "level": "associate",
+    "title": "Inside the PoP: a counter per address",
+    "summary": "Watch the Frankfurt PoP count requests per address in one-minute windows, let a shopper through and turn a bot away with a 429.",
+    "boxes": [
+      {
+        "id": "counts",
+        "kind": "table",
+        "label": "Counters: address to requests this minute",
+        "cols": [
+          "address",
+          "count"
+        ]
+      },
+      {
+        "id": "req",
+        "kind": "vars",
+        "label": "The request being checked"
+      },
+      {
+        "id": "bot",
+        "kind": "meter",
+        "label": "The bot's requests this minute",
+        "max": 60,
+        "unit": "of 60"
+      }
+    ],
+    "code": {
+      "title": "edge/ratelimit.js",
+      "lang": "javascript",
+      "text": "const LIMIT = 60          // requests\nconst WINDOW = 60_000     // ms\nconst counts = new Map()  // ip -> { start, n }\n\nfunction check(ip, now) {\n  let c = counts.get(ip)\n  if (!c || now - c.start >= WINDOW) {\n    c = { start: now, n: 0 }   // a new minute\n    counts.set(ip, c)\n  }\n  c.n++\n  if (c.n > LIMIT) {\n    return { status: 429, retryAfter:\n      Math.ceil((c.start + WINDOW - now) / 1000) }\n  }\n  return null                  // pass it on\n}"
+    },
+    "real": {
+      "label": "Cloudflare docs: rate limiting rule parameters",
+      "url": "https://developers.cloudflare.com/waf/rate-limiting-rules/parameters/",
+      "text": "Real rate limiting rules choose what to count by (the IP, a header, a cookie), the period, the number of requests, and what to do once a client is over: block, challenge or log."
+    },
+    "steps": [
+      {
+        "title": "A shopper's first request",
+        "text": "A request for /basket arrives from 81.2.69.160, a shopper. There is no counter for that address yet, so a new one-minute window starts with a count of 1.",
+        "set": {
+          "req": [
+            {
+              "id": "ip",
+              "text": "ip",
+              "sub": "81.2.69.160"
+            },
+            {
+              "id": "path",
+              "text": "path",
+              "sub": "/basket"
+            }
+          ],
+          "counts": [
+            {
+              "id": "shop",
+              "text": "81.2.69.160",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "shop"
+        ],
+        "line": [
+          6,
+          10
+        ]
+      },
+      {
+        "title": "Far under the limit",
+        "text": "1 is not more than 60, so check returns nothing and the request goes on to the origin. A shopper sends about 10 requests a minute and never comes near the limit.",
+        "hi": [
+          "shop"
+        ],
+        "line": 15,
+        "flow": [
+          {
+            "from": "counts",
+            "to": "req",
+            "label": "1 of 60: pass",
+            "kind": "answer"
+          }
+        ]
+      },
+      {
+        "title": "A bot starts sending",
+        "text": "198.51.100.23 is one of the flood's bots. Its first request starts a window of its own. Each address is counted on its own, so the bot cannot use up a shopper's allowance.",
+        "set": {
+          "req": [
+            {
+              "id": "ip",
+              "text": "ip",
+              "sub": "198.51.100.23"
+            },
+            {
+              "id": "path",
+              "text": "path",
+              "sub": "/search?q=x7f3"
+            }
+          ],
+          "counts": [
+            {
+              "id": "shop",
+              "text": "81.2.69.160",
+              "sub": "1"
+            },
+            {
+              "id": "bot",
+              "text": "198.51.100.23",
+              "sub": "1"
+            }
+          ],
+          "bot": 1
+        },
+        "hi": [
+          "bot"
+        ],
+        "line": [
+          6,
+          10
+        ]
+      },
+      {
+        "title": "60 requests in 120 ms",
+        "text": "At 500 requests a second, the bot reaches 60 in about a tenth of a second. Every one of them is passed on: the limit allows 60 a minute from anyone.",
+        "set": {
+          "counts": [
+            {
+              "id": "shop",
+              "text": "81.2.69.160",
+              "sub": "1"
+            },
+            {
+              "id": "bot",
+              "text": "198.51.100.23",
+              "sub": "60"
+            }
+          ],
+          "bot": 60
+        },
+        "hi": [
+          "bot"
+        ],
+        "line": 10
+      },
+      {
+        "title": "The 61st gets a 429",
+        "text": "The 61st request is over the limit. The PoP answers 429 Too Many Requests itself, with Retry-After: 60. The origin never sees it.",
+        "set": {
+          "counts": [
+            {
+              "id": "shop",
+              "text": "81.2.69.160",
+              "sub": "1"
+            },
+            {
+              "id": "bot",
+              "text": "198.51.100.23",
+              "sub": "61"
+            }
+          ]
+        },
+        "bad": [
+          "bot"
+        ],
+        "line": [
+          11,
+          13
+        ],
+        "flow": [
+          {
+            "from": "counts",
+            "to": "req",
+            "label": "61 of 60: 429",
+            "kind": "answer"
+          }
+        ]
+      },
+      {
+        "title": "The rest of the minute",
+        "text": "For the rest of the minute every request from the bot is answered 429 at the edge, about 29,940 of them. Then a new window starts, it gets 60 more, and is stopped again: one request a second gets through.",
+        "set": {
+          "counts": [
+            {
+              "id": "shop",
+              "text": "81.2.69.160",
+              "sub": "4"
+            },
+            {
+              "id": "bot",
+              "text": "198.51.100.23",
+              "sub": "30,000"
+            }
+          ]
+        },
+        "bad": [
+          "bot"
+        ],
+        "hi": [
+          "shop"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      }
+    ]
+  },
+  {
+    "id": "waf-anomaly-score",
+    "part": "pop2",
+    "level": "associate",
+    "title": "Inside the WAF: rules add up a score",
+    "summary": "Follow one probe and one real search through managed rules that each add to a score, and see where a strict level turns a search into a false positive.",
+    "boxes": [
+      {
+        "id": "rules",
+        "kind": "list",
+        "label": "Managed rules, in order",
+        "ends": [
+          "first",
+          "last"
+        ]
+      },
+      {
+        "id": "req",
+        "kind": "vars",
+        "label": "The request's parts"
+      },
+      {
+        "id": "score",
+        "kind": "meter",
+        "label": "Anomaly score (block at 5)",
+        "max": 10,
+        "unit": "points"
+      }
+    ],
+    "code": {
+      "title": "edge/waf.js",
+      "lang": "javascript",
+      "text": "const THRESHOLD = 5\n\nfunction inspect(req, rules, level) {\n  let score = 0\n  const hits = []\n  for (const rule of rules) {\n    if (rule.level > level) continue  // stricter\n    for (const value of req.args) {\n      if (rule.test(value)) {\n        score += rule.points          // 5 = critical\n        hits.push(rule.id)\n      }\n    }\n  }\n  if (score >= THRESHOLD) {\n    log(req, hits, score)\n    return { status: 403 }\n  }\n  return null\n}"
+    },
+    "real": {
+      "label": "OWASP Core Rule Set: anomaly scoring",
+      "url": "https://coreruleset.org/docs/2-how-crs-works/2-1-anomaly_scoring/",
+      "text": "The OWASP Core Rule Set, the base of many managed rule sets, scores each matching rule and blocks a request once its total reaches a threshold, 5 by default for inbound requests."
+    },
+    "steps": [
+      {
+        "title": "A probe arrives",
+        "text": "The scanner asks for /products?id=42' OR 1=1. The WAF takes the request apart: the path, the headers, and each parameter. Here the one parameter that matters is id.",
+        "set": {
+          "req": [
+            {
+              "id": "arg",
+              "text": "id",
+              "sub": "42' OR 1=1"
+            },
+            {
+              "id": "lvl",
+              "text": "level",
+              "sub": "1"
+            }
+          ],
+          "rules": [
+            {
+              "id": "r1",
+              "text": "SQLi: libinjection",
+              "sub": "level 1, 5"
+            },
+            {
+              "id": "r2",
+              "text": "XSS: script tags",
+              "sub": "level 1, 5"
+            },
+            {
+              "id": "r3",
+              "text": "SQLi: quote + word",
+              "sub": "level 3, 5"
+            }
+          ],
+          "score": 0
+        },
+        "hi": [
+          "arg"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "A critical rule matches",
+        "text": "The first SQL injection rule recognises the quote, OR and the comparison as SQL. It is a critical rule, worth 5 points.",
+        "set": {
+          "score": 5
+        },
+        "hi": [
+          "r1",
+          "arg"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "5 points: blocked with a 403",
+        "text": "The score reaches the threshold, so the request is logged with the rules that matched and answered 403 at the edge. The app never sees it.",
+        "bad": [
+          "arg"
+        ],
+        "line": [
+          15,
+          17
+        ],
+        "flow": [
+          {
+            "from": "score",
+            "to": "req",
+            "label": "5 of 5: 403",
+            "kind": "answer"
+          }
+        ]
+      },
+      {
+        "title": "A real search, at level 1",
+        "text": "A shopper searches for O'Neill boots. At level 1, libinjection does not read it as SQL, and the level 3 rule is skipped. The score stays 0 and the search passes.",
+        "set": {
+          "req": [
+            {
+              "id": "arg2",
+              "text": "q",
+              "sub": "O'Neill boots"
+            },
+            {
+              "id": "lvl",
+              "text": "level",
+              "sub": "1"
+            }
+          ],
+          "score": 0
+        },
+        "hi": [
+          "arg2"
+        ],
+        "line": [
+          7,
+          7
+        ]
+      },
+      {
+        "title": "The same search, at level 3",
+        "text": "The team turns the level up to 3. Now the stricter rule runs too: a quote followed by letters can be SQL, so it matches and adds 5 points.",
+        "set": {
+          "req": [
+            {
+              "id": "arg2",
+              "text": "q",
+              "sub": "O'Neill boots"
+            },
+            {
+              "id": "lvl",
+              "text": "level",
+              "sub": "3"
+            }
+          ],
+          "score": 5
+        },
+        "hi": [
+          "r3",
+          "lvl"
+        ],
+        "line": [
+          6,
+          11
+        ]
+      },
+      {
+        "title": "A false positive",
+        "text": "The search scores 5 and gets a 403, the same answer as the probe. Nothing in the counts says one was an attack and the other a customer. Only reading what was blocked does.",
+        "bad": [
+          "arg2"
+        ],
+        "line": [
+          15,
+          17
+        ],
+        "flow": [
+          {
+            "from": "score",
+            "to": "req",
+            "label": "5 of 5: 403",
+            "kind": "answer"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "syn-cookies",
+    "part": "pop3",
+    "level": "professional",
+    "title": "Inside the PoP: SYN cookies",
+    "summary": "See why a SYN flood fills a server's table of half-open connections, and how a SYN cookie answers each SYN without keeping anything.",
+    "boxes": [
+      {
+        "id": "table",
+        "kind": "table",
+        "label": "Half-open connections (SYN backlog)",
+        "cols": [
+          "client",
+          "state"
+        ]
+      },
+      {
+        "id": "fill",
+        "kind": "meter",
+        "label": "Backlog used",
+        "max": 4,
+        "unit": "slots"
+      },
+      {
+        "id": "pkt",
+        "kind": "vars",
+        "label": "The packet and the cookie"
+      }
+    ],
+    "code": {
+      "title": "edge/tcp.js (simplified)",
+      "lang": "javascript",
+      "text": "function onSyn(pkt, cookies) {\n  if (!cookies) {\n    if (backlog.size >= MAX) return  // dropped\n    backlog.set(pkt.src, 'SYN-RECV')\n    return synAck(pkt, randomSeq())\n  }\n  // keep nothing: the state rides in the number\n  const seq = hash(secret, pkt.src, pkt.dst,\n                   minute()) + mss(pkt)\n  return synAck(pkt, seq)\n}\n\nfunction onAck(pkt) {\n  const seq = pkt.ack - 1\n  if (!validCookie(seq, pkt.src, pkt.dst)) return\n  open(pkt.src)                  // a real client\n}"
+    },
+    "real": {
+      "label": "Linux kernel: tcp_syncookies",
+      "url": "https://docs.kernel.org/networking/ip-sysctl.html",
+      "text": "Linux sends SYN cookies when the SYN backlog of a socket overflows, controlled by net.ipv4.tcp_syncookies. The kernel docs describe the setting and its trade-offs."
+    },
+    "steps": [
+      {
+        "title": "A normal handshake",
+        "text": "A shopper's browser sends SYN. The server stores a half-open entry, sends SYN-ACK, and waits for the ACK that finishes the handshake.",
+        "set": {
+          "pkt": [
+            {
+              "id": "syn",
+              "text": "SYN from",
+              "sub": "81.2.69.160"
+            }
+          ],
+          "table": [
+            {
+              "id": "s1",
+              "text": "81.2.69.160",
+              "sub": "SYN-RECV"
+            }
+          ],
+          "fill": 1
+        },
+        "hi": [
+          "s1"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Spoofed SYNs fill the table",
+        "text": "A SYN flood sends SYNs from fake addresses. Each one takes a slot, and no ACK will ever come to free it. The table here has 4 slots; a real one has thousands, and the flood sends millions a second.",
+        "set": {
+          "table": [
+            {
+              "id": "s1",
+              "text": "81.2.69.160",
+              "sub": "SYN-RECV"
+            },
+            {
+              "id": "f1",
+              "text": "203.0.113.1 (fake)",
+              "sub": "SYN-RECV"
+            },
+            {
+              "id": "f2",
+              "text": "203.0.113.2 (fake)",
+              "sub": "SYN-RECV"
+            },
+            {
+              "id": "f3",
+              "text": "203.0.113.3 (fake)",
+              "sub": "SYN-RECV"
+            }
+          ],
+          "fill": 4
+        },
+        "bad": [
+          "f1",
+          "f2",
+          "f3"
+        ],
+        "line": 4
+      },
+      {
+        "title": "A real shopper is turned away",
+        "text": "The next shopper's SYN finds the table full and is dropped. The server is idle, its link has room, and yet nobody new can connect.",
+        "set": {
+          "pkt": [
+            {
+              "id": "syn2",
+              "text": "SYN from",
+              "sub": "81.2.69.200"
+            }
+          ]
+        },
+        "bad": [
+          "syn2"
+        ],
+        "line": 3
+      },
+      {
+        "title": "With cookies, nothing is stored",
+        "text": "With SYN cookies on, the server keeps no entry. It puts what it needs to remember into the sequence number of its SYN-ACK: a keyed hash of the two addresses and the minute, plus the client's packet size.",
+        "set": {
+          "table": [],
+          "fill": 0,
+          "pkt": [
+            {
+              "id": "syn2",
+              "text": "SYN from",
+              "sub": "81.2.69.200"
+            },
+            {
+              "id": "seq",
+              "text": "cookie seq",
+              "sub": "hash(...) + mss"
+            }
+          ]
+        },
+        "hi": [
+          "seq"
+        ],
+        "line": [
+          7,
+          10
+        ]
+      },
+      {
+        "title": "Fake SYNs cost nothing",
+        "text": "The SYN-ACKs to fake addresses go nowhere and nothing waits for them. Millions of SYNs a second now cost a hash each, and the table stays empty.",
+        "set": {
+          "pkt": [
+            {
+              "id": "f1",
+              "text": "SYN from",
+              "sub": "203.0.113.1 (fake)"
+            },
+            {
+              "id": "seq",
+              "text": "cookie seq",
+              "sub": "hash(...) + mss"
+            }
+          ]
+        },
+        "hi": [
+          "f1"
+        ],
+        "line": 10
+      },
+      {
+        "title": "A real ACK proves itself",
+        "text": "The shopper's ACK carries the cookie back, plus one. The server checks the hash with its secret; it matches, so the connection opens, with no entry ever stored for the half-open stage.",
+        "set": {
+          "table": [
+            {
+              "id": "e1",
+              "text": "81.2.69.200",
+              "sub": "ESTABLISHED"
+            }
+          ],
+          "fill": 0
+        },
+        "hi": [
+          "e1"
+        ],
+        "line": [
+          13,
+          16
+        ]
+      }
+    ]
+  },
+  {
+    "id": "origin-allowlist",
+    "part": "origin",
+    "level": "professional",
+    "title": "Inside the origin: a firewall for the edge",
+    "summary": "Follow packets through the origin's firewall when only the edge may connect, and see why it stops an HTTP flood but not a full link.",
+    "boxes": [
+      {
+        "id": "chain",
+        "kind": "list",
+        "label": "iptables INPUT chain, in order",
+        "ends": [
+          "first",
+          "last"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "pkt",
+        "kind": "vars",
+        "label": "The packet arriving"
+      },
+      {
+        "id": "link",
+        "kind": "meter",
+        "label": "Origin link in use",
+        "max": 10,
+        "unit": "Gbps"
+      }
+    ],
+    "code": {
+      "title": "/etc/iptables/rules.v4",
+      "lang": "bash",
+      "text": "*filter\n:INPUT DROP [0:0]\n-A INPUT -i lo -j ACCEPT\n-A INPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT\n# the edge's published ranges, and only them\n-A INPUT -p tcp --dport 443 -s 173.245.48.0/20 -j ACCEPT\n-A INPUT -p tcp --dport 443 -s 103.21.244.0/22 -j ACCEPT\n# everything else falls to the policy: DROP\nCOMMIT"
+    },
+    "real": {
+      "label": "Cloudflare: IP ranges",
+      "url": "https://www.cloudflare.com/ips/",
+      "text": "Cloudflare publishes the address ranges its edge connects from, so an origin can accept only those. The same is possible with other providers' published ranges."
+    },
+    "steps": [
+      {
+        "title": "A request from the edge",
+        "text": "A SYN arrives on port 443 from 173.245.48.10, an address in the edge's range. The rules are read top to bottom; the first one that matches decides.",
+        "set": {
+          "pkt": [
+            {
+              "id": "p1",
+              "text": "from",
+              "sub": "173.245.48.10:443"
+            }
+          ],
+          "chain": [
+            {
+              "id": "lo",
+              "text": "lo: ACCEPT"
+            },
+            {
+              "id": "est",
+              "text": "ESTABLISHED: ACCEPT"
+            },
+            {
+              "id": "cf1",
+              "text": "173.245.48.0/20: ACCEPT"
+            },
+            {
+              "id": "cf2",
+              "text": "103.21.244.0/22: ACCEPT"
+            },
+            {
+              "id": "pol",
+              "text": "policy: DROP"
+            }
+          ],
+          "link": 0.6
+        },
+        "hi": [
+          "p1"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "It matches the edge's range",
+        "text": "The third rule matches: tcp, port 443, from 173.245.48.0/20. The packet is accepted, the handshake finishes, and NGINX gets a real shopper's request.",
+        "hi": [
+          "cf1"
+        ],
+        "line": 6
+      },
+      {
+        "title": "A bot that knows the address",
+        "text": "A bot sends a SYN to the leaked address from 198.51.100.23. No rule matches it, so it falls to the chain's policy, DROP. No connection, so no HTTP request: an HTTP flood stops here.",
+        "set": {
+          "pkt": [
+            {
+              "id": "p2",
+              "text": "from",
+              "sub": "198.51.100.23:443"
+            }
+          ]
+        },
+        "bad": [
+          "p2"
+        ],
+        "hi": [
+          "pol"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Two million drops a second",
+        "text": "Dropping a SYN is cheap for the kernel. 2 million of them a second add about 1 Gbps on the link, and the app's 8,000 a second of room is left for the edge's requests.",
+        "set": {
+          "link": 1.6
+        },
+        "hi": [
+          "pol"
+        ],
+        "line": 8
+      },
+      {
+        "title": "A flood of packets instead",
+        "text": "The attacker switches to 1,200 Gbps of UDP junk. The firewall would drop every packet, but the link carries only 10 Gbps, and it is full before a single rule runs.",
+        "set": {
+          "pkt": [
+            {
+              "id": "p3",
+              "text": "UDP from",
+              "sub": "many addresses"
+            }
+          ],
+          "link": 10
+        },
+        "bad": [
+          "p3"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Why the address must be gone",
+        "text": "Real requests from the edge wait in the same full link and are lost. A firewall decides about packets that arrive; only an origin with no public address, reached through a tunnel, has nothing to fill.",
+        "set": {
+          "pkt": [
+            {
+              "id": "p3",
+              "text": "UDP from",
+              "sub": "many addresses"
+            },
+            {
+              "id": "p1",
+              "text": "from",
+              "sub": "173.245.48.10:443"
+            }
+          ]
+        },
+        "bad": [
+          "p1"
+        ],
+        "line": [
+          6,
+          7
+        ]
+      }
+    ]
+  }
+]

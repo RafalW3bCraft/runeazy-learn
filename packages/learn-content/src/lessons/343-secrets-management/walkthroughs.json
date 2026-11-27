@@ -1,0 +1,814 @@
+[
+  {
+    "id": "baseline",
+    "title": "Six pods, six logins, one leak",
+    "summary": "6 orders pods each get their own PostgreSQL login from Vault. One leaks; revoking its lease locks out 1 pod.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "6 orders pods each get their own PostgreSQL login from Vault. One leaks; revoking its lease locks out 1 pod. Vault’s database secrets engine creates a PostgreSQL login per pod with a lease, so a leaked credential can be revoked on its own.",
+      "facts": [
+        [
+          "Pods",
+          "6"
+        ],
+        [
+          "Credentials",
+          "per pod"
+        ],
+        [
+          "Locked out",
+          "1"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Log in as the pod",
+        "subtitle": "Service account token, TokenReview.",
+        "show": [
+          "pods",
+          "agent",
+          "vault",
+          "k8s"
+        ],
+        "focus": [
+          "agent",
+          "vault",
+          "k8s"
+        ],
+        "text": "Each of the **6 orders pods** runs a **Vault Agent** sidecar. It sends the pod’s service account token to auth/kubernetes/login; **Vault** asks the **Kubernetes API** with a TokenReview whether the token is valid and for whom, and maps shop/orders to the orders policy. The agent gets a Vault token valid for an hour.",
+        "callouts": {
+          "vault": "policy orders"
+        },
+        "facts": [
+          [
+            "Auth method",
+            "kubernetes"
+          ],
+          [
+            "Policy",
+            "orders"
+          ]
+        ],
+        "artefact": {
+          "title": "Vault audit, simplified",
+          "text": "auth/kubernetes/login role=orders\n  sa=orders ns=shop -> policies=[orders] ttl=1h"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault",
+              "k8s"
+            ],
+            "label": "login",
+            "kind": "request",
+            "info": "The pod’s token, checked by Kubernetes."
+          },
+          {
+            "path": [
+              "vault",
+              "agent"
+            ],
+            "label": "token",
+            "kind": "response",
+            "info": "A Vault token for the orders policy."
+          }
+        ]
+      },
+      {
+        "title": "A login per pod",
+        "subtitle": "6 roles, 6 leases.",
+        "show": [
+          "pg"
+        ],
+        "focus": [
+          "agent",
+          "vault",
+          "pg"
+        ],
+        "text": "Each agent reads **database/creds/orders**. Vault runs the role’s creation statements in **PostgreSQL**: a new login role per pod with a random password, VALID UNTIL the lease’s expiry. **6** pods, **6** logins and **6** leases of an hour. The agent renders the username and password into a file the app reads.",
+        "callouts": {
+          "pg": "6 roles"
+        },
+        "facts": [
+          [
+            "Leases",
+            "6"
+          ],
+          [
+            "Login roles",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Vault role",
+          "text": "vault write database/roles/orders \\\n  db_name=orders-pg \\\n  creation_statements=@create-role.sql \\\n  default_ttl=1h max_ttl=24h"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault",
+              "pg"
+            ],
+            "label": "creds",
+            "kind": "request",
+            "info": "Vault creates this pod’s login."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "As its own generated user."
+          }
+        ]
+      },
+      {
+        "title": "Renew, or let it expire",
+        "subtitle": "default_ttl 1h, max_ttl 24h.",
+        "show": [],
+        "focus": [
+          "agent",
+          "vault"
+        ],
+        "text": "Every dynamic credential is a lease. The agent renews it before the hour is up; after 24 hours, max_ttl, it must fetch new credentials and the app reconnects. A pod that dies stops renewing, and within the hour Vault runs the revocation statements and the login is gone. A static kv secret has none of this.",
+        "callouts": {
+          "agent": "renew"
+        },
+        "facts": [
+          [
+            "default_ttl",
+            "1h"
+          ],
+          [
+            "max_ttl",
+            "24h"
+          ]
+        ],
+        "artefact": {
+          "title": "Vault Agent config",
+          "text": "auto_auth {\n  method \"kubernetes\" {\n    config = { role = \"orders\" }\n  }\n}\ntemplate {\n  destination = \"/vault/secrets/db.env\"\n  contents = <<EOT\n{{ with secret \"database/creds/orders\" }}\nPGUSER={{ .Data.username }}\nPGPASSWORD={{ .Data.password }}{{ end }}\nEOT\n}"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault"
+            ],
+            "label": "renew",
+            "kind": "internal",
+            "info": "Another hour for this lease."
+          }
+        ]
+      },
+      {
+        "title": "A credential leaks",
+        "subtitle": "1 pod locked out.",
+        "show": [],
+        "focus": [
+          "vault",
+          "pg",
+          "pods"
+        ],
+        "text": "One pod’s credentials turn up in a crash dump. You run **vault lease revoke** on its lease, and Vault drops that pod’s role. **1** pod is locked out: its next connection gets 28P01, its agent fetches new credentials, and the other 5 pods never notice.",
+        "callouts": {
+          "pods": "1 locked out"
+        },
+        "facts": [
+          [
+            "Locked out",
+            "1"
+          ],
+          [
+            "Still working",
+            "5"
+          ]
+        ],
+        "artefact": {
+          "title": "PostgreSQL log, simplified",
+          "text": "FATAL:  password authentication failed for user\n  (SQLSTATE 28P01)"
+        },
+        "packets": [
+          {
+            "path": [
+              "vault",
+              "pg"
+            ],
+            "label": "DROP ROLE",
+            "kind": "internal",
+            "info": "Revoke the leaked credential."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "connect",
+            "kind": "error",
+            "info": "Refused with 28P01."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Identity in, short-lived login out, revoke precisely.",
+        "text": "6 pods, 6 logins and 6 leases. A leak locked out **1**. The pods never stored a long-lived secret: they proved who they were to Vault, got credentials that expire on their own, and a leaked one could be revoked without touching anyone else.",
+        "callouts": {
+          "vault": "6 leases"
+        },
+        "facts": [
+          [
+            "Leases",
+            "6"
+          ],
+          [
+            "Locked out",
+            "1"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault"
+            ],
+            "label": "renew",
+            "kind": "internal",
+            "info": "The next renewal or read."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Normal traffic."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "shared",
+    "title": "The same leak with a shared password",
+    "summary": "The same 6 pods sharing one static password from kv-v2. Rotating it after the leak locks out all 6.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The same 6 pods sharing one static password from kv-v2. Rotating it after the leak locks out all 6. Vault’s database secrets engine creates a PostgreSQL login per pod with a lease, so a leaked credential can be revoked on its own.",
+      "facts": [
+        [
+          "Pods",
+          "6"
+        ],
+        [
+          "Credentials",
+          "shared"
+        ],
+        [
+          "Locked out",
+          "6"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Log in as the pod",
+        "subtitle": "Service account token, TokenReview.",
+        "show": [
+          "pods",
+          "agent",
+          "vault",
+          "k8s"
+        ],
+        "focus": [
+          "agent",
+          "vault",
+          "k8s"
+        ],
+        "text": "Each of the **6 orders pods** runs a **Vault Agent** sidecar. It sends the pod’s service account token to auth/kubernetes/login; **Vault** asks the **Kubernetes API** with a TokenReview whether the token is valid and for whom, and maps shop/orders to the orders policy. The agent gets a Vault token valid for an hour.",
+        "callouts": {
+          "vault": "policy orders"
+        },
+        "facts": [
+          [
+            "Auth method",
+            "kubernetes"
+          ],
+          [
+            "Policy",
+            "orders"
+          ]
+        ],
+        "artefact": {
+          "title": "Vault audit, simplified",
+          "text": "auth/kubernetes/login role=orders\n  sa=orders ns=shop -> policies=[orders] ttl=1h"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault",
+              "k8s"
+            ],
+            "label": "login",
+            "kind": "request",
+            "info": "The pod’s token, checked by Kubernetes."
+          },
+          {
+            "path": [
+              "vault",
+              "agent"
+            ],
+            "label": "token",
+            "kind": "response",
+            "info": "A Vault token for the orders policy."
+          }
+        ]
+      },
+      {
+        "title": "One shared password",
+        "subtitle": "kv-v2, no lease.",
+        "show": [
+          "pg"
+        ],
+        "focus": [
+          "agent",
+          "vault",
+          "pg"
+        ],
+        "text": "Here the agents read a static secret, **secret/data/orders/db** in the kv-v2 engine: the same username and password for all **6** pods. Vault stores it but did not create it, so there is no lease: it lives until someone changes it, and PostgreSQL sees one login, orders_app, for every pod.",
+        "callouts": {
+          "vault": "kv-v2"
+        },
+        "facts": [
+          [
+            "Leases",
+            "0"
+          ],
+          [
+            "Login roles",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Shell",
+          "text": "vault kv get secret/orders/db"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault"
+            ],
+            "label": "kv get",
+            "kind": "request",
+            "info": "The same password for everyone."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "As orders_app, like every pod."
+          }
+        ]
+      },
+      {
+        "title": "Renew, or let it expire",
+        "subtitle": "default_ttl 1h, max_ttl 24h.",
+        "show": [],
+        "focus": [
+          "agent",
+          "vault"
+        ],
+        "text": "Every dynamic credential is a lease. The agent renews it before the hour is up; after 24 hours, max_ttl, it must fetch new credentials and the app reconnects. A pod that dies stops renewing, and within the hour Vault runs the revocation statements and the login is gone. A static kv secret has none of this.",
+        "callouts": {
+          "agent": "renew"
+        },
+        "facts": [
+          [
+            "default_ttl",
+            "1h"
+          ],
+          [
+            "max_ttl",
+            "24h"
+          ]
+        ],
+        "artefact": {
+          "title": "Vault Agent config",
+          "text": "auto_auth {\n  method \"kubernetes\" {\n    config = { role = \"orders\" }\n  }\n}\ntemplate {\n  destination = \"/vault/secrets/db.env\"\n  contents = <<EOT\n{{ with secret \"database/creds/orders\" }}\nPGUSER={{ .Data.username }}\nPGPASSWORD={{ .Data.password }}{{ end }}\nEOT\n}"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault"
+            ],
+            "label": "renew",
+            "kind": "internal",
+            "info": "Another hour for this lease."
+          }
+        ]
+      },
+      {
+        "title": "A credential leaks",
+        "subtitle": "6 pods locked out.",
+        "show": [],
+        "focus": [
+          "vault",
+          "pg",
+          "pods"
+        ],
+        "text": "One pod’s copy of the shared password turns up in a crash dump. The only fix is to rotate it with ALTER ROLE. All **6** pods hold the old value and fail with 28P01 at their next connection until each reads the new secret; pods that take it from an environment variable need a restart.",
+        "callouts": {
+          "pods": "6 locked out"
+        },
+        "facts": [
+          [
+            "Locked out",
+            "6"
+          ],
+          [
+            "Still working",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "PostgreSQL log, simplified",
+          "text": "FATAL:  password authentication failed for user\n  (SQLSTATE 28P01)"
+        },
+        "packets": [
+          {
+            "path": [
+              "vault",
+              "pg"
+            ],
+            "label": "ALTER ROLE",
+            "kind": "internal",
+            "info": "Revoke the leaked credential."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "connect",
+            "kind": "error",
+            "info": "Refused with 28P01."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Identity in, short-lived login out, revoke precisely.",
+        "text": "6 pods, one shared password and no leases. A leak locked out **6**. The pods never stored a long-lived secret: they proved who they were to Vault, got credentials that expire on their own, and a leaked one could be revoked only by rotating it for everyone.",
+        "callouts": {
+          "vault": "0 leases"
+        },
+        "facts": [
+          [
+            "Leases",
+            "0"
+          ],
+          [
+            "Locked out",
+            "6"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault"
+            ],
+            "label": "kv get",
+            "kind": "internal",
+            "info": "The next renewal or read."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Normal traffic."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "vault-down",
+    "title": "Vault unavailable during a deploy",
+    "summary": "Twelve pods on per-pod logins, and Vault is unreachable for twenty minutes while a deploy starts new pods.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Twelve pods on per-pod logins, and Vault is unreachable for twenty minutes while a deploy starts new pods. Vault’s database secrets engine creates a PostgreSQL login per pod with a lease, so a leaked credential can be revoked on its own.",
+      "facts": [
+        [
+          "Pods",
+          "12"
+        ],
+        [
+          "Credentials",
+          "per pod"
+        ],
+        [
+          "Locked out",
+          "1"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Log in as the pod",
+        "subtitle": "Service account token, TokenReview.",
+        "show": [
+          "pods",
+          "agent",
+          "vault",
+          "k8s"
+        ],
+        "focus": [
+          "agent",
+          "vault",
+          "k8s"
+        ],
+        "text": "Each of the **12 orders pods** runs a **Vault Agent** sidecar. It sends the pod’s service account token to auth/kubernetes/login; **Vault** asks the **Kubernetes API** with a TokenReview whether the token is valid and for whom, and maps shop/orders to the orders policy. The agent gets a Vault token valid for an hour.",
+        "callouts": {
+          "vault": "policy orders"
+        },
+        "facts": [
+          [
+            "Auth method",
+            "kubernetes"
+          ],
+          [
+            "Policy",
+            "orders"
+          ]
+        ],
+        "artefact": {
+          "title": "Vault audit, simplified",
+          "text": "auth/kubernetes/login role=orders\n  sa=orders ns=shop -> policies=[orders] ttl=1h"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault",
+              "k8s"
+            ],
+            "label": "login",
+            "kind": "request",
+            "info": "The pod’s token, checked by Kubernetes."
+          },
+          {
+            "path": [
+              "vault",
+              "agent"
+            ],
+            "label": "token",
+            "kind": "response",
+            "info": "A Vault token for the orders policy."
+          }
+        ]
+      },
+      {
+        "title": "A login per pod",
+        "subtitle": "12 roles, 12 leases.",
+        "show": [
+          "pg"
+        ],
+        "focus": [
+          "agent",
+          "vault",
+          "pg"
+        ],
+        "text": "Each agent reads **database/creds/orders**. Vault runs the role’s creation statements in **PostgreSQL**: a new login role per pod with a random password, VALID UNTIL the lease’s expiry. **12** pods, **12** logins and **12** leases of an hour. The agent renders the username and password into a file the app reads.",
+        "callouts": {
+          "pg": "12 roles"
+        },
+        "facts": [
+          [
+            "Leases",
+            "12"
+          ],
+          [
+            "Login roles",
+            "12"
+          ]
+        ],
+        "artefact": {
+          "title": "Vault role",
+          "text": "vault write database/roles/orders \\\n  db_name=orders-pg \\\n  creation_statements=@create-role.sql \\\n  default_ttl=1h max_ttl=24h"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault",
+              "pg"
+            ],
+            "label": "creds",
+            "kind": "request",
+            "info": "Vault creates this pod’s login."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "As its own generated user."
+          }
+        ]
+      },
+      {
+        "title": "Renew, or let it expire",
+        "subtitle": "default_ttl 1h, max_ttl 24h.",
+        "show": [],
+        "focus": [
+          "agent",
+          "vault"
+        ],
+        "text": "Every dynamic credential is a lease. The agent renews it before the hour is up; after 24 hours, max_ttl, it must fetch new credentials and the app reconnects. A pod that dies stops renewing, and within the hour Vault runs the revocation statements and the login is gone. A static kv secret has none of this.",
+        "callouts": {
+          "agent": "renew"
+        },
+        "facts": [
+          [
+            "default_ttl",
+            "1h"
+          ],
+          [
+            "max_ttl",
+            "24h"
+          ]
+        ],
+        "artefact": {
+          "title": "Vault Agent config",
+          "text": "auto_auth {\n  method \"kubernetes\" {\n    config = { role = \"orders\" }\n  }\n}\ntemplate {\n  destination = \"/vault/secrets/db.env\"\n  contents = <<EOT\n{{ with secret \"database/creds/orders\" }}\nPGUSER={{ .Data.username }}\nPGPASSWORD={{ .Data.password }}{{ end }}\nEOT\n}"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault"
+            ],
+            "label": "renew",
+            "kind": "internal",
+            "info": "Another hour for this lease."
+          }
+        ]
+      },
+      {
+        "title": "A credential leaks",
+        "subtitle": "1 pod locked out.",
+        "show": [],
+        "focus": [
+          "vault",
+          "pg",
+          "pods"
+        ],
+        "text": "One pod’s credentials turn up in a crash dump. You run **vault lease revoke** on its lease, and Vault drops that pod’s role. **1** pod is locked out: its next connection gets 28P01, its agent fetches new credentials, and the other 11 pods never notice.",
+        "callouts": {
+          "pods": "1 locked out"
+        },
+        "facts": [
+          [
+            "Locked out",
+            "1"
+          ],
+          [
+            "Still working",
+            "11"
+          ]
+        ],
+        "artefact": {
+          "title": "PostgreSQL log, simplified",
+          "text": "FATAL:  password authentication failed for user\n  (SQLSTATE 28P01)"
+        },
+        "packets": [
+          {
+            "path": [
+              "vault",
+              "pg"
+            ],
+            "label": "DROP ROLE",
+            "kind": "internal",
+            "info": "Revoke the leaked credential."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "connect",
+            "kind": "error",
+            "info": "Refused with 28P01."
+          }
+        ]
+      },
+      {
+        "title": "When Vault is down",
+        "subtitle": "Running pods carry on; new pods wait.",
+        "show": [],
+        "focus": [
+          "vault",
+          "agent",
+          "pods"
+        ],
+        "text": "Running pods keep their credentials until the lease expires, so a short outage changes nothing for them; their agents retry renewals. New pods cannot log in, so their agents block start-up and the pods wait. That is why Vault runs as a highly available cluster with integrated storage (Raft), and why default_ttl should be longer than the outages you plan for.",
+        "callouts": {
+          "vault": "down"
+        },
+        "facts": [
+          [
+            "Running pods",
+            "unaffected for now"
+          ],
+          [
+            "New pods",
+            "wait"
+          ]
+        ],
+        "artefact": {
+          "title": "Shell",
+          "text": "vault operator raft list-peers"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault"
+            ],
+            "label": "renew",
+            "kind": "error",
+            "info": "Retried until Vault is back."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Still working on current logins."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Identity in, short-lived login out, revoke precisely.",
+        "text": "12 pods, 12 logins and 12 leases. A leak locked out **1**. The pods never stored a long-lived secret: they proved who they were to Vault, got credentials that expire on their own, and a leaked one could be revoked without touching anyone else.",
+        "callouts": {
+          "vault": "12 leases"
+        },
+        "facts": [
+          [
+            "Leases",
+            "12"
+          ],
+          [
+            "Locked out",
+            "1"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "vault"
+            ],
+            "label": "renew",
+            "kind": "internal",
+            "info": "The next renewal or read."
+          },
+          {
+            "path": [
+              "pods",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Normal traffic."
+          }
+        ]
+      }
+    ]
+  }
+]

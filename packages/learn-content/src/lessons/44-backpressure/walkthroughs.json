@@ -1,0 +1,1468 @@
+[
+ {
+  "id": "demand-pulls-photos",
+  "title": "Demand pulls each photo through",
+  "level": "expert",
+  "kind": "normal",
+  "summary": "Follow one review photo through a pipeline where every stage takes only what it asked for, down to the TCP window, and see the limit turn into a 503 at the edge.",
+  "overview": {
+   "text": "At 12:00 on Friday the shop emails its customers and asks them to review what they bought. Photo uploads jump from 5 a second to 40. The thumbnailer can make thumbnails for 20 photos a second, and no setting changes that today.\n\nYou follow one photo for review 8812 through a pipeline built for this. Each stage takes only as much work as it asked for, each buffer has a limit, and when the last buffer is full the refusal reaches the customer's phone. You see the same idea three times: as RabbitMQ prefetch, as Reactive Streams demand, and as the TCP receive window.",
+   "facts": [
+    [
+     "Uploads at 12:00",
+     "40 a second, up from 5"
+    ],
+    [
+     "Thumbnailer",
+     "20 photos a second"
+    ],
+    [
+     "Thumbnailer prefetch",
+     "20 jobs, about 60 MB"
+    ],
+    [
+     "Queue limit",
+     "36,000 jobs: 30 minutes of work"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "A pipeline with one slow stage",
+    "subtitle": "12:00 on Friday: the review emails go out",
+    "show": [
+     "customers",
+     "api",
+     "queue",
+     "resizer",
+     "store"
+    ],
+    "text": "Every stage but one can take 40 photos a second. The thumbnailer does 20, so 20 jobs a second have to wait somewhere, and the design decides where.\n\nThe upload API saves each original photo and publishes a small job to the RabbitMQ queue `photo-jobs`. The thumbnailer takes jobs off the queue and makes three thumbnails of each, 4 at a time, about 200 ms each. That is 20 a second, and it does not get faster because more photos arrive.\n\nA pipeline runs at the pace of its slowest stage. Everything before that stage can only choose how the extra work waits: in a queue on disk, in some process's memory, or back on the customer's phone.",
+    "facts": [
+     [
+      "Uploads",
+      "40 / s at 12:00"
+     ],
+     [
+      "Thumbnailer",
+      "4 at a time, 200 ms each: 20 / s"
+     ],
+     [
+      "Extra work",
+      "20 jobs every second"
+     ],
+     [
+      "Each original",
+      "about 3 MB"
+     ]
+    ],
+    "callouts": {
+     "resizer": "20 photos a second, never more",
+     "api": "can accept far more than 40 a second"
+    },
+    "packets": [
+     {
+      "path": [
+       "customers",
+       "api"
+      ],
+      "label": "POST photo",
+      "kind": "request",
+      "info": "Phone → upload API: a customer adds a photo to a review"
+     },
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "publish job",
+      "kind": "request",
+      "info": "Upload API → photo queue: one job for the new photo"
+     },
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job",
+      "kind": "request",
+      "info": "Photo queue → thumbnailer: a job to make thumbnails"
+     }
+    ],
+    "artefact": {
+     "title": "What each stage can do, and what it gets at 12:00",
+     "text": "stage          can do         gets at 12:00\nupload API     400 / s        40 / s\nphoto-jobs     a queue        40 / s in\nthumbnailer    20 / s         40 / s on offer\nphoto store    2,000 / s      20 / s of thumbnails"
+    }
+   },
+   {
+    "title": "The thumbnailer says how much it can take",
+    "subtitle": "prefetch 20: credit for twenty jobs, and not one more",
+    "focus": [
+     "queue",
+     "resizer"
+    ],
+    "text": "Before it takes any job, the thumbnailer sets a **prefetch count** of 20. RabbitMQ will then have at most 20 unacknowledged jobs out to it, however many are waiting.\n\nThis turns push into pull. The queue does not decide how much to send; the consumer says how much it has room for. It works on 4 jobs and keeps 16 ready, so it never sits idle while an acknowledgement travels back. Each job in memory holds a 3 MB original, so 20 jobs is about 60 MB. The worst case is known before the first photo arrives.\n\nIt acknowledges a job only after its thumbnails are stored. Until then RabbitMQ keeps the job, and gives it to another consumer if this one dies.",
+    "facts": [
+     [
+      "prefetch_count",
+      "20 per consumer"
+     ],
+     [
+      "Working at once",
+      "4"
+     ],
+     [
+      "Most jobs in memory",
+      "20, about 60 MB of originals"
+     ],
+     [
+      "Acknowledged",
+      "after the thumbnails are stored"
+     ]
+    ],
+    "callouts": {
+     "resizer": "asks for 20 jobs, holds at most 20",
+     "queue": "sends only while credit is left"
+    },
+    "packets": [
+     {
+      "path": [
+       "resizer",
+       "queue"
+      ],
+      "label": "basic.qos prefetch=20",
+      "kind": "internal",
+      "info": "Thumbnailer → RabbitMQ: send me at most 20 unacknowledged jobs"
+     },
+     {
+      "path": [
+       "resizer",
+       "queue"
+      ],
+      "label": "basic.consume photo-jobs",
+      "kind": "internal",
+      "info": "Thumbnailer → RabbitMQ: start sending jobs from photo-jobs"
+     },
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "20 jobs",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: 20 jobs, all the credit it gave"
+     }
+    ],
+    "artefact": {
+     "title": "thumbnailer.js   (amqplib)",
+     "text": "const ch = await conn.createChannel()\nawait ch.prefetch(20)            // at most 20 unacked jobs out to us\nawait ch.consume('photo-jobs', async (msg) => {\n  const job = JSON.parse(msg.content.toString())\n  await makeThumbnails(job)      // 4 at a time, about 200 ms each\n  ch.ack(msg)                    // done: credit for one more job\n}, { noAck: false })"
+    }
+   },
+   {
+    "title": "One photo is saved, queued and confirmed",
+    "subtitle": "12:00:03: a customer adds a photo to review 8812",
+    "focus": [
+     "customers",
+     "api",
+     "queue",
+     "store"
+    ],
+    "text": "The upload API stores the 3 MB original first, then publishes a job of about 200 bytes that names it. It answers the phone only after RabbitMQ has confirmed the job.\n\nThe channel is in **confirm mode**: for each message RabbitMQ answers `basic.ack` once the job is safely in the queue, or `basic.nack` if it refused it. Only after the ack does the API answer `202 Accepted`, which means \"we have it, the thumbnails will follow\".\n\nThe job is small on purpose. The queue holds names of photos, not photos, so 36,000 waiting jobs are a few megabytes in RabbitMQ.",
+    "facts": [
+     [
+      "Original",
+      "3.1 MB, saved to the photo store"
+     ],
+     [
+      "Job",
+      "about 200 bytes: the photo's key"
+     ],
+     [
+      "RabbitMQ says",
+      "basic.ack: the job is queued"
+     ],
+     [
+      "Phone is told",
+      "202 Accepted"
+     ]
+    ],
+    "callouts": {
+     "api": "answers only after RabbitMQ confirms",
+     "queue": "the job is queued: basic.ack"
+    },
+    "packets": [
+     {
+      "path": [
+       "customers",
+       "api"
+      ],
+      "label": "POST /v1/reviews/8812/photos",
+      "kind": "request",
+      "info": "Phone → upload API: a 3.1 MB JPEG for review 8812"
+     },
+     {
+      "path": [
+       "api",
+       "store"
+      ],
+      "label": "PUT original",
+      "kind": "request",
+      "info": "Upload API → photo store: save the original photo"
+     },
+     {
+      "path": [
+       "store",
+       "api"
+      ],
+      "label": "200 OK",
+      "kind": "response",
+      "info": "Photo store → upload API: the original is saved"
+     },
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "publish r8812-1",
+      "kind": "request",
+      "info": "Upload API → RabbitMQ: job r8812-1 for photo-jobs, in confirm mode"
+     },
+     {
+      "path": [
+       "queue",
+       "api"
+      ],
+      "label": "basic.ack",
+      "kind": "response",
+      "info": "RabbitMQ → upload API: the job is in the queue"
+     },
+     {
+      "path": [
+       "api",
+       "customers"
+      ],
+      "label": "202 Accepted",
+      "kind": "response",
+      "info": "Upload API → phone: 202 Accepted, thumbnails will follow"
+     }
+    ],
+    "artefact": {
+     "title": "upload.js   (the API's publish, amqplib)",
+     "text": "const ch = await conn.createConfirmChannel()\n\nch.sendToQueue('photo-jobs', Buffer.from(JSON.stringify(job)),\n  { persistent: true }, (err) => {\n    if (err) return res.status(503).set('Retry-After', '60').end()\n    res.status(202).json({ id: job.id, status: 'processing' })\n  })"
+    }
+   },
+   {
+    "title": "Every acknowledgement is credit for one more job",
+    "subtitle": "12:00:04: the thumbnailer finishes r8812-1",
+    "focus": [
+     "queue",
+     "resizer",
+     "store"
+    ],
+    "text": "When the thumbnails are stored, the thumbnailer acknowledges the job, and that ack gives RabbitMQ room to send exactly one more. Nothing moves downstream unless a stage asked for it.\n\nThis is **credit-based flow control**. The thumbnailer started with 20 credits. Each job it receives spends one, each ack gives one back. When it is slow, acks come slowly, and so do new jobs: the queue sends at the pace of the slowest stage, by itself.\n\nReactive Streams writes the same contract as one method, `request(n)`: a subscriber is never sent more items than it has requested. Elixir's GenStage calls it demand. RabbitMQ calls it prefetch. The names differ; the rule does not.",
+    "facts": [
+     [
+      "Credit at the start",
+      "20 jobs"
+     ],
+     [
+      "A job received",
+      "spends one credit"
+     ],
+     [
+      "An ack",
+      "gives one back"
+     ],
+     [
+      "Same rule",
+      "request(n), GenStage demand"
+     ]
+    ],
+    "callouts": {
+     "resizer": "ack: room for one more",
+     "queue": "one ack in, one job out"
+    },
+    "packets": [
+     {
+      "path": [
+       "resizer",
+       "store"
+      ],
+      "label": "GET original",
+      "kind": "request",
+      "info": "Thumbnailer → photo store: fetch the original of r8812-1"
+     },
+     {
+      "path": [
+       "store",
+       "resizer"
+      ],
+      "label": "3.1 MB",
+      "kind": "response",
+      "info": "Photo store → thumbnailer: the original photo"
+     },
+     {
+      "path": [
+       "resizer",
+       "store"
+      ],
+      "label": "PUT 3 thumbnails",
+      "kind": "request",
+      "info": "Thumbnailer → photo store: the 3 thumbnails of r8812-1"
+     },
+     {
+      "path": [
+       "resizer",
+       "queue"
+      ],
+      "label": "basic.ack r8812-1",
+      "kind": "response",
+      "info": "Thumbnailer → RabbitMQ: r8812-1 is done, delete it"
+     },
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job r8813-1",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: one more job, for the credit just returned"
+     }
+    ],
+    "artefact": {
+     "title": "java.util.concurrent.Flow   (Reactive Streams, in Java 9 and later)",
+     "text": "public static interface Subscription {\n    public void request(long n);   // send me up to n more items\n    public void cancel();\n}"
+    }
+   },
+   {
+    "title": "Under the credit, TCP does the same with bytes",
+    "subtitle": "The receive window: flow control in the network",
+    "focus": [
+     "customers",
+     "api"
+    ],
+    "text": "The upload itself is flow-controlled too. Every TCP connection tells the other end how many more bytes it has room for, and a window of 0 stops the sender.\n\nThe API writes each upload to the photo store with `stream.pipeline()`. When the store is slow, Node.js stops reading the request, the kernel's receive buffer for that connection fills, and the API's TCP stack advertises `win 0`. The phone's TCP stops sending and waits. As soon as the API reads again, the window opens and the bytes flow.\n\nThis is backpressure across the network, with no code in the app beyond using `pipeline()`. HTTP/2 adds the same per stream, with `WINDOW_UPDATE` frames. It works for seconds. For minutes, as the last step shows, it is the wrong tool.",
+    "facts": [
+     [
+      "Receive window",
+      "bytes the receiver has room for"
+     ],
+     [
+      "win 0",
+      "the sender stops until it opens"
+     ],
+     [
+      "In Node.js",
+      "stream.pipeline() reads only as fast"
+     ],
+     [
+      "HTTP/2",
+      "WINDOW_UPDATE, per stream"
+     ]
+    ],
+    "callouts": {
+     "api": "buffer full: advertises win 0",
+     "customers": "the phone's upload pauses"
+    },
+    "packets": [
+     {
+      "path": [
+       "customers",
+       "api"
+      ],
+      "label": "1448 bytes of JPEG",
+      "kind": "request",
+      "info": "Phone → upload API: the next TCP segment of the photo"
+     },
+     {
+      "path": [
+       "api",
+       "customers"
+      ],
+      "label": "ACK, win 0",
+      "kind": "internal",
+      "info": "Upload API → phone: received, but no room for more"
+     },
+     {
+      "path": [
+       "api",
+       "customers"
+      ],
+      "label": "ACK, win 2048",
+      "kind": "internal",
+      "info": "Upload API → phone: room again, after the store caught up"
+     },
+     {
+      "path": [
+       "customers",
+       "api"
+      ],
+      "label": "1448 bytes of JPEG",
+      "kind": "request",
+      "info": "Phone → upload API: the upload continues"
+     }
+    ],
+    "artefact": {
+     "title": "tcpdump -n 'tcp port 443 and host 198.51.100.24'   (on the API)",
+     "text": "12:00:03.512077 IP 10.0.1.15.443 > 198.51.100.24.51544: Flags [.],\n    ack 1048577, win 0, length 0\n12:00:03.731402 IP 10.0.1.15.443 > 198.51.100.24.51544: Flags [.],\n    ack 1048577, win 2048, length 0\n12:00:03.738920 IP 198.51.100.24.51544 > 10.0.1.15.443: Flags [.],\n    seq 1048577:1050025, ack 1, win 2058, length 1448"
+    }
+   },
+   {
+    "title": "The queue fills, and the edge answers 503",
+    "subtitle": "12:30: half an hour at 40 a second reaches the limit",
+    "focus": [
+     "customers",
+     "api",
+     "queue"
+    ],
+    "text": "The queue is the one large buffer, and its limit is 30 minutes of work. When it is full, RabbitMQ refuses the next job, and the API turns the refusal into a 503 for the phone.\n\nThe queue grew by 20 jobs a second since 12:00. At 12:30 it holds 36,000, its `max-length`. With `overflow` set to `reject-publish`, RabbitMQ answers the next publish with `basic.nack`. The API answers `503 Service Unavailable` with `Retry-After: 60`, and the app keeps the photo and sends it again later.\n\nWhy not block, as TCP did? A blocked upload holds a connection and 3 MB on the server for as long as the queue stays full, and a person staring at a spinner. People cannot be slowed down for minutes. At the edge, backpressure has to become a refusal.",
+    "facts": [
+     [
+      "max-length",
+      "36,000 jobs"
+     ],
+     [
+      "At 20 / s that is",
+      "30 minutes of work"
+     ],
+     [
+      "overflow",
+      "reject-publish: refuse the newest"
+     ],
+     [
+      "The phone gets",
+      "503, Retry-After: 60"
+     ]
+    ],
+    "callouts": {
+     "queue": "full: refuses the new job",
+     "api": "nack becomes 503 + Retry-After",
+     "customers": "keeps the photo, sends it later"
+    },
+    "badges": {
+     "queue": "36,000 of 36,000"
+    },
+    "packets": [
+     {
+      "path": [
+       "customers",
+       "api"
+      ],
+      "label": "POST /v1/reviews/9301/photos",
+      "kind": "request",
+      "info": "Phone → upload API: another photo, at 12:30"
+     },
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "publish r9301-1",
+      "kind": "request",
+      "info": "Upload API → RabbitMQ: job r9301-1 for photo-jobs"
+     },
+     {
+      "path": [
+       "queue",
+       "api"
+      ],
+      "label": "basic.nack",
+      "kind": "error",
+      "info": "RabbitMQ → upload API: refused, the queue is at its limit"
+     },
+     {
+      "path": [
+       "api",
+       "customers"
+      ],
+      "label": "503 · Retry-After: 60",
+      "kind": "error",
+      "info": "Upload API → phone: 503, try again in 60 seconds"
+     }
+    ],
+    "artefact": {
+     "title": "rabbitmqctl   (the limit, and the queue at 12:30)",
+     "text": "$ rabbitmqctl set_policy photo-limit \"^photo-jobs$\" \\\n    '{\"max-length\":36000,\"overflow\":\"reject-publish\"}' \\\n    --apply-to queues\n$ rabbitmqctl list_queues name messages_ready messages_unacknowledged\nTimeout: 60.0 seconds ...\nListing queues for vhost / ...\nname        messages_ready  messages_unacknowledged\nphoto-jobs  36000           20"
+    }
+   },
+   {
+    "title": "The slowest stage sets the pace, up to the edge",
+    "subtitle": "Every buffer has a limit, and every limit has a signal",
+    "text": "No stage held more than it asked for, so nothing ran out of memory and nothing was lost. The thumbnailer's pace travelled upstream until it reached the customer, as a 503 with a time to come back.\n\nCount the buffers. The thumbnailer: 20 jobs, 60 MB, one second of work. The queue: 36,000 jobs, 30 minutes, on RabbitMQ's disk. The phone: the photo it keeps until the upload is accepted. Each one has a known worst case.\n\nBackpressure did not make the thumbnailer faster: it still did 20 a second. It made overload safe and visible. The queue's depth and the rate of 503s are the numbers that say \"run more thumbnailers\", and they say it before any customer loses a photo.",
+    "facts": [
+     [
+      "Thumbnailer memory",
+      "at most 20 jobs, 60 MB"
+     ],
+     [
+      "Longest wait in the queue",
+      "30 minutes"
+     ],
+     [
+      "Photos lost",
+      "0"
+     ],
+     [
+      "Thumbnails made",
+      "still 20 a second"
+     ]
+    ],
+    "callouts": {
+     "resizer": "holds only what it asked for",
+     "queue": "the one big buffer, on disk",
+     "api": "turns a full queue into a 503"
+    },
+    "packets": [
+     {
+      "path": [
+       "resizer",
+       "queue"
+      ],
+      "label": "basic.ack",
+      "kind": "response",
+      "info": "Thumbnailer → RabbitMQ: one job done, room for one more"
+     },
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: the next job, in the order it arrived"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": "autoack-oom",
+  "title": "Automatic acks, an OOM kill, 36,400 photos lost",
+  "level": "expert",
+  "kind": "failure",
+  "summary": "The thumbnailer as it was a month earlier: it consumed with automatic acks. A burst moves the whole backlog into its memory, it is killed, and every job it held is gone.",
+  "overview": {
+   "text": "A month before the design in the first example, the thumbnailer consumed with `noAck: true`. A load test had shown it was a little faster that way, and on a normal day it made no difference: 5 photos a second, nothing waiting.\n\nThen the review emails go out at 12:00 and uploads jump to 40 a second. You follow the backlog as it leaves the queue, where it was counted and safe, and fills the thumbnailer's memory instead. Then the kill, the restarts that make it worse, what the customers and the operators see, and the fix.",
+   "facts": [
+    [
+     "Consumer",
+     "noAck: true, no prefetch limit"
+    ],
+    [
+     "Thumbnailer",
+     "20 photos / s, 1 GiB memory limit"
+    ],
+    [
+     "Uploads at 12:00",
+     "40 a second"
+    ],
+    [
+     "Photos lost",
+     "about 36,400 in 20 minutes"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "A consumer that takes everything it is sent",
+    "subtitle": "11:59: five photos a second, and all is well",
+    "show": [
+     "customers",
+     "api",
+     "queue",
+     "resizer",
+     "store"
+    ],
+    "text": "With automatic acknowledgement, RabbitMQ deletes a job the moment it sends it, and there is no limit on how many it sends. The consumer takes everything, and keeps it wherever it can.\n\nThe thumbnailer starts each job as it arrives: it downloads the 3 MB original, then waits for one of its 4 resize slots. At 5 photos a second that is one or two jobs at a time, 265 MB of memory, and a queue that is always empty.\n\nRabbitMQ's documentation is plain about it: with automatic acks there is no prefetch limit by definition, consumers can be overwhelmed by the rate of deliveries, and a message is lost if its consumer goes away. None of that shows at 5 a second.",
+    "facts": [
+     [
+      "noAck: true",
+      "deleted from the queue when sent"
+     ],
+     [
+      "Prefetch limit",
+      "none, by definition"
+     ],
+     [
+      "At 5 / s",
+      "1 or 2 jobs in memory"
+     ],
+     [
+      "Memory",
+      "265 MB of 1 GiB"
+     ]
+    ],
+    "callouts": {
+     "resizer": "starts every job it is sent, at once",
+     "queue": "deletes each job as it sends it"
+    },
+    "packets": [
+     {
+      "path": [
+       "customers",
+       "api"
+      ],
+      "label": "POST photo",
+      "kind": "request",
+      "info": "Phone → upload API: a photo for a review"
+     },
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "publish job",
+      "kind": "request",
+      "info": "Upload API → RabbitMQ: one job for the photo"
+     },
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job (auto-acked)",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: the job, deleted from the queue as it leaves"
+     },
+     {
+      "path": [
+       "resizer",
+       "store"
+      ],
+      "label": "PUT 3 thumbnails",
+      "kind": "request",
+      "info": "Thumbnailer → photo store: thumbnails, 200 ms later"
+     }
+    ],
+    "artefact": {
+     "title": "thumbnailer.js   (a month earlier)",
+     "text": "const ch = await conn.createChannel()\nawait ch.consume('photo-jobs', async (msg) => {\n  const job = JSON.parse(msg.content.toString())\n  const original = await store.get(job.key)   // 3 MB, held from now\n  await resizePool.run(() => makeThumbnails(job, original))  // 4 at once\n}, { noAck: true })   // RabbitMQ deletes the job as it sends it"
+    }
+   },
+   {
+    "title": "12:00: the burst, and a queue that looks empty",
+    "subtitle": "RabbitMQ hands over all 40 jobs a second as they arrive",
+    "focus": [
+     "api",
+     "queue",
+     "resizer"
+    ],
+    "text": "Uploads jump to 40 a second. RabbitMQ forwards every job the moment it arrives, so the queue stays at 0, and the backlog of 20 jobs a second builds up inside the thumbnailer.\n\nThe dashboard's alert on queue depth fires above 10,000 jobs. It sees 0 ready and 0 unacknowledged: with automatic acks, nothing is ever unacknowledged. By every number the team watches, the pipeline is healthy.\n\nIn the thumbnailer, each new job downloads its original and joins the line for a resize slot. 40 come in, 20 go out, and every waiting job holds 3 MB.",
+    "facts": [
+     [
+      "Uploads",
+      "40 / s"
+     ],
+     [
+      "Queue depth",
+      "0 ready, 0 unacked"
+     ],
+     [
+      "Waiting in the thumbnailer",
+      "+20 jobs every second"
+     ],
+     [
+      "Its memory",
+      "+60 MB every second"
+     ]
+    ],
+    "callouts": {
+     "queue": "0 ready, 0 unacked: looks healthy",
+     "resizer": "the backlog is in here now"
+    },
+    "badges": {
+     "queue": "0 ready",
+     "resizer": "+20 jobs / s"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "publish job",
+      "kind": "request",
+      "info": "Upload API → RabbitMQ: one of 40 jobs this second"
+     },
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: forwarded at once, deleted from the queue"
+     },
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: and the next, with no credit to wait for"
+     },
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: and the next"
+     }
+    ],
+    "artefact": {
+     "title": "rabbitmqctl list_queues name messages_ready messages_unacknowledged",
+     "text": "Timeout: 60.0 seconds ...\nListing queues for vhost / ...\nname        messages_ready  messages_unacknowledged\nphoto-jobs  0               0"
+    }
+   },
+   {
+    "title": "Memory climbs by 60 MB a second",
+    "subtitle": "12:00:00 to 12:00:13: an unbounded queue, in RAM",
+    "focus": [
+     "resizer"
+    ],
+    "text": "The thumbnailer now holds an unbounded queue in its own memory. It grows by 20 jobs a second, and at 3 MB a job the 1 GiB limit is about 13 seconds away.\n\nAt rest the process uses 250 MB. That leaves room for about 258 waiting jobs. At 12:00:10 it holds 200, and `kubectl top` shows 850 MiB and four busy cores. The cores are doing exactly what they did before: 20 photos a second.\n\nThe jobs also get older. Each new photo waits behind all the others, so a photo uploaded at 12:00:10 would wait 10 seconds for its thumbnails, and one uploaded a minute in would wait a minute. In an unbounded queue, wait and memory grow together until one of them ends it.",
+    "facts": [
+     [
+      "At rest",
+      "250 MB"
+     ],
+     [
+      "Each waiting job",
+      "3 MB, its original"
+     ],
+     [
+      "Room until 1 GiB",
+      "about 258 jobs"
+     ],
+     [
+      "Time to fill it",
+      "about 13 s at +20 / s"
+     ]
+    ],
+    "callouts": {
+     "resizer": "200 jobs in memory, and growing"
+    },
+    "badges": {
+     "resizer": "850 MiB of 1 GiB"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: another job, joins the line"
+     },
+     {
+      "path": [
+       "resizer",
+       "store"
+      ],
+      "label": "GET original",
+      "kind": "request",
+      "info": "Thumbnailer → photo store: download the original now"
+     },
+     {
+      "path": [
+       "store",
+       "resizer"
+      ],
+      "label": "3 MB",
+      "kind": "response",
+      "info": "Photo store → thumbnailer: 3 MB more held in memory"
+     }
+    ],
+    "artefact": {
+     "title": "kubectl top pod -l app=thumbnailer   (12:00:10)",
+     "text": "NAME                           CPU(cores)   MEMORY(bytes)\nthumbnailer-6c9f8d7b54-x2kqp   3987m        850Mi"
+    }
+   },
+   {
+    "title": "12:00:13: killed out of memory, 258 jobs gone",
+    "subtitle": "RabbitMQ deleted them when it sent them",
+    "focus": [
+     "queue",
+     "resizer"
+    ],
+    "down": [
+     "resizer"
+    ],
+    "text": "The process passes its 1 GiB limit and the kernel kills it. The 258 jobs it held existed only in its memory, and RabbitMQ had deleted every one of them when it sent it.\n\nKubernetes records `OOMKilled`, exit code 137, and starts the container again. There is no error in the thumbnailer's own log: a process killed by the kernel writes nothing.\n\nThe originals of those 258 photos are safe in the photo store. But the only thing that said \"this photo needs thumbnails\" was the job, and the job is gone. Had the thumbnailer acknowledged after the work, RabbitMQ would have put all 258 back in the queue the moment the connection closed.",
+    "facts": [
+     [
+      "Reason",
+      "OOMKilled, exit code 137"
+     ],
+     [
+      "Jobs in memory",
+      "258, all lost"
+     ],
+     [
+      "In the queue",
+      "none: deleted on send"
+     ],
+     [
+      "With manual acks",
+      "all 258 would be requeued"
+     ]
+    ],
+    "callouts": {
+     "resizer": "killed: 258 jobs die with it",
+     "queue": "deleted them already: nothing to requeue"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job r9104-1",
+      "kind": "error",
+      "info": "RabbitMQ → thumbnailer: sent as the process dies, and lost with it",
+      "drop": true
+     }
+    ],
+    "artefact": {
+     "title": "kubectl describe pod thumbnailer-6c9f8d7b54-x2kqp   (trimmed)",
+     "text": "    State:          Waiting\n      Reason:       CrashLoopBackOff\n    Last State:     Terminated\n      Reason:       OOMKilled\n      Exit Code:    137\n      Started:      Fri, 13 Nov 2026 09:12:40 +0000\n      Finished:     Fri, 13 Nov 2026 12:00:13 +0000"
+    }
+   },
+   {
+    "title": "Every restart is flooded at once",
+    "subtitle": "CrashLoopBackOff: the waits grow, and so does the flood",
+    "focus": [
+     "queue",
+     "resizer"
+    ],
+    "down": [
+     "resizer"
+    ],
+    "text": "While the thumbnailer is down, jobs wait in the queue, safe. When it starts again, RabbitMQ hands it the whole backlog at once, and it dies within seconds, taking all of it.\n\nThe restart at 12:00:23 receives 400 jobs in its first second and is killed again. Kubernetes doubles the wait between restarts, 10 s, 20 s, 40 s, up to 5 minutes, and every wait lets a bigger backlog build up for the next flood. The restart is the outage's amplifier.\n\nThe alert on queue depth finally fires at 12:09, during a 5-minute wait, with 10,000 jobs ready. It reads like \"the thumbnailer is down\". It is half the story: it has been throwing jobs away for nine minutes.",
+    "facts": [
+     [
+      "Restart at 12:00:23",
+      "400 jobs at once, killed again"
+     ],
+     [
+      "Back-off",
+      "10 s, 20 s, 40 s, … up to 5 min"
+     ],
+     [
+      "First alert",
+      "12:09, queue above 10,000"
+     ],
+     [
+      "Thumbnails stored since 12:00",
+      "almost none"
+     ]
+    ],
+    "callouts": {
+     "resizer": "restarts, flooded, killed again",
+     "queue": "a backlog builds during each wait"
+    },
+    "badges": {
+     "resizer": "CrashLoopBackOff",
+     "queue": "10,000 ready at 12:09"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "400 jobs at once",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: the whole backlog, the moment it consumes again",
+      "drop": true
+     },
+     {
+      "path": [
+       "customers",
+       "api"
+      ],
+      "label": "POST photo",
+      "kind": "request",
+      "info": "Phone → upload API: uploads keep coming at 40 a second"
+     },
+     {
+      "path": [
+       "api",
+       "customers"
+      ],
+      "label": "202 Accepted",
+      "kind": "response",
+      "info": "Upload API → phone: accepted, as always"
+     }
+    ],
+    "artefact": {
+     "title": "kubectl get pods -l app=thumbnailer   (12:09)",
+     "text": "NAME                           READY   STATUS             RESTARTS      AGE\nthumbnailer-6c9f8d7b54-x2kqp   0/1     CrashLoopBackOff   6 (3m35s ago)   176m"
+    }
+   },
+   {
+    "title": "Who notices, and how the lost photos are found",
+    "subtitle": "Customers see a grey square; every log line says 202",
+    "focus": [
+     "api",
+     "store",
+     "queue"
+    ],
+    "text": "Every customer was told 202 Accepted, and their reviews show a grey \"processing\" square for ever. The first to notice are customers, writing to support.\n\nAt 12:20 the on-call engineer deploys the fix from the next step, and the 11,000 or so jobs waiting in the queue are worked off. The rest have to be found. The jobs are gone, but the originals are not: a script lists every original uploaded since 12:00 that has no thumbnails, and publishes its job again. Making thumbnails twice does no harm, so a repeat is safe (see Idempotency).\n\nOf 48,000 photos uploaded between 12:00 and 12:20, 36,400 had been lost.",
+    "facts": [
+     [
+      "Uploaded 12:00 to 12:20",
+      "48,000 photos"
+     ],
+     [
+      "Lost with their jobs",
+      "36,400"
+     ],
+     [
+      "Errors in the API's log",
+      "none: all 202"
+     ],
+     [
+      "Repair",
+      "republish from the originals"
+     ]
+    ],
+    "callouts": {
+     "store": "the originals survived the jobs",
+     "api": "every one was answered 202"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "store"
+      ],
+      "label": "LIST originals since 12:00",
+      "kind": "request",
+      "info": "Repair script → photo store: originals uploaded since 12:00"
+     },
+     {
+      "path": [
+       "store",
+       "api"
+      ],
+      "label": "48,000 originals",
+      "kind": "response",
+      "info": "Photo store → repair script: the list, with which have thumbnails"
+     },
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "republish 36,400 jobs",
+      "kind": "retry",
+      "info": "Repair script → RabbitMQ: a new job for each photo with no thumbnails"
+     },
+     {
+      "path": [
+       "queue",
+       "api"
+      ],
+      "label": "basic.ack × 36,400",
+      "kind": "response",
+      "info": "RabbitMQ → repair script: every job is queued"
+     }
+    ],
+    "artefact": {
+     "title": "node scripts/requeue-missing.js --since 2026-11-13T12:00:00Z",
+     "text": "originals since 12:00:00     48,000\nwith thumbnails              11,600\nmissing thumbnails           36,400\npublished to photo-jobs      36,400 (all confirmed)"
+    }
+   },
+   {
+    "title": "The fix: ask for 20, acknowledge after the work",
+    "subtitle": "Credit bounds the memory; the queue keeps the backlog",
+    "focus": [
+     "queue",
+     "resizer"
+    ],
+    "text": "Two changes: a prefetch of 20, and an ack after the thumbnails are stored. The thumbnailer can now never hold more than 20 jobs, and a job is deleted only when it is done.\n\nRun 12:00 again. Memory stays at or under 310 MB. The backlog grows where it belongs, in the queue, on RabbitMQ's disk and on the dashboard. At 12:08 it passes 10,000, the alert fires, and the on-call engineer starts two more thumbnailers. The backlog is gone by 12:17. No photo is lost, and the longest wait for thumbnails is about 4 minutes.\n\nThe queue also got a limit, 36,000 jobs with `reject-publish`, and a second alert, on the age of the oldest job. **An unbounded buffer in a process's memory is the outage waiting for a burst.** Bound it, and keep the big buffer where it survives a crash and can be seen.",
+    "facts": [
+     [
+      "prefetch",
+      "20: at most 310 MB of memory"
+     ],
+     [
+      "Ack",
+      "after the thumbnails are stored"
+     ],
+     [
+      "Backlog at its peak",
+      "10,000 at 12:08, in the queue"
+     ],
+     [
+      "Photos lost",
+      "0"
+     ]
+    ],
+    "callouts": {
+     "resizer": "at most 20 jobs, acked when done",
+     "queue": "the backlog is here: counted, safe"
+    },
+    "badges": {
+     "resizer": "310 MB · 20 jobs",
+     "queue": "10,000 ready at 12:08"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job (prefetch 20)",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: a job, only while it has credit"
+     },
+     {
+      "path": [
+       "resizer",
+       "queue"
+      ],
+      "label": "basic.ack",
+      "kind": "response",
+      "info": "Thumbnailer → RabbitMQ: done, now delete it, and send one more"
+     }
+    ],
+    "artefact": {
+     "title": "thumbnailer.js   (the fix)",
+     "text": "-await ch.consume('photo-jobs', handle, { noAck: true })\n+await ch.prefetch(20)                // at most 20 jobs in memory\n+await ch.consume('photo-jobs', async (msg) => {\n+  await handle(msg)\n+  ch.ack(msg)                         // only now is it deleted\n+}, { noAck: false })"
+    }
+   }
+  ]
+ },
+ {
+  "id": "full-buffer-choices",
+  "title": "Block, drop newest, drop oldest, or sample",
+  "level": "expert",
+  "kind": "tradeoff",
+  "summary": "Every bounded buffer fills one day. Compare the four things it can do with the next item, which one fits photos, stock levels and view counts, and where the big buffer belongs.",
+  "overview": {
+   "text": "A limit on a buffer is a promise about memory and waiting time. It also forces a decision for the moment the buffer is full: what happens to the next item? There are four answers, and RabbitMQ's default is the one that would hurt the shop most.\n\nYou take the shop's three streams in turn: review photos, which must not be lost; stock snapshots, where only the newest counts; and product views, which are only ever counted. Then you decide where the large buffer should live, and how large it should be, in seconds rather than items.",
+   "facts": [
+    [
+     "Block",
+     "the sender waits"
+    ],
+    [
+     "Drop newest",
+     "the new item is refused"
+    ],
+    [
+     "Drop oldest",
+     "the oldest item is discarded"
+    ],
+    [
+     "Sample",
+     "keep one item in N"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "A full buffer has four choices",
+    "subtitle": "What happens to the next item?",
+    "show": [
+     "customers",
+     "api",
+     "queue",
+     "resizer",
+     "store"
+    ],
+    "text": "When a bounded buffer is full, the next item can make its sender wait, be refused, push out the oldest item, or be kept only now and then. Which is right depends on the item, not on the buffer.\n\nTwo questions decide it. What is the item worth when it is old? And can its sender be asked to send it again? A photo is worth as much in an hour as now, and the app can resend it. A stock level is worthless once a newer one exists. A page view only matters as part of a count.\n\nBlocking and refusing both tell the sender. Dropping and sampling do not: they lose items on purpose, so they must only be used where losing them is the plan.",
+    "facts": [
+     [
+      "Block",
+      "no loss; the sender waits"
+     ],
+     [
+      "Drop newest",
+      "the sender is refused, can retry"
+     ],
+     [
+      "Drop oldest",
+      "silent; the freshest data is kept"
+     ],
+     [
+      "Sample",
+      "silent; counts stay roughly right"
+     ]
+    ],
+    "callouts": {
+     "queue": "full: what happens to the next job?"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "publish job 36,001",
+      "kind": "request",
+      "info": "Upload API → RabbitMQ: one more job, for a queue that is full"
+     }
+    ],
+    "artefact": {
+     "title": "The four choices",
+     "text": "choice        the sender       what is lost      fits\nblock         waits            nothing           stages inside a system\ndrop newest   is refused       the new item      uploads, orders\ndrop oldest   is not told      the oldest item   the latest value only\nsample        is not told      N-1 of every N    counts and charts"
+    }
+   },
+   {
+    "title": "Block: the sender waits, and so does its caller",
+    "subtitle": "Right between programs, wrong in front of people",
+    "focus": [
+     "customers",
+     "api"
+    ],
+    "text": "Blocking loses nothing and needs no decision: the producer simply waits until there is room. Between two programs that is ideal. In front of a person it holds a phone, a connection and 3 MB of server memory for as long as the queue stays full.\n\nThe upload API already blocks, briefly: `stream.pipeline()` stops reading an upload while the photo store is slow, and TCP makes the phone wait. That is fine for a second or two.\n\nIf it blocked until the queue had room, a full queue would mean minutes. The app times out after 60 seconds, retries, and now holds two connections where it held one. So the API blocks only for as long as RabbitMQ takes to confirm, then answers either way.",
+    "facts": [
+     [
+      "Blocks",
+      "while the photo store is slow"
+     ],
+     [
+      "Does not block",
+      "until the queue has room"
+     ],
+     [
+      "The app's timeout",
+      "60 seconds, then a retry"
+     ],
+     [
+      "Cost of blocking",
+      "a connection and 3 MB per wait"
+     ]
+    ],
+    "callouts": {
+     "customers": "waits on a spinner, then retries",
+     "api": "blocks for seconds, never minutes"
+    },
+    "packets": [
+     {
+      "path": [
+       "customers",
+       "api"
+      ],
+      "label": "1448 bytes of JPEG",
+      "kind": "request",
+      "info": "Phone → upload API: the photo, one TCP segment at a time"
+     },
+     {
+      "path": [
+       "api",
+       "customers"
+      ],
+      "label": "ACK, win 0",
+      "kind": "internal",
+      "info": "Upload API → phone: wait, there is no room right now"
+     }
+    ],
+    "artefact": {
+     "title": "upload.js   (blocking inside the API: Node.js streams)",
+     "text": "import { pipeline } from 'node:stream/promises'\n\n// stops reading the upload while the photo store is slow:\n// TCP then makes the phone wait\nawait pipeline(req, store.uploadStream(`originals/${key}.jpg`))"
+    }
+   },
+   {
+    "title": "Drop newest: refuse, and say when to come back",
+    "subtitle": "The choice for photo uploads",
+    "focus": [
+     "customers",
+     "api",
+     "queue"
+    ],
+    "text": "For photos, the queue refuses the newest job and the phone keeps the photo. Nothing is lost, the customer is told, and the work comes back when there is room.\n\n`reject-publish` makes RabbitMQ answer `basic.nack`; the API answers `503` with `Retry-After: 60`. The app shows \"your photo will be added shortly\" and sends it again later.\n\nThe cost is a refused upload, and a crowd that will come back. If every refused phone retries exactly 60 seconds later, the queue gets the same burst a minute on. The app waits the time it was given plus a random extra, and doubles the wait if it is refused again (see Timeouts, retries and backoff).",
+    "facts": [
+     [
+      "RabbitMQ",
+      "overflow: reject-publish"
+     ],
+     [
+      "Publisher sees",
+      "basic.nack"
+     ],
+     [
+      "Phone gets",
+      "503, Retry-After: 60"
+     ],
+     [
+      "The app",
+      "waits 60 s plus jitter, then retries"
+     ]
+    ],
+    "callouts": {
+     "queue": "refuses the newest job",
+     "customers": "keeps the photo, retries with jitter"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "publish r9301-1",
+      "kind": "request",
+      "info": "Upload API → RabbitMQ: a job for a full queue"
+     },
+     {
+      "path": [
+       "queue",
+       "api"
+      ],
+      "label": "basic.nack",
+      "kind": "error",
+      "info": "RabbitMQ → upload API: refused, the queue is at its limit"
+     },
+     {
+      "path": [
+       "api",
+       "customers"
+      ],
+      "label": "503 · Retry-After: 60",
+      "kind": "error",
+      "info": "Upload API → phone: 503, come back in 60 seconds"
+     }
+    ],
+    "artefact": {
+     "title": "The answer the phone gets",
+     "text": "HTTP/1.1 503 Service Unavailable\nRetry-After: 60\nContent-Type: application/json\n\n{\"error\": \"busy\", \"message\": \"Your photo will be added shortly\"}"
+    }
+   },
+   {
+    "title": "Drop oldest: RabbitMQ's default, and a trap here",
+    "subtitle": "drop-head keeps the newest, and tells nobody",
+    "focus": [
+     "api",
+     "queue",
+     "resizer"
+    ],
+    "text": "A RabbitMQ queue with a length limit and no `overflow` setting drops from the head: the oldest job is thrown away to make room, and the publisher still gets `basic.ack`. For photos that is silent loss.\n\nThe customer who uploaded 30 minutes ago was told 202, and their photo will never get thumbnails. Nobody is told: not the API, not the app, not the dashboard. Leaving `overflow` out of the policy is all it takes.\n\nFor some data it is exactly right. The shop also sends stock snapshots: one message with the stock of every product. Only the newest snapshot matters, so a queue with `max-length` 1 and the default overflow always holds just the latest. A message TTL on the queue, `x-message-ttl`, drops by age instead: right for messages such as \"your parcel is at the door\", which are useless after a few minutes.",
+    "facts": [
+     [
+      "Default overflow",
+      "drop-head: the oldest goes"
+     ],
+     [
+      "Publisher sees",
+      "basic.ack, as if all is well"
+     ],
+     [
+      "Wrong for",
+      "photos: silent loss"
+     ],
+     [
+      "Right for",
+      "the latest stock snapshot"
+     ]
+    ],
+    "callouts": {
+     "queue": "drops the oldest, acks the newest",
+     "resizer": "never sees the oldest job"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "publish r9301-1",
+      "kind": "request",
+      "info": "Upload API → RabbitMQ: a new job for a full queue"
+     },
+     {
+      "path": [
+       "queue",
+       "api"
+      ],
+      "label": "basic.ack",
+      "kind": "response",
+      "info": "RabbitMQ → upload API: accepted. Nothing says what it cost"
+     },
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job r1207-1 (oldest)",
+      "kind": "error",
+      "info": "The oldest job, from 30 minutes ago: discarded, never delivered",
+      "drop": true
+     }
+    ],
+    "artefact": {
+     "title": "rabbitmqctl   (right for stock snapshots, wrong for photos)",
+     "text": "$ rabbitmqctl set_policy stock-latest \"^stock-snapshots$\" \\\n    '{\"max-length\":1}' --apply-to queues\n# no overflow key: drop-head, the default.\n# Each new snapshot pushes the older one out of the queue."
+    }
+   },
+   {
+    "title": "Sample: keep one in ten, count it as ten",
+    "subtitle": "For page views, a sample tells almost as much",
+    "show": [
+     "analytics"
+    ],
+    "focus": [
+     "api",
+     "analytics"
+    ],
+    "text": "The API also reports every product view to the analytics service, which draws charts of views per product. When it falls behind, the API sends one view in ten and gives each a weight of 10.\n\nDuring the campaign there are 2,000 views a second and analytics can take 500. Nobody resends a page view, and refusing one helps no one, so sampling is the honest choice: the counts stay close and the buffer stays small.\n\nClose is a precise word here. For a product with 10,000 views, a 10% sample is typically off by about 3%. For a product with 100 views it can be off by 30%. Sample counts that are large, and keep every event that is rare, such as purchases.",
+    "facts": [
+     [
+      "Views in the campaign",
+      "2,000 / s"
+     ],
+     [
+      "Analytics can take",
+      "500 / s"
+     ],
+     [
+      "Sampled",
+      "1 in 10, weight 10"
+     ],
+     [
+      "Typical error",
+      "3% at 10,000 views, 30% at 100"
+     ]
+    ],
+    "callouts": {
+     "analytics": "gets 1 view in 10, weighted 10",
+     "api": "samples when analytics falls behind"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "analytics"
+      ],
+      "label": "view 42, weight 10",
+      "kind": "request",
+      "info": "Upload API → analytics: one sampled view of product 42, counts as 10"
+     },
+     {
+      "path": [
+       "api",
+       "analytics"
+      ],
+      "label": "view 17, weight 10",
+      "kind": "request",
+      "info": "Upload API → analytics: another sampled view"
+     }
+    ],
+    "artefact": {
+     "title": "views.js   (in the API)",
+     "text": "// views are only counted: under pressure, send 1 in 10\nconst rate = analytics.backlog() > 5000 ? 0.1 : 1\nif (Math.random() < rate) {\n  analytics.send({ product: id, event: 'view', weight: 1 / rate })\n}"
+    }
+   },
+   {
+    "title": "Where the big buffer belongs",
+    "subtitle": "One large buffer at the edge, small ones inside",
+    "focus": [
+     "api",
+     "queue",
+     "resizer"
+    ],
+    "text": "Put one large buffer at the edge, durable and watched, and keep every buffer inside the pipeline small. Size each one in seconds of work, not in items.\n\nThe queue is the large one: 36,000 jobs, on RabbitMQ's disk, survives a crash, and its depth is on the dashboard. At 20 jobs a second it is 30 minutes, which is as late as a review photo may be. The thumbnailer's buffer is its prefetch: 20 jobs, one second, just enough to stay busy while acks travel.\n\nLarge buffers inside stages are the trap. They are lost in a crash and nobody graphs them. Several of them in a row also add up: five stages with a minute each make every item five minutes late, and hide the slow stage for five minutes.",
+    "facts": [
+     [
+      "Large buffer",
+      "the queue: 36,000 = 30 min"
+     ],
+     [
+      "Small buffers",
+      "prefetch 20 = 1 s, 60 MB"
+     ],
+     [
+      "Size in",
+      "seconds of work, not items"
+     ],
+     [
+      "Never",
+      "a large buffer in a process's memory"
+     ]
+    ],
+    "callouts": {
+     "queue": "the one big buffer: on disk, graphed",
+     "resizer": "a small buffer: 1 second of work"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "resizer"
+      ],
+      "label": "job",
+      "kind": "request",
+      "info": "RabbitMQ → thumbnailer: a job, while its 20 credits last"
+     },
+     {
+      "path": [
+       "resizer",
+       "queue"
+      ],
+      "label": "basic.ack",
+      "kind": "response",
+      "info": "Thumbnailer → RabbitMQ: one done, one credit back"
+     }
+    ],
+    "artefact": {
+     "title": "The shop's buffers, and their worst cases",
+     "text": "buffer          where             holds     at 20 / s   after a crash\nphoto-jobs      RabbitMQ, disk    36,000    30 min      kept\nprefetch        thumbnailer RAM   20        1 s         requeued\nretry           customer's phone  1 photo   -           kept\nview sample     API RAM           5,000     -           lost, by design"
+    }
+   },
+   {
+    "title": "Choose by what an old item is worth",
+    "subtitle": "The same full buffer, three right answers",
+    "text": "For every queue, ask what an item is worth when it is late, and whether its sender can try again. The answer picks the overflow rule.\n\nReview photos keep their value and the app can resend them: refuse the newest, with a time to come back. Stock snapshots are replaced by the next one: keep the newest, drop the rest. Page views only feed a count: sample, and weight what you keep.\n\nWhatever you pick, write it down in the policy. A queue with a limit and no `overflow` setting has still made a choice: RabbitMQ's default, the one that loses review photos without telling anyone.",
+    "facts": [
+     [
+      "Review photos",
+      "refuse the newest: 503"
+     ],
+     [
+      "Stock snapshots",
+      "keep the newest: drop-head"
+     ],
+     [
+      "Page views",
+      "sample 1 in 10"
+     ],
+     [
+      "No overflow set",
+      "drop-head, silently"
+     ]
+    ],
+    "callouts": {
+     "queue": "the limit and the rule, both written down",
+     "api": "turns a refusal into a 503",
+     "analytics": "fine with a sample"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "publish job",
+      "kind": "request",
+      "info": "Upload API → RabbitMQ: a job, with reject-publish set"
+     },
+     {
+      "path": [
+       "queue",
+       "api"
+      ],
+      "label": "basic.nack",
+      "kind": "error",
+      "info": "RabbitMQ → upload API: refused, and the API knows it"
+     }
+    ]
+   }
+  ]
+ }
+]

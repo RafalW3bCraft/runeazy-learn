@@ -1,0 +1,1677 @@
+[
+  {
+    "id": "home-region-app",
+    "part": "appEu",
+    "title": "The Frankfurt app: writes that need a home",
+    "summary": "The code in the Frankfurt app that changes store credit only in the account's home region, with a compare-and-set, and writes orders anywhere.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "reqs",
+        "kind": "list",
+        "label": "Requests at APP · FRANKFURT",
+        "ends": [
+          "first",
+          "last"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in spendCredit"
+      },
+      {
+        "id": "accts",
+        "kind": "table",
+        "label": "Cassandra eu-central: accounts",
+        "cols": [
+          "id",
+          "home, credit_cents"
+        ]
+      }
+    ],
+    "code": {
+      "title": "credit.ts",
+      "lang": "ts",
+      "text": "const REGION = 'eu-central'\n\nasync function spendCredit(id: string, cents: number) {\n  const a = await db.one(\n    'SELECT home, credit_cents FROM accounts WHERE id = ?',\n    [id], { consistency: LOCAL_QUORUM })\n  if (a.home !== REGION)                   // not ours\n    return forward(a.home, 'spendCredit', id, cents)\n\n  if (a.credit_cents < cents) return 402   // not enough\n  const res = await db.execute(\n    'UPDATE accounts SET credit_cents = ? WHERE id = ? ' +\n    'IF credit_cents = ?',                 // compare-and-set\n    [a.credit_cents - cents, id, a.credit_cents],\n    { serialConsistency: LOCAL_SERIAL })   // Paxos, this DC\n  if (!res.wasApplied()) return spendCredit(id, cents)\n  return 200\n}\n\nasync function placeOrder(o: Order) {      // any region\n  await db.execute(\n    'INSERT INTO orders (id, account, total) VALUES (?, ?, ?)',\n    [o.id, o.account, o.total], { consistency: LOCAL_QUORUM })\n  return 201\n}"
+    },
+    "steps": [
+      {
+        "title": "Ana spends 60.00 in Frankfurt",
+        "text": "Ana, in Berlin, pays 60.00 with store credit. Her request reaches the Frankfurt app, which calls `spendCredit('318', 6000)`. Amounts are in cents.",
+        "set": {
+          "reqs": [
+            {
+              "id": "q-ana",
+              "text": "Ana: 60.00 on 318",
+              "sub": "from Berlin"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "318"
+            },
+            {
+              "id": "v-cents",
+              "text": "cents",
+              "sub": "6000"
+            }
+          ],
+          "accts": [
+            {
+              "id": "a318",
+              "text": "318",
+              "sub": "home eu-central, 10000"
+            },
+            {
+              "id": "a512",
+              "text": "512",
+              "sub": "home us-east, 2500"
+            }
+          ]
+        },
+        "hi": [
+          "q-ana"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Read the row from local replicas",
+        "text": "`LOCAL_QUORUM` waits for 2 of the 3 Frankfurt nodes and nothing across the ocean. The row says the account lives in `eu-central` and holds 10000 cents.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "318"
+            },
+            {
+              "id": "v-cents",
+              "text": "cents",
+              "sub": "6000"
+            },
+            {
+              "id": "v-a-home",
+              "text": "a.home",
+              "sub": "eu-central"
+            },
+            {
+              "id": "v-a-credit",
+              "text": "a.credit",
+              "sub": "10000"
+            }
+          ]
+        },
+        "hi": [
+          "a318",
+          "v-a-home"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "The account is homed here",
+        "text": "Account 318 was opened in Berlin, so its home is Frankfurt. Only the home region may change its credit, and this is it. No forwarding.",
+        "hi": [
+          "v-a-home"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Compare-and-set the new balance",
+        "text": "10000 is enough for 6000. The update only applies `IF credit_cents = 10000`, the value just read. `LOCAL_SERIAL` runs Paxos among Frankfurt's replicas, so the check costs no ocean round trip.",
+        "set": {
+          "accts": [
+            {
+              "id": "a318",
+              "text": "318",
+              "sub": "home eu-central, 4000"
+            },
+            {
+              "id": "a512",
+              "text": "512",
+              "sub": "home us-east, 2500"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "318"
+            },
+            {
+              "id": "v-cents",
+              "text": "cents",
+              "sub": "6000"
+            },
+            {
+              "id": "v-a-credit",
+              "text": "a.credit",
+              "sub": "10000"
+            },
+            {
+              "id": "v-applied",
+              "text": "applied",
+              "sub": "true"
+            }
+          ]
+        },
+        "hi": [
+          "a318",
+          "v-applied"
+        ],
+        "line": [
+          11,
+          15
+        ]
+      },
+      {
+        "title": "Ben's purchase arrives from Virginia",
+        "text": "Ben spends 70.00 on the same account in New York. Virginia's app ran the same code, saw `home = eu-central` and forwarded the call here. The read now finds 4000.",
+        "set": {
+          "reqs": [
+            {
+              "id": "q-ana",
+              "text": "Ana: 60.00 on 318",
+              "sub": "from Berlin"
+            },
+            {
+              "id": "q-ben",
+              "text": "Ben: 70.00 on 318",
+              "sub": "forwarded by APP · VIRGINIA"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "318"
+            },
+            {
+              "id": "v-cents",
+              "text": "cents",
+              "sub": "7000"
+            },
+            {
+              "id": "v-a-home",
+              "text": "a.home",
+              "sub": "eu-central"
+            },
+            {
+              "id": "v-a-credit",
+              "text": "a.credit",
+              "sub": "4000"
+            }
+          ]
+        },
+        "hi": [
+          "q-ben",
+          "v-a-credit"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "Not enough credit: refused",
+        "text": "4000 is less than 7000, so Ben gets `402`. Both checks ran against the same copy in one region. 130.00 of goods can no longer leave for 100.00 of credit.",
+        "bad": [
+          "q-ben"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Two at once: one IF loses",
+        "text": "Two Frankfurt requests both read 4000 and both try to spend 3000. Paxos lets the first `IF credit_cents = 4000` apply. The second finds 1000, is not applied, and retries with a fresh read.",
+        "set": {
+          "accts": [
+            {
+              "id": "a318",
+              "text": "318",
+              "sub": "home eu-central, 1000"
+            },
+            {
+              "id": "a512",
+              "text": "512",
+              "sub": "home us-east, 2500"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "318"
+            },
+            {
+              "id": "v-cents",
+              "text": "cents",
+              "sub": "3000"
+            },
+            {
+              "id": "v-a-credit",
+              "text": "a.credit",
+              "sub": "4000"
+            },
+            {
+              "id": "v-applied",
+              "text": "applied",
+              "sub": "false"
+            }
+          ]
+        },
+        "bad": [
+          "v-applied"
+        ],
+        "line": 16
+      },
+      {
+        "title": "A US account is sent to Virginia",
+        "text": "Account 512 lives in `us-east`. A request for it in Frankfurt is forwarded across the Atlantic, about 90 ms more. Its owner pays that only while away from home.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "512"
+            },
+            {
+              "id": "v-a-home",
+              "text": "a.home",
+              "sub": "us-east"
+            }
+          ]
+        },
+        "hi": [
+          "a512",
+          "v-a-home"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "Orders need no home",
+        "text": "An order is an insert under its own unique id. Two regions can never write the same order, so nothing can conflict: `placeOrder` writes locally with `LOCAL_QUORUM` in any region.",
+        "hi": [
+          "reqs"
+        ],
+        "line": [
+          20,
+          23
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-async-replication",
+    "part": "dbUs",
+    "title": "Build it: async copies, and a lag you can see",
+    "summary": "A cross-region replicator: answer after the local write, ship a log of writes in batches, and measure how far behind the other region is with a heartbeat row.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "log",
+        "kind": "list",
+        "label": "Virginia: written here, not yet acked",
+        "ends": [
+          "oldest",
+          "newest"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "fra",
+        "kind": "table",
+        "label": "Frankfurt: copies that have arrived",
+        "cols": [
+          "key",
+          "value"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Replicator state"
+      },
+      {
+        "id": "lag",
+        "kind": "meter",
+        "label": "Frankfurt is behind by",
+        "max": 5,
+        "unit": "s"
+      }
+    ],
+    "code": {
+      "title": "replicator.ts",
+      "lang": "ts",
+      "text": "class Replicator {           // runs in us-east\n  log: Write[] = []          // written here, not yet acked\n  seq = 0                    // last local write\n  acked = 0                  // last seq Frankfurt confirmed\n\n  write(w: Write) {\n    w.seq = ++this.seq\n    store.apply(w)           // LOCAL_QUORUM, then answer\n    this.log.push(w)         // copy later: async\n  }\n\n  async ship() {             // loops all the time\n    const batch = this.log.slice(0, 100)\n    if (batch.length === 0) return\n    await frankfurt.apply(batch)  // must be idempotent\n    this.acked = batch[batch.length - 1].seq\n    this.log = this.log.filter((w) => w.seq > this.acked)\n  }\n\n  heartbeat() {              // every second\n    this.write({ key: 'hb:us-east', value: Date.now() })\n  }\n}\n\n// in Frankfurt: how far behind is this copy?\nfunction lagMs() {\n  return Date.now() - store.get('hb:us-east')\n}"
+    },
+    "steps": [
+      {
+        "title": "Orders are answered at once",
+        "text": "Virginia takes three orders. Each gets the next sequence number, is stored with `LOCAL_QUORUM`, and is answered. Then it joins the log of writes Frankfurt has not confirmed yet.",
+        "set": {
+          "log": [
+            {
+              "id": "o7801",
+              "text": "#41 order 7801",
+              "sub": "confirmed"
+            },
+            {
+              "id": "o7802",
+              "text": "#42 order 7802",
+              "sub": "confirmed"
+            },
+            {
+              "id": "o7803",
+              "text": "#43 order 7803",
+              "sub": "confirmed"
+            }
+          ],
+          "fra": [
+            {
+              "id": "fo7790",
+              "text": "order 7790",
+              "sub": "from Virginia"
+            },
+            {
+              "id": "fhb",
+              "text": "hb:us-east",
+              "sub": "14:02:20.000"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-seq",
+              "text": "seq",
+              "sub": "43"
+            },
+            {
+              "id": "v-acked",
+              "text": "acked",
+              "sub": "40"
+            }
+          ],
+          "lag": 0
+        },
+        "hi": [
+          "o7801",
+          "o7802",
+          "o7803"
+        ],
+        "line": [
+          6,
+          9
+        ]
+      },
+      {
+        "title": "Ship them as one batch",
+        "text": "The shipper takes up to 100 writes from the front of the log and sends them across, about 45 ms one way. Batching pays that trip once for many writes.",
+        "hi": [
+          "log"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "Frankfurt confirms: move the cursor",
+        "text": "Frankfurt stored all three and said so. `acked` moves to 43 and the log drops everything up to it. Those orders now exist on both continents.",
+        "set": {
+          "log": [],
+          "fra": [
+            {
+              "id": "fo7790",
+              "text": "order 7790",
+              "sub": "from Virginia"
+            },
+            {
+              "id": "fhb",
+              "text": "hb:us-east",
+              "sub": "14:02:20.000"
+            },
+            {
+              "id": "fo7801",
+              "text": "order 7801",
+              "sub": "from Virginia"
+            },
+            {
+              "id": "fo7802",
+              "text": "order 7802",
+              "sub": "from Virginia"
+            },
+            {
+              "id": "fo7803",
+              "text": "order 7803",
+              "sub": "from Virginia"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-seq",
+              "text": "seq",
+              "sub": "43"
+            },
+            {
+              "id": "v-acked",
+              "text": "acked",
+              "sub": "43"
+            }
+          ]
+        },
+        "hi": [
+          "v-acked"
+        ],
+        "line": [
+          16,
+          17
+        ]
+      },
+      {
+        "title": "A heartbeat is just another write",
+        "text": "Every second Virginia writes its own clock into the row `hb:us-east`. It travels down the same log as the orders, so it arrives exactly as late as they do.",
+        "set": {
+          "log": [
+            {
+              "id": "hb44",
+              "text": "#44 hb:us-east",
+              "sub": "14:02:21.000"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-seq",
+              "text": "seq",
+              "sub": "44"
+            },
+            {
+              "id": "v-acked",
+              "text": "acked",
+              "sub": "43"
+            }
+          ]
+        },
+        "hi": [
+          "hb44"
+        ],
+        "line": [
+          20,
+          21
+        ]
+      },
+      {
+        "title": "Frankfurt reads its own lag",
+        "text": "The heartbeat lands. Frankfurt subtracts the time in the row from its own clock: 14:02:21.300 minus 14:02:21.000 is 300 ms. That is how stale its copy of Virginia is.",
+        "set": {
+          "log": [],
+          "fra": [
+            {
+              "id": "fo7790",
+              "text": "order 7790",
+              "sub": "from Virginia"
+            },
+            {
+              "id": "fhb",
+              "text": "hb:us-east",
+              "sub": "14:02:21.000"
+            },
+            {
+              "id": "fo7801",
+              "text": "order 7801",
+              "sub": "from Virginia"
+            },
+            {
+              "id": "fo7802",
+              "text": "order 7802",
+              "sub": "from Virginia"
+            },
+            {
+              "id": "fo7803",
+              "text": "order 7803",
+              "sub": "from Virginia"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-seq",
+              "text": "seq",
+              "sub": "44"
+            },
+            {
+              "id": "v-acked",
+              "text": "acked",
+              "sub": "44"
+            },
+            {
+              "id": "v-lag",
+              "text": "lagMs()",
+              "sub": "300"
+            }
+          ],
+          "lag": 0.3
+        },
+        "hi": [
+          "fhb",
+          "v-lag"
+        ],
+        "line": [
+          26,
+          27
+        ]
+      },
+      {
+        "title": "Frankfurt slows, the log grows",
+        "text": "Frankfurt's nodes get busy with Europe's own sale and each batch takes seconds. Virginia keeps answering at full speed, so the log grows. At 14:02:25.300 Frankfurt's heartbeat still says 14:02:21: 4.3 seconds behind.",
+        "set": {
+          "log": [
+            {
+              "id": "o7804",
+              "text": "#45 order 7804",
+              "sub": "confirmed"
+            },
+            {
+              "id": "hb46",
+              "text": "#46 hb:us-east",
+              "sub": "14:02:22.000"
+            },
+            {
+              "id": "o7805",
+              "text": "#47 order 7805",
+              "sub": "confirmed"
+            },
+            {
+              "id": "hb48",
+              "text": "#48 hb:us-east",
+              "sub": "14:02:23.000"
+            },
+            {
+              "id": "hb49",
+              "text": "#49 hb:us-east",
+              "sub": "14:02:24.000"
+            },
+            {
+              "id": "o7806",
+              "text": "#50 order 7806",
+              "sub": "confirmed"
+            },
+            {
+              "id": "hb51",
+              "text": "#51 hb:us-east",
+              "sub": "14:02:25.000"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-seq",
+              "text": "seq",
+              "sub": "51"
+            },
+            {
+              "id": "v-acked",
+              "text": "acked",
+              "sub": "44"
+            },
+            {
+              "id": "v-lag",
+              "text": "lagMs()",
+              "sub": "4,300"
+            }
+          ],
+          "lag": 4.3
+        },
+        "bad": [
+          "v-lag"
+        ],
+        "line": 15
+      },
+      {
+        "title": "Virginia goes dark",
+        "text": "The whole region fails. Every order in the log was stored and confirmed to a customer, and none of it is in Frankfurt. The lag was the RPO: what a failure costs, measured before it happens.",
+        "bad": [
+          "o7804",
+          "o7805",
+          "o7806"
+        ]
+      },
+      {
+        "title": "A resent batch must do no harm",
+        "text": "If Virginia dies after Frankfurt applied a batch but before `acked` moved, the batch is sent again on restart. So `apply` must be idempotent: an insert by order id, or a write that keeps the newer timestamp.",
+        "hi": [
+          "v-acked"
+        ],
+        "line": [
+          15,
+          16
+        ]
+      },
+      {
+        "title": "Alert on the lag, not on errors",
+        "text": "Nothing in this failure raised an error: answers stayed fast all along. The only early signal was `lagMs()`. Page someone when it passes a second, and the RPO is known before a region fails.",
+        "hi": [
+          "lag"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "cassandra-reconcile",
+    "part": "dbEu",
+    "title": "Inside Cassandra: last writer wins, per cell",
+    "summary": "How Cassandra merges two versions of a row: column by column, by write timestamp, with fixed rules for ties so every replica picks the same cell.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "fra",
+        "kind": "table",
+        "label": "Frankfurt: account 318, cell by cell",
+        "cols": [
+          "column",
+          "value @ 18:40:sec"
+        ]
+      },
+      {
+        "id": "va",
+        "kind": "table",
+        "label": "Arriving from Virginia",
+        "cols": [
+          "column",
+          "value @ 18:40:sec"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "reconcile(a, b)"
+      }
+    ],
+    "code": {
+      "title": "Cells.reconcile, simplified",
+      "lang": "ts",
+      "text": "function reconcile(a?: Cell, b?: Cell): Cell | undefined {\n  if (!a || !b) return a ?? b          // only one side has it\n  if (a.timestamp !== b.timestamp)\n    return a.timestamp > b.timestamp ? a : b  // newer wins\n\n  const aDel = a.localDeletionTime !== NO_DELETION_TIME\n  const bDel = b.localDeletionTime !== NO_DELETION_TIME\n  if (aDel !== bDel) return aDel ? a : b  // tombstone or TTL\n  // (both deleted or expiring: more tie rules, left out)\n\n  return compareBytes(a.value, b.value) >= 0 ? a : b\n}\n\nfunction mergeRow(x: Row, y: Row): Row {   // cell by cell\n  const out: Row = {}\n  for (const col of union(Object.keys(x), Object.keys(y)))\n    out[col] = reconcile(x[col], y[col])\n  return out\n}"
+    },
+    "real": {
+      "label": "apache/cassandra 5.0: db/rows/Cells.java",
+      "url": "https://github.com/apache/cassandra/blob/cassandra-5.0/src/java/org/apache/cassandra/db/rows/Cells.java",
+      "text": "Cells.reconcile() keeps the cell with the higher timestamp. On a tie a tombstone or expiring cell beats a live one, and two live cells fall back to comparing their value bytes."
+    },
+    "steps": [
+      {
+        "title": "Every column is its own cell",
+        "text": "Cassandra stores a row as cells, one per column, and each cell carries its own write timestamp in microseconds. Most drivers set it on the client; without one, the coordinator uses the time it received the write.",
+        "set": {
+          "fra": [
+            {
+              "id": "f-credit",
+              "text": "credit_cents",
+              "sub": "4000 @ 12.100000"
+            },
+            {
+              "id": "f-email",
+              "text": "email",
+              "sub": "ana@new.example @ 12.300000"
+            },
+            {
+              "id": "f-promo",
+              "text": "promo",
+              "sub": "SPRING @ 09.000000"
+            }
+          ],
+          "va": [
+            {
+              "id": "v-credit",
+              "text": "credit_cents",
+              "sub": "3000 @ 12.500000"
+            },
+            {
+              "id": "v-promo",
+              "text": "promo",
+              "sub": "deleted @ 09.000000"
+            }
+          ],
+          "vars": []
+        },
+        "hi": [
+          "fra",
+          "va"
+        ],
+        "line": 14
+      },
+      {
+        "title": "Merge column by column",
+        "text": "When the copy from Virginia meets Frankfurt's row, the two are merged one column at a time. A row is never kept or dropped as a whole.",
+        "hi": [
+          "f-credit",
+          "v-credit"
+        ],
+        "line": [
+          16,
+          17
+        ]
+      },
+      {
+        "title": "credit_cents: the later write wins",
+        "text": "Ana's 4000 was written at 12.100000, Ben's 3000 at 12.500000. The timestamps differ, so the higher one wins and 4000 is dropped. No error and no log line: that is last writer wins.",
+        "set": {
+          "vars": [
+            {
+              "id": "r-a",
+              "text": "a",
+              "sub": "4000 @ 12.100000"
+            },
+            {
+              "id": "r-b",
+              "text": "b",
+              "sub": "3000 @ 12.500000"
+            },
+            {
+              "id": "r-winner",
+              "text": "winner",
+              "sub": "b: newer"
+            }
+          ]
+        },
+        "bad": [
+          "f-credit"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "email: only one side has it",
+        "text": "Ana changed her email in Frankfurt, and Virginia did not touch it. One cell, nothing to compare: it is kept. Two regions changing different columns of one row never collide.",
+        "set": {
+          "fra": [
+            {
+              "id": "f-credit",
+              "text": "credit_cents",
+              "sub": "3000 @ 12.500000"
+            },
+            {
+              "id": "f-email",
+              "text": "email",
+              "sub": "ana@new.example @ 12.300000"
+            },
+            {
+              "id": "f-promo",
+              "text": "promo",
+              "sub": "SPRING @ 09.000000"
+            }
+          ],
+          "vars": [
+            {
+              "id": "r-a",
+              "text": "a",
+              "sub": "ana@new.example"
+            },
+            {
+              "id": "r-b",
+              "text": "b",
+              "sub": "none"
+            },
+            {
+              "id": "r-winner",
+              "text": "winner",
+              "sub": "a: only one"
+            }
+          ]
+        },
+        "hi": [
+          "f-email"
+        ],
+        "line": 2
+      },
+      {
+        "title": "promo: same timestamp, delete wins",
+        "text": "Both writes to `promo` carry the same timestamp, set by a client with `USING TIMESTAMP`. A tie between a live cell and a tombstone goes to the tombstone, whatever the clocks say. `SPRING` is gone.",
+        "set": {
+          "vars": [
+            {
+              "id": "r-a",
+              "text": "a",
+              "sub": "SPRING @ 09.000000"
+            },
+            {
+              "id": "r-b",
+              "text": "b",
+              "sub": "deleted @ 09.000000"
+            },
+            {
+              "id": "r-winner",
+              "text": "winner",
+              "sub": "b: tombstone"
+            }
+          ]
+        },
+        "hi": [
+          "v-promo"
+        ],
+        "bad": [
+          "f-promo"
+        ],
+        "line": [
+          6,
+          8
+        ]
+      },
+      {
+        "title": "Two live values tie: bytes decide",
+        "text": "Had both been live, say `gold` and `silver` at the same timestamp, Cassandra compares the value bytes and keeps the larger: `silver`. Arbitrary, but every replica picks the same one.",
+        "set": {
+          "vars": [
+            {
+              "id": "r-a",
+              "text": "a",
+              "sub": "gold @ t"
+            },
+            {
+              "id": "r-b",
+              "text": "b",
+              "sub": "silver @ t"
+            },
+            {
+              "id": "r-winner",
+              "text": "winner",
+              "sub": "b: larger bytes"
+            }
+          ]
+        },
+        "hi": [
+          "r-winner"
+        ],
+        "line": 11
+      },
+      {
+        "title": "Every replica ends the same",
+        "text": "Frankfurt now holds 3000, the new email and no promo. The Javadoc states the rule is commutative, so Virginia, merging the other way round, holds exactly the same row.",
+        "set": {
+          "fra": [
+            {
+              "id": "f-credit",
+              "text": "credit_cents",
+              "sub": "3000 @ 12.500000"
+            },
+            {
+              "id": "f-email",
+              "text": "email",
+              "sub": "ana@new.example @ 12.300000"
+            },
+            {
+              "id": "f-promo",
+              "text": "promo",
+              "sub": "deleted @ 09.000000"
+            }
+          ]
+        },
+        "hi": [
+          "f-credit",
+          "f-email",
+          "f-promo"
+        ],
+        "line": 18
+      },
+      {
+        "title": "The clocks choose the winner",
+        "text": "Nothing here asks which write came first in real life, only which timestamp is larger. A client or coordinator whose clock runs 400 ms fast wins every close race. That is why balances need a home region.",
+        "hi": [
+          "v-credit"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "route53-health-failover",
+    "part": "dns",
+    "title": "Inside Route 53: failed checks pull a region out",
+    "summary": "How DNS answers with the nearest healthy region, how three failed checks take Virginia out, and why cached answers keep customers there a minute longer.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "records",
+        "kind": "table",
+        "label": "Route 53: records for shop.example.com",
+        "cols": [
+          "region",
+          "address, health"
+        ]
+      },
+      {
+        "id": "streak",
+        "kind": "meter",
+        "label": "Virginia: failed checks in a row (threshold 3)",
+        "max": 3
+      },
+      {
+        "id": "toVa",
+        "kind": "list",
+        "label": "Resolvers whose cached answer is Virginia"
+      },
+      {
+        "id": "toFra",
+        "kind": "list",
+        "label": "Resolvers whose cached answer is Frankfurt"
+      }
+    ],
+    "code": {
+      "title": "dns failover, in short",
+      "lang": "ts",
+      "text": "const TTL = 60                          // seconds\nconst records = [\n  { region: 'us-east-1', ip: '203.0.113.10', healthy: true },\n  { region: 'eu-central-1', ip: '203.0.113.20', healthy: true },\n]\n\n// each health checker, every 30 seconds, for each record\nasync function check(rec, streak) {\n  const ok = await httpsGet(rec.ip, '/health')  // 2xx or 3xx\n  streak.fails = ok ? 0 : streak.fails + 1\n  streak.passes = ok ? streak.passes + 1 : 0\n  if (streak.fails >= 3) rec.healthy = false    // threshold 3\n  if (streak.passes >= 3) rec.healthy = true\n}\n\n// every DNS query for shop.example.com\nfunction answer(from) {\n  let live = records.filter((r) => r.healthy)\n  if (live.length === 0) live = records         // fail open\n  const best = minBy(live, (r) => latencyMs(from, r.region))\n  return { ip: best.ip, ttl: TTL }\n}\n\n// a resolver at an ISP, between the customer and Route 53\nfunction resolve(name) {\n  const hit = cache.get(name)\n  if (hit && hit.expires > now()) return hit.ip // no query\n  const a = route53.query(name)\n  cache.set(name, { ip: a.ip, expires: now() + a.ttl })\n  return a.ip\n}"
+    },
+    "real": {
+      "label": "AWS docs: how Route 53 decides a health check is healthy",
+      "url": "https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html",
+      "text": "Health checkers around the world each send a request every 30 or every 10 seconds. Route 53 considers an endpoint healthy while more than 18% of them report it healthy."
+    },
+    "steps": [
+      {
+        "title": "The nearest healthy region",
+        "text": "Route 53 holds one record per region for `shop.example.com`. A lookup from New York gets Virginia, `203.0.113.10`, and one from Berlin gets Frankfurt, `203.0.113.20`. Each ISP's resolver keeps its answer for the TTL, 60 seconds.",
+        "set": {
+          "records": [
+            {
+              "id": "rec-us",
+              "text": "us-east-1",
+              "sub": "203.0.113.10 healthy"
+            },
+            {
+              "id": "rec-eu",
+              "text": "eu-central-1",
+              "sub": "203.0.113.20 healthy"
+            }
+          ],
+          "streak": 0,
+          "toVa": [
+            {
+              "id": "r-chi",
+              "text": "Chicago ISP",
+              "sub": "ttl 24 s"
+            },
+            {
+              "id": "r-ny",
+              "text": "New York ISP",
+              "sub": "ttl 49 s"
+            },
+            {
+              "id": "r-tor",
+              "text": "Toronto ISP",
+              "sub": "ttl 7 s"
+            }
+          ],
+          "toFra": [
+            {
+              "id": "r-ber",
+              "text": "Berlin ISP",
+              "sub": "ttl 31 s"
+            },
+            {
+              "id": "r-par",
+              "text": "Paris ISP",
+              "sub": "ttl 55 s"
+            }
+          ]
+        },
+        "hi": [
+          "rec-us",
+          "rec-eu"
+        ],
+        "line": [
+          17,
+          21
+        ]
+      },
+      {
+        "title": "14:02:31: Virginia goes dark",
+        "text": "The whole Virginia region stops answering. Route 53 does not know yet: its record still says healthy, and three resolvers go on handing out `203.0.113.10` from their caches. Every US order fails.",
+        "bad": [
+          "r-chi",
+          "r-ny",
+          "r-tor"
+        ],
+        "line": 27
+      },
+      {
+        "title": "The first check fails",
+        "text": "Each checker asks Virginia's `/health` every 30 seconds. At 14:02:40 this one gets no answer. One failure could be a lost packet, so nothing changes. Toronto's resolver has just asked again, and was given Virginia for 60 more seconds.",
+        "set": {
+          "streak": 1,
+          "toVa": [
+            {
+              "id": "r-chi",
+              "text": "Chicago ISP",
+              "sub": "ttl 15 s"
+            },
+            {
+              "id": "r-ny",
+              "text": "New York ISP",
+              "sub": "ttl 40 s"
+            },
+            {
+              "id": "r-tor",
+              "text": "Toronto ISP",
+              "sub": "ttl 58 s"
+            }
+          ]
+        },
+        "hi": [
+          "streak",
+          "r-tor"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "Three in a row: unhealthy",
+        "text": "The checks at 14:03:10 and 14:03:40 fail too. Three in a row is the threshold, so the record is marked unhealthy, 69 seconds after the failure. One checker is not enough for Route 53: a record stays healthy while more than 18% of its checkers say so.",
+        "set": {
+          "streak": 3,
+          "records": [
+            {
+              "id": "rec-us",
+              "text": "us-east-1",
+              "sub": "203.0.113.10 unhealthy"
+            },
+            {
+              "id": "rec-eu",
+              "text": "eu-central-1",
+              "sub": "203.0.113.20 healthy"
+            }
+          ]
+        },
+        "bad": [
+          "rec-us"
+        ],
+        "line": 12
+      },
+      {
+        "title": "New lookups get Frankfurt",
+        "text": "From now on `answer` leaves Virginia out, so even a lookup from New York gets `203.0.113.20`. But nobody is asking. The US resolvers answer from their caches, and each cached answer still has some of its 60 seconds left.",
+        "set": {
+          "toVa": [
+            {
+              "id": "r-chi",
+              "text": "Chicago ISP",
+              "sub": "until 14:03:55"
+            },
+            {
+              "id": "r-ny",
+              "text": "New York ISP",
+              "sub": "until 14:04:20"
+            },
+            {
+              "id": "r-tor",
+              "text": "Toronto ISP",
+              "sub": "until 14:04:38"
+            }
+          ]
+        },
+        "hi": [
+          "rec-eu"
+        ],
+        "line": [
+          18,
+          21
+        ]
+      },
+      {
+        "title": "14:03:55: a cached answer runs out",
+        "text": "Chicago's cached answer expires. Its next customer makes the resolver ask Route 53 again, and this time the answer is Frankfurt. Chicago's shoppers can order again, about 110 ms from their region instead of 20.",
+        "set": {
+          "toVa": [
+            {
+              "id": "r-ny",
+              "text": "New York ISP",
+              "sub": "until 14:04:20"
+            },
+            {
+              "id": "r-tor",
+              "text": "Toronto ISP",
+              "sub": "until 14:04:38"
+            }
+          ],
+          "toFra": [
+            {
+              "id": "r-ber",
+              "text": "Berlin ISP",
+              "sub": "ttl 36 s"
+            },
+            {
+              "id": "r-par",
+              "text": "Paris ISP",
+              "sub": "ttl 60 s"
+            },
+            {
+              "id": "r-chi",
+              "text": "Chicago ISP",
+              "sub": "ttl 60 s"
+            }
+          ]
+        },
+        "hi": [
+          "r-chi"
+        ],
+        "line": [
+          26,
+          29
+        ]
+      },
+      {
+        "title": "14:04:38: the last one moves",
+        "text": "New York follows at 14:04:20 and Toronto at 14:04:38, just over two minutes after the failure. The worst case is 90 seconds of checks plus the 60-second TTL: two and a half minutes. That is the RTO, and software that keeps an address past its TTL makes it longer.",
+        "set": {
+          "toVa": [],
+          "toFra": [
+            {
+              "id": "r-ber",
+              "text": "Berlin ISP",
+              "sub": "ttl 53 s"
+            },
+            {
+              "id": "r-par",
+              "text": "Paris ISP",
+              "sub": "ttl 17 s"
+            },
+            {
+              "id": "r-chi",
+              "text": "Chicago ISP",
+              "sub": "ttl 17 s"
+            },
+            {
+              "id": "r-ny",
+              "text": "New York ISP",
+              "sub": "ttl 42 s"
+            },
+            {
+              "id": "r-tor",
+              "text": "Toronto ISP",
+              "sub": "ttl 60 s"
+            }
+          ]
+        },
+        "hi": [
+          "r-ny",
+          "r-tor"
+        ],
+        "line": [
+          28,
+          29
+        ]
+      },
+      {
+        "title": "If nothing is healthy, answer anyway",
+        "text": "Suppose Frankfurt failed its checks as well. `live` would be empty, and a DNS has to answer something. Route 53 then treats every record as healthy and picks by latency as before. An address that may work beats no address at all.",
+        "set": {
+          "records": [
+            {
+              "id": "rec-us",
+              "text": "us-east-1",
+              "sub": "203.0.113.10 unhealthy"
+            },
+            {
+              "id": "rec-eu",
+              "text": "eu-central-1",
+              "sub": "203.0.113.20 unhealthy"
+            }
+          ]
+        },
+        "bad": [
+          "rec-us",
+          "rec-eu"
+        ],
+        "line": 19
+      },
+      {
+        "title": "16:10: Virginia passes its checks",
+        "text": "Virginia is back. After three passes in a row its record is healthy again, and as their cached answers run out the US resolvers get the nearer region once more. Nobody is failed over twice: each resolver simply gets the nearer region on its next lookup.",
+        "set": {
+          "records": [
+            {
+              "id": "rec-us",
+              "text": "us-east-1",
+              "sub": "203.0.113.10 healthy"
+            },
+            {
+              "id": "rec-eu",
+              "text": "eu-central-1",
+              "sub": "203.0.113.20 healthy"
+            }
+          ],
+          "streak": 0,
+          "toVa": [
+            {
+              "id": "r-chi",
+              "text": "Chicago ISP",
+              "sub": "ttl 60 s"
+            },
+            {
+              "id": "r-ny",
+              "text": "New York ISP",
+              "sub": "ttl 44 s"
+            },
+            {
+              "id": "r-tor",
+              "text": "Toronto ISP",
+              "sub": "ttl 21 s"
+            }
+          ],
+          "toFra": [
+            {
+              "id": "r-ber",
+              "text": "Berlin ISP",
+              "sub": "ttl 12 s"
+            },
+            {
+              "id": "r-par",
+              "text": "Paris ISP",
+              "sub": "ttl 38 s"
+            }
+          ]
+        },
+        "hi": [
+          "rec-us"
+        ],
+        "line": 13
+      },
+      {
+        "title": "A faster failover, at a price",
+        "text": "The shop moves to checks every 10 seconds and a threshold of 2: about 20 seconds to notice, plus the TTL. A shorter TTL would move customers sooner still, for more lookups. A lower threshold risks pulling a region out over a blip.",
+        "hi": [
+          "streak"
+        ],
+        "line": [
+          10,
+          12
+        ]
+      }
+    ]
+  },
+  {
+    "id": "cassandra-hints",
+    "part": "dbUs",
+    "title": "Inside Cassandra: hints for a region out of reach",
+    "summary": "What a Virginia node does with writes Frankfurt cannot take: it keeps each one as a hint on disk, replays them when the link returns, and gives up after 3 hours.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "va",
+        "kind": "table",
+        "label": "Virginia: orders on its replicas",
+        "cols": [
+          "order",
+          "written at"
+        ]
+      },
+      {
+        "id": "hints",
+        "kind": "list",
+        "label": "Hints file in Virginia, for one Frankfurt node",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "fra",
+        "kind": "table",
+        "label": "Frankfurt: orders on its replicas",
+        "cols": [
+          "order",
+          "written at"
+        ]
+      },
+      {
+        "id": "down",
+        "kind": "meter",
+        "label": "Frankfurt out of reach (max_hint_window 3h)",
+        "max": 180,
+        "unit": "min"
+      }
+    ],
+    "code": {
+      "title": "the write path, in short",
+      "lang": "ts",
+      "text": "const MAX_HINT_WINDOW = 3 * HOUR     // max_hint_window: 3h\n\n// the coordinator, a node in us-east, for each write\nasync function write(m: Mutation) {\n  for (const node of replicas(m.key)) { // 3 here, 3 in Europe\n    if (isAlive(node)) send(node, m)    // by what gossip knows\n    else if (shouldHint(node)) hint(node, m)\n  }\n  await acks(LOCAL_QUORUM)              // 2 of the 3 local ones\n}                                       // then answer the app\n\nfunction shouldHint(node) {\n  return downtime(node) <= MAX_HINT_WINDOW\n}\n\nfunction hint(node, m) {                // m keeps its timestamp\n  hintsFile(node.hostId).append(m)      // on this node's disk\n}\n\n// a send that got no ack within write_request_timeout (2 s)\nfunction onTimeout(node, m) {\n  if (shouldHint(node)) hint(node, m)\n}\n\n// gossip: a node is back\nasync function onAlive(node) {\n  for (const segment of hintsFile(node.hostId).segments()) {\n    await stream(node, segment)         // it replays the writes\n    segment.delete()\n  }\n}"
+    },
+    "real": {
+      "label": "Apache Cassandra docs: Hints",
+      "url": "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/hints.html",
+      "text": "A coordinator stores a hint on its own disk for a replica that is unavailable, or that times out after write_request_timeout (2 s). max_hint_window defaults to 3 hours. Hints are best effort and no alternative to a full repair."
+    },
+    "steps": [
+      {
+        "title": "A write goes to both regions",
+        "text": "A Virginia node coordinates order 9001. It sends the write on to all six replicas, three in each region, and answers the app as soon as two local ones have stored it. Frankfurt's copy lands a moment later.",
+        "set": {
+          "va": [
+            {
+              "id": "o1",
+              "text": "order 9001",
+              "sub": "13:59:58"
+            }
+          ],
+          "fra": [
+            {
+              "id": "o1",
+              "text": "order 9001",
+              "sub": "13:59:58"
+            }
+          ],
+          "hints": [],
+          "down": 0
+        },
+        "hi": [
+          "o1"
+        ],
+        "line": [
+          4,
+          10
+        ]
+      },
+      {
+        "title": "14:00: the Atlantic link fails",
+        "text": "The link between the regions goes down. Gossip has not noticed yet, so order 9002 is still sent to Frankfurt. Two Virginia replicas store it, `LOCAL_QUORUM` is met, and the customer is answered as usual.",
+        "set": {
+          "va": [
+            {
+              "id": "o1",
+              "text": "order 9001",
+              "sub": "13:59:58"
+            },
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            }
+          ],
+          "down": 1
+        },
+        "hi": [
+          "o2"
+        ],
+        "line": [
+          6,
+          9
+        ]
+      },
+      {
+        "title": "No ack in 2 seconds: write a hint",
+        "text": "Frankfurt's nodes never acknowledge. After `write_request_timeout`, 2 seconds by default, the coordinator appends the write to a hints file on its own disk. There is one per target node, and the board shows one of the three.",
+        "set": {
+          "hints": [
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            }
+          ]
+        },
+        "hi": [
+          "o2"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      },
+      {
+        "title": "Marked down: hint at once",
+        "text": "Gossip now marks the three Frankfurt nodes down. Order 9003 is not sent to them at all: the coordinator writes its hint straight away. A hint is the write itself, unchanged, with the timestamp it was first given.",
+        "set": {
+          "va": [
+            {
+              "id": "o1",
+              "text": "order 9001",
+              "sub": "13:59:58"
+            },
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            },
+            {
+              "id": "o3",
+              "text": "order 9003",
+              "sub": "14:00:41"
+            }
+          ],
+          "hints": [
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            },
+            {
+              "id": "o3",
+              "text": "order 9003",
+              "sub": "14:00:41"
+            }
+          ]
+        },
+        "hi": [
+          "o3"
+        ],
+        "line": [
+          6,
+          7
+        ]
+      },
+      {
+        "title": "Confirmed here, missing there",
+        "text": "By 14:40 Virginia holds four orders, all confirmed to customers, and Frankfurt holds one. The hints are no second copy: they sit on disks in the same region as the data. If Virginia were lost now, three orders would go with it.",
+        "set": {
+          "va": [
+            {
+              "id": "o1",
+              "text": "order 9001",
+              "sub": "13:59:58"
+            },
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            },
+            {
+              "id": "o3",
+              "text": "order 9003",
+              "sub": "14:00:41"
+            },
+            {
+              "id": "o4",
+              "text": "order 9004",
+              "sub": "14:31:10"
+            }
+          ],
+          "hints": [
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            },
+            {
+              "id": "o3",
+              "text": "order 9003",
+              "sub": "14:00:41"
+            },
+            {
+              "id": "o4",
+              "text": "order 9004",
+              "sub": "14:31:10"
+            }
+          ],
+          "down": 40
+        },
+        "hi": [
+          "down"
+        ],
+        "bad": [
+          "o2",
+          "o3",
+          "o4"
+        ],
+        "line": [
+          16,
+          17
+        ]
+      },
+      {
+        "title": "14:40: the link is back",
+        "text": "Gossip sees Frankfurt's nodes alive again. Virginia streams each hints file to its node, a segment at a time, and the node replays the writes itself. Orders 9002 to 9004 arrive up to 40 minutes late, and the file is deleted.",
+        "set": {
+          "hints": [],
+          "fra": [
+            {
+              "id": "o1",
+              "text": "order 9001",
+              "sub": "13:59:58"
+            },
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            },
+            {
+              "id": "o3",
+              "text": "order 9003",
+              "sub": "14:00:41"
+            },
+            {
+              "id": "o4",
+              "text": "order 9004",
+              "sub": "14:31:10"
+            }
+          ],
+          "down": 0
+        },
+        "hi": [
+          "o2",
+          "o3",
+          "o4"
+        ],
+        "line": [
+          26,
+          30
+        ]
+      },
+      {
+        "title": "Old timestamps make replays safe",
+        "text": "Each replayed write still carries the time it was first made. If Frankfurt changed the same cell at 14:20, that newer cell wins, as in the view before this one. So a hint applied late, or twice, can never undo a later write.",
+        "hi": [
+          "o2",
+          "o3",
+          "o4"
+        ],
+        "line": 16
+      },
+      {
+        "title": "Past 3 hours: no more hints",
+        "text": "Now suppose the link had stayed down past `max_hint_window`, 3 hours. From then on `shouldHint` says no. Order 9005, at 17:05, is stored in Virginia and confirmed to its customer, and no hint is written for Frankfurt.",
+        "set": {
+          "va": [
+            {
+              "id": "o1",
+              "text": "order 9001",
+              "sub": "13:59:58"
+            },
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            },
+            {
+              "id": "o3",
+              "text": "order 9003",
+              "sub": "14:00:41"
+            },
+            {
+              "id": "o4",
+              "text": "order 9004",
+              "sub": "14:31:10"
+            },
+            {
+              "id": "o5",
+              "text": "order 9005",
+              "sub": "17:05:20"
+            }
+          ],
+          "hints": [
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            },
+            {
+              "id": "o3",
+              "text": "order 9003",
+              "sub": "14:00:41"
+            },
+            {
+              "id": "o4",
+              "text": "order 9004",
+              "sub": "14:31:10"
+            }
+          ],
+          "fra": [
+            {
+              "id": "o1",
+              "text": "order 9001",
+              "sub": "13:59:58"
+            }
+          ],
+          "down": 180
+        },
+        "hi": [
+          "down"
+        ],
+        "bad": [
+          "o5"
+        ],
+        "line": [
+          12,
+          13
+        ]
+      },
+      {
+        "title": "Only a repair finds the rest",
+        "text": "When the link returns, the hints from the first 3 hours are replayed. Order 9005 is not among them, and nothing will send it. Hints are best effort: Frankfurt gets that order only when a repair compares the two regions' data.",
+        "set": {
+          "hints": [],
+          "fra": [
+            {
+              "id": "o1",
+              "text": "order 9001",
+              "sub": "13:59:58"
+            },
+            {
+              "id": "o2",
+              "text": "order 9002",
+              "sub": "14:00:02"
+            },
+            {
+              "id": "o3",
+              "text": "order 9003",
+              "sub": "14:00:41"
+            },
+            {
+              "id": "o4",
+              "text": "order 9004",
+              "sub": "14:31:10"
+            }
+          ],
+          "down": 0
+        },
+        "bad": [
+          "o5"
+        ]
+      }
+    ]
+  }
+]

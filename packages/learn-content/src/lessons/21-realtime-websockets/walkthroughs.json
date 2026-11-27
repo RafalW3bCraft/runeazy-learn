@@ -1,0 +1,1454 @@
+[
+ {
+  "id": "one-update-two-ways",
+  "title": "One order update, polled and pushed",
+  "level": "associate",
+  "kind": "normal",
+  "summary": "Order 1042 is shipped at 12:00:07. See how long the customer's page takes to find out when it polls, and how a WebSocket delivers the same change at once.",
+  "overview": {
+   "text": "A customer has the page of order 1042 open on shop.example.com and is waiting for it to ship. At 12:00:07 the order service changes the status from **packed** to **shipped**.\n\nThe server now knows something the browser does not, and over plain HTTP it cannot say so: the server never speaks first (see Client & Server). You watch that one change reach the page twice. First the page **polls**. Then it holds a **WebSocket**, and the server pushes.",
+   "facts": [
+    [
+     "Order",
+     "1042: packed, then shipped"
+    ],
+    [
+     "Status changes at",
+     "12:00:07"
+    ],
+    [
+     "Polling",
+     "GET /api/orders/1042 every 5 s"
+    ],
+    [
+     "WebSocket",
+     "wss://shop.example.com/ws"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "The page asks, and asks again",
+    "subtitle": "Polling: one request every five seconds",
+    "show": [
+     "client",
+     "lb",
+     "app1",
+     "app2",
+     "bus"
+    ],
+    "text": "The simplest way to stay up to date is to keep asking. A few lines of JavaScript send `GET /api/orders/1042` every 5 seconds. This is **polling**.\n\nEach poll is an ordinary request. The load balancer hands it to either app server, the server reads the order from Redis, and answers. The browser says which version it already has in `If-None-Match`, so when nothing has changed the answer is `304 Not Modified` with no body: \"nothing new\".\n\nIt is 12:00:00 and the order is still packed. This poll, like the dozens before it, comes back empty.",
+    "facts": [
+     [
+      "Request",
+      "GET /api/orders/1042"
+     ],
+     [
+      "Sent",
+      "every 5 seconds"
+     ],
+     [
+      "Answer when nothing changed",
+      "304 Not Modified, no body"
+     ],
+     [
+      "Answered by",
+      "either app server"
+     ]
+    ],
+    "callouts": {
+     "client": "asks every 5 s: anything new?",
+     "app1": "same version as last time: 304"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "lb",
+       "app1"
+      ],
+      "label": "GET /api/orders/1042",
+      "kind": "request",
+      "info": "Browser A → load balancer → app server 1: GET /api/orders/1042, If-None-Match: \"v3\""
+     },
+     {
+      "path": [
+       "app1",
+       "bus"
+      ],
+      "label": "HGETALL order:1042",
+      "kind": "request",
+      "info": "App server 1 → Redis: HGETALL order:1042"
+     },
+     {
+      "path": [
+       "bus",
+       "app1"
+      ],
+      "label": "packed · version 3",
+      "kind": "response",
+      "info": "Redis → app server 1: status packed, version 3. The same as last time"
+     },
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "304 Not Modified",
+      "kind": "response",
+      "info": "App server 1 → browser A: 304 Not Modified. Nothing new"
+     }
+    ],
+    "artefact": {
+     "title": "/var/log/nginx/access.log   (on the load balancer)",
+     "text": "198.51.100.24 - - [13/Nov/2026:11:59:55 +0000] \"GET /api/orders/1042 HTTP/1.1\"\n    304 rt=0.003 upstream=10.0.1.12:3000\n198.51.100.24 - - [13/Nov/2026:12:00:00 +0000] \"GET /api/orders/1042 HTTP/1.1\"\n    304 rt=0.003 upstream=10.0.1.11:3000"
+    }
+   },
+   {
+    "title": "The order ships. Nobody tells the browser",
+    "subtitle": "12:00:07: the server knows, the page does not",
+    "show": [
+     "orders"
+    ],
+    "focus": [
+     "orders",
+     "bus"
+    ],
+    "text": "At 12:00:07 the warehouse hands the parcel to the courier, and the order service writes the new status to Redis: **shipped**.\n\nNothing else happens. No request from the customer's browser is open, and HTTP gives the server no way to start one. The new status sits in Redis, and the page goes on showing **packed**.\n\nThis is the gap that every technique in this topic tries to close: the time between the server knowing and the customer seeing.",
+    "facts": [
+     [
+      "12:00:07",
+      "status set to shipped"
+     ],
+     [
+      "The page shows",
+      "packed"
+     ],
+     [
+      "Next poll is due at",
+      "12:00:10"
+     ]
+    ],
+    "callouts": {
+     "orders": "12:00:07: order 1042 is shipped",
+     "bus": "has the news. Nobody is asking"
+    },
+    "badges": {
+     "client": "page shows: packed"
+    },
+    "packets": [
+     {
+      "path": [
+       "orders",
+       "bus"
+      ],
+      "label": "HSET order:1042 … shipped",
+      "kind": "internal",
+      "info": "Order service → Redis: HSET order:1042 status shipped version 4"
+     }
+    ],
+    "artefact": {
+     "title": "redis-cli -h 10.0.2.10   (what the order service ran)",
+     "text": "10.0.2.10:6379> HSET order:1042 status shipped version 4\n(integer) 0\n10.0.2.10:6379> HGETALL order:1042\n1) \"status\"\n2) \"shipped\"\n3) \"version\"\n4) \"4\""
+    }
+   },
+   {
+    "title": "The next poll brings the news, three seconds late",
+    "subtitle": "12:00:10: the first answer that is not empty",
+    "focus": [
+     "client",
+     "lb",
+     "app2",
+     "bus"
+    ],
+    "text": "At 12:00:10 the next poll goes out, and this time the answer is `200 OK` with the new status. The page changes to **shipped**, three seconds after it happened.\n\nThree seconds is luck. Had the change come just after a poll, the wait would have been the full five. On average an update is late by half the interval.\n\nNow count the cost. In the last minute this one page sent 12 polls, and one had news. With 10,000 customers watching their orders, that is 2,000 requests a second, nearly all answered `304`. Poll less often and the load falls, but the delay grows. With polling you always trade one for the other.",
+    "facts": [
+     [
+      "Changed",
+      "12:00:07"
+     ],
+     [
+      "Seen by the customer",
+      "12:00:10"
+     ],
+     [
+      "Polls in the last minute",
+      "12, of which 1 had news"
+     ],
+     [
+      "10,000 pages polling every 5 s",
+      "2,000 requests a second"
+     ]
+    ],
+    "callouts": {
+     "client": "at last shows: shipped",
+     "app2": "a new version: answers 200"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "lb",
+       "app2"
+      ],
+      "label": "GET /api/orders/1042",
+      "kind": "request",
+      "info": "Browser A → load balancer → app server 2: GET /api/orders/1042, If-None-Match: \"v3\""
+     },
+     {
+      "path": [
+       "app2",
+       "bus"
+      ],
+      "label": "HGETALL order:1042",
+      "kind": "request",
+      "info": "App server 2 → Redis: HGETALL order:1042"
+     },
+     {
+      "path": [
+       "bus",
+       "app2"
+      ],
+      "label": "shipped · version 4",
+      "kind": "response",
+      "info": "Redis → app server 2: status shipped, version 4. That is new"
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client"
+      ],
+      "label": "200 OK · shipped",
+      "kind": "response",
+      "info": "App server 2 → browser A: 200 OK, {\"id\":1042,\"status\":\"shipped\"}"
+     }
+    ],
+    "artefact": {
+     "title": "The poll at 12:00:10, and its answer",
+     "text": "GET /api/orders/1042 HTTP/1.1\nHost: shop.example.com\nIf-None-Match: \"v3\"\n\nHTTP/1.1 200 OK\nContent-Type: application/json\nETag: \"v4\"\n\n{\"id\":1042,\"status\":\"shipped\"}"
+    }
+   },
+   {
+    "title": "A WebSocket starts as an ordinary HTTP request",
+    "subtitle": "The same page, built the other way: it connects once",
+    "focus": [
+     "client",
+     "lb",
+     "app1"
+    ],
+    "text": "Now go back to 12:00:00 and build the page differently. When it loads it runs `new WebSocket('wss://shop.example.com/ws')`, and the browser sends one request that asks to **upgrade** the connection.\n\nIt is a normal `GET` with a few extra headers. `Upgrade: websocket` and `Connection: Upgrade` say: on this connection I want to stop speaking HTTP and speak WebSocket. `Sec-WebSocket-Key` is 16 random bytes written in base64. It is not a password: it only lets the browser check that the other end really understands WebSocket. `Sec-WebSocket-Version` is always 13.\n\nThe load balancer picks app server 1, as it would for any request. The address starts with `wss://`: the WebSocket runs inside TLS, as `https://` does (see HTTP and HTTPS).",
+    "facts": [
+     [
+      "Starts as",
+      "GET /ws HTTP/1.1"
+     ],
+     [
+      "Asks for",
+      "Upgrade: websocket"
+     ],
+     [
+      "Sec-WebSocket-Key",
+      "16 random bytes, in base64"
+     ],
+     [
+      "Sec-WebSocket-Version",
+      "13"
+     ]
+    ],
+    "callouts": {
+     "client": "one request: please upgrade",
+     "lb": "passes it on like any request"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "lb",
+       "app1"
+      ],
+      "label": "GET /ws · Upgrade: websocket",
+      "kind": "request",
+      "info": "Browser A → load balancer → app server 1: GET /ws with Upgrade: websocket"
+     }
+    ],
+    "artefact": {
+     "title": "The upgrade request, as the browser sends it",
+     "text": "GET /ws HTTP/1.1\nHost: shop.example.com\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\nSec-WebSocket-Version: 13\nOrigin: https://shop.example.com"
+    }
+   },
+   {
+    "title": "101 Switching Protocols: the line stays open",
+    "subtitle": "The last HTTP response this connection will carry",
+    "focus": [
+     "client",
+     "lb",
+     "app1",
+     "bus"
+    ],
+    "text": "App server 1 answers `101 Switching Protocols`. After the empty line that ends this response the connection is no longer HTTP. It stays open, and either side may send a message at any moment.\n\nThe server proves it understood by sending `Sec-WebSocket-Accept`: it joins the browser's key to a fixed string from the standard, takes the SHA-1 hash and writes it in base64. The key and the answer shown here are the sample pair from the standard, RFC 6455, so you can check the sum.\n\nMessages now travel as **frames**: a header of a few bytes, then the data. The page sends one frame saying which order it watches, and app server 1 subscribes to that order's channel in Redis. The connection now lives in the memory of app server 1, and nowhere else.",
+    "facts": [
+     [
+      "Status",
+      "101 Switching Protocols"
+     ],
+     [
+      "Sec-WebSocket-Accept",
+      "base64 of SHA-1(key + fixed string)"
+     ],
+     [
+      "After this",
+      "frames, in both directions"
+     ],
+     [
+      "Header of a short frame",
+      "2 bytes from the server, 6 from the browser"
+     ]
+    ],
+    "callouts": {
+     "app1": "holds the open connection",
+     "bus": "app server 1 subscribes"
+    },
+    "badges": {
+     "app1": "1 open connection"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "101 Switching Protocols",
+      "kind": "response",
+      "info": "App server 1 → browser A: 101 Switching Protocols. The connection is now a WebSocket"
+     },
+     {
+      "path": [
+       "client",
+       "lb",
+       "app1"
+      ],
+      "label": "frame: watch 1042",
+      "kind": "request",
+      "info": "Browser A → app server 1, on the open connection: one frame, {\"watch\":1042}"
+     },
+     {
+      "path": [
+       "app1",
+       "bus"
+      ],
+      "label": "SUBSCRIBE order:1042",
+      "kind": "internal",
+      "info": "App server 1 → Redis: SUBSCRIBE order:1042"
+     }
+    ],
+    "artefact": {
+     "title": "The answer that completes the handshake",
+     "text": "HTTP/1.1 101 Switching Protocols\nUpgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    }
+   },
+   {
+    "title": "The order ships, and the server speaks first",
+    "subtitle": "12:00:07 again: no request, no waiting",
+    "text": "It is 12:00:07 again. This time the order service also **publishes** the change on the channel `order:1042`, Redis passes it to app server 1, and app server 1 writes one small frame to the open connection. The page shows **shipped** a few milliseconds later.\n\nThe browser sent nothing. No poll, no empty answer, no waiting for the next interval. The server spoke first, which plain HTTP never allows.\n\n`PUBLISH` answers 1: one subscriber heard it. App server 2 holds no connection for this order, so it never subscribed. Had the customer been connected to app server 2, the same message would have found them there. That is what the shared channel is for: the order service does not know, or need to know, which server holds whom.",
+    "facts": [
+     [
+      "Changed",
+      "12:00:07"
+     ],
+     [
+      "Seen by the customer",
+      "12:00:07, milliseconds later"
+     ],
+     [
+      "Requests the browser sent",
+      "0"
+     ],
+     [
+      "PUBLISH answered",
+      "1: one server was subscribed"
+     ]
+    ],
+    "callouts": {
+     "orders": "publishes once, to a channel",
+     "app1": "has the connection: pushes",
+     "client": "shows shipped at once"
+    },
+    "packets": [
+     {
+      "path": [
+       "orders",
+       "bus"
+      ],
+      "label": "PUBLISH order:1042",
+      "kind": "internal",
+      "info": "Order service → Redis: PUBLISH order:1042 {\"status\":\"shipped\"}"
+     },
+     {
+      "path": [
+       "bus",
+       "app1"
+      ],
+      "label": "message: shipped",
+      "kind": "internal",
+      "info": "Redis → app server 1, the only subscriber of order:1042: the message"
+     },
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "frame: shipped",
+      "kind": "response",
+      "info": "App server 1 → browser A, on the open connection: {\"status\":\"shipped\"}"
+     }
+    ],
+    "artefact": {
+     "title": "redis-cli -h 10.0.2.10   (what the order service ran)",
+     "text": "10.0.2.10:6379> HSET order:1042 status shipped version 4\n(integer) 0\n10.0.2.10:6379> PUBLISH order:1042 '{\"status\":\"shipped\"}'\n(integer) 1"
+    }
+   },
+   {
+    "title": "What the open connection costs",
+    "subtitle": "Faster and quieter, but now a server holds state",
+    "text": "The same update, delivered two ways. Polling took 3 seconds, and 12 requests a minute from every customer. The WebSocket took milliseconds and no requests at all.\n\nThe price is that a server now **holds something**. Each open connection takes memory on one particular server for as long as the page is open. A poll can go to any server. A WebSocket lives on one, and dies with it.\n\nThe server must also notice customers who vanish without saying goodbye: a closed laptop, a train in a tunnel. So every 30 seconds it sends a **ping** frame, and the browser answers with a **pong** by itself. No pong: the server closes the connection and frees the memory. The next example shows what happens when a server full of connections restarts.",
+    "facts": [
+     [
+      "Polling",
+      "late by up to 5 s, 12 requests a minute"
+     ],
+     [
+      "WebSocket",
+      "milliseconds late, 0 requests"
+     ],
+     [
+      "Cost of the WebSocket",
+      "memory on one server, per customer"
+     ],
+     [
+      "Heartbeat",
+      "a ping every 30 s, a pong expected"
+     ]
+    ],
+    "callouts": {
+     "app1": "keeps this customer in memory",
+     "client": "answers each ping with a pong"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "ping",
+      "kind": "internal",
+      "info": "App server 1 → browser A: a ping frame. Are you still there?"
+     },
+     {
+      "path": [
+       "client",
+       "lb",
+       "app1"
+      ],
+      "label": "pong",
+      "kind": "internal",
+      "info": "Browser A → app server 1: a pong frame, sent by the browser itself"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": "reconnect-storm",
+  "title": "A deploy, and 20,000 reconnects at once",
+  "level": "associate",
+  "kind": "failure",
+  "summary": "A routine deploy restarts one app server. Its 20,000 WebSockets close together, every browser reconnects in the same second, and the healthy server stops serving. Fixed with backoff, jitter and a slow drain.",
+  "overview": {
+   "text": "It is Friday, the winter sale is on, and 40,000 customers have an order page open. Each page holds a WebSocket: 20,000 on each app server. At 12:00:05 the team deploys a small fix, which restarts app server 1.\n\nWith polling nobody would notice a restart: the next poll simply goes to the other server. Long-lived connections are different. They all break in the same instant, and what the browsers do next decides whether this is a blip or an outage.",
+   "facts": [
+    [
+     "Open WebSockets",
+     "40,000: 20,000 on each server"
+    ],
+    [
+     "A server can open",
+     "about 1,500 new connections a second"
+    ],
+    [
+     "The deploy",
+     "restarts app server 1 at 12:00:05"
+    ],
+    [
+     "The page's rule",
+     "connection lost: connect again at once"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Two servers, 20,000 open connections each",
+    "subtitle": "12:00:00: a busy, healthy system",
+    "show": [
+     "client",
+     "client2",
+     "lb",
+     "app1",
+     "app2"
+    ],
+    "text": "Every order page holds one WebSocket: 20,000 of them on app server 1 and 20,000 on app server 2. On the stage, **BROWSER A** stands for the customers connected to server 1 and **BROWSER B** for those on server 2.\n\nAn open connection that says nothing costs almost no CPU. It does cost memory: about 20 KB in this app, so 400 MB on each server.\n\nOpening a connection is the expensive moment. The server must check the customer's session and subscribe to the channel of their order. In this example a server can open about 1,500 connections a second. On a normal day they arrive a few at a time, so nobody has ever needed that number.",
+    "facts": [
+     [
+      "Connections per server",
+      "20,000"
+     ],
+     [
+      "Memory per connection",
+      "about 20 KB in this app"
+     ],
+     [
+      "Memory per server",
+      "about 400 MB"
+     ],
+     [
+      "New connections a server can open",
+      "about 1,500 a second"
+     ]
+    ],
+    "callouts": {
+     "app1": "20,000 customers live here",
+     "app2": "and another 20,000 here"
+    },
+    "badges": {
+     "app1": "20,000 connections",
+     "app2": "20,000 connections"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "frame: shipped",
+      "kind": "response",
+      "info": "App server 1 → one of its 20,000 browsers: a status update, on the open connection"
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client2"
+      ],
+      "label": "frame: packed",
+      "kind": "response",
+      "info": "App server 2 → one of its 20,000 browsers: a status update, on the open connection"
+     }
+    ],
+    "artefact": {
+     "title": "/etc/nginx/conf.d/shop.conf   (on the load balancer)",
+     "text": "upstream app_servers {\n    least_conn;              # a new connection goes to the emptier server\n    server 10.0.1.11:3000;\n    server 10.0.1.12:3000;\n}"
+    }
+   },
+   {
+    "title": "The deploy restarts app server 1",
+    "subtitle": "12:00:05: 20,000 connections close in the same instant",
+    "focus": [
+     "client",
+     "lb",
+     "app1"
+    ],
+    "down": [
+     "app1"
+    ],
+    "text": "At 12:00:05 the deploy restarts the app on server 1. The old process stops, and the operating system closes every connection it held. 20,000 pages lose their WebSocket in the same instant.\n\nIn each of those browsers the `close` event fires with the code `1006`. That code is never sent over the network: it is what a browser reports when a connection ended without a proper closing frame.\n\nThe new process needs about 10 seconds before it listens again. Nothing is wrong yet. A restart is routine, and the pages are built to reconnect.",
+    "facts": [
+     [
+      "12:00:05",
+      "app server 1 restarts"
+     ],
+     [
+      "Connections closed",
+      "20,000, all at once"
+     ],
+     [
+      "Close code in the browser",
+      "1006: ended without a closing frame"
+     ],
+     [
+      "Server 1 listens again after",
+      "about 10 seconds"
+     ]
+    ],
+    "callouts": {
+     "app1": "restarting: its connections are gone",
+     "client": "20,000 pages see: closed, code 1006"
+    },
+    "badges": {
+     "app1": "0 connections",
+     "client": "20,000 disconnected"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "connection closed",
+      "kind": "error",
+      "info": "App server 1 → its 20,000 browsers: the connection closes, with no closing frame"
+     }
+    ],
+    "artefact": {
+     "title": "deploy@app1   (the restart, and the service's journal)",
+     "text": "$ sudo systemctl restart shop-app\n$ journalctl -u shop-app -n 4 --no-pager\nNov 13 12:00:05 app1 systemd[1]: Stopping shop-app.service...\nNov 13 12:00:05 app1 systemd[1]: shop-app.service: Deactivated successfully.\nNov 13 12:00:05 app1 systemd[1]: Stopped shop-app.service.\nNov 13 12:00:05 app1 systemd[1]: Started shop-app.service."
+    }
+   },
+   {
+    "title": "Every browser reconnects in the same second",
+    "subtitle": "12:00:05: 20,000 handshakes, and one server to take them",
+    "focus": [
+     "client",
+     "lb",
+     "app2"
+    ],
+    "down": [
+     "app1"
+    ],
+    "text": "The page's code says: when the connection closes, connect again. So 20,000 browsers send a new handshake **in the same second**.\n\nThe load balancer cannot reach app server 1, so it gives every one of them to app server 2. That server can open about 1,500 connections a second, and 20,000 have just arrived. They wait in line.\n\nThe page gives each attempt 5 seconds. An attempt that has no answer by then is abandoned, and a new one is sent at once. Read the last line of the code: there is no waiting in it, and nothing random.",
+    "facts": [
+     [
+      "Handshakes arriving",
+      "20,000 in one second"
+     ],
+     [
+      "Server 2 can open",
+      "about 1,500 a second"
+     ],
+     [
+      "Time to clear the line",
+      "over 13 s, if nobody retried"
+     ],
+     [
+      "The page gives up after",
+      "5 s, and retries at once"
+     ]
+    ],
+    "callouts": {
+     "client": "all 20,000 reconnect right now",
+     "lb": "server 1 is down: all go to server 2",
+     "app2": "20,000 in line, 1,500 a second"
+    },
+    "badges": {
+     "app2": "handshakes waiting"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "lb",
+       "app1"
+      ],
+      "label": "GET /ws",
+      "kind": "request",
+      "info": "Browser A → load balancer → app server 1: connection refused. Nothing listens there yet",
+      "drop": true
+     },
+     {
+      "path": [
+       "lb",
+       "app2"
+      ],
+      "label": "GET /ws  ×20,000",
+      "kind": "retry",
+      "info": "Load balancer → app server 2: the same handshakes, all 20,000 of them"
+     }
+    ],
+    "artefact": {
+     "title": "src/live.js   (the page's code, as first written)",
+     "text": "function connect() {\n  const ws = new WebSocket('wss://shop.example.com/ws')\n  const giveUp = setTimeout(() => ws.close(), 5000)   // 5 s to connect\n  ws.onopen = () => clearTimeout(giveUp)\n  ws.onmessage = (e) => render(JSON.parse(e.data))\n  ws.onclose = () => connect()                        // try again at once\n}"
+    }
+   },
+   {
+    "title": "The healthy server stops serving",
+    "subtitle": "12:00:10: retries pile onto a line that never empties",
+    "focus": [
+     "client",
+     "client2",
+     "lb",
+     "app2"
+    ],
+    "down": [
+     "app1"
+    ],
+    "text": "The line never empties. After 5 seconds about 7,500 browsers are connected, and the other 12,500 give up and send a fresh handshake at once. Their abandoned requests are still in the line, so app server 2 now works for customers who have already left.\n\nThe damage spreads to customers who were never disconnected. Node.js runs the app's code on one thread, and that thread is buried in handshakes. Updates for server 2's own 20,000 customers wait behind them.\n\n**The customers see** an order page that is frozen, or stuck on \"reconnecting\". **The operator sees** one server at 100% CPU and a load balancer log full of `499`, NGINX's code for a client that closed the connection before it got an answer. And when server 1 is back, the herd turns on it.",
+    "facts": [
+     [
+      "Connected after 5 s",
+      "about 7,500 of 20,000"
+     ],
+     [
+      "Retrying",
+      "about 12,500, again every 5 s"
+     ],
+     [
+      "Server 2's own customers",
+      "connected, but their updates are stuck"
+     ],
+     [
+      "In the load balancer's log",
+      "499: client closed the request"
+     ]
+    ],
+    "callouts": {
+     "app2": "one thread, buried in handshakes",
+     "client2": "still connected, hears nothing",
+     "client": "gave up after 5 s, tries again"
+    },
+    "badges": {
+     "app2": "CPU 100%"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "lb",
+       "app2"
+      ],
+      "label": "GET /ws (again)",
+      "kind": "retry",
+      "info": "Browser A → app server 2: a second handshake, while the first is still in the line",
+      "drop": true
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client2"
+      ],
+      "label": "frame: shipped, 9 s late",
+      "kind": "error",
+      "info": "App server 2 → browser B: an update that waited 9 seconds behind the handshakes"
+     }
+    ],
+    "artefact": {
+     "title": "/var/log/nginx/access.log   (on the load balancer)",
+     "text": "198.51.100.24 - - [13/Nov/2026:12:00:10 +0000] \"GET /ws HTTP/1.1\" 499\n    rt=5.001 upstream=10.0.1.12:3000\n198.51.100.31 - - [13/Nov/2026:12:00:10 +0000] \"GET /ws HTTP/1.1\" 499\n    rt=5.002 upstream=10.0.1.12:3000\n198.51.100.24 - - [13/Nov/2026:12:00:15 +0000] \"GET /ws HTTP/1.1\" 499\n    rt=5.001 upstream=10.0.1.12:3000"
+    }
+   },
+   {
+    "title": "Fix 1: wait before reconnecting, a random time",
+    "subtitle": "Backoff with jitter spreads the herd out",
+    "focus": [
+     "client",
+     "lb",
+     "app2"
+    ],
+    "down": [
+     "app1"
+    ],
+    "text": "The first fix is in the page: before reconnecting, wait a **random** time of up to 15 seconds, and after each failed attempt allow twice as long, up to 60. The randomness is called **jitter** and the growing wait **backoff** (see Timeouts, retries and backoff).\n\nWhy 15 seconds? 20,000 customers at 1,500 a second need about 13 seconds to get through one server. Spread over 15 seconds they arrive at about 1,300 a second, which server 2 can open as they come. No line forms, nobody gives up, nobody retries.\n\nRun the same deploy again. A customer now waits 7 seconds on average to be reconnected. Server 2 is busy for 15 seconds and never stops serving its own customers.",
+    "facts": [
+     [
+      "First wait",
+      "random, 0 to 15 s"
+     ],
+     [
+      "After each failure",
+      "the limit doubles, up to 60 s"
+     ],
+     [
+      "Handshakes arriving",
+      "about 1,300 a second, for 15 s"
+     ],
+     [
+      "Server 2 can open",
+      "about 1,500 a second"
+     ]
+    ],
+    "callouts": {
+     "client": "each page picks its own moment",
+     "app2": "1,300 a second: it keeps up"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "lb",
+       "app2"
+      ],
+      "label": "GET /ws (after 2.4 s)",
+      "kind": "request",
+      "info": "One browser → app server 2: its handshake, 2.4 seconds after the close"
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client"
+      ],
+      "label": "101 Switching Protocols",
+      "kind": "response",
+      "info": "App server 2 → that browser: 101, connected again"
+     },
+     {
+      "path": [
+       "client",
+       "lb",
+       "app2"
+      ],
+      "label": "GET /ws (after 11.7 s)",
+      "kind": "request",
+      "info": "Another browser → app server 2: its handshake, 11.7 seconds after the close"
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client"
+      ],
+      "label": "101 Switching Protocols",
+      "kind": "response",
+      "info": "App server 2 → that browser: 101, connected again"
+     }
+    ],
+    "artefact": {
+     "title": "src/live.js   (with backoff and jitter)",
+     "text": "let attempt = 0\nfunction connect() {\n  const ws = new WebSocket('wss://shop.example.com/ws')\n  ws.onopen = () => { attempt = 0 }                 // connected: start over\n  ws.onmessage = (e) => render(JSON.parse(e.data))\n  ws.onclose = () => {\n    const limit = Math.min(60_000, 15_000 * 2 ** attempt++)\n    setTimeout(connect, Math.random() * limit)      // backoff + jitter\n  }\n}"
+    }
+   },
+   {
+    "title": "Fix 2: empty the server before you stop it",
+    "subtitle": "Draining: close connections a few hundred at a time",
+    "focus": [
+     "client",
+     "lb",
+     "app1",
+     "app2"
+    ],
+    "text": "The second fix is in the deploy. A crash gives no warning, but a deploy is planned, so the server can say goodbye properly. This is called **draining**.\n\nWhen it is told to stop, app server 1 first stops taking new connections. Then it closes the ones it holds in small batches: 500 a second, each with a closing frame and the code `1001`, \"going away\". Each page reconnects after its random wait, and the load balancer sends it to server 2. After 40 seconds server 1 is empty and can restart without anyone noticing.\n\nReconnects now arrive at 500 a second, a third of what a server can open. Draining needs room, though: server 2 must be able to hold all 40,000 connections while server 1 is away.",
+    "facts": [
+     [
+      "Batch",
+      "500 connections a second"
+     ],
+     [
+      "Close code",
+      "1001: going away"
+     ],
+     [
+      "Time to empty 20,000",
+      "40 seconds"
+     ],
+     [
+      "Server 2 must hold",
+      "all 40,000 for a while"
+     ]
+    ],
+    "callouts": {
+     "app1": "closes 500 a second, with a goodbye",
+     "app2": "takes them as they come"
+    },
+    "badges": {
+     "app1": "draining: 19,500 left",
+     "app2": "20,500 connections"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "close 1001: going away",
+      "kind": "internal",
+      "info": "App server 1 → 500 of its browsers: a closing frame, code 1001"
+     },
+     {
+      "path": [
+       "client",
+       "lb",
+       "app2"
+      ],
+      "label": "GET /ws",
+      "kind": "request",
+      "info": "One of those browsers → load balancer → app server 2: a new handshake, after its random wait"
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client"
+      ],
+      "label": "101 Switching Protocols",
+      "kind": "response",
+      "info": "App server 2 → that browser: 101, connected again"
+     }
+    ],
+    "artefact": {
+     "title": "src/server.js   (what the app does when it is told to stop)",
+     "text": "process.on('SIGTERM', () => {\n  server.close()                       // take no new connections\n  const open = [...wss.clients]        // every WebSocket this server holds\n  const timer = setInterval(() => {\n    for (const ws of open.splice(0, 500)) ws.close(1001, 'restarting')\n    if (open.length === 0) clearInterval(timer)    // empty: safe to exit\n  }, 1000)                             // 500 a second\n})"
+    }
+   },
+   {
+    "title": "Design for every connection breaking at once",
+    "subtitle": "What to remember about long-lived connections",
+    "text": "The deploy runs again at 12:30 with both fixes. Server 1 drains for 40 seconds, restarts, and takes new connections again. Then server 2 is drained the same way. No customer sees more than a short pause.\n\nA server that keeps no state can restart whenever it likes. A server that holds connections cannot: its restart is an event for every client it holds. And thousands of clients doing the same sensible thing in the same second can bring down servers that were healthy.\n\nSo three rules travel with every long-lived connection. Clients reconnect with **backoff and jitter**. Servers **drain** before they stop. And every server has **room** for its neighbour's connections. After reconnecting, a page also fetches the current status once, because whatever was published while it was away is gone.",
+    "facts": [
+     [
+      "In the client",
+      "reconnect with backoff and jitter"
+     ],
+     [
+      "In the server",
+      "drain before stopping"
+     ],
+     [
+      "In the capacity plan",
+      "room for a neighbour's connections"
+     ],
+     [
+      "After reconnecting",
+      "fetch the current state once"
+     ]
+    ],
+    "callouts": {
+     "client": "reconnects at its own random moment",
+     "app1": "drains first, then restarts",
+     "app2": "has room for both loads"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "lb",
+       "app1"
+      ],
+      "label": "GET /ws",
+      "kind": "request",
+      "info": "Browser A → load balancer → app server 1: a handshake, after server 1 is back"
+     },
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "101 Switching Protocols",
+      "kind": "response",
+      "info": "App server 1 → browser A: 101, connected"
+     },
+     {
+      "path": [
+       "client",
+       "lb",
+       "app1"
+      ],
+      "label": "GET /api/orders/1042",
+      "kind": "request",
+      "info": "Browser A → app server 1: one ordinary request for the current status"
+     },
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "200 OK · shipped",
+      "kind": "response",
+      "info": "App server 1 → browser A: 200 OK, the status as it is now"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": "polling-sse-or-websocket",
+  "title": "Polling, SSE or WebSocket: which to pick",
+  "level": "associate",
+  "kind": "tradeoff",
+  "summary": "A WebSocket can do the most and asks the most of your servers. See where plain polling or server-sent events do the job, and what a proxy needs before a WebSocket gets through it.",
+  "overview": {
+   "text": "The shop's team wants three live features: a list of past orders, an order status page, and a support chat. The first idea is to put a WebSocket behind all three.\n\nA WebSocket is the most capable choice and the most work to run: connections that live on one server, reconnect code, heartbeats, proxy settings. This example goes through the three features and picks the **simplest** transport that is fresh enough for each.",
+   "facts": [
+    [
+     "Polling",
+     "ask on a timer"
+    ],
+    [
+     "Server-sent events (SSE)",
+     "one long response, server to browser"
+    ],
+    [
+     "WebSocket",
+     "one connection, both directions"
+    ],
+    [
+     "Rule",
+     "the simplest one that is fresh enough"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Three questions before you choose",
+    "subtitle": "How fresh, which direction, how many at once",
+    "show": [
+     "client",
+     "client2",
+     "lb",
+     "app1",
+     "app2",
+     "bus",
+     "orders"
+    ],
+    "text": "Before choosing, ask three questions about the feature. **How fresh** must the page be: within a second, or within a minute? **Which way** do messages flow: only from the server, or from the browser too? **How many** customers will have it open at the same time?\n\nThe four transports differ in exactly these points, and in what the servers must hold open for every customer. The table shows the whole trade.\n\nThe next steps take the shop's three features one at a time.",
+    "facts": [
+     [
+      "Past orders list",
+      "a minute late is fine"
+     ],
+     [
+      "Order status page",
+      "seconds matter, server to browser"
+     ],
+     [
+      "Support chat",
+      "instant, in both directions"
+     ]
+    ],
+    "callouts": {
+     "client": "how fresh must this page be?",
+     "app1": "what must I hold open for it?"
+    },
+    "artefact": {
+     "title": "design-notes.txt",
+     "text": "              how fresh            who can send    held open per customer\npolling       up to the interval   browser asks    nothing\nlong polling  almost at once       browser asks    one waiting request\nSSE           at once              server only     one HTTP response\nWebSocket     at once              both sides      one upgraded connection"
+    }
+   },
+   {
+    "title": "Past orders: polling is the right answer",
+    "subtitle": "A minute late is fine, so keep it simple",
+    "focus": [
+     "client",
+     "lb",
+     "app2"
+    ],
+    "text": "The list of past orders changes a few times a week. If the page learns of a change a minute late, nobody is hurt. So it polls: one `GET` every 60 seconds, with `If-None-Match`.\n\nPolling keeps everything you already have. Any server can answer, because nothing is held between requests. A deploy disturbs nobody. Every proxy, firewall and cache understands it. An unchanged answer is a `304` with no body.\n\nThe cost is easy to work out before you build: customers divided by the interval. 10,000 open pages polling every 60 seconds are about 167 requests a second. If that number is fine and the delay is fine, you are done.",
+    "facts": [
+     [
+      "Interval",
+      "60 seconds"
+     ],
+     [
+      "10,000 open pages",
+      "about 167 requests a second"
+     ],
+     [
+      "Held on a server between polls",
+      "nothing"
+     ],
+     [
+      "A deploy",
+      "goes unnoticed"
+     ]
+    ],
+    "callouts": {
+     "client": "asks once a minute",
+     "app2": "any server will do"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "lb",
+       "app2"
+      ],
+      "label": "GET /api/orders",
+      "kind": "request",
+      "info": "Browser A → load balancer → app server 2: GET /api/orders, If-None-Match: \"v12\""
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client"
+      ],
+      "label": "304 Not Modified",
+      "kind": "response",
+      "info": "App server 2 → browser A: 304 Not Modified, no body"
+     }
+    ],
+    "artefact": {
+     "title": "A poll that finds nothing new",
+     "text": "$ curl -i --http1.1 -H 'If-None-Match: \"v12\"' \\\n    https://shop.example.com/api/orders\nHTTP/1.1 304 Not Modified\nETag: \"v12\""
+    }
+   },
+   {
+    "title": "Order status: one response that never ends",
+    "subtitle": "Server-sent events: HTTP, but the server keeps writing",
+    "focus": [
+     "client",
+     "lb",
+     "app1",
+     "bus"
+    ],
+    "text": "The order status page should change within a second, and only the server has anything to say. That is the case **server-sent events** (SSE) were made for.\n\nThe page runs `new EventSource('/api/orders/1042/events')`. The browser sends a normal `GET`. The server answers `200 OK` with `Content-Type: text/event-stream` and then does not finish the response: it writes a few lines whenever there is news. An event is one or more `data:` lines followed by an empty line.\n\nIf the connection drops, the browser reconnects **by itself** after a few seconds and sends the `id` of the last event it saw in a `Last-Event-ID` header, so the server can send what was missed. You write no reconnect code. And because it is plain HTTP, it passes through proxies that know nothing about WebSockets.",
+    "facts": [
+     [
+      "Content-Type",
+      "text/event-stream"
+     ],
+     [
+      "Direction",
+      "server to browser only"
+     ],
+     [
+      "Reconnecting",
+      "done by the browser, with Last-Event-ID"
+     ],
+     [
+      "A line starting with a colon",
+      "a comment, used to keep the line alive"
+     ]
+    ],
+    "callouts": {
+     "client": "listens. It cannot send here",
+     "app1": "keeps the response open, writes events"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "lb",
+       "app1"
+      ],
+      "label": "GET /api/orders/1042/events",
+      "kind": "request",
+      "info": "Browser A → load balancer → app server 1: GET /api/orders/1042/events"
+     },
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "200 · text/event-stream",
+      "kind": "response",
+      "info": "App server 1 → browser A: 200 OK, Content-Type: text/event-stream. The response stays open"
+     },
+     {
+      "path": [
+       "bus",
+       "app1"
+      ],
+      "label": "message: shipped",
+      "kind": "internal",
+      "info": "Redis → app server 1: order 1042 is shipped"
+     },
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "data: {\"status\":\"shipped\"}",
+      "kind": "response",
+      "info": "App server 1 → browser A, on the same response: one more event"
+     }
+    ],
+    "artefact": {
+     "title": "curl -N https://shop.example.com/api/orders/1042/events",
+     "text": "id: 3\ndata: {\"status\":\"packed\"}\n\n: keep-alive\n\nid: 4\ndata: {\"status\":\"shipped\"}"
+    }
+   },
+   {
+    "title": "Support chat: both sides talk, so a WebSocket",
+    "subtitle": "Many small messages, in both directions",
+    "focus": [
+     "client2",
+     "lb",
+     "app2"
+    ],
+    "text": "The support chat is different. The customer types, the agent types, and each wants to see \"is typing\" within a moment. Messages flow **both ways**, many a minute.\n\nWith SSE the browser could listen, but everything it wants to say would be a separate `POST`: a whole request with all its headers, for a message of a few bytes. A WebSocket carries both directions on one connection, and a small message costs a few bytes of header.\n\nThat is the real test for a WebSocket: does the **browser** have a lot to say, often? Chat, shared documents, games and trading screens pass it. A status page, a notification bell or a progress bar does not, and SSE serves them with less to run.",
+    "facts": [
+     [
+      "Direction",
+      "both, at any time"
+     ],
+     [
+      "Browser to server with SSE",
+      "a separate POST each time"
+     ],
+     [
+      "Browser to server with a WebSocket",
+      "a frame on the open connection"
+     ],
+     [
+      "Use a WebSocket when",
+      "the browser talks often too"
+     ]
+    ],
+    "callouts": {
+     "client2": "sends and receives on one line",
+     "app2": "holds the chat's connection"
+    },
+    "packets": [
+     {
+      "path": [
+       "client2",
+       "lb",
+       "app2"
+      ],
+      "label": "frame: typing",
+      "kind": "request",
+      "info": "Browser B → app server 2, on the open connection: the customer is typing"
+     },
+     {
+      "path": [
+       "client2",
+       "lb",
+       "app2"
+      ],
+      "label": "frame: where is my order?",
+      "kind": "request",
+      "info": "Browser B → app server 2, on the open connection: a chat message"
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client2"
+      ],
+      "label": "frame: agent is typing",
+      "kind": "response",
+      "info": "App server 2 → browser B, on the same connection: the agent is typing"
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client2"
+      ],
+      "label": "frame: it shipped today",
+      "kind": "response",
+      "info": "App server 2 → browser B, on the same connection: the agent's answer"
+     }
+    ],
+    "artefact": {
+     "title": "src/live.js   (the two browser APIs, side by side)",
+     "text": "// SSE: listen only. The browser reconnects by itself.\nconst es = new EventSource('/api/orders/1042/events')\nes.onmessage = (e) => render(JSON.parse(e.data))\n\n// WebSocket: listen and speak. Reconnecting is your job.\nconst ws = new WebSocket('wss://shop.example.com/ws')\nws.onmessage = (e) => render(JSON.parse(e.data))\nws.onopen = () => ws.send(JSON.stringify({ typing: true }))"
+    }
+   },
+   {
+    "title": "A WebSocket must be let through the proxy",
+    "subtitle": "NGINX does not pass the Upgrade header on by itself",
+    "focus": [
+     "client2",
+     "lb",
+     "app2"
+    ],
+    "text": "The chat works on a developer's laptop and fails behind the load balancer: NGINX does not pass the `Upgrade` header on unless it is told to.\n\n`Upgrade` and `Connection` are **hop-by-hop** headers: they are meant for the next machine only, so NGINX does not pass them on. The app server receives a plain `GET /ws` with no request to upgrade and answers with an ordinary error. The browser reports that the handshake failed.\n\nThe fix is three lines in the `location` that serves the WebSocket: speak HTTP/1.1 to the app server, and set the two headers again. From NGINX 1.29.7 on, `proxy_http_version 1.1` is the default. Older versions speak HTTP/1.0 to the app server unless you write that line, and HTTP/1.0 cannot upgrade.",
+    "facts": [
+     [
+      "Upgrade, Connection",
+      "hop-by-hop: not passed on by default"
+     ],
+     [
+      "proxy_set_header",
+      "sets them again for the app server"
+     ],
+     [
+      "proxy_http_version 1.1",
+      "the default since NGINX 1.29.7"
+     ],
+     [
+      "Without the fix",
+      "the app sees a plain GET: no 101"
+     ]
+    ],
+    "callouts": {
+     "lb": "must pass Upgrade and Connection on",
+     "app2": "sees Upgrade: answers 101"
+    },
+    "packets": [
+     {
+      "path": [
+       "client2",
+       "lb",
+       "app2"
+      ],
+      "label": "GET /ws (Upgrade removed)",
+      "kind": "request",
+      "info": "Browser B → load balancer → app server 2: the handshake, but NGINX left out Upgrade and Connection"
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client2"
+      ],
+      "label": "426 Upgrade Required",
+      "kind": "error",
+      "info": "App server 2 → browser B: an ordinary HTTP error such as 426, so the handshake fails"
+     },
+     {
+      "path": [
+       "client2",
+       "lb",
+       "app2"
+      ],
+      "label": "GET /ws · Upgrade: websocket",
+      "kind": "request",
+      "info": "Browser B → load balancer → app server 2: after the fix, the headers arrive"
+     },
+     {
+      "path": [
+       "app2",
+       "lb",
+       "client2"
+      ],
+      "label": "101 Switching Protocols",
+      "kind": "response",
+      "info": "App server 2 → browser B: 101 Switching Protocols"
+     }
+    ],
+    "artefact": {
+     "title": "/etc/nginx/conf.d/shop.conf   (on the load balancer)",
+     "text": "location /ws {\n    proxy_pass http://app_servers;\n    proxy_http_version 1.1;                  # the default since 1.29.7\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n}"
+    }
+   },
+   {
+    "title": "Quiet connections get cut, and each one takes a slot",
+    "subtitle": "Two more proxy defaults that were made for short requests",
+    "focus": [
+     "client",
+     "lb",
+     "app1"
+    ],
+    "text": "NGINX cuts a connection that has been quiet for 60 seconds, and every open connection uses two of its connection slots. Both defaults were made for short requests.\n\n**The idle timeout.** NGINX closes a proxied connection when the app server has sent nothing for 60 seconds (`proxy_read_timeout`). An order that does not change for a minute loses its WebSocket or its SSE stream, again and again. Raise the timeout, and better, make the server send something regularly: a WebSocket ping, or an SSE comment line. That keeps the connection open and finds the dead ones.\n\n**The connection limit.** Every connected customer takes two connections on the proxy, one to the browser and one to the app server, for as long as the page is open. `worker_connections` is 512 by default, which is far too few. For SSE also turn `proxy_buffering` off, or NGINX collects the events and delivers them in lumps.",
+    "facts": [
+     [
+      "proxy_read_timeout",
+      "default 60s: quiet connections are closed"
+     ],
+     [
+      "Heartbeat",
+      "a ping or a comment line, every 30 s"
+     ],
+     [
+      "worker_connections",
+      "default 512, and 2 used per customer"
+     ],
+     [
+      "proxy_buffering off",
+      "needed for SSE"
+     ]
+    ],
+    "callouts": {
+     "lb": "holds 2 connections per customer",
+     "app1": "pings every 30 s: never quiet for 60"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "ping",
+      "kind": "internal",
+      "info": "App server 1 → browser A: a ping frame, which also resets NGINX's 60-second timer"
+     },
+     {
+      "path": [
+       "client",
+       "lb",
+       "app1"
+      ],
+      "label": "pong",
+      "kind": "internal",
+      "info": "Browser A → app server 1: a pong frame, sent by the browser itself"
+     }
+    ],
+    "artefact": {
+     "title": "/etc/nginx/nginx.conf, and the location from the last step",
+     "text": "worker_rlimit_nofile 40000;        # files a worker process may open\nevents {\n    worker_connections 20000;      # default 512; 2 per proxied customer\n}\n\nlocation /ws {\n    ...                            # the four lines from the last step\n    proxy_read_timeout 3600s;      # default 60s\n}"
+    }
+   },
+   {
+    "title": "The simplest transport that is fresh enough",
+    "subtitle": "What the shop chose, and why",
+    "text": "The shop ends up with three transports, on purpose. The **past orders** list polls once a minute. The **order status** page listens to server-sent events. The **support chat** holds a WebSocket.\n\nEach step up that ladder buys freshness and costs work. Polling holds nothing. SSE and WebSockets hold a connection per customer on one server, so they need the timeout settings, the heartbeat and the careful deploys of the last example. A WebSocket adds the proxy headers and the reconnect code you write yourself.\n\nSo do not start from \"real-time means WebSockets\". Start from the three questions: how fresh, which direction, how many. Then take the simplest answer that passes.",
+    "facts": [
+     [
+      "Past orders list",
+      "polling, every 60 s"
+     ],
+     [
+      "Order status page",
+      "server-sent events"
+     ],
+     [
+      "Support chat",
+      "WebSocket"
+     ],
+     [
+      "Rule",
+      "the simplest one that is fresh enough"
+     ]
+    ],
+    "callouts": {
+     "client": "status page: listens over SSE",
+     "client2": "chat: a WebSocket, both ways",
+     "bus": "tells whichever server holds them"
+    },
+    "packets": [
+     {
+      "path": [
+       "orders",
+       "bus"
+      ],
+      "label": "PUBLISH order:1042",
+      "kind": "internal",
+      "info": "Order service → Redis: PUBLISH order:1042, the status is now delivered"
+     },
+     {
+      "path": [
+       "bus",
+       "app1"
+      ],
+      "label": "message: delivered",
+      "kind": "internal",
+      "info": "Redis → app server 1, which holds the status page's stream"
+     },
+     {
+      "path": [
+       "app1",
+       "lb",
+       "client"
+      ],
+      "label": "data: {\"status\":\"delivered\"}",
+      "kind": "response",
+      "info": "App server 1 → browser A, on the open response: one more event"
+     },
+     {
+      "path": [
+       "client2",
+       "lb",
+       "app2"
+      ],
+      "label": "frame: thank you",
+      "kind": "request",
+      "info": "Browser B → app server 2, on the chat's WebSocket: a message"
+     }
+    ]
+   }
+  ]
+ }
+]

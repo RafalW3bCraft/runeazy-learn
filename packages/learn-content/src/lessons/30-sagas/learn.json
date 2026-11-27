@@ -1,0 +1,236 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "One Buy, three services to change",
+        "subtitle": "Each has its own database. No BEGIN covers all three.",
+        "callouts": { "order": "saves 6120 as PENDING" },
+        "packets": [
+          { "path": ["customer", "order"], "label": "POST /v1/orders", "kind": "request", "info": "A customer taps Buy on a 25.00 mug." },
+          { "path": ["order", "orch"], "label": "start saga 6120", "kind": "request", "info": "The order service hands order 6120 to the orchestrator." },
+          { "path": ["orch", "stock"], "label": "reserve MUG-42", "kind": "request", "info": "Step 1: set a mug aside. The stock service commits it at once." },
+          { "path": ["orch", "payment"], "label": "charge 25.00", "kind": "request", "info": "Step 2: charge the card. The payment service commits it at once." },
+          { "path": ["orch", "shipping"], "label": "book courier", "kind": "request", "info": "Step 3: book a courier. The shipping service commits it at once." }
+        ]
+      },
+      {
+        "title": "A saga: every step has an undo",
+        "subtitle": "All three said yes here. A no would run the undos, newest first.",
+        "badges": { "stock": "undo: release the mug", "payment": "undo: refund the card" },
+        "packets": [
+          { "path": ["shipping", "orch"], "label": "booked", "kind": "response", "info": "The last step succeeds, so no undo is needed." },
+          { "path": ["orch", "order"], "label": "confirm 6120", "kind": "internal", "info": "The saga is over. The orchestrator tells the order service." },
+          { "path": ["order", "customer"], "label": "Order confirmed", "kind": "response", "info": "The customer sees the order confirmed." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Local transaction",
+    "steps": [
+      {
+        "title": "Stock commits in its own database",
+        "subtitle": "One service, one database, one transaction, done.",
+        "focus": ["orch", "stock"],
+        "callouts": { "stock": "its own database: only it writes there" },
+        "badges": { "stock": "1 mug reserved" },
+        "packets": [
+          { "path": ["orch", "stock"], "label": "reserve MUG-42", "kind": "request", "info": "The orchestrator asks the stock service to reserve one mug." },
+          { "path": ["stock", "orch"], "label": "reserved r-881", "kind": "response", "info": "Reserved and committed. The reservation is r-881." }
+        ]
+      },
+      {
+        "title": "To change it back, ask the service",
+        "subtitle": "No other service can lock or roll back the stock row.",
+        "focus": ["orch", "stock", "payment"],
+        "callouts": { "stock": "committed: only its API can change it", "payment": "cannot reach the stock rows" },
+        "packets": [
+          { "path": ["orch", "stock"], "label": "release r-881", "kind": "request", "info": "There is no ROLLBACK from outside. The orchestrator calls the stock service's API." },
+          { "path": ["stock", "orch"], "label": "released", "kind": "response", "info": "The stock service changes its own row, in a new transaction of its own." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Two-phase commit (2PC)",
+    "steps": [
+      {
+        "title": "Phase 1: everyone prepares and votes",
+        "subtitle": "Write it to disk, keep the locks, vote yes. Commit comes after.",
+        "focus": ["orch", "stock", "payment", "shipping"],
+        "callouts": { "orch": "here: a 2PC coordinator", "stock": "prepared: locked until told" },
+        "packets": [
+          { "path": ["orch", "stock"], "label": "PREPARE TRANSACTION", "kind": "request", "info": "The coordinator asks the stock database to prepare 'order-6117'." },
+          { "path": ["stock", "orch"], "label": "yes", "kind": "response", "info": "Stock is prepared and ready to commit." },
+          { "path": ["orch", "payment"], "label": "PREPARE TRANSACTION", "kind": "request", "info": "The same question to the payments database." },
+          { "path": ["payment", "orch"], "label": "yes", "kind": "response", "info": "Payment is prepared and ready to commit." },
+          { "path": ["orch", "shipping"], "label": "PREPARE TRANSACTION", "kind": "request", "info": "And to the shipping database." },
+          { "path": ["shipping", "orch"], "label": "yes", "kind": "response", "info": "Three yes votes. Next the coordinator should say COMMIT PREPARED." }
+        ]
+      },
+      {
+        "title": "The coordinator dies after prepare",
+        "subtitle": "A database that voted yes may not decide alone, so rows stay locked.",
+        "focus": ["orch", "stock", "payment", "shipping"],
+        "down": ["orch"],
+        "callouts": { "stock": "voted yes: may not decide alone" },
+        "badges": { "stock": "prepared · row locked", "payment": "prepared · row locked", "shipping": "prepared · row locked" },
+        "packets": [
+          { "path": ["stock", "orch"], "label": "commit or abort?", "kind": "retry", "drop": true, "info": "Stock waits for the verdict. Nobody answers until the coordinator is back." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Saga",
+    "steps": [
+      {
+        "title": "Each step commits and keeps its undo",
+        "subtitle": "The orchestrator saves the undo of every step that succeeds.",
+        "focus": ["orch", "stock", "payment"],
+        "callouts": { "orch": "saves each step and its undo" },
+        "badges": { "stock": "undo: release r-881", "payment": "undo: refund ch-5521" },
+        "packets": [
+          { "path": ["orch", "stock"], "label": "reserve MUG-42", "kind": "request", "info": "Step 1 of saga 6117: reserve the mug." },
+          { "path": ["stock", "orch"], "label": "reserved r-881", "kind": "response", "info": "Done and committed. Its undo is: release r-881." },
+          { "path": ["orch", "payment"], "label": "charge 25.00", "kind": "request", "info": "Step 2: charge the card." },
+          { "path": ["payment", "orch"], "label": "charged ch-5521", "kind": "response", "info": "Done and committed. Its undo is: refund ch-5521." }
+        ]
+      },
+      {
+        "title": "Shipping says no: undo, newest first",
+        "subtitle": "The refund runs before the release, the reverse of the steps.",
+        "callouts": { "shipping": "no courier: a no, not an outage", "orch": "runs the undos in reverse" },
+        "badges": { "payment": "charged · refunded", "stock": "reserved · released" },
+        "packets": [
+          { "path": ["orch", "shipping"], "label": "book courier", "kind": "request", "info": "Step 3: book a courier." },
+          { "path": ["shipping", "orch"], "label": "422 no courier", "kind": "error", "info": "No courier serves this address. The step fails." },
+          { "path": ["orch", "payment"], "label": "refund ch-5521", "kind": "request", "info": "Undo of step 2, the newest step that succeeded." },
+          { "path": ["payment", "orch"], "label": "refunded", "kind": "response", "info": "25.00 is refunded." },
+          { "path": ["orch", "stock"], "label": "release r-881", "kind": "request", "info": "Then the undo of step 1." },
+          { "path": ["stock", "orch"], "label": "released", "kind": "response", "info": "The mug is back in stock." },
+          { "path": ["orch", "order"], "label": "cancel 6117", "kind": "internal", "info": "The saga is over. Order 6117 is cancelled." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Compensation",
+    "steps": [
+      {
+        "title": "A refund is a second row, not a rollback",
+        "subtitle": "The charge stays. The customer sees both on the statement.",
+        "focus": ["customer", "orch", "payment"],
+        "callouts": { "payment": "a refund, not an erased charge", "customer": "statement: -25.00, then +25.00" },
+        "badges": { "payment": "charged · refunded" },
+        "packets": [
+          { "path": ["orch", "payment"], "label": "refund ch-5521", "kind": "request", "info": "The undo of the charge is a new action: a refund." },
+          { "path": ["payment", "orch"], "label": "refunded", "kind": "response", "info": "A second row is written next to the charge. Nothing is erased." }
+        ]
+      },
+      {
+        "title": "Put the step likely to fail first",
+        "subtitle": "Out of stock at step 1 leaves nothing to undo.",
+        "callouts": { "stock": "says no before any money moves" },
+        "badges": { "stock": "MUG-42 · 0 left", "payment": "not asked" },
+        "packets": [
+          { "path": ["orch", "stock"], "label": "reserve MUG-42", "kind": "request", "info": "Reserve first: it is the step most likely to fail and cheapest to undo." },
+          { "path": ["stock", "orch"], "label": "409 out of stock", "kind": "error", "info": "None left. The saga stops at its first step." },
+          { "path": ["orch", "order"], "label": "status CANCELLED", "kind": "internal", "info": "No charge was made, so no refund is needed." },
+          { "path": ["order", "customer"], "label": "Sorry, out of stock", "kind": "error", "info": "The customer is told, and nothing was charged." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Idempotent and retried",
+    "steps": [
+      {
+        "title": "The answer is lost, so the step is retried",
+        "subtitle": "The key 6117:charge makes the second try charge nothing more.",
+        "focus": ["orch", "payment"],
+        "callouts": { "payment": "key 6117:charge seen before" },
+        "badges": { "payment": "25.00 charged once" },
+        "packets": [
+          { "path": ["orch", "payment"], "label": "charge 25.00", "kind": "request", "info": "Charge the card, with the key 6117:charge." },
+          { "path": ["payment", "orch"], "label": "charged ch-5521", "kind": "response", "drop": true, "info": "The card is charged, but the answer never arrives. The step times out." },
+          { "path": ["orch", "payment"], "label": "charge 25.00, same key", "kind": "retry", "info": "The orchestrator tries again with the same key." },
+          { "path": ["payment", "orch"], "label": "charged ch-5521", "kind": "response", "info": "The payment service knows the key and returns the first charge." }
+        ]
+      },
+      {
+        "title": "Shipping is down: three tries, then undo",
+        "subtitle": "A service that is down is just another failed step.",
+        "down": ["shipping"],
+        "callouts": { "orch": "gives up after 3 tries, compensates" },
+        "badges": { "shipping": "no answer" },
+        "packets": [
+          { "path": ["orch", "shipping"], "label": "book courier", "kind": "request", "drop": true, "info": "Book a courier, key 6117:ship. No answer comes." },
+          { "path": ["orch", "shipping"], "label": "book courier, try 2", "kind": "retry", "drop": true, "info": "A second later, the same step with the same key." },
+          { "path": ["orch", "shipping"], "label": "book courier, try 3", "kind": "retry", "drop": true, "info": "One more try. Still no answer." },
+          { "path": ["orch", "payment"], "label": "refund ch-5521", "kind": "request", "info": "The orchestrator gives up and refunds, key 6117:refund." },
+          { "path": ["orch", "stock"], "label": "release r-881", "kind": "request", "info": "Then it releases the mug, key 6117:release." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Orchestration and choreography",
+    "steps": [
+      {
+        "title": "Orchestration: one program calls each",
+        "subtitle": "Easy to follow, and one more thing to run.",
+        "callouts": { "orch": "flow, progress and undos in one place" },
+        "packets": [
+          { "path": ["order", "orch"], "label": "start saga 6117", "kind": "request", "info": "The order service hands the saga to the orchestrator." },
+          { "path": ["orch", "stock", "orch"], "label": "reserve MUG-42", "kind": "request", "info": "It calls the stock service and waits for the answer." },
+          { "path": ["orch", "payment", "orch"], "label": "charge 25.00", "kind": "request", "info": "Then it calls the payment service." },
+          { "path": ["orch", "shipping", "orch"], "label": "book courier", "kind": "request", "info": "Then the shipping service. It always knows where the order is." }
+        ]
+      },
+      {
+        "title": "Choreography: services react to events",
+        "subtitle": "No centre, and no single place that knows where an order is.",
+        "show": ["bus"],
+        "focus": ["order", "bus", "stock", "payment", "shipping"],
+        "callouts": { "bus": "carries events, gives no orders" },
+        "badges": { "orch": "not used" },
+        "packets": [
+          { "path": ["order", "bus"], "label": "OrderPlaced 6117", "kind": "internal", "info": "The order service publishes what it did to Kafka." },
+          { "path": ["bus", "stock"], "label": "OrderPlaced 6117", "kind": "internal", "info": "The stock service hears it and reserves a mug." },
+          { "path": ["stock", "bus"], "label": "StockReserved 6117", "kind": "internal", "info": "It publishes its own result." },
+          { "path": ["bus", "payment"], "label": "StockReserved 6117", "kind": "internal", "info": "The payment service hears that and charges the card." },
+          { "path": ["payment", "bus"], "label": "PaymentCharged 6117", "kind": "internal", "info": "It publishes too." },
+          { "path": ["bus", "shipping"], "label": "PaymentCharged 6117", "kind": "internal", "info": "The shipping service hears it and books a courier. Nobody told it to." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "In-between state",
+    "steps": [
+      {
+        "title": "Between steps, the order is half done",
+        "subtitle": "No isolation: anyone who looks now sees it in the middle.",
+        "callouts": { "customer": "sees Processing" },
+        "badges": { "order": "6120: PENDING", "stock": "1 mug reserved", "payment": "25.00 charged", "shipping": "no courier yet" },
+        "packets": [
+          { "path": ["customer", "order"], "label": "GET /v1/orders/6120", "kind": "request", "info": "The customer looks at the order after the charge, before the courier." },
+          { "path": ["order", "customer"], "label": "200 PENDING", "kind": "response", "info": "The order is marked PENDING, so the phone shows Processing." }
+        ]
+      },
+      {
+        "title": "Only the end of the saga confirms it",
+        "subtitle": "Nothing may treat a pending order as finished before this.",
+        "badges": { "order": "6120: CONFIRMED", "shipping": "courier booked" },
+        "packets": [
+          { "path": ["orch", "shipping"], "label": "book courier", "kind": "request", "info": "The last step runs." },
+          { "path": ["shipping", "orch"], "label": "booked", "kind": "response", "info": "A courier is booked." },
+          { "path": ["orch", "order"], "label": "confirm 6120", "kind": "internal", "info": "The saga is done, so the order service marks 6120 CONFIRMED." },
+          { "path": ["order", "customer"], "label": "Order confirmed", "kind": "response", "info": "Only now does Processing turn into confirmed." }
+        ]
+      }
+    ]
+  }
+]

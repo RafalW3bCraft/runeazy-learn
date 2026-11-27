@@ -1,0 +1,929 @@
+[
+  {
+    "id": "roundrobin",
+    "title": "In-memory sessions behind roundrobin",
+    "summary": "The default many teams start with: sessions in each server’s memory, requests spread by roundrobin. 4 of 6 reads are sent to the login page.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "The default many teams start with: sessions in each server’s memory, requests spread by roundrobin. 4 of 6 reads are sent to the login page. HAProxy balances three Node.js servers running express-session; the shopper logged in on web1 and then reads the cart six times.",
+      "facts": [
+        [
+          "Cookie persistence",
+          "off"
+        ],
+        [
+          "Sessions in Redis",
+          "off"
+        ],
+        [
+          "Failed session reads",
+          "4 of 6"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The shopper logs in",
+        "subtitle": "POST /login on web1.",
+        "show": [
+          "shopper",
+          "haproxy",
+          "web1",
+          "web2",
+          "web3",
+          "redis"
+        ],
+        "focus": [
+          "shopper",
+          "haproxy",
+          "web1"
+        ],
+        "text": "The shopper submits the login form. HAProxy has no cookie to go on, so roundrobin picks **web1**. The app checks the password, creates a session and returns `Set-Cookie: connect.sid=s%3A9f2c...` with a 302 to the cart. express-session saved the session in web1’s MemoryStore, a map inside that one process. No persistence cookie is set: HAProxy only balances.",
+        "callouts": {
+          "web1": "session 9f2c created"
+        },
+        "facts": [
+          [
+            "Session store",
+            "web1 memory"
+          ],
+          [
+            "Persistence",
+            "off"
+          ]
+        ],
+        "artefact": {
+          "title": "Response headers",
+          "text": "HTTP/1.1 302 Found\nLocation: /cart\nSet-Cookie: connect.sid=s%3A9f2c...; HttpOnly"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web1"
+            ],
+            "label": "POST /login",
+            "kind": "request",
+            "info": "The login lands on web1."
+          }
+        ]
+      },
+      {
+        "title": "Six cart reads",
+        "subtitle": "They go to web2 first.",
+        "show": [],
+        "focus": [
+          "haproxy",
+          "web1",
+          "web2",
+          "web3"
+        ],
+        "text": "The shopper opens the cart six times, each request carrying the connect.sid cookie from the login. With no persistence cookie, roundrobin decides each time: the reads go to **web2, web3, web1, web2, web3, web1**.",
+        "callouts": {
+          "haproxy": "persistence: off"
+        },
+        "facts": [
+          [
+            "Reads",
+            "6"
+          ],
+          [
+            "Targets",
+            "web2, web3, web1, web2, web3, web1"
+          ]
+        ],
+        "artefact": {
+          "title": "HAProxy log",
+          "text": "web/web2 \"GET /cart HTTP/1.1\" 302 ----\nweb/web3 \"GET /cart HTTP/1.1\" 302 ----\nweb/web1 \"GET /cart HTTP/1.1\" 200 ----\nweb/web2 \"GET /cart HTTP/1.1\" 302 ----"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web2"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "The first read."
+          },
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web3"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "The second read."
+          }
+        ]
+      },
+      {
+        "title": "Each server looks for the session",
+        "subtitle": "Memory or Redis.",
+        "show": [],
+        "focus": [
+          "web1",
+          "web2",
+          "web3"
+        ],
+        "text": "Each server reads the id from connect.sid and looks in its own MemoryStore. Only web1 has it. Every server that is not web1 answers with a 302 to /login, because to it this is a stranger.",
+        "callouts": {
+          "web2": "no session 9f2c"
+        },
+        "facts": [
+          [
+            "Lookups",
+            "local memory"
+          ],
+          [
+            "Found",
+            "2 of 6"
+          ]
+        ],
+        "artefact": {
+          "title": "web2 log",
+          "text": "GET /cart 302 -> /login: no session 9f2c in this process"
+        },
+        "packets": [
+          {
+            "path": [
+              "web2",
+              "haproxy",
+              "shopper"
+            ],
+            "label": "302 /login",
+            "kind": "error",
+            "info": "The answer to the first read."
+          }
+        ]
+      },
+      {
+        "title": "4 of 6 sent to login",
+        "subtitle": "What the shopper sees.",
+        "show": [],
+        "focus": [
+          "shopper"
+        ],
+        "text": "**4 of 6** reads bounce to the login page. To the shopper the site logs them out at random and loses their cart. Nothing in HAProxy’s health checks shows a problem: every server is answering, just without the session.",
+        "callouts": {
+          "shopper": "Failed session reads: 4"
+        },
+        "facts": [
+          [
+            "Failed session reads",
+            "4"
+          ]
+        ],
+        "artefact": {
+          "title": "Browser",
+          "text": "GET /cart -> 302 /login\nGET /cart -> 302 /login\nGET /cart -> 200 cart: 3 items\nGET /cart -> 302 /login\nGET /cart -> 302 /login\nGET /cart -> 200 cart: 3 items"
+        },
+        "packets": [
+          {
+            "path": [
+              "haproxy",
+              "shopper"
+            ],
+            "label": "302 /login",
+            "kind": "error",
+            "info": "What the browser receives."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Routing and state.",
+        "text": "Two separate choices decided this run: where HAProxy sends each request (roundrobin), and where the session lives (one server’s memory). With in-memory sessions and no persistence, most reads miss. Result: **4 of 6** reads failed.",
+        "callouts": {
+          "haproxy": "routing",
+          "redis": "state"
+        },
+        "facts": [
+          [
+            "Failed session reads",
+            "4 of 6"
+          ],
+          [
+            "web1",
+            "up"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy"
+            ],
+            "label": "next request",
+            "kind": "request",
+            "info": "The shopper keeps browsing."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "sticky",
+    "title": "A cookie pins the shopper to web1",
+    "summary": "HAProxy inserts SERVERID=web1 and every read goes back to the server holding the session: 0 failures.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "HAProxy inserts SERVERID=web1 and every read goes back to the server holding the session: 0 failures. HAProxy balances three Node.js servers running express-session; the shopper logged in on web1 and then reads the cart six times.",
+      "facts": [
+        [
+          "Cookie persistence",
+          "on"
+        ],
+        [
+          "Sessions in Redis",
+          "off"
+        ],
+        [
+          "Failed session reads",
+          "0 of 6"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The shopper logs in",
+        "subtitle": "POST /login on web1.",
+        "show": [
+          "shopper",
+          "haproxy",
+          "web1",
+          "web2",
+          "web3",
+          "redis"
+        ],
+        "focus": [
+          "shopper",
+          "haproxy",
+          "web1"
+        ],
+        "text": "The shopper submits the login form. HAProxy has no cookie to go on, so roundrobin picks **web1**. The app checks the password, creates a session and returns `Set-Cookie: connect.sid=s%3A9f2c...` with a 302 to the cart. express-session saved the session in web1’s MemoryStore, a map inside that one process. HAProxy inserted `SERVERID=web1` into the response.",
+        "callouts": {
+          "web1": "session 9f2c created"
+        },
+        "facts": [
+          [
+            "Session store",
+            "web1 memory"
+          ],
+          [
+            "Persistence",
+            "cookie"
+          ]
+        ],
+        "artefact": {
+          "title": "Response headers",
+          "text": "HTTP/1.1 302 Found\nLocation: /cart\nSet-Cookie: connect.sid=s%3A9f2c...; HttpOnly\nSet-Cookie: SERVERID=web1; path=/"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web1"
+            ],
+            "label": "POST /login",
+            "kind": "request",
+            "info": "The login lands on web1."
+          }
+        ]
+      },
+      {
+        "title": "Six cart reads",
+        "subtitle": "They go to web1 first.",
+        "show": [],
+        "focus": [
+          "haproxy",
+          "web1",
+          "web2",
+          "web3"
+        ],
+        "text": "The shopper opens the cart six times, each request carrying the connect.sid cookie from the login. Every request carries SERVERID=web1, so HAProxy skips roundrobin: the reads go to **web1, web1, web1, web1, web1, web1**.",
+        "callouts": {
+          "haproxy": "persistence: cookie"
+        },
+        "facts": [
+          [
+            "Reads",
+            "6"
+          ],
+          [
+            "Targets",
+            "web1, web1, web1, web1, web1, web1"
+          ]
+        ],
+        "artefact": {
+          "title": "HAProxy log",
+          "text": "web/web1 \"GET /cart HTTP/1.1\" 200 --VN\nweb/web1 \"GET /cart HTTP/1.1\" 200 --VN\nweb/web1 \"GET /cart HTTP/1.1\" 200 --VN\nweb/web1 \"GET /cart HTTP/1.1\" 200 --VN"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web1"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "The first read."
+          },
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web1"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "The second read."
+          }
+        ]
+      },
+      {
+        "title": "Each server looks for the session",
+        "subtitle": "Memory or Redis.",
+        "show": [],
+        "focus": [
+          "web1",
+          "web2",
+          "web3"
+        ],
+        "text": "Each server reads the id from connect.sid and looks in its own MemoryStore. Only web1 has it. No server other than web1 answers with a 302 to /login, because to it this is a stranger.",
+        "callouts": {
+          "web2": "no session 9f2c"
+        },
+        "facts": [
+          [
+            "Lookups",
+            "local memory"
+          ],
+          [
+            "Found",
+            "6 of 6"
+          ]
+        ],
+        "artefact": {
+          "title": "web2 log",
+          "text": "GET /cart 302 -> /login: no session 9f2c in this process"
+        },
+        "packets": [
+          {
+            "path": [
+              "web1",
+              "haproxy",
+              "shopper"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "The answer to the first read."
+          }
+        ]
+      },
+      {
+        "title": "0 of 6 sent to login",
+        "subtitle": "What the shopper sees.",
+        "show": [],
+        "focus": [
+          "shopper"
+        ],
+        "text": "All six reads return the cart with its three items. The shopper never notices which server answered. This is the behaviour users expect, and the only one that does not generate support tickets.",
+        "callouts": {
+          "shopper": "Failed session reads: 0"
+        },
+        "facts": [
+          [
+            "Failed session reads",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Browser",
+          "text": "GET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items"
+        },
+        "packets": [
+          {
+            "path": [
+              "haproxy",
+              "shopper"
+            ],
+            "label": "200 cart",
+            "kind": "response",
+            "info": "What the browser receives."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Routing and state.",
+        "text": "Two separate choices decided this run: where HAProxy sends each request (cookie persistence), and where the session lives (one server’s memory). Persistence can hide in-memory sessions while servers stay up, but it cannot bring a lost process’s memory back. Result: **0 of 6** reads failed.",
+        "callouts": {
+          "haproxy": "routing",
+          "redis": "state"
+        },
+        "facts": [
+          [
+            "Failed session reads",
+            "0 of 6"
+          ],
+          [
+            "web1",
+            "up"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy"
+            ],
+            "label": "next request",
+            "kind": "request",
+            "info": "The shopper keeps browsing."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "sticky-down",
+    "title": "web1 dies under a sticky shopper",
+    "summary": "Persistence is on but web1 crashes. HAProxy redispatches to web2, which has no session: 6 of 6 fail.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "Persistence is on but web1 crashes. HAProxy redispatches to web2, which has no session: 6 of 6 fail. HAProxy balances three Node.js servers running express-session; the shopper logged in on web1 and then reads the cart six times.",
+      "facts": [
+        [
+          "Cookie persistence",
+          "on"
+        ],
+        [
+          "Sessions in Redis",
+          "off"
+        ],
+        [
+          "Failed session reads",
+          "6 of 6"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The shopper logs in",
+        "subtitle": "POST /login on web1.",
+        "show": [
+          "shopper",
+          "haproxy",
+          "web1",
+          "web2",
+          "web3",
+          "redis"
+        ],
+        "focus": [
+          "shopper",
+          "haproxy",
+          "web1"
+        ],
+        "text": "The shopper submits the login form. HAProxy has no cookie to go on, so roundrobin picks **web1**. The app checks the password, creates a session and returns `Set-Cookie: connect.sid=s%3A9f2c...` with a 302 to the cart. web1 is already down: the shopper logged in on it earlier, and their session was created there. express-session saved the session in web1’s MemoryStore, a map inside that one process. HAProxy inserted `SERVERID=web1` into the response.",
+        "callouts": {
+          "web1": "session 9f2c created"
+        },
+        "facts": [
+          [
+            "Session store",
+            "web1 memory"
+          ],
+          [
+            "Persistence",
+            "cookie"
+          ]
+        ],
+        "artefact": {
+          "title": "Response headers",
+          "text": "HTTP/1.1 302 Found\nLocation: /cart\nSet-Cookie: connect.sid=s%3A9f2c...; HttpOnly\nSet-Cookie: SERVERID=web1; path=/"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web1"
+            ],
+            "label": "POST /login",
+            "kind": "request",
+            "info": "The login lands on web1."
+          }
+        ]
+      },
+      {
+        "title": "Six cart reads",
+        "subtitle": "They go to web2 first.",
+        "show": [],
+        "focus": [
+          "haproxy",
+          "web1",
+          "web2",
+          "web3"
+        ],
+        "text": "The shopper opens the cart six times, each request carrying the connect.sid cookie from the login. Every request carries SERVERID=web1, but web1 is DOWN, so `option redispatch` lets HAProxy pick a live server instead: the reads go to **web2, web2, web2, web2, web2, web2**.",
+        "callouts": {
+          "haproxy": "persistence: cookie"
+        },
+        "facts": [
+          [
+            "Reads",
+            "6"
+          ],
+          [
+            "Targets",
+            "web2, web2, web2, web2, web2, web2"
+          ]
+        ],
+        "artefact": {
+          "title": "HAProxy log",
+          "text": "web/web2 \"GET /cart HTTP/1.1\" 302 --DI\nweb/web2 \"GET /cart HTTP/1.1\" 302 --VN\nweb/web2 \"GET /cart HTTP/1.1\" 302 --VN\nweb/web2 \"GET /cart HTTP/1.1\" 302 --VN"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web2"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "The first read."
+          },
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web2"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "The second read."
+          }
+        ]
+      },
+      {
+        "title": "Each server looks for the session",
+        "subtitle": "Memory or Redis.",
+        "show": [],
+        "focus": [
+          "web1",
+          "web2",
+          "web3"
+        ],
+        "text": "Each server reads the id from connect.sid and looks in its own MemoryStore. web1, the only process that had it, is gone. Every server that is not web1 answers with a 302 to /login, because to it this is a stranger.",
+        "callouts": {
+          "web2": "no session 9f2c"
+        },
+        "facts": [
+          [
+            "Lookups",
+            "local memory"
+          ],
+          [
+            "Found",
+            "0 of 6"
+          ]
+        ],
+        "artefact": {
+          "title": "web2 log",
+          "text": "GET /cart 302 -> /login: no session 9f2c in this process"
+        },
+        "packets": [
+          {
+            "path": [
+              "web2",
+              "haproxy",
+              "shopper"
+            ],
+            "label": "302 /login",
+            "kind": "error",
+            "info": "The answer to the first read."
+          }
+        ]
+      },
+      {
+        "title": "6 of 6 sent to login",
+        "subtitle": "What the shopper sees.",
+        "show": [],
+        "focus": [
+          "shopper"
+        ],
+        "text": "**6 of 6** reads bounce to the login page. To the shopper the site logs them out at random and loses their cart. Nothing in HAProxy’s health checks shows a problem: every server is answering, just without the session.",
+        "callouts": {
+          "shopper": "Failed session reads: 6"
+        },
+        "facts": [
+          [
+            "Failed session reads",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Browser",
+          "text": "GET /cart -> 302 /login\nGET /cart -> 302 /login\nGET /cart -> 302 /login\nGET /cart -> 302 /login\nGET /cart -> 302 /login\nGET /cart -> 302 /login"
+        },
+        "packets": [
+          {
+            "path": [
+              "haproxy",
+              "shopper"
+            ],
+            "label": "302 /login",
+            "kind": "error",
+            "info": "What the browser receives."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Routing and state.",
+        "text": "Two separate choices decided this run: where HAProxy sends each request (cookie persistence), and where the session lives (one server’s memory). Persistence can hide in-memory sessions while servers stay up, but it cannot bring a lost process’s memory back. Result: **6 of 6** reads failed.",
+        "callouts": {
+          "haproxy": "routing",
+          "redis": "state"
+        },
+        "facts": [
+          [
+            "Failed session reads",
+            "6 of 6"
+          ],
+          [
+            "web1",
+            "down"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy"
+            ],
+            "label": "next request",
+            "kind": "request",
+            "info": "The shopper keeps browsing."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "redis",
+    "title": "Sessions in Redis survive the failure",
+    "summary": "The same crash with connect-redis: web2 loads the session from Redis and the shopper never notices. 0 failures.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The same crash with connect-redis: web2 loads the session from Redis and the shopper never notices. 0 failures. HAProxy balances three Node.js servers running express-session; the shopper logged in on web1 and then reads the cart six times.",
+      "facts": [
+        [
+          "Cookie persistence",
+          "on"
+        ],
+        [
+          "Sessions in Redis",
+          "on"
+        ],
+        [
+          "Failed session reads",
+          "0 of 6"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The shopper logs in",
+        "subtitle": "POST /login on web1.",
+        "show": [
+          "shopper",
+          "haproxy",
+          "web1",
+          "web2",
+          "web3",
+          "redis"
+        ],
+        "focus": [
+          "shopper",
+          "haproxy",
+          "web1"
+        ],
+        "text": "The shopper submits the login form. HAProxy has no cookie to go on, so roundrobin picks **web1**. The app checks the password, creates a session and returns `Set-Cookie: connect.sid=s%3A9f2c...` with a 302 to the cart. web1 is already down: the shopper logged in on it earlier, and their session was created there. express-session saved the session to Redis as `sess:9f2c`. HAProxy inserted `SERVERID=web1` into the response.",
+        "callouts": {
+          "web1": "session 9f2c created"
+        },
+        "facts": [
+          [
+            "Session store",
+            "Redis"
+          ],
+          [
+            "Persistence",
+            "cookie"
+          ]
+        ],
+        "artefact": {
+          "title": "Response headers",
+          "text": "HTTP/1.1 302 Found\nLocation: /cart\nSet-Cookie: connect.sid=s%3A9f2c...; HttpOnly\nSet-Cookie: SERVERID=web1; path=/"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web1"
+            ],
+            "label": "POST /login",
+            "kind": "request",
+            "info": "The login lands on web1."
+          },
+          {
+            "path": [
+              "web1",
+              "redis"
+            ],
+            "label": "SET sess:9f2c",
+            "kind": "internal",
+            "info": "The session is written to Redis."
+          }
+        ]
+      },
+      {
+        "title": "Six cart reads",
+        "subtitle": "They go to web2 first.",
+        "show": [],
+        "focus": [
+          "haproxy",
+          "web1",
+          "web2",
+          "web3"
+        ],
+        "text": "The shopper opens the cart six times, each request carrying the connect.sid cookie from the login. Every request carries SERVERID=web1, but web1 is DOWN, so `option redispatch` lets HAProxy pick a live server instead: the reads go to **web2, web2, web2, web2, web2, web2**.",
+        "callouts": {
+          "haproxy": "persistence: cookie"
+        },
+        "facts": [
+          [
+            "Reads",
+            "6"
+          ],
+          [
+            "Targets",
+            "web2, web2, web2, web2, web2, web2"
+          ]
+        ],
+        "artefact": {
+          "title": "HAProxy log",
+          "text": "web/web2 \"GET /cart HTTP/1.1\" 200 --DI\nweb/web2 \"GET /cart HTTP/1.1\" 200 --VN\nweb/web2 \"GET /cart HTTP/1.1\" 200 --VN\nweb/web2 \"GET /cart HTTP/1.1\" 200 --VN"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web2"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "The first read."
+          },
+          {
+            "path": [
+              "shopper",
+              "haproxy",
+              "web2"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "The second read."
+          }
+        ]
+      },
+      {
+        "title": "Each server looks for the session",
+        "subtitle": "Memory or Redis.",
+        "show": [],
+        "focus": [
+          "web1",
+          "web2",
+          "web3",
+          "redis"
+        ],
+        "text": "Each server reads the id from connect.sid and runs `GET sess:9f2c` against Redis. It does not matter which server it is: the key is there for all of them, so every read loads the session and the cart.",
+        "callouts": {
+          "redis": "GET sess:9f2c"
+        },
+        "facts": [
+          [
+            "Lookups",
+            "Redis"
+          ],
+          [
+            "Found",
+            "6 of 6"
+          ]
+        ],
+        "artefact": {
+          "title": "redis-cli MONITOR",
+          "text": "\"GET\" \"sess:9f2c\"\n\"GET\" \"sess:9f2c\"\n\"GET\" \"sess:9f2c\""
+        },
+        "packets": [
+          {
+            "path": [
+              "web2",
+              "redis"
+            ],
+            "label": "GET sess:9f2c",
+            "kind": "internal",
+            "info": "The session is loaded from Redis."
+          },
+          {
+            "path": [
+              "web2",
+              "haproxy",
+              "shopper"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "The answer to the first read."
+          }
+        ]
+      },
+      {
+        "title": "0 of 6 sent to login",
+        "subtitle": "What the shopper sees.",
+        "show": [],
+        "focus": [
+          "shopper"
+        ],
+        "text": "All six reads return the cart with its three items. The shopper never notices which server answered, or that web1 went down in the middle of their visit. This is the behaviour users expect, and the only one that does not generate support tickets.",
+        "callouts": {
+          "shopper": "Failed session reads: 0"
+        },
+        "facts": [
+          [
+            "Failed session reads",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Browser",
+          "text": "GET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items\nGET /cart -> 200 cart: 3 items"
+        },
+        "packets": [
+          {
+            "path": [
+              "haproxy",
+              "shopper"
+            ],
+            "label": "200 cart",
+            "kind": "response",
+            "info": "What the browser receives."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Routing and state.",
+        "text": "Two separate choices decided this run: where HAProxy sends each request (cookie persistence), and where the session lives (Redis). Because the session is in Redis, routing no longer matters for correctness. Result: **0 of 6** reads failed.",
+        "callouts": {
+          "haproxy": "routing",
+          "redis": "state"
+        },
+        "facts": [
+          [
+            "Failed session reads",
+            "0 of 6"
+          ],
+          [
+            "web1",
+            "down"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "haproxy"
+            ],
+            "label": "next request",
+            "kind": "request",
+            "info": "The shopper keeps browsing."
+          }
+        ]
+      }
+    ]
+  }
+]

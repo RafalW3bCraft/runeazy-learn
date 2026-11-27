@@ -1,0 +1,1360 @@
+[
+  {
+    "id": "gateway-jwt",
+    "part": "gateway",
+    "title": "The gateway: checking a signed token",
+    "summary": "What a gateway does with `Authorization: Bearer` before any service sees the request: split the token, check the signature, then the claims.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in authenticate"
+      },
+      {
+        "id": "claims",
+        "kind": "table",
+        "label": "The payload, decoded",
+        "cols": [
+          "claim",
+          "value"
+        ]
+      },
+      {
+        "id": "jwks",
+        "kind": "table",
+        "label": "JWKS cache: Keycloak's public keys",
+        "cols": [
+          "kid",
+          "key"
+        ]
+      }
+    ],
+    "code": {
+      "title": "authenticate.ts",
+      "lang": "ts",
+      "text": "async function authenticate(req) {\n  delete req.headers['x-jwt-payload']   // never trust a copy\n  const auth = req.headers['authorization'] ?? ''\n  if (!auth.startsWith('Bearer ')) return deny(401, 'missing')\n  const [h, p, sig] = auth.slice(7).split('.')\n  const header = JSON.parse(b64url(h))  // alg, kid\n  const claims = JSON.parse(b64url(p))  // not trusted yet\n\n  if (header.alg !== 'RS256') return deny(401, 'alg')\n  const key = await jwks.get(header.kid)  // cached public keys\n  if (!key) return deny(401, 'unknown key')\n  if (!rsaVerify(key, `${h}.${p}`, sig)) return deny(401, 'sig')\n\n  const now = Math.floor(Date.now() / 1000)\n  if (claims.iss !== ISSUER) return deny(401, 'issuer')\n  if (![claims.aud].flat().includes('orders-api')) {\n    return deny(401, 'audience')\n  }\n  if (claims.exp <= now) return deny(401, 'expired')\n\n  req.headers['x-jwt-payload'] = p   // the checked claims\n  return forward(req)                // on to the order API\n}"
+    },
+    "steps": [
+      {
+        "title": "Ana's request arrives",
+        "text": "The app sends `GET /v1/orders/1001` with `Authorization: Bearer eyJhbGciOi...`. The header is there and starts with `Bearer `, so the token is cut out of it.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-auth",
+              "text": "auth",
+              "sub": "Bearer eyJhbGciOi..."
+            }
+          ],
+          "claims": [],
+          "jwks": [
+            {
+              "id": "k1",
+              "text": "tT3hV0q6mJ8Hc1Xk2bQyR9wZ",
+              "sub": "RSA public key, RS256"
+            },
+            {
+              "id": "k0",
+              "text": "pR7cN2xL5vB8mK1qW4eT9yUa",
+              "sub": "RSA public key, older"
+            }
+          ]
+        },
+        "hi": [
+          "v-auth"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Three parts, split on dots",
+        "text": "A JWT is header, payload and signature, each base64url, joined by dots. The first two are plain JSON once decoded. Anyone can read them.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-auth",
+              "text": "auth",
+              "sub": "Bearer eyJhbGciOi..."
+            },
+            {
+              "id": "v-h",
+              "text": "h",
+              "sub": "eyJhbGciOiJSUzI1NiIs..."
+            },
+            {
+              "id": "v-p",
+              "text": "p",
+              "sub": "eyJpc3MiOiJodHRwczov..."
+            },
+            {
+              "id": "v-sig",
+              "text": "sig",
+              "sub": "256 bytes, base64url"
+            }
+          ]
+        },
+        "hi": [
+          "v-h",
+          "v-p",
+          "v-sig"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Read it, trust nothing yet",
+        "text": "The header says `RS256` and names the key, `kid`. The payload says Ana, for `orders-api`, until 12:05:09. None of it counts until the signature is checked.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-auth",
+              "text": "auth",
+              "sub": "Bearer eyJhbGciOi..."
+            },
+            {
+              "id": "v-h",
+              "text": "h",
+              "sub": "eyJhbGciOiJSUzI1NiIs..."
+            },
+            {
+              "id": "v-p",
+              "text": "p",
+              "sub": "eyJpc3MiOiJodHRwczov..."
+            },
+            {
+              "id": "v-sig",
+              "text": "sig",
+              "sub": "256 bytes, base64url"
+            },
+            {
+              "id": "v-alg",
+              "text": "header.alg",
+              "sub": "RS256"
+            },
+            {
+              "id": "v-kid",
+              "text": "header.kid",
+              "sub": "tT3hV0q6mJ8Hc1Xk2bQyR9wZ"
+            }
+          ],
+          "claims": [
+            {
+              "id": "c-iss",
+              "text": "iss",
+              "sub": "https://id.example.com/realms/shop"
+            },
+            {
+              "id": "c-sub",
+              "text": "sub",
+              "sub": "5e0f1c2a-7d3b-4b8e-9a61-2f4c8d7e1b90 (Ana)"
+            },
+            {
+              "id": "c-aud",
+              "text": "aud",
+              "sub": "orders-api"
+            },
+            {
+              "id": "c-exp",
+              "text": "exp",
+              "sub": "1794571509 (12:05:09)"
+            }
+          ]
+        },
+        "hi": [
+          "v-alg",
+          "v-kid"
+        ],
+        "line": [
+          6,
+          7
+        ]
+      },
+      {
+        "title": "Pin the algorithm",
+        "text": "The gateway accepts `RS256` only. A token that says `none`, or `HS256` signed with the public key as a password, is refused here and never reaches the check.",
+        "hi": [
+          "v-alg"
+        ],
+        "line": 9
+      },
+      {
+        "title": "Find the key by its kid",
+        "text": "The gateway keeps Keycloak's public keys, fetched from its `certs` URL and cached. The `kid` picks one. A token signed with a key it has never seen gets a 401.",
+        "hi": [
+          "k1",
+          "v-kid"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "Check the signature",
+        "text": "The signature over `h.p` must match the public key. Only Keycloak holds the private key, so a match means Keycloak made this exact header and payload.",
+        "hi": [
+          "k1",
+          "v-sig"
+        ],
+        "line": 12
+      },
+      {
+        "title": "Then the claims: iss, aud, exp",
+        "text": "Now the payload can be believed. It comes from our realm, it is meant for `orders-api`, and `exp` is 209 seconds away. No database and no call to Keycloak was needed.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-auth",
+              "text": "auth",
+              "sub": "Bearer eyJhbGciOi..."
+            },
+            {
+              "id": "v-h",
+              "text": "h",
+              "sub": "eyJhbGciOiJSUzI1NiIs..."
+            },
+            {
+              "id": "v-p",
+              "text": "p",
+              "sub": "eyJpc3MiOiJodHRwczov..."
+            },
+            {
+              "id": "v-sig",
+              "text": "sig",
+              "sub": "256 bytes, base64url"
+            },
+            {
+              "id": "v-alg",
+              "text": "header.alg",
+              "sub": "RS256"
+            },
+            {
+              "id": "v-kid",
+              "text": "header.kid",
+              "sub": "tT3hV0q6mJ8Hc1Xk2bQyR9wZ"
+            },
+            {
+              "id": "v-now",
+              "text": "now",
+              "sub": "1794571300 (12:01:40)"
+            }
+          ]
+        },
+        "hi": [
+          "c-iss",
+          "c-aud",
+          "c-exp",
+          "v-now"
+        ],
+        "line": [
+          14,
+          19
+        ]
+      },
+      {
+        "title": "Pass the checked claims on",
+        "text": "The gateway puts the payload in `x-jwt-payload` and forwards the request. The order API reads `sub` from it, and still checks that order 1001 belongs to Ana.",
+        "hi": [
+          "c-sub"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      },
+      {
+        "title": "An edited token fails",
+        "text": "The attacker takes his own token and changes `sub` to Ana's id. The payload changed, so the signature no longer matches: 401, and nothing reaches the order API.",
+        "set": {
+          "claims": [
+            {
+              "id": "c-iss",
+              "text": "iss",
+              "sub": "https://id.example.com/realms/shop"
+            },
+            {
+              "id": "c-sub2",
+              "text": "sub",
+              "sub": "5e0f1c2a-7d3b-4b8e-9a61-2f4c8d7e1b90 (edited)"
+            },
+            {
+              "id": "c-aud",
+              "text": "aud",
+              "sub": "orders-api"
+            },
+            {
+              "id": "c-exp",
+              "text": "exp",
+              "sub": "1794571509 (12:05:09)"
+            }
+          ]
+        },
+        "bad": [
+          "c-sub2"
+        ],
+        "line": 12
+      },
+      {
+        "title": "A forged header is thrown away",
+        "text": "With his own valid token, he also sends `x-jwt-payload` claiming Ana. The first line deletes it, and only the gateway's own copy is set. A service must never trust that header from outside.",
+        "set": {
+          "claims": [
+            {
+              "id": "c-iss",
+              "text": "iss",
+              "sub": "https://id.example.com/realms/shop"
+            },
+            {
+              "id": "c-sub3",
+              "text": "sub",
+              "sub": "a9d2e7b4-3c1f-4e6a-8b05-6d7f9c3e2a18 (Ben)"
+            },
+            {
+              "id": "c-aud",
+              "text": "aud",
+              "sub": "orders-api"
+            },
+            {
+              "id": "c-exp",
+              "text": "exp",
+              "sub": "1794571509 (12:05:09)"
+            }
+          ]
+        },
+        "hi": [
+          "c-sub3"
+        ],
+        "line": 2
+      }
+    ]
+  },
+  {
+    "id": "build-pkce",
+    "part": "auth",
+    "title": "Build it: authorization codes with PKCE",
+    "summary": "The code table of an OAuth server, and the hash check that makes a stolen code useless to anyone who lacks the secret the app kept.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "app",
+        "kind": "vars",
+        "label": "In the app, on the phone"
+      },
+      {
+        "id": "codes",
+        "kind": "table",
+        "label": "codes: one row per code issued",
+        "cols": [
+          "code",
+          "row"
+        ]
+      },
+      {
+        "id": "req",
+        "kind": "vars",
+        "label": "The token request being checked"
+      }
+    ],
+    "code": {
+      "title": "pkce.ts",
+      "lang": "ts",
+      "text": "// on the phone: the app\nconst verifier = randomBase64url(32)    // 43 chars, kept here\nconst challenge = base64url(sha256(verifier))\nopenSignIn({ code_challenge: challenge,\n             code_challenge_method: 'S256' })\n\n// at the auth server\nconst codes = new Map<string, CodeRow>()\n\nfunction issueCode(user, client, challenge) {\n  const code = randomBase64url(32)\n  codes.set(code, { user, client, challenge,\n                    expires: now() + 60 })\n  return code                  // sent back in the redirect\n}\n\nfunction redeem(code, client, verifier) {\n  const row = codes.get(code)\n  codes.delete(code)                         // one use only\n  if (!row || row.client !== client) return fail()\n  if (row.expires < now()) return fail()     // too late\n  if (base64url(sha256(verifier)) !== row.challenge) {\n    return fail()                            // invalid_grant\n  }\n  return issueTokens(row.user, client)\n}"
+    },
+    "steps": [
+      {
+        "title": "The app makes a secret",
+        "text": "Before sign-in, the app makes 32 random bytes and writes them as base64url: a 43-character `code_verifier`. It never leaves the phone until the very last call.",
+        "set": {
+          "app": [
+            {
+              "id": "a-ver",
+              "text": "verifier",
+              "sub": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk (secret)"
+            }
+          ],
+          "codes": [],
+          "req": []
+        },
+        "hi": [
+          "a-ver"
+        ],
+        "line": 2
+      },
+      {
+        "title": "It sends only the hash",
+        "text": "The sign-in page gets `code_challenge`, the SHA-256 of the verifier, and `S256` to say how it was made. This URL passes through the browser, where other apps may see it.",
+        "set": {
+          "app": [
+            {
+              "id": "a-ver",
+              "text": "verifier",
+              "sub": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk (secret)"
+            },
+            {
+              "id": "a-ch",
+              "text": "challenge",
+              "sub": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            }
+          ]
+        },
+        "hi": [
+          "a-ch"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Ana signs in, a code is stored",
+        "text": "Keycloak checks her password and makes a one-time code. It stores who signed in, for which app, and the challenge, valid for 60 s here. RFC 6749 recommends 10 minutes at most.",
+        "set": {
+          "codes": [
+            {
+              "id": "code1",
+              "text": "SplxlOBeZQQYbYS6WxSbIA",
+              "sub": "Ana, shop-app, E9Melhoa2O..., 60 s"
+            }
+          ]
+        },
+        "hi": [
+          "code1"
+        ],
+        "line": [
+          11,
+          14
+        ]
+      },
+      {
+        "title": "The app swaps code and verifier",
+        "text": "The app posts the code and the verifier straight to the token endpoint, over TLS. The row is found and deleted at once, so the code can never be used again.",
+        "set": {
+          "codes": [],
+          "req": [
+            {
+              "id": "r-code",
+              "text": "code",
+              "sub": "SplxlOBeZQQYbYS6WxSbIA"
+            },
+            {
+              "id": "r-ver",
+              "text": "verifier",
+              "sub": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            }
+          ]
+        },
+        "hi": [
+          "r-code"
+        ],
+        "line": [
+          18,
+          19
+        ]
+      },
+      {
+        "title": "The hash matches: tokens",
+        "text": "The server hashes the verifier it was sent and gets `E9Melhoa...`, the challenge it stored. Only the app that made the challenge can know the verifier, so it gets the tokens.",
+        "set": {
+          "req": [
+            {
+              "id": "r-code",
+              "text": "code",
+              "sub": "SplxlOBeZQQYbYS6WxSbIA"
+            },
+            {
+              "id": "r-ver",
+              "text": "verifier",
+              "sub": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            },
+            {
+              "id": "r-hash",
+              "text": "sha256(verifier)",
+              "sub": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM (match)"
+            }
+          ]
+        },
+        "hi": [
+          "r-hash",
+          "a-ch"
+        ],
+        "line": 22
+      },
+      {
+        "title": "Another sign-in, and a thief",
+        "text": "Next week Ana signs in again, with a new verifier. A bad app on her phone has registered the shop's redirect scheme, and it receives the code instead of the real app.",
+        "set": {
+          "app": [
+            {
+              "id": "a-ver2",
+              "text": "verifier",
+              "sub": "new one, 43 chars (secret)"
+            },
+            {
+              "id": "a-ch2",
+              "text": "challenge",
+              "sub": "Wq0rH... (its SHA-256)"
+            }
+          ],
+          "req": [],
+          "codes": [
+            {
+              "id": "code2",
+              "text": "Qx3vT8mR2kLpZ7wN5cYdEg",
+              "sub": "Ana, shop-app, Wq0rH..., 60 s"
+            }
+          ]
+        },
+        "bad": [
+          "code2"
+        ],
+        "line": 14
+      },
+      {
+        "title": "A code without its verifier",
+        "text": "The thief has the code but not the verifier, which never left the real app. Whatever it sends hashes to something else, so the answer is `invalid_grant`. The code is gone too.",
+        "set": {
+          "codes": [],
+          "req": [
+            {
+              "id": "r-code2",
+              "text": "code",
+              "sub": "Qx3vT8mR2kLpZ7wN5cYdEg"
+            },
+            {
+              "id": "r-ver2",
+              "text": "verifier",
+              "sub": "a guess"
+            },
+            {
+              "id": "r-hash2",
+              "text": "sha256(verifier)",
+              "sub": "k4Tz... (no match)"
+            }
+          ]
+        },
+        "bad": [
+          "r-hash2"
+        ],
+        "line": [
+          22,
+          23
+        ]
+      },
+      {
+        "title": "A used code is worth nothing",
+        "text": "Sending `SplxlOBeZQQYbYS6WxSbIA` again finds no row, because the first swap deleted it. Codes are short-lived and single-use, so a copy found in a log later is useless.",
+        "set": {
+          "req": [
+            {
+              "id": "r-code",
+              "text": "code",
+              "sub": "SplxlOBeZQQYbYS6WxSbIA"
+            },
+            {
+              "id": "r-row",
+              "text": "row",
+              "sub": "undefined"
+            }
+          ]
+        },
+        "bad": [
+          "r-row"
+        ],
+        "line": 20
+      },
+      {
+        "title": "Why a hash, and not the secret",
+        "text": "The challenge travels through the browser and redirects, where others may see it. The verifier travels once, directly to the server. SHA-256 cannot be run backwards, so seeing the challenge does not give the verifier.",
+        "hi": [
+          "a-ch2",
+          "a-ver2"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "session-store",
+    "part": "sessions",
+    "title": "The session store: one lookup per request",
+    "summary": "A server-side session in Redis: a random id in a cookie, a key that expires when idle, and a second index so one call signs a customer out everywhere.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "browser",
+        "kind": "vars",
+        "label": "Browsers holding a session cookie"
+      },
+      {
+        "id": "redis",
+        "kind": "table",
+        "label": "Redis: sess:<id>, one key per browser",
+        "cols": [
+          "key",
+          "customer"
+        ]
+      },
+      {
+        "id": "idx",
+        "kind": "table",
+        "label": "Redis: sessions:<customer>, a set of ids",
+        "cols": [
+          "key",
+          "members"
+        ]
+      },
+      {
+        "id": "ttl",
+        "kind": "meter",
+        "label": "Ana's home session: seconds to expiry",
+        "max": 1800,
+        "unit": "s"
+      }
+    ],
+    "code": {
+      "title": "session.ts",
+      "lang": "ts",
+      "text": "async function signIn(res, customerId) {\n  const sid = randomBase64url(32)        // 32 random bytes\n  await redis.set(`sess:${sid}`, customerId, 'EX', 1800)\n  await redis.sadd(`sessions:${customerId}`, sid)\n  res.cookie('__Host-sid', sid, { path: '/', secure: true,\n    httpOnly: true, sameSite: 'lax' })\n}\n\nasync function authenticate(req) {       // every request\n  const sid = req.cookies['__Host-sid']\n  if (!sid) return deny(401)\n  const customerId =\n    await redis.getex(`sess:${sid}`, 'EX', 1800)  // and renew\n  if (!customerId) return deny(401)      // signed out, expired\n  req.customerId = customerId\n}\n\nasync function signOutEverywhere(customerId) {\n  const sids = await redis.smembers(`sessions:${customerId}`)\n  for (const sid of sids) await redis.del(`sess:${sid}`)\n  await redis.del(`sessions:${customerId}`)\n}"
+    },
+    "real": {
+      "label": "Redis docs: the GETEX command",
+      "url": "https://redis.io/docs/latest/commands/getex/",
+      "text": "GETEX returns the value of a key and can set its expiry in the same command: with EX, a new time to live in seconds. It answers nil if the key does not exist."
+    },
+    "steps": [
+      {
+        "title": "Ana signs in on the website",
+        "text": "Her password is right, so the server makes a session id: 32 random bytes, written as base64url. It is not her customer id, and by itself it says nothing about her. Ben is already signed in.",
+        "set": {
+          "browser": [],
+          "redis": [
+            {
+              "id": "sB",
+              "text": "sess:Vx81kq0LmZ3t...",
+              "sub": "Ben (a9d2e7b4...)"
+            }
+          ],
+          "idx": [
+            {
+              "id": "iB",
+              "text": "sessions:a9d2e7b4...",
+              "sub": "{Vx81kq0L...}"
+            }
+          ],
+          "ttl": 0
+        },
+        "hi": [
+          "sB"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Store it, with a 30-minute expiry",
+        "text": "`SET ... EX 1800` stores the id with Ana's customer id, and Redis will delete the key by itself after 1800 seconds. The id also goes into a set of all her sessions. That set pays off later.",
+        "set": {
+          "redis": [
+            {
+              "id": "sB",
+              "text": "sess:Vx81kq0LmZ3t...",
+              "sub": "Ben (a9d2e7b4...)"
+            },
+            {
+              "id": "sA",
+              "text": "sess:Q2hhcmxpZS1z...",
+              "sub": "Ana (5e0f1c2a...)"
+            }
+          ],
+          "idx": [
+            {
+              "id": "iB",
+              "text": "sessions:a9d2e7b4...",
+              "sub": "{Vx81kq0L...}"
+            },
+            {
+              "id": "iA",
+              "text": "sessions:5e0f1c2a...",
+              "sub": "{Q2hhcmxp...}"
+            }
+          ],
+          "ttl": 1800
+        },
+        "hi": [
+          "sA",
+          "iA"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "The id goes back in a cookie",
+        "text": "The browser gets the id in `__Host-sid`. `HttpOnly` hides it from page scripts, `Secure` keeps it on HTTPS, and `SameSite=Lax` leaves it off most requests that other sites start.",
+        "set": {
+          "browser": [
+            {
+              "id": "sA",
+              "text": "Chrome at home",
+              "sub": "__Host-sid=Q2hhcm..."
+            }
+          ]
+        },
+        "hi": [
+          "sA"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "Ten minutes later: a request",
+        "text": "Ana opens her orders, and the browser sends the cookie along. The server can read nothing from the id itself: it has to ask Redis who this is. The key has 1200 seconds left.",
+        "set": {
+          "ttl": 1200
+        },
+        "hi": [
+          "sA"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "One lookup, and the clock restarts",
+        "text": "`GETEX` reads the value and sets the expiry back to 1800 seconds in one command. So the session ends after 30 idle minutes, not 30 minutes after sign-in. The request goes on as Ana.",
+        "set": {
+          "ttl": 1800
+        },
+        "hi": [
+          "sA",
+          "ttl"
+        ],
+        "line": [
+          12,
+          15
+        ]
+      },
+      {
+        "title": "A second sign-in, at the library",
+        "text": "On Saturday Ana signs in on a library computer and forgets to sign out. That browser has its own id and its own key. Her set now lists two sessions.",
+        "set": {
+          "browser": [
+            {
+              "id": "sA",
+              "text": "Chrome at home",
+              "sub": "__Host-sid=Q2hhcm..."
+            },
+            {
+              "id": "sL",
+              "text": "Library computer",
+              "sub": "__Host-sid=m4Tz7Y..."
+            }
+          ],
+          "redis": [
+            {
+              "id": "sB",
+              "text": "sess:Vx81kq0LmZ3t...",
+              "sub": "Ben (a9d2e7b4...)"
+            },
+            {
+              "id": "sA",
+              "text": "sess:Q2hhcmxpZS1z...",
+              "sub": "Ana (5e0f1c2a...)"
+            },
+            {
+              "id": "sL",
+              "text": "sess:m4Tz7Yp2QwEr...",
+              "sub": "Ana (5e0f1c2a...)"
+            }
+          ],
+          "idx": [
+            {
+              "id": "iB",
+              "text": "sessions:a9d2e7b4...",
+              "sub": "{Vx81kq0L...}"
+            },
+            {
+              "id": "iA",
+              "text": "sessions:5e0f1c2a...",
+              "sub": "{Q2hhcmxp..., m4Tz7Yp2...}"
+            }
+          ]
+        },
+        "hi": [
+          "sL",
+          "iA"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Sign out everywhere",
+        "text": "At home she presses \"sign out of all devices\". The server reads her set, deletes every `sess:` key in it, then the set itself. A handful of small commands, and nobody else has to be told.",
+        "set": {
+          "browser": [
+            {
+              "id": "sL",
+              "text": "Library computer",
+              "sub": "__Host-sid=m4Tz7Y..."
+            }
+          ],
+          "redis": [
+            {
+              "id": "sB",
+              "text": "sess:Vx81kq0LmZ3t...",
+              "sub": "Ben (a9d2e7b4...)"
+            }
+          ],
+          "idx": [
+            {
+              "id": "iB",
+              "text": "sessions:a9d2e7b4...",
+              "sub": "{Vx81kq0L...}"
+            }
+          ],
+          "ttl": 0
+        },
+        "hi": [
+          "ttl"
+        ],
+        "line": [
+          19,
+          21
+        ]
+      },
+      {
+        "title": "The library browser is refused at once",
+        "text": "Someone at the library clicks on her account. The cookie still holds the old id, but `GETEX` finds no key and answers nil: 401, sign in again. A signed token would have worked until its `exp`.",
+        "set": {
+          "browser": [
+            {
+              "id": "sL",
+              "text": "Library computer",
+              "sub": "401: no such session"
+            }
+          ]
+        },
+        "bad": [
+          "sL"
+        ],
+        "line": [
+          12,
+          14
+        ]
+      },
+      {
+        "title": "Idle sessions delete themselves",
+        "text": "Ben has not clicked for 30 minutes. Redis removes his key when its time is up: no cleanup job needed. His set still lists the id, because an expiry belongs to a whole key. That is harmless: deleting a missing key does nothing.",
+        "set": {
+          "redis": []
+        },
+        "hi": [
+          "iB"
+        ]
+      },
+      {
+        "title": "The price of taking it back",
+        "text": "Every request now waits for a round trip to Redis, and if Redis is down nobody is signed in. That is the trade against a signed token: one lookup each time, for a sign-out that works at once.",
+        "hi": [
+          "redis"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "postgres-row-security",
+    "part": "db",
+    "title": "Inside PostgreSQL: row security on orders",
+    "summary": "PostgreSQL can check object ownership itself: a policy adds the owner test to every query, so a handler that forgets it still cannot read another customer's row.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "orders",
+        "kind": "table",
+        "label": "orders table",
+        "cols": [
+          "id",
+          "customer, total"
+        ]
+      },
+      {
+        "id": "sess",
+        "kind": "vars",
+        "label": "This connection"
+      },
+      {
+        "id": "rows",
+        "kind": "list",
+        "label": "Rows the SELECT returns"
+      }
+    ],
+    "code": {
+      "title": "row-security.sql",
+      "lang": "sql",
+      "text": "-- once, as the table owner (a migration)\nALTER TABLE orders ENABLE ROW LEVEL SECURITY;\nCREATE POLICY own_orders ON orders TO orders_api\n  USING (customer_id::text =\n         current_setting('app.customer_id', true));\n\n-- every request, as orders_api, in one transaction\nBEGIN;\nSELECT set_config('app.customer_id', $1, true);  -- sub\nSELECT * FROM orders WHERE id = 1001;\nCOMMIT;"
+    },
+    "real": {
+      "label": "PostgreSQL docs: Row Security Policies",
+      "url": "https://www.postgresql.org/docs/current/ddl-rowsecurity.html",
+      "text": "With row security on and no policy, nothing is visible. A policy is checked for each row before the conditions of the query. Superusers, BYPASSRLS roles and, normally, the table owner skip it."
+    },
+    "steps": [
+      {
+        "title": "One table, every customer",
+        "text": "The orders of all customers sit in one table. The order API connects as `orders_api`. Today any query it sends can read any row, so one handler without an owner check leaks them all.",
+        "set": {
+          "orders": [
+            {
+              "id": "o1001",
+              "text": "1001",
+              "sub": "Ana, $25.00"
+            },
+            {
+              "id": "o1002",
+              "text": "1002",
+              "sub": "Ben, $18.00"
+            },
+            {
+              "id": "o1003",
+              "text": "1003",
+              "sub": "Ana, $42.50"
+            }
+          ],
+          "sess": [
+            {
+              "id": "s-role",
+              "text": "role",
+              "sub": "orders_api"
+            }
+          ],
+          "rows": []
+        },
+        "hi": [
+          "orders"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Turn row security on",
+        "text": "A migration enables row security on `orders`. With no policy yet, PostgreSQL uses default deny: `orders_api` sees no rows and can change none.",
+        "hi": [
+          "s-role"
+        ],
+        "line": 2
+      },
+      {
+        "title": "A policy: your own rows",
+        "text": "The policy lets `orders_api` see rows whose `customer_id` equals the setting `app.customer_id`. The same test applies to rows it tries to insert or update.",
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Each request says who asks",
+        "text": "For Ana's request, the API sets `app.customer_id` to the `sub` from her checked token. The last argument, `true`, keeps it to this transaction, so a pooled connection does not carry it to the next request.",
+        "set": {
+          "sess": [
+            {
+              "id": "s-role",
+              "text": "role",
+              "sub": "orders_api"
+            },
+            {
+              "id": "s-cid",
+              "text": "app.customer_id",
+              "sub": "5e0f1c2a-7d3b-4b8e-9a61-2f4c8d7e1b90"
+            }
+          ]
+        },
+        "hi": [
+          "s-cid"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      },
+      {
+        "title": "Her query sees her order",
+        "text": "PostgreSQL runs the policy on each row before the query's own `WHERE`. Row 1001 is Ana's, so it comes back.",
+        "set": {
+          "rows": [
+            {
+              "id": "o1001",
+              "text": "1001",
+              "sub": "Ana, $25.00"
+            }
+          ]
+        },
+        "hi": [
+          "o1001"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Ben asks for order 1001",
+        "text": "Ben's request sets his own `sub`, then asks for 1001. The policy hides the row, so the query returns nothing at all, and the API answers 404. There is no error to tell him the row exists.",
+        "set": {
+          "sess": [
+            {
+              "id": "s-role",
+              "text": "role",
+              "sub": "orders_api"
+            },
+            {
+              "id": "s-cid",
+              "text": "app.customer_id",
+              "sub": "a9d2e7b4-3c1f-4e6a-8b05-6d7f9c3e2a18"
+            }
+          ],
+          "rows": []
+        },
+        "hi": [
+          "s-cid"
+        ],
+        "bad": [
+          "o1001"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "Changes are filtered the same way",
+        "text": "If Ben sends `UPDATE orders SET ship_to = ... WHERE id = 1001`, the row is not his, so PostgreSQL skips it. The answer is `UPDATE 0`, with no error.",
+        "hi": [
+          "o1001"
+        ],
+        "line": 4
+      },
+      {
+        "title": "A forgotten setting fails closed",
+        "text": "If a handler forgets `set_config`, `current_setting(..., true)` gives NULL or an empty string instead of an error. That matches no `customer_id`, so the bug shows up as an empty answer, not a leak.",
+        "set": {
+          "sess": [
+            {
+              "id": "s-role",
+              "text": "role",
+              "sub": "orders_api"
+            }
+          ],
+          "rows": []
+        },
+        "hi": [
+          "s-role"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Owners walk past the policy",
+        "text": "The migration ran as the table owner, and owners normally skip row security, as do superusers. So the API must connect as `orders_api`, or the table needs `FORCE ROW LEVEL SECURITY`.",
+        "set": {
+          "sess": [
+            {
+              "id": "s-role",
+              "text": "role",
+              "sub": "shop_owner"
+            }
+          ]
+        },
+        "bad": [
+          "s-role"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-refresh-rotation",
+    "part": "auth",
+    "title": "Build it: refresh tokens that rotate",
+    "summary": "A refresh token table where every token works once: each refresh hands out the next one, and a token seen twice ends the whole chain, for thief and app alike.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "app",
+        "kind": "vars",
+        "label": "On Ana's phone: the shop app"
+      },
+      {
+        "id": "thief",
+        "kind": "vars",
+        "label": "On the attacker's machine"
+      },
+      {
+        "id": "tokens",
+        "kind": "table",
+        "label": "Auth server: refresh token rows",
+        "cols": [
+          "token",
+          "row"
+        ]
+      },
+      {
+        "id": "ttl",
+        "kind": "meter",
+        "label": "The app's access token: seconds left",
+        "max": 300,
+        "unit": "s"
+      }
+    ],
+    "code": {
+      "title": "rotate.ts",
+      "lang": "ts",
+      "text": "type Row = { user: string; family: string; used: boolean;\n            expires: number }\nconst tokens = new Map<string, Row>()   // key: sha256(token)\n\nfunction refresh(token: string) {\n  const row = tokens.get(sha256(token))\n  if (!row || row.expires < now()) return fail('invalid_grant')\n  if (row.used) {                // seen twice: there is a copy\n    revokeFamily(row.family)\n    return fail('invalid_grant')\n  }\n  row.used = true                // each token works once\n  const next = randomBase64url(32)\n  tokens.set(sha256(next), { ...row, used: false,\n                             expires: now() + 1800 })\n  return { access_token: signJwt(row.user, 300),\n           refresh_token: next }\n}\n\nfunction revokeFamily(family: string) {   // also at sign-out\n  for (const [key, row] of tokens) {\n    if (row.family === family) tokens.delete(key)\n  }\n}"
+    },
+    "real": {
+      "label": "RFC 9700, section 4.14.2: refresh token rotation",
+      "url": "https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14.2",
+      "text": "With rotation the server issues a new refresh token at every refresh and invalidates the previous one. If an invalidated token is presented, it cannot tell which party sent it, and revokes the active refresh token."
+    },
+    "steps": [
+      {
+        "title": "Sign-in gives two tokens",
+        "text": "At 12:00:09 the app gets an access token for 300 s and a refresh token, `rt1`. The server keeps one row for it: whose it is, its family `f1`, and that it is unused. The row is filed under a hash of the token, never the token itself.",
+        "set": {
+          "app": [
+            {
+              "id": "at",
+              "text": "access token",
+              "sub": "valid until 12:05:09"
+            },
+            {
+              "id": "rt1",
+              "text": "refresh token",
+              "sub": "rt1"
+            }
+          ],
+          "thief": [],
+          "tokens": [
+            {
+              "id": "rt1",
+              "text": "rt1",
+              "sub": "Ana, family f1, unused"
+            }
+          ],
+          "ttl": 300
+        },
+        "hi": [
+          "rt1"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "12:05:09: the access token runs out",
+        "text": "The gateway answers 401: `exp` has passed. The app does not show a sign-in page. It posts `rt1` to the token endpoint with `grant_type=refresh_token`, and the server looks the row up.",
+        "set": {
+          "app": [
+            {
+              "id": "at",
+              "text": "access token",
+              "sub": "expired"
+            },
+            {
+              "id": "rt1",
+              "text": "refresh token",
+              "sub": "rt1"
+            }
+          ],
+          "ttl": 0
+        },
+        "hi": [
+          "rt1"
+        ],
+        "bad": [
+          "at"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "One use: rt1 out, rt2 in",
+        "text": "The row is there, in time and unused. The server marks `rt1` used, makes `rt2` in the same family, and returns it with a new access token. The app stores `rt2` and throws `rt1` away.",
+        "set": {
+          "app": [
+            {
+              "id": "at",
+              "text": "access token",
+              "sub": "valid until 12:10:09"
+            },
+            {
+              "id": "rt2",
+              "text": "refresh token",
+              "sub": "rt2"
+            }
+          ],
+          "tokens": [
+            {
+              "id": "rt1",
+              "text": "rt1",
+              "sub": "Ana, family f1, used"
+            },
+            {
+              "id": "rt2",
+              "text": "rt2",
+              "sub": "Ana, family f1, unused"
+            }
+          ],
+          "ttl": 300
+        },
+        "hi": [
+          "rt2"
+        ],
+        "line": [
+          12,
+          17
+        ]
+      },
+      {
+        "title": "Malware copies rt2",
+        "text": "Malware on the phone reads the app's storage and sends `rt2` to its owner. Nothing changes at the server: a refresh token is a bearer token, and a copy looks exactly like the original.",
+        "set": {
+          "thief": [
+            {
+              "id": "rt2",
+              "text": "refresh token",
+              "sub": "rt2 (a copy)"
+            }
+          ]
+        },
+        "bad": [
+          "rt2"
+        ]
+      },
+      {
+        "title": "12:07: the thief refreshes first",
+        "text": "The attacker posts `rt2`. To the server this is an ordinary refresh: `rt2` is marked used, `rt3` is made, and the attacker now holds an access token that says Ana, good until 12:12.",
+        "set": {
+          "thief": [
+            {
+              "id": "at2",
+              "text": "access token",
+              "sub": "as Ana, until 12:12:00"
+            },
+            {
+              "id": "rt3",
+              "text": "refresh token",
+              "sub": "rt3"
+            }
+          ],
+          "tokens": [
+            {
+              "id": "rt1",
+              "text": "rt1",
+              "sub": "Ana, family f1, used"
+            },
+            {
+              "id": "rt2",
+              "text": "rt2",
+              "sub": "Ana, family f1, used"
+            },
+            {
+              "id": "rt3",
+              "text": "rt3",
+              "sub": "Ana, family f1, unused"
+            }
+          ]
+        },
+        "hi": [
+          "rt3"
+        ],
+        "bad": [
+          "at2"
+        ],
+        "line": [
+          12,
+          17
+        ]
+      },
+      {
+        "title": "12:10:09: the app sends rt2 again",
+        "text": "The app's own access token runs out, and it posts the `rt2` it still holds. The row says used. One token presented twice means somebody has a copy. The server cannot tell which caller is the thief.",
+        "set": {
+          "ttl": 0
+        },
+        "bad": [
+          "rt2"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Revoke the whole family",
+        "text": "So it deletes every row of family `f1`, the attacker's fresh `rt3` included, and answers `invalid_grant`. Whoever comes next with any token of this chain gets the same answer.",
+        "set": {
+          "tokens": []
+        },
+        "line": [
+          20,
+          23
+        ]
+      },
+      {
+        "title": "Ana signs in again, the thief cannot",
+        "text": "The app shows the sign-in page, and Ana gets `rt4` in a new family, `f2`. At 12:12:00 the attacker's access token expires, and `rt3` has no row: `invalid_grant`. The theft lasted five minutes, not weeks.",
+        "set": {
+          "app": [
+            {
+              "id": "at",
+              "text": "access token",
+              "sub": "valid until 12:15:40"
+            },
+            {
+              "id": "rt4",
+              "text": "refresh token",
+              "sub": "rt4"
+            }
+          ],
+          "thief": [
+            {
+              "id": "at2",
+              "text": "access token",
+              "sub": "expired"
+            },
+            {
+              "id": "rt3",
+              "text": "refresh token",
+              "sub": "rt3 (no row)"
+            }
+          ],
+          "tokens": [
+            {
+              "id": "rt4",
+              "text": "rt4",
+              "sub": "Ana, family f2, unused"
+            }
+          ],
+          "ttl": 300
+        },
+        "hi": [
+          "rt4"
+        ],
+        "bad": [
+          "rt3"
+        ],
+        "line": 7
+      },
+      {
+        "title": "What rotation costs",
+        "text": "A refresh whose answer is lost on a bad network looks like a replay when the app tries again, and signs the user out. Some servers allow a short grace period for that. In Keycloak the switch for rotation is called Revoke Refresh Token.",
+        "hi": [
+          "tokens"
+        ]
+      }
+    ]
+  }
+]

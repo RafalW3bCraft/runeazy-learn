@@ -1,0 +1,481 @@
+[
+  {
+    "id": "table",
+    "part": "postgres",
+    "title": "Inside PostgreSQL: the river_job table",
+    "level": "beginner",
+    "summary": "Every job is one row. Its state column is the whole lifecycle: available, running, then completed, retryable or discarded.",
+    "boxes": [
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "river_job (sample)",
+        "cols": [
+          "id",
+          "state, attempt"
+        ]
+      },
+      {
+        "id": "job",
+        "kind": "vars",
+        "label": "Job 8812"
+      }
+    ],
+    "code": {
+      "title": "Schema, simplified",
+      "lang": "sql",
+      "text": "CREATE TABLE river_job (\n  id           bigserial PRIMARY KEY,\n  state        river_job_state,  -- available, running ...\n  attempt      smallint NOT NULL DEFAULT 0,\n  max_attempts smallint NOT NULL,  -- default 25\n  kind         text NOT NULL,  -- refund_order\n  args         jsonb,\n  errors       jsonb[],  -- one entry per failed attempt\n  scheduled_at timestamptz NOT NULL DEFAULT now()\n);  -- simplified"
+    },
+    "steps": [
+      {
+        "title": "Inserted with the refund",
+        "text": "Job 8812 is committed with the refund row: state available, attempt 0.",
+        "set": {
+          "rows": [
+            {
+              "id": "j0",
+              "text": "8812",
+              "sub": "available 0"
+            }
+          ],
+          "job": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "available"
+            },
+            {
+              "id": "at",
+              "text": "attempt",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "j0"
+        ],
+        "line": [
+          1,
+          4
+        ]
+      },
+      {
+        "title": "Claimed",
+        "text": "A worker’s fetch sets it running and adds one to attempt.",
+        "set": {
+          "rows": [
+            {
+              "id": "j0",
+              "text": "8812",
+              "sub": "running 1"
+            },
+            {
+              "id": "j1",
+              "text": "8813",
+              "sub": "available 0"
+            }
+          ],
+          "job": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "running"
+            },
+            {
+              "id": "at",
+              "text": "attempt",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "st"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "An error",
+        "text": "The Stripe call times out. The error is appended to errors and the job becomes retryable, scheduled 1 s out.",
+        "set": {
+          "rows": [
+            {
+              "id": "j0",
+              "text": "8812",
+              "sub": "retryable 1"
+            },
+            {
+              "id": "j1",
+              "text": "8813",
+              "sub": "running 1"
+            }
+          ],
+          "job": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "retryable"
+            },
+            {
+              "id": "er",
+              "text": "errors",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "er"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Ready again",
+        "text": "The scheduler, every 5 s, moves retryable jobs whose scheduled_at has passed back to available.",
+        "set": {
+          "rows": [
+            {
+              "id": "j0",
+              "text": "8812",
+              "sub": "available 1"
+            },
+            {
+              "id": "j1",
+              "text": "8813",
+              "sub": "completed 1"
+            }
+          ],
+          "job": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "available"
+            }
+          ]
+        },
+        "hi": [
+          "j0"
+        ],
+        "line": 9
+      },
+      {
+        "title": "Finished",
+        "text": "After 3 errors, attempt 4 succeeds: completed. Had it reached max_attempts it would be discarded instead.",
+        "set": {
+          "rows": [
+            {
+              "id": "j0",
+              "text": "8812",
+              "sub": "completed 4"
+            },
+            {
+              "id": "j1",
+              "text": "8813",
+              "sub": "completed 1"
+            }
+          ],
+          "job": [
+            {
+              "id": "st",
+              "text": "state",
+              "sub": "completed"
+            },
+            {
+              "id": "at",
+              "text": "attempt",
+              "sub": "4"
+            },
+            {
+              "id": "er",
+              "text": "errors",
+              "sub": "3"
+            }
+          ]
+        },
+        "hi": [
+          "st"
+        ],
+        "line": 5
+      }
+    ]
+  },
+  {
+    "id": "fetch",
+    "part": "workers",
+    "title": "Inside a worker: the fetch query",
+    "level": "associate",
+    "summary": "One statement picks the next jobs, locks them so no other worker can, and marks them running.",
+    "boxes": [
+      {
+        "id": "w",
+        "kind": "vars",
+        "label": "Two workers fetch"
+      },
+      {
+        "id": "q",
+        "kind": "list",
+        "label": "Available, in order",
+        "ends": [
+          "next",
+          "last"
+        ]
+      }
+    ],
+    "code": {
+      "title": "River’s fetch, simplified",
+      "lang": "sql",
+      "text": "WITH locked AS (\n  SELECT id FROM river_job\n  WHERE state = 'available' AND queue = 'default'\n    AND scheduled_at <= now()\n  ORDER BY priority, scheduled_at, id\n  LIMIT 10\n  FOR UPDATE SKIP LOCKED)\nUPDATE river_job SET state = 'running',\n  attempt = attempt + 1, attempted_at = now()\nFROM locked WHERE river_job.id = locked.id;"
+    },
+    "steps": [
+      {
+        "title": "Only ready jobs",
+        "text": "Available jobs in this queue whose scheduled_at has come.",
+        "set": {
+          "q": [
+            {
+              "id": "q0",
+              "text": "8812"
+            },
+            {
+              "id": "q1",
+              "text": "8813"
+            },
+            {
+              "id": "q2",
+              "text": "8814"
+            },
+            {
+              "id": "q3",
+              "text": "8815"
+            }
+          ],
+          "w": [
+            {
+              "id": "w1",
+              "text": "worker 1",
+              "sub": "-"
+            },
+            {
+              "id": "w2",
+              "text": "worker 2",
+              "sub": "-"
+            }
+          ]
+        },
+        "hi": [
+          "q0"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "In a fixed order",
+        "text": "Highest priority first (lowest number), then oldest scheduled_at, then id.",
+        "set": {},
+        "hi": [
+          "q0"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Lock what you take",
+        "text": "Worker 1 locks job 8812 with FOR UPDATE and holds the lock until its transaction ends.",
+        "set": {
+          "w": [
+            {
+              "id": "w1",
+              "text": "worker 1",
+              "sub": "8812"
+            },
+            {
+              "id": "w2",
+              "text": "worker 2",
+              "sub": "-"
+            }
+          ]
+        },
+        "hi": [
+          "w1"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Skip what is locked",
+        "text": "Worker 2’s identical query skips the locked row and gets job 8813; it never waits.",
+        "set": {
+          "w": [
+            {
+              "id": "w1",
+              "text": "worker 1",
+              "sub": "8812"
+            },
+            {
+              "id": "w2",
+              "text": "worker 2",
+              "sub": "8813"
+            }
+          ],
+          "q": [
+            {
+              "id": "q2",
+              "text": "8814"
+            },
+            {
+              "id": "q3",
+              "text": "8815"
+            }
+          ]
+        },
+        "hi": [
+          "w2"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Running",
+        "text": "The same statement sets running and attempt + 1, so the claim and the state change commit together.",
+        "set": {},
+        "hi": [
+          "w1",
+          "w2"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      }
+    ]
+  },
+  {
+    "id": "worker",
+    "part": "workers",
+    "title": "Inside a worker: the refund job",
+    "level": "associate",
+    "summary": "A job is an args struct with a Kind and a Work method. The error it returns decides the next state.",
+    "boxes": [
+      {
+        "id": "out",
+        "kind": "vars",
+        "label": "Outcome"
+      }
+    ],
+    "code": {
+      "title": "Go, simplified",
+      "lang": "go",
+      "text": "type RefundArgs struct {\n    OrderID int64 `json:\"order_id\"`\n}\nfunc (RefundArgs) Kind() string { return \"refund_order\" }\n\nfunc (w *RefundWorker) Work(ctx context.Context,\n    job *river.Job[RefundArgs]) error {\n    key := fmt.Sprintf(\"refund-%d\", job.Args.OrderID)\n    return w.stripe.Refund(ctx, job.Args.OrderID, key)\n}  // nil: completed; error: retryable or discarded"
+    },
+    "steps": [
+      {
+        "title": "Args are JSON",
+        "text": "RefundArgs is stored in the args jsonb column; Kind names the worker that runs it.",
+        "set": {
+          "out": [
+            {
+              "id": "k",
+              "text": "kind",
+              "sub": "refund_order"
+            }
+          ]
+        },
+        "hi": [
+          "k"
+        ],
+        "line": [
+          1,
+          4
+        ]
+      },
+      {
+        "title": "One idempotency key",
+        "text": "The key is built from the order, not the attempt, so every retry sends the same one.",
+        "set": {
+          "out": [
+            {
+              "id": "k",
+              "text": "kind",
+              "sub": "refund_order"
+            },
+            {
+              "id": "key",
+              "text": "key",
+              "sub": "refund-5521"
+            }
+          ]
+        },
+        "hi": [
+          "key"
+        ],
+        "line": 8
+      },
+      {
+        "title": "nil means done",
+        "text": "Returning nil marks the job completed: this is the acknowledgement.",
+        "set": {
+          "out": [
+            {
+              "id": "r",
+              "text": "return",
+              "sub": "nil"
+            },
+            {
+              "id": "s",
+              "text": "state",
+              "sub": "completed"
+            }
+          ]
+        },
+        "hi": [
+          "s"
+        ],
+        "line": 10
+      },
+      {
+        "title": "An error means retry",
+        "text": "Returning an error marks it retryable, attempt^4 s later, or discarded on the last attempt.",
+        "set": {
+          "out": [
+            {
+              "id": "r",
+              "text": "return",
+              "sub": "err"
+            },
+            {
+              "id": "s",
+              "text": "state",
+              "sub": "retryable"
+            }
+          ]
+        },
+        "hi": [
+          "s"
+        ],
+        "line": 10
+      },
+      {
+        "title": "A time limit",
+        "text": "Work runs under a context that River cancels after the job timeout, 60 s by default, so a hung Stripe call becomes an error and a retry.",
+        "set": {
+          "out": [
+            {
+              "id": "r",
+              "text": "return",
+              "sub": "timeout"
+            },
+            {
+              "id": "s",
+              "text": "state",
+              "sub": "retryable"
+            }
+          ]
+        },
+        "hi": [
+          "r"
+        ],
+        "line": 6
+      }
+    ]
+  }
+]

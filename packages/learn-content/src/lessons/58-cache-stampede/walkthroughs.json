@@ -1,0 +1,1208 @@
+[
+ {
+  "id": "one-expiry",
+  "title": "One expiry: a herd, then one rebuild",
+  "level": "associate",
+  "kind": "normal",
+  "summary": "Product 42's page expires at 20:00:15 on a busy evening. Follow the herd of misses it causes, and then the same moment with a lock and with stale serving.",
+  "overview": {
+   "text": "It is 20:00 on a weekday evening and shop.example.com is busy: 2,000 page views a second. A quarter are for product 42, the kettle, whose page is cached in Redis for 15 seconds and takes a 1.2 s query to rebuild.\n\nYou follow one expiry of that page: what plain cache-aside does in the 1.2 s after it, and what changes with a lock in Redis and with serving the stale page while one request rebuilds it.",
+   "facts": [
+    [
+     "Page views",
+     "2,000 a second, 500 for product 42"
+    ],
+    [
+     "Product 42's TTL",
+     "15 s"
+    ],
+    [
+     "Rebuild",
+     "1.2 s of database work"
+    ],
+    [
+     "Database",
+     "2 cores free for product pages"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Fifteen quiet seconds",
+    "subtitle": "Every read of product 42 is a hit on REDIS 2",
+    "show": [
+     "users",
+     "app1",
+     "app2",
+     "app3",
+     "r1",
+     "r2",
+     "r3",
+     "db"
+    ],
+    "text": "For 15 seconds after it was written, product 42's page is in Redis. Every one of the 500 requests a second for it is a **hit**: the app server reads `v1:product:42` from REDIS 2 and sends the page back in a few milliseconds. The database sees only the occasional rare product.\n\nThis is the cache doing exactly what Caching taught. The trouble is the moment it lets go.",
+    "facts": [
+     [
+      "Requests for product 42",
+      "500 a second"
+     ],
+     [
+      "Served by",
+      "REDIS 2, about 1 ms each"
+     ],
+     [
+      "Database load from it",
+      "none"
+     ]
+    ],
+    "callouts": {
+     "r2": "v1:product:42, TTL counting down"
+    },
+    "packets": [
+     {
+      "path": [
+       "users",
+       "app1"
+      ],
+      "label": "GET /products/42",
+      "kind": "request",
+      "info": "A shopper opens the kettle's page."
+     },
+     {
+      "path": [
+       "app1",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "The app server asks Redis first."
+     },
+     {
+      "path": [
+       "r2",
+       "app1"
+      ],
+      "label": "HIT",
+      "kind": "response",
+      "info": "The page is there."
+     }
+    ],
+    "artefact": {
+     "title": "redis-cli -h redis-2 TTL v1:product:42",
+     "text": "(integer) 3\n# 3 s until it expires"
+    }
+   },
+   {
+    "title": "20:00:15: the page expires",
+    "subtitle": "Every request in the next 1.2 s misses",
+    "focus": [
+     "users",
+     "app1",
+     "app2",
+     "app3",
+     "r2"
+    ],
+    "text": "At 20:00:15 the TTL runs out and Redis deletes the key. The next request misses and starts the rebuild. But the rebuild takes 1.2 s, and in that time another **600 requests** arrive for the same page. None of them knows a rebuild is already running: each sees a miss, just like the first.\n\nWith plain cache-aside, each miss does what the code says: query the database, then write the page back.",
+    "facts": [
+     [
+      "Misses in 1.2 s",
+      "about 600"
+     ],
+     [
+      "Queries each one sends",
+      "1, the same one"
+     ],
+     [
+      "Who knows about the others",
+      "nobody"
+     ]
+    ],
+    "callouts": {
+     "r2": "v1:product:42: gone",
+     "app2": "miss: rebuild it myself"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "The first read after expiry."
+     },
+     {
+      "path": [
+       "r2",
+       "app1"
+      ],
+      "label": "MISS",
+      "kind": "error",
+      "info": "Redis has nothing under this key now."
+     },
+     {
+      "path": [
+       "app2",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "Another app server, a moment later."
+     },
+     {
+      "path": [
+       "r2",
+       "app2"
+      ],
+      "label": "MISS",
+      "kind": "error",
+      "info": "Also a miss."
+     }
+    ]
+   },
+   {
+    "title": "The herd reaches the database",
+    "subtitle": "Hundreds of copies of one heavy query",
+    "focus": [
+     "app1",
+     "app2",
+     "app3",
+     "db"
+    ],
+    "text": "The database gets hundreds of copies of one heavy query. It has two cores free for product pages, so it shares them out: each copy runs slower. The first copy, which needed 1.2 s alone, now takes several seconds, so the page stays missing longer and even more requests miss and pile on.\n\nPages wait, connections run out, and after 5 s some give up with an error. A shopper who presses reload adds one more request.",
+    "facts": [
+     [
+      "Copies of the query",
+      "hundreds"
+     ],
+     [
+      "Query time",
+      "1.2 s alone, several seconds in the pile"
+     ],
+     [
+      "Page timeout",
+      "5 s"
+     ]
+    ],
+    "callouts": {
+     "db": "the same SELECT, again and again"
+    },
+    "badges": {
+     "db": "Query time 3.4 s"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "retry",
+      "info": "One copy of the rebuild query."
+     },
+     {
+      "path": [
+       "app2",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "retry",
+      "info": "Another, identical."
+     },
+     {
+      "path": [
+       "app3",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "retry",
+      "info": "And another."
+     }
+    ],
+    "artefact": {
+     "title": "psql: SELECT count(*), query FROM pg_stat_activity ...",
+     "text": " count |                    query\n-------+------------------------------------------------\n   212 | SELECT p.*, s.stock, ... WHERE p.id = 42\n     2 | SELECT p.*, s.stock, ... WHERE p.id = 117"
+    }
+   },
+   {
+    "title": "With a lock: one query",
+    "subtitle": "SET lock:product:42 NX lets exactly one rebuild",
+    "focus": [
+     "app1",
+     "app2",
+     "app3",
+     "r2",
+     "db"
+    ],
+    "text": "Now the same moment with a lock. The first miss runs `SET lock:product:42 <id> NX PX 5000`. NX means only if it does not exist, so exactly one request in the whole shop gets OK, whichever server it is on. It queries the database.\n\nEvery other miss gets nil back, waits 50 ms and reads the page again. The database sees **one** query. The lock expires after 5 s, so a holder that crashes cannot block the page for ever.",
+    "facts": [
+     [
+      "Queries per expiry",
+      "1"
+     ],
+     [
+      "Lock expiry",
+      "5 s"
+     ],
+     [
+      "Others",
+      "poll the key every 50 ms"
+     ]
+    ],
+    "callouts": {
+     "r2": "lock:product:42 held by app 2",
+     "db": "one query, at full speed"
+    },
+    "packets": [
+     {
+      "path": [
+       "app2",
+       "r2"
+      ],
+      "label": "SET lock NX PX 5000",
+      "kind": "request",
+      "info": "The first miss takes the lock."
+     },
+     {
+      "path": [
+       "r2",
+       "app2"
+      ],
+      "label": "OK",
+      "kind": "response",
+      "info": "It got the lock."
+     },
+     {
+      "path": [
+       "app1",
+       "r2"
+      ],
+      "label": "SET lock NX PX 5000",
+      "kind": "request",
+      "info": "Another server's miss tries too."
+     },
+     {
+      "path": [
+       "r2",
+       "app1"
+      ],
+      "label": "(nil)",
+      "kind": "error",
+      "info": "Taken: wait and read again."
+     },
+     {
+      "path": [
+       "app2",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "request",
+      "info": "The only query."
+     }
+    ],
+    "artefact": {
+     "title": "The rebuild under a lock (productCache.js)",
+     "text": "const got = await redis.set('lock:' + key, me, 'NX', 'PX', 5000)\nif (!got) return waitFor(key)       // poll every 50 ms\npage = await buildPage(id)\nawait redis.set(key, page, 'EX', ttl())\nawait redis.del('lock:' + key)"
+    }
+   },
+   {
+    "title": "But the waiters still wait",
+    "subtitle": "The database is safe; 600 shoppers are not fast",
+    "focus": [
+     "users",
+     "app1",
+     "app2",
+     "app3"
+    ],
+    "text": "The lock protects the database, not the shoppers. The 600 requests that missed still wait for the one rebuild, 1.2 s each. That is much better than an outage, but the page is slow for everyone who arrived in that window, every 15 seconds.\n\nInside one process, single-flight does the same with a map of promises and no Redis round trip, but each app server then sends its own query: three, not one.",
+    "facts": [
+     [
+      "Slow pages per expiry",
+      "about 600, 1.2 s each"
+     ],
+     [
+      "Single-flight per server",
+      "1 query per server, here 3"
+     ]
+    ],
+    "callouts": {
+     "users": "waiting 1.2 s for the one rebuild"
+    },
+    "packets": [
+     {
+      "path": [
+       "db",
+       "app2"
+      ],
+      "label": "page, 1.2 s",
+      "kind": "response",
+      "info": "The single rebuild finishes."
+     },
+     {
+      "path": [
+       "app2",
+       "r2"
+      ],
+      "label": "SET v1:product:42 EX 15",
+      "kind": "internal",
+      "info": "Written back for 15 s."
+     },
+     {
+      "path": [
+       "app1",
+       "users"
+      ],
+      "label": "200 OK, 1.2 s",
+      "kind": "response",
+      "info": "The waiters get the page, late."
+     }
+    ]
+   },
+   {
+    "title": "Serve stale: nobody waits",
+    "subtitle": "Keep the old page, refresh it behind the scenes",
+    "text": "Last, serve the stale page. The app stores the page with its freshness inside and gives the Redis key a longer life, here 75 s. At 20:00:15 the page is past fresh but still in Redis. Every request gets it at once, and one request, under the lock, rebuilds it in the background.\n\nOne query, no waiting. The cost: for about 1.2 s some shoppers see the page as it was, which for a kettle's reviews is fine, and for a price that just changed may not be.",
+    "facts": [
+     [
+      "Fresh for",
+      "15 s"
+     ],
+     [
+      "Kept in Redis for",
+      "75 s"
+     ],
+     [
+      "Shoppers who wait",
+      "none"
+     ],
+     [
+      "Cost",
+      "a page up to one rebuild old"
+     ]
+    ],
+    "callouts": {
+     "app1": "stale by 0.3 s: served, refreshing",
+     "users": "every page in a few ms"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "A read just after the page went stale."
+     },
+     {
+      "path": [
+       "r2",
+       "app1"
+      ],
+      "label": "page, stale",
+      "kind": "response",
+      "info": "Still there, past its freshness."
+     },
+     {
+      "path": [
+       "app1",
+       "users"
+      ],
+      "label": "200 OK, 4 ms",
+      "kind": "response",
+      "info": "Served at once."
+     },
+     {
+      "path": [
+       "app1",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "internal",
+      "info": "One background rebuild."
+     }
+    ],
+    "artefact": {
+     "title": "The same idea in HTTP",
+     "text": "Cache-Control: max-age=15, stale-while-revalidate=60"
+    }
+   }
+  ]
+ },
+ {
+  "id": "flash-sale",
+  "title": "Flash sale: a hot key and a herd",
+  "level": "professional",
+  "kind": "failure",
+  "summary": "At 12:00 a flash sale makes product 42 four fifths of all traffic. REDIS 2, which holds it, runs out of CPU, its timeouts look like misses, and the misses become a herd on the database.",
+  "overview": {
+   "text": "The marketing team announces a one-hour sale on the kettle at 12:00. Traffic doubles to 4,000 page views a second, and four fifths of them, 3,200 a second, are for product 42.\n\nThe Redis cluster has three nodes and plenty of room in total. But product 42 lives on one of them. You follow how one hot key overloads one node, how that turns into a stampede on the database, and the two ways to spread a hot key out.",
+   "facts": [
+    [
+     "Page views",
+     "4,000 a second"
+    ],
+    [
+     "For product 42",
+     "80%, 3,200 a second"
+    ],
+    [
+     "Redis cluster",
+     "3 primaries"
+    ],
+    [
+     "Node holding product:42",
+     "REDIS 2"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "12:00: the sale starts",
+    "subtitle": "The kettle's reads all land on one node",
+    "show": [
+     "users",
+     "app1",
+     "app2",
+     "app3",
+     "r1",
+     "r2",
+     "r3",
+     "db"
+    ],
+    "text": "Redis Cluster puts each key in one of 16,384 hash slots, by a hash of its name, and each slot belongs to one node. `v1:product:42` is in a slot on REDIS 2. That spreads many keys well, but it cannot spread **one** key: every read of the kettle goes to REDIS 2, whichever app server sends it.\n\nAt 12:00 that is 3,200 reads a second of one key, on one node.",
+    "facts": [
+     [
+      "Hash slots",
+      "16,384"
+     ],
+     [
+      "Slot of v1:product:42",
+      "on REDIS 2"
+     ],
+     [
+      "Reads of it",
+      "3,200 a second, all to one node"
+     ]
+    ],
+    "callouts": {
+     "r2": "every kettle read lands here"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "App server 1 reads the kettle."
+     },
+     {
+      "path": [
+       "app2",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "So does app server 2."
+     },
+     {
+      "path": [
+       "app3",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "And app server 3, all to the same node."
+     }
+    ],
+    "artefact": {
+     "title": "redis-cli -c CLUSTER KEYSLOT v1:product:42",
+     "text": "(integer) 14640\n# in this cluster, slots 10923-16383 are served by redis-2"
+    }
+   },
+   {
+    "title": "One node at its limit",
+    "subtitle": "REDIS 2's CPU is full; the others idle",
+    "focus": [
+     "r1",
+     "r2",
+     "r3"
+    ],
+    "text": "Redis runs commands on one main thread. REDIS 2 is at its limit: its CPU is full and requests queue on its network card. REDIS 1 and REDIS 3 are nearly idle, so the cluster as a whole is far from full. Adding a fourth node would not help, because it would get none of the kettle's reads.\n\n`redis-cli --hotkeys` shows the culprit, as long as the node uses an LFU eviction policy, which counts reads per key.",
+    "facts": [
+     [
+      "REDIS 2 CPU",
+      "past 100%"
+     ],
+     [
+      "REDIS 1 and 3",
+      "under 20%"
+     ],
+     [
+      "A fourth node",
+      "gets none of the kettle"
+     ]
+    ],
+    "badges": {
+     "r2": "CPU 180%",
+     "r1": "CPU 12%",
+     "r3": "CPU 15%"
+    },
+    "callouts": {
+     "r2": "main thread full: reads queue"
+    },
+    "packets": [
+     {
+      "path": [
+       "app2",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "Another read joins the queue."
+     },
+     {
+      "path": [
+       "r2",
+       "app2"
+      ],
+      "label": "timed out",
+      "kind": "error",
+      "info": "It waited past the client's timeout."
+     }
+    ],
+    "artefact": {
+     "title": "redis-cli -h redis-2 --hotkeys",
+     "text": "-------- summary -------\n\nSampled 13 keys in the keyspace!\nhot key found with counter: 255\tkeyname: \"v1:product:42\"\nhot key found with counter: 44\tkeyname: \"v1:product:101\""
+    }
+   },
+   {
+    "title": "Timeouts become misses",
+    "subtitle": "The app treats a slow Redis like an empty one",
+    "focus": [
+     "app1",
+     "app2",
+     "app3",
+     "r2",
+     "db"
+    ],
+    "text": "The app's Redis client gives up after 50 ms. The cache code was written to survive a cache outage, so on any Redis error it goes to the database instead. That turns every timeout into a **miss**, and every miss into the heavy 1.2 s query.\n\nSo the hot key's overload becomes a stampede on the database, without the page ever having expired.",
+    "facts": [
+     [
+      "Redis client timeout",
+      "50 ms"
+     ],
+     [
+      "On a Redis error",
+      "fall back to the database"
+     ],
+     [
+      "Result",
+      "a herd with no expiry at all"
+     ]
+    ],
+    "callouts": {
+     "db": "the kettle's query, from every timeout"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "A read times out on REDIS 2."
+     },
+     {
+      "path": [
+       "app1",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "retry",
+      "info": "The fallback queries the database."
+     },
+     {
+      "path": [
+       "app3",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "retry",
+      "info": "And again, from another server's timeout."
+     }
+    ],
+    "artefact": {
+     "title": "App server log",
+     "text": "[12:00:41] ioredis: Command timed out: GET v1:product:42 (redis-2:6379)\n[12:00:41] cache: redis error, falling back to database\n[12:00:41] ioredis: Command timed out: GET v1:product:42 (redis-2:6379)"
+    }
+   },
+   {
+    "title": "The database goes under",
+    "subtitle": "Pages time out; shoppers reload",
+    "focus": [
+     "users",
+     "app1",
+     "app2",
+     "app3",
+     "db"
+    ],
+    "text": "Hundreds of copies of the kettle's query run at once on two cores. Each takes seconds, connection pools fill, and pages that wait 5 s fail with a 504. Shoppers in a sale press reload, which adds more requests, and the retries make it worse (Timeouts, retries and backoff covers why).\n\nThe database is now down for every product, not just the kettle. The one hot key took out the whole shop.",
+    "facts": [
+     [
+      "Page timeout",
+      "5 s, then 504"
+     ],
+     [
+      "Products affected",
+      "all of them"
+     ],
+     [
+      "Made worse by",
+      "reloads and retries"
+     ]
+    ],
+    "callouts": {
+     "users": "504 on every product page"
+    },
+    "down": [
+     "db"
+    ],
+    "packets": [
+     {
+      "path": [
+       "app2",
+       "db"
+      ],
+      "label": "SELECT product 117",
+      "kind": "error",
+      "info": "Even a rare product's query cannot get a connection.",
+      "drop": true
+     },
+     {
+      "path": [
+       "app2",
+       "users"
+      ],
+      "label": "504 Gateway Timeout",
+      "kind": "error",
+      "info": "The shopper gets an error page."
+     }
+    ]
+   },
+   {
+    "title": "Fix 1: copies of the hot key",
+    "subtitle": "product:42#1 to #3, one on each node",
+    "focus": [
+     "app1",
+     "app2",
+     "app3",
+     "r1",
+     "r2",
+     "r3"
+    ],
+    "text": "The team writes the kettle's page under three names, `v1:product:42#1` to `#3`, chosen so they hash to slots on three different nodes, and each read picks one at random. Each node now gets a third of the kettle.\n\nThe cost: three copies to rebuild and keep in step, and a price change reaches the three at slightly different times. For the hottest few keys that is a small price.",
+    "facts": [
+     [
+      "Copies",
+      "3, one per node"
+     ],
+     [
+      "Reads per node",
+      "about a third each"
+     ],
+     [
+      "Cost",
+      "3 rebuilds, slightly out of step"
+     ]
+    ],
+    "badges": {
+     "r1": "CPU 65%",
+     "r2": "CPU 70%",
+     "r3": "CPU 65%"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "r3"
+      ],
+      "label": "GET v1:product:42#2",
+      "kind": "request",
+      "info": "A read picks copy 2, on REDIS 3."
+     },
+     {
+      "path": [
+       "app2",
+       "r1"
+      ],
+      "label": "GET v1:product:42#3",
+      "kind": "request",
+      "info": "Another picks copy 3, on REDIS 1."
+     },
+     {
+      "path": [
+       "app3",
+       "r2"
+      ],
+      "label": "GET v1:product:42#1",
+      "kind": "request",
+      "info": "A third picks copy 1."
+     }
+    ],
+    "artefact": {
+     "title": "Reading one of the copies",
+     "text": "const copy = 1 + Math.floor(Math.random() * 3)\nconst key = `v1:product:42#${copy}`   // hashes to another node"
+    },
+    "callouts": {
+     "r2": "a third of the kettle now"
+    }
+   },
+   {
+    "title": "Fix 2: a local cache in front",
+    "subtitle": "Each app server keeps the kettle for 2 s",
+    "text": "The other fix keeps the hottest keys in each app server's own memory for a short time, here 2 s. An app server then reads product 42 from Redis at most once every 2 s, however many shoppers ask. REDIS 2 sees a handful of reads a second instead of thousands.\n\nThe cost is freshness again: a change can take up to 2 s more to show, and each server holds its own copy. Short local TTLs are what keep that safe.",
+    "facts": [
+     [
+      "Local TTL",
+      "2 s"
+     ],
+     [
+      "Reads of REDIS 2 for the kettle",
+      "a few a second"
+     ],
+     [
+      "Cost",
+      "up to 2 s older"
+     ]
+    ],
+    "callouts": {
+     "app1": "product 42 in memory, 2 s",
+     "r2": "almost idle now"
+    },
+    "badges": {
+     "r2": "CPU 30%"
+    },
+    "packets": [
+     {
+      "path": [
+       "users",
+       "app1"
+      ],
+      "label": "GET /products/42",
+      "kind": "request",
+      "info": "A shopper opens the kettle."
+     },
+     {
+      "path": [
+       "app1",
+       "users"
+      ],
+      "label": "200 OK from memory",
+      "kind": "response",
+      "info": "Served from the app server's own memory."
+     },
+     {
+      "path": [
+       "app1",
+       "r2"
+      ],
+      "label": "GET v1:product:42",
+      "kind": "request",
+      "info": "Once every 2 s, the app server refreshes its copy."
+     }
+    ],
+    "artefact": {
+     "title": "A small local cache (productCache.js)",
+     "text": "const local = new LRU({ max: 100, ttl: 2000 })  // 2 s\nif (HOT.has(id) && local.has(key)) return local.get(key)"
+    }
+   }
+  ]
+ },
+ {
+  "id": "deploy-cold",
+  "title": "Deploy day: cold cache, jitter and warming",
+  "level": "professional",
+  "kind": "tradeoff",
+  "summary": "A deploy changes the page format, so the cache key prefix goes from v1 to v2 and the cache is empty. See why a lock is not enough, why every page then expires together, and what warming costs.",
+  "overview": {
+   "text": "The team ships a new product page layout. The cached pages have the old layout, so the deploy bumps the key prefix from v1 to v2: every key is new, and the cache is empty for it.\n\nThe shop already uses a lock per key. You follow why that is not enough for a cold cache, why the pages then keep expiring together, and the trade-offs of the two fixes: TTL jitter and warming the new version before switching to it.",
+   "facts": [
+    [
+     "Pages in the catalogue",
+     "40 here, all hit within seconds"
+    ],
+    [
+     "Key prefix",
+     "v1 to v2"
+    ],
+    [
+     "Already in place",
+     "a lock per key"
+    ],
+    [
+     "Fixes",
+     "TTL jitter, warming"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "The deploy: every key is new",
+    "subtitle": "v2:product:42 has never been written",
+    "show": [
+     "users",
+     "app1",
+     "app2",
+     "app3",
+     "r1",
+     "r2",
+     "r3",
+     "db"
+    ],
+    "text": "Changing the prefix is a common, safe way to retire a whole cache at once: old v1 pages simply stop being read and expire. But it means that at the moment the new code goes live, **nothing** is cached under v2. A Redis restart without a snapshot, or a `FLUSHALL`, has the same effect.\n\nThe first read of every page misses.",
+    "facts": [
+     [
+      "Keys under v2",
+      "0"
+     ],
+     [
+      "Same effect as",
+      "a restart without snapshot, a flush"
+     ],
+     [
+      "Old v1 pages",
+      "unread, expire on their own"
+     ]
+    ],
+    "callouts": {
+     "r2": "v2: 0 keys",
+     "r1": "v2: 0 keys"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "r1"
+      ],
+      "label": "GET v2:product:101",
+      "kind": "request",
+      "info": "A page under the new prefix."
+     },
+     {
+      "path": [
+       "r1",
+       "app1"
+      ],
+      "label": "MISS",
+      "kind": "error",
+      "info": "Never written."
+     },
+     {
+      "path": [
+       "app2",
+       "r2"
+      ],
+      "label": "GET v2:product:42",
+      "kind": "request",
+      "info": "The kettle too."
+     },
+     {
+      "path": [
+       "r2",
+       "app2"
+      ],
+      "label": "MISS",
+      "kind": "error",
+      "info": "Also empty."
+     }
+    ],
+    "artefact": {
+     "title": "The change in the deploy",
+     "text": "-const PREFIX = 'v1'\n+const PREFIX = 'v2'   // new page layout: old cached pages are wrong"
+    }
+   },
+   {
+    "title": "A lock per key is not enough",
+    "subtitle": "One query per page is still every page at once",
+    "focus": [
+     "app1",
+     "app2",
+     "app3",
+     "db"
+    ],
+    "text": "The lock does its job: each page is rebuilt once. But every popular page is missing at the same moment, so the database still gets one query **per page**, all together, and the app servers' connection pools queue them. Pages wait seconds; some time out.\n\nA lock stops many queries for one key. A cold cache is one query for each of many keys.",
+    "facts": [
+     [
+      "Queries per page",
+      "1, thanks to the lock"
+     ],
+     [
+      "Pages missing at once",
+      "all the popular ones"
+     ],
+     [
+      "Connections per app server",
+      "2, so the rest queue"
+     ]
+    ],
+    "callouts": {
+     "db": "the whole catalogue at once"
+    },
+    "badges": {
+     "db": "40 pages queued"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "db"
+      ],
+      "label": "SELECT product 101",
+      "kind": "retry",
+      "info": "One page's rebuild."
+     },
+     {
+      "path": [
+       "app2",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "retry",
+      "info": "Another page's."
+     },
+     {
+      "path": [
+       "app3",
+       "db"
+      ],
+      "label": "SELECT product 103",
+      "kind": "retry",
+      "info": "And another: each is one query, but all at once."
+     }
+    ],
+    "artefact": {
+     "title": "PostgreSQL log",
+     "text": "LOG:  duration: 2874.012 ms  statement: SELECT ... WHERE p.id = 42\nLOG:  duration: 1931.550 ms  statement: SELECT ... WHERE p.id = 103\nERROR:  canceling statement due to statement timeout"
+    }
+   },
+   {
+    "title": "Fifteen seconds later, all again",
+    "subtitle": "Filled together, they expire together",
+    "focus": [
+     "r1",
+     "r2",
+     "r3",
+     "db"
+    ],
+    "text": "The pages were filled within a few seconds of each other, all with a TTL of exactly 15 s. So 15 s later they all expire within those same few seconds, and the database gets the whole catalogue again. And again 15 s after that. The deploy left a **synchronised** cache.\n\nA rebuild that is slower than usual keeps them even closer together, because the pile delays every one of them alike.",
+    "facts": [
+     [
+      "TTL",
+      "exactly 15 s for every page"
+     ],
+     [
+      "Next wave",
+      "15 s later, then every 15 s"
+     ]
+    ],
+    "callouts": {
+     "r1": "all expire at 12:00:30",
+     "r3": "all expire at 12:00:30"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "db"
+      ],
+      "label": "SELECT product 101",
+      "kind": "retry",
+      "info": "The wave comes back."
+     },
+     {
+      "path": [
+       "app2",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "retry",
+      "info": "With every other page."
+     }
+    ]
+   },
+   {
+    "title": "Jitter spreads the waves",
+    "subtitle": "15 s plus or minus 20%: 12 to 18 s",
+    "text": "With **TTL jitter**, each write picks a TTL at random between 12 and 18 s. After one round the pages expire spread over 6 seconds instead of one; after a few rounds they are spread evenly, and the database sees a few rebuilds a second instead of a wave.\n\nThe cost is small: the average TTL is the same, and no page is cached for less than 12 s. It does nothing for the very first wave after the deploy: that needs warming.",
+    "facts": [
+     [
+      "TTL range",
+      "12 to 18 s"
+     ],
+     [
+      "Average TTL",
+      "unchanged, 15 s"
+     ],
+     [
+      "First wave after a deploy",
+      "not helped"
+     ]
+    ],
+    "callouts": {
+     "db": "a few rebuilds a second, not a wave"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "r1"
+      ],
+      "label": "SET v2:product:101 EX 13",
+      "kind": "internal",
+      "info": "A random TTL."
+     },
+     {
+      "path": [
+       "app3",
+       "r3"
+      ],
+      "label": "SET v2:product:103 EX 17",
+      "kind": "internal",
+      "info": "Another: these two drift apart."
+     }
+    ],
+    "artefact": {
+     "title": "productCache.js",
+     "text": "const ttl = () => Math.round(15 * (0.8 + 0.4 * Math.random()))"
+    }
+   },
+   {
+    "title": "Warm v3 first, then switch",
+    "subtitle": "Reads stay on the old version until the new is full",
+    "focus": [
+     "app1",
+     "r1",
+     "r2",
+     "r3",
+     "db"
+    ],
+    "text": "The next deploy (v3) warms the cache first. A background job in the app loads the pages into v3, **most popular first, three at a time**, while every read still uses v2, which is warm. Only when v3 holds every page do reads switch to it. Shoppers see nothing, and the database sees three queries at a time instead of the whole catalogue.\n\nAnother way is a node that comes back from a snapshot or a replica, so it never starts empty.",
+    "facts": [
+     [
+      "Warming rate",
+      "3 pages at a time"
+     ],
+     [
+      "Order",
+      "most popular first"
+     ],
+     [
+      "Reads during warming",
+      "old version, still warm"
+     ]
+    ],
+    "callouts": {
+     "app1": "Key version: v2 (warming v3)"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "db"
+      ],
+      "label": "SELECT product 42",
+      "kind": "internal",
+      "info": "The warmer rebuilds the kettle first."
+     },
+     {
+      "path": [
+       "app1",
+       "r2"
+      ],
+      "label": "SET v3:product:42",
+      "kind": "internal",
+      "info": "Into v3, which nobody reads yet."
+     },
+     {
+      "path": [
+       "app2",
+       "r2"
+      ],
+      "label": "GET v2:product:42",
+      "kind": "request",
+      "info": "Shoppers still read v2."
+     },
+     {
+      "path": [
+       "r2",
+       "app2"
+      ],
+      "label": "HIT",
+      "kind": "response",
+      "info": "Warm, as before the deploy."
+     }
+    ],
+    "artefact": {
+     "title": "App server 1 log",
+     "text": "[14:00:02] cache: warming v3: loading 40 product pages, 3 at a time\n[14:00:08] cache: v3 is warm (40 pages): reads switch to it"
+    }
+   },
+   {
+    "title": "The trade-off of warming",
+    "subtitle": "Slower to switch, and the old version must still be right",
+    "focus": [
+     "app1",
+     "app2",
+     "app3",
+     "db"
+    ],
+    "text": "Warming is not free. The switch to the new version waits until warming is done, a few seconds here, minutes for a big catalogue. The warmer adds its own load to the database, so it must be paced. And for that time the old cached pages are still served, so the new layout reaches shoppers later.\n\nIf the old pages are wrong enough that they must go at once, the shop takes the cold start instead, with a lock, jitter and some load shedding ready.",
+    "facts": [
+     [
+      "Switch delayed by",
+      "the warm-up time"
+     ],
+     [
+      "Extra load",
+      "paced, 3 queries at a time"
+     ],
+     [
+      "Old pages served",
+      "until the switch"
+     ]
+    ],
+    "callouts": {
+     "db": "steady, paced load"
+    },
+    "packets": [
+     {
+      "path": [
+       "app1",
+       "db"
+      ],
+      "label": "SELECT product 117",
+      "kind": "internal",
+      "info": "The warmer works down the list."
+     },
+     {
+      "path": [
+       "db",
+       "app1"
+      ],
+      "label": "page, 0.3 s",
+      "kind": "response",
+      "info": "At full speed: the database is not crowded."
+     }
+    ],
+    "artefact": {
+     "title": "The choice, in one line",
+     "text": "warm first = slower switch, no herd; switch cold = instant, herd"
+    }
+   }
+  ]
+ }
+]

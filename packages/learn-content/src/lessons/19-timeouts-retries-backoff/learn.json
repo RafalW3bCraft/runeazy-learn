@@ -1,0 +1,257 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Every order needs a second service",
+        "subtitle": "Checkout cannot finish an order without the payment service.",
+        "callouts": { "checkout": "cannot charge a card by itself", "payment": "the dependency" },
+        "packets": [
+          { "path": ["client", "gateway", "checkout"], "label": "POST /orders", "kind": "request", "info": "A customer presses Pay." },
+          { "path": ["checkout", "payment"], "label": "POST /charges", "kind": "request", "info": "Checkout asks the payment service to charge the card." },
+          { "path": ["payment", "checkout"], "label": "201 Created, 0.2 s", "kind": "response", "info": "On a good day the answer comes after 0.2 s." },
+          { "path": ["checkout", "gateway", "client"], "label": "201 Created", "kind": "response", "info": "The order is paid." }
+        ]
+      },
+      {
+        "title": "No answer: wait 1 s, then try again",
+        "subtitle": "A timeout ends the wait, and a retry sends the same call again.",
+        "focus": ["checkout", "payment"],
+        "callouts": { "checkout": "1 s is up: stops waiting, tries again" },
+        "badges": { "checkout": "waited 1.0 s" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 1)", "kind": "request", "drop": true, "info": "The charge for order 7731 gets no answer. After 1 s checkout stops waiting." },
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 2)", "kind": "retry", "info": "The same call, sent again." },
+          { "path": ["payment", "checkout"], "label": "201 Created, 0.19 s", "kind": "response", "info": "This time the card is charged. The customer waited 1.2 s and saw no error." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Timeout",
+    "steps": [
+      {
+        "title": "No timeout: workers wait for silence",
+        "subtitle": "Once every worker is waiting, checkout answers nobody.",
+        "down": ["payment"],
+        "callouts": { "payment": "answers nothing", "checkout": "every worker is waiting" },
+        "badges": { "checkout": "100 of 100 waiting" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges", "kind": "request", "drop": true, "info": "No answer will come, and the worker that sent this call keeps waiting." },
+          { "path": ["client", "gateway", "checkout"], "label": "GET /cart", "kind": "request", "drop": true, "info": "A cart view never needs the payment service, but no worker is free to take it." },
+          { "path": ["gateway", "client"], "label": "504 Gateway Time-out", "kind": "error", "info": "The gateway gives up on checkout after 5 s." }
+        ]
+      },
+      {
+        "title": "A 1 s timeout gives the worker back",
+        "subtitle": "Orders still fail, but carts are answered again.",
+        "down": ["payment"],
+        "callouts": { "payment": "answers nothing", "checkout": "gives up after 1 s: the worker is free" },
+        "badges": { "checkout": "workers free again" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges", "kind": "request", "drop": true, "info": "Still no answer. After 1 s checkout stops waiting and the worker is free." },
+          { "path": ["client", "gateway", "checkout"], "label": "GET /cart", "kind": "request", "info": "A customer opens the cart." },
+          { "path": ["checkout", "gateway", "client"], "label": "200 OK", "kind": "response", "info": "A worker was free, so the cart is answered." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Choosing the timeout",
+    "steps": [
+      {
+        "title": "Too short: 0.2 s throws away good calls",
+        "subtitle": "A healthy answer that takes 0.24 s is given up and sent again.",
+        "focus": ["checkout", "payment"],
+        "callouts": { "checkout": "gave up 0.04 s too early", "payment": "does the same charge twice" },
+        "badges": { "checkout": "timeout 0.2 s" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 1)", "kind": "request", "info": "Checkout calls with a timeout of 0.2 s, close to the usual answer time." },
+          { "path": ["payment", "checkout"], "label": "201 after 0.24 s: too late", "kind": "error", "info": "The charge worked, but checkout stopped waiting at 0.2 s." },
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 2)", "kind": "retry", "info": "So the same call is sent again." },
+          { "path": ["payment", "checkout"], "label": "201 Created, 0.17 s", "kind": "response", "info": "This one happens to arrive in time." }
+        ]
+      },
+      {
+        "title": "Too long: 30 s ties up a worker",
+        "subtitle": "A round number is a guess, and a stuck call holds on for all of it.",
+        "focus": ["checkout", "payment"],
+        "down": ["payment"],
+        "callouts": { "checkout": "one stuck call, one worker gone for 30 s" },
+        "badges": { "checkout": "timeout 30 s" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges", "kind": "request", "drop": true, "info": "The payment service has stopped answering. Checkout waits the full 30 s." }
+        ]
+      },
+      {
+        "title": "Measured: 1 s, just above the slow answers",
+        "subtitle": "99 calls in 100 take 0.62 s or less, so 1 s cuts off almost none.",
+        "focus": ["checkout", "payment"],
+        "callouts": { "payment": "half within 0.18 s, 99 in 100 within 0.62 s", "checkout": "waits 1 s: just above p99.9, 0.9 s" },
+        "badges": { "checkout": "timeout 1 s" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges", "kind": "request", "info": "Checkout calls with a timeout of 1 s." },
+          { "path": ["payment", "checkout"], "label": "201 Created, 0.62 s", "kind": "response", "info": "A slow but normal answer. It arrives in time and nothing is thrown away." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Retry",
+    "steps": [
+      {
+        "title": "A 503 can be different next time",
+        "subtitle": "Many failures are brief, so a second try often works.",
+        "focus": ["checkout", "payment"],
+        "callouts": { "checkout": "503: worth another try", "payment": "a brief glitch, about a second" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 1)", "kind": "request", "info": "Checkout asks for a charge during a brief glitch." },
+          { "path": ["payment", "checkout"], "label": "503 Service Unavailable", "kind": "error", "info": "503: the payment service is in trouble right now." },
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 2)", "kind": "retry", "info": "The same call again, a moment later." },
+          { "path": ["payment", "checkout"], "label": "201 Created", "kind": "response", "info": "The glitch is over and the card is charged." }
+        ]
+      },
+      {
+        "title": "A 400 gets the same answer again",
+        "subtitle": "The request itself is wrong, so sending it again is wasted work.",
+        "callouts": { "checkout": "400: the request is wrong, no retry" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges", "kind": "request", "info": "Checkout sends a charge that is not valid." },
+          { "path": ["payment", "checkout"], "label": "400 Bad Request", "kind": "error", "info": "400: the same request would get the same answer every time." },
+          { "path": ["checkout", "gateway", "client"], "label": "400 Bad Request", "kind": "error", "info": "Checkout does not try again. It passes the error on at once." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Retry storm",
+    "steps": [
+      {
+        "title": "Slow answers, and every call sent 3 times",
+        "subtitle": "Three times the traffic arrives at the worst moment.",
+        "focus": ["checkout", "payment"],
+        "callouts": { "checkout": "timeout, send again, timeout", "payment": "cannot tell that the caller left" },
+        "badges": { "payment": "120 arriving, serves 67" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 1)", "kind": "request", "info": "The payment service is busy today: an answer takes 1.5 s. The timeout is 1 s." },
+          { "path": ["checkout", "payment"], "label": "try 2, at once", "kind": "retry", "info": "Try 1 timed out, so the same call is sent again." },
+          { "path": ["payment", "checkout"], "label": "201 after 1.5 s: unread", "kind": "error", "info": "The answer to try 1 arrives half a second after checkout stopped waiting." },
+          { "path": ["checkout", "payment"], "label": "try 3, at once", "kind": "retry", "info": "A third call for one order. The payment service can serve 67 a second and now gets 120." }
+        ]
+      },
+      {
+        "title": "Retries at two layers multiply",
+        "subtitle": "Three tries at each of two layers is nine calls for one order.",
+        "show": ["bank"],
+        "focus": ["checkout", "payment", "bank"],
+        "callouts": { "payment": "tries the bank 3 times", "checkout": "sends all of that 3 times" },
+        "badges": { "bank": "9 calls for 1 order" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 1)", "kind": "request", "info": "Checkout's first try." },
+          { "path": ["payment", "bank"], "label": "charge (try 1 of 3)", "kind": "request", "drop": true, "info": "The payment service asks the bank. The bank is slow and this times out." },
+          { "path": ["payment", "bank"], "label": "charge (try 2 of 3)", "kind": "retry", "drop": true, "info": "The same charge again. It times out too." },
+          { "path": ["payment", "bank"], "label": "charge (try 3 of 3)", "kind": "retry", "drop": true, "info": "A third time, and a third timeout." },
+          { "path": ["payment", "checkout"], "label": "503 Service Unavailable", "kind": "error", "info": "The payment service gives up and says so." },
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 2)", "kind": "retry", "info": "Checkout tries again, which starts three more calls to the bank." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Backoff and jitter",
+    "steps": [
+      {
+        "title": "Retry at once: straight into the glitch",
+        "subtitle": "All three tries arrive while the trouble is still on.",
+        "focus": ["checkout", "payment"],
+        "callouts": { "payment": "refuses calls for about a second", "checkout": "3 tries, all inside the glitch" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 1)", "kind": "request", "info": "The payment service has a brief glitch." },
+          { "path": ["payment", "checkout"], "label": "503 Service Unavailable", "kind": "error", "info": "The call is refused." },
+          { "path": ["checkout", "payment"], "label": "try 2, at once", "kind": "retry", "info": "Sent again the same instant. The glitch is still on." },
+          { "path": ["payment", "checkout"], "label": "503 Service Unavailable", "kind": "error", "info": "It is refused again." },
+          { "path": ["checkout", "payment"], "label": "try 3, at once", "kind": "retry", "drop": true, "info": "The last try is refused too, and the order fails." }
+        ]
+      },
+      {
+        "title": "Back off: wait, and longer each time",
+        "subtitle": "A random part, jitter, keeps failed calls from returning together.",
+        "focus": ["checkout", "payment"],
+        "callouts": { "checkout": "waits a random time, then retries", "payment": "gets its retries as a trickle" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 1)", "kind": "request", "info": "The same glitch, and a caller that backs off." },
+          { "path": ["payment", "checkout"], "label": "503 Service Unavailable", "kind": "error", "info": "The call is refused." },
+          { "path": ["checkout", "payment"], "label": "try 2, after 0.31 s", "kind": "retry", "info": "The first wait is random, up to 0.5 s. This time it is 0.31 s." },
+          { "path": ["payment", "checkout"], "label": "503 Service Unavailable", "kind": "error", "info": "Still refused: the glitch is not over yet." },
+          { "path": ["checkout", "payment"], "label": "try 3, after 0.84 s", "kind": "retry", "info": "The longest wait doubles each time: now it is up to 1 s." },
+          { "path": ["payment", "checkout"], "label": "201 Created", "kind": "response", "info": "The last try arrives when the glitch is over, and the card is charged." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Retry limit",
+    "steps": [
+      {
+        "title": "Three tries, then give up",
+        "subtitle": "Backoff spreads retries out. Only a cap makes them fewer.",
+        "down": ["payment"],
+        "callouts": { "checkout": "3 tries: one call and 2 retries", "payment": "answers nothing" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 1)", "kind": "request", "drop": true, "info": "No answer within 1 s." },
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 2)", "kind": "retry", "drop": true, "info": "The first retry. No answer." },
+          { "path": ["checkout", "payment"], "label": "POST /charges (try 3)", "kind": "retry", "drop": true, "info": "The second retry, and the last one allowed." },
+          { "path": ["checkout", "gateway", "client"], "label": "503 Service Unavailable", "kind": "error", "info": "Checkout stops here and tells the customer. There is no fourth try." }
+        ]
+      },
+      {
+        "title": "A retry budget for the whole service",
+        "subtitle": "Retries may add at most 10% to the calls checkout sends.",
+        "callouts": { "checkout": "budget used up: one try each", "payment": "slow, but no longer drowning" },
+        "badges": { "payment": "44 arriving, can serve 67" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges (one try)", "kind": "request", "info": "Every call is failing today, so the budget is used up. This call is sent once." },
+          { "path": ["client", "gateway", "checkout"], "label": "GET /cart", "kind": "request", "info": "A customer opens the cart." },
+          { "path": ["checkout", "gateway", "client"], "label": "200 OK", "kind": "response", "info": "A worker was free: checkout is no longer busy sending retries." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Deadline",
+    "steps": [
+      {
+        "title": "A timeout only stops the waiting",
+        "subtitle": "The work behind it goes on, for a customer who has given up.",
+        "callouts": { "gateway": "gives up after 5 s: 504", "payment": "works on a call nobody waits for" },
+        "badges": { "payment": "slow today" },
+        "packets": [
+          { "path": ["client", "gateway", "checkout"], "label": "POST /orders", "kind": "request", "info": "A customer presses Pay. The customer waits 5 s at most." },
+          { "path": ["checkout", "payment"], "label": "POST /charges", "kind": "request", "info": "Checkout calls the payment service, which is slow today." },
+          { "path": ["gateway", "client"], "label": "504 Gateway Time-out", "kind": "error", "info": "After 5 s the gateway shows the customer an error." },
+          { "path": ["checkout", "payment"], "label": "POST /charges (again)", "kind": "retry", "info": "Checkout does not know. It is still sending tries for this order." }
+        ]
+      },
+      {
+        "title": "One deadline, passed along with every call",
+        "subtitle": "Each service knows how much of the customer's 5 s is left.",
+        "callouts": { "gateway": "starts the clock: 5 s", "checkout": "passes on what is left" },
+        "packets": [
+          { "path": ["client", "gateway", "checkout"], "label": "POST /orders", "kind": "request", "info": "The gateway sets one time limit for the whole request: 5 s." },
+          { "path": ["checkout", "payment"], "label": "POST /charges, 4.9 s left", "kind": "request", "info": "The call carries the header X-Deadline-Ms: 4900." },
+          { "path": ["payment", "checkout"], "label": "201 Created", "kind": "response", "info": "Charged, well inside the deadline." },
+          { "path": ["checkout", "gateway", "client"], "label": "201 Created", "kind": "response", "info": "The order is paid." }
+        ]
+      },
+      {
+        "title": "Too little time left: refuse at once",
+        "subtitle": "Nobody keeps working for a customer who has already left.",
+        "focus": ["checkout", "payment"],
+        "callouts": { "payment": "does no work nobody waits for" },
+        "packets": [
+          { "path": ["checkout", "payment"], "label": "POST /charges, 0.2 s left", "kind": "retry", "drop": true, "info": "A late retry arrives with 0.2 s left: too little for a useful answer. It is refused." }
+        ]
+      }
+    ]
+  }
+]

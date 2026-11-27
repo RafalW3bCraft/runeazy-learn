@@ -1,0 +1,1690 @@
+[
+  {
+    "id": "notice-a-dead-server",
+    "title": "How a load balancer notices a dead server",
+    "level": "associate",
+    "kind": "normal",
+    "summary": "Follow app server 2 from its crash to the moment HAProxy stops using it, and back into rotation: three failed health checks out, two passed checks in.",
+    "overview": {
+      "text": "*Load Balancer* showed a server dying and the others taking over. Here you watch the same event one level down: how the load balancer **finds out**.\n\nThe shop's HAProxy asks every app server the same small question every 2 seconds. You follow app server 2 through a crash at 12:00:10: the checks that fail, the requests that are lost while HAProxy still believes in it, the moment traffic moves, and the two checks it must pass to come back.",
+      "facts": [
+        [
+          "Health check",
+          "GET /health, must answer 200"
+        ],
+        [
+          "Interval",
+          "every 2 seconds"
+        ],
+        [
+          "Taken out after",
+          "3 failed checks in a row (fall 3)"
+        ],
+        [
+          "Back in after",
+          "2 passed checks in a row (rise 2)"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A small question, asked every 2 seconds",
+        "subtitle": "12:00:00, three healthy servers",
+        "show": [
+          "client",
+          "lb",
+          "app1",
+          "app2",
+          "app3"
+        ],
+        "focus": [
+          "lb",
+          "app1",
+          "app2",
+          "app3"
+        ],
+        "text": "HAProxy cannot see inside an app server, so it **asks**. Every 2 seconds it sends each one a tiny request, `GET /health`, and expects `200 OK` back. That is an **active health check**.\n\nIt is set up in the `backend`, the part of HAProxy's configuration that lists the servers. `option httpchk` makes the check an HTTP request, and the word `check` on a server line switches it on for that server. `inter 2s` is the interval between two checks. `option log-health-checks` writes a log line whenever a check changes what HAProxy thinks of a server.\n\nAll three servers answer within a few milliseconds. All three are **in rotation**: they take turns getting customers' requests.",
+        "facts": [
+          [
+            "Check",
+            "GET /health"
+          ],
+          [
+            "Passes with",
+            "200 OK"
+          ],
+          [
+            "Sent",
+            "every 2 s, to every server"
+          ],
+          [
+            "In rotation",
+            "3 of 3"
+          ]
+        ],
+        "callouts": {
+          "lb": "asks every server, every 2 seconds",
+          "app2": "answers 200 OK: alive"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app1"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 1: GET /health, the health check"
+          },
+          {
+            "path": [
+              "app1",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 1 → HAProxy: 200 OK, the check passed"
+          },
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health"
+          },
+          {
+            "path": [
+              "app2",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 2 → HAProxy: 200 OK, the check passed"
+          },
+          {
+            "path": [
+              "lb",
+              "app3"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 3: GET /health"
+          },
+          {
+            "path": [
+              "app3",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 3 → HAProxy: 200 OK, the check passed"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/haproxy/haproxy.cfg",
+          "text": "backend be_shop\n    balance roundrobin\n    option httpchk GET /health\n    http-check expect status 200\n    option log-health-checks\n    server app1 10.0.1.11:3000 check inter 2s fall 3 rise 2\n    server app2 10.0.1.12:3000 check inter 2s fall 3 rise 2\n    server app3 10.0.1.13:3000 check inter 2s fall 3 rise 2"
+        }
+      },
+      {
+        "title": "App server 2 crashes",
+        "subtitle": "12:00:10: the process is gone, and nobody has been told",
+        "focus": [
+          "lb",
+          "app2"
+        ],
+        "down": [
+          "app2"
+        ],
+        "text": "At 12:00:10 the Node.js process on app server 2 runs out of memory and Linux kills it. Nothing listens on port 3000 any more.\n\nNo message goes out to say so: a dead process cannot announce its own death. HAProxy's last check of this server, at 12:00:09, passed. So in HAProxy's table app server 2 is still **UP**, and it still gets every third request.\n\nThis is the gap the whole topic is about: the time between a part failing and the system **noticing**.",
+        "facts": [
+          [
+            "App server 2",
+            "crashed at 12:00:10"
+          ],
+          [
+            "HAProxy's last check",
+            "12:00:09, passed"
+          ],
+          [
+            "HAProxy believes",
+            "app2 is UP"
+          ]
+        ],
+        "callouts": {
+          "app2": "process killed: port 3000 is closed",
+          "lb": "has not noticed: still counts on app2"
+        },
+        "badges": {
+          "lb": "3 of 3 in rotation"
+        },
+        "artefact": {
+          "title": "journalctl --since 12:00:00   (on app server 2)",
+          "text": "Nov 13 12:00:10 app2 kernel: Out of memory: Killed process 4127 (node)\n    total-vm:1893412kB, anon-rss:1010516kB, file-rss:2816kB,\n    shmem-rss:0kB, UID:1001 pgtables:6148kB oom_score_adj:0\nNov 13 12:00:10 app2 systemd[1]: shop.service: Main process exited,\n    code=killed, status=9/KILL\nNov 13 12:00:10 app2 systemd[1]: shop.service: Failed with result\n    'oom-kill'."
+        }
+      },
+      {
+        "title": "Customers still land on the dead server",
+        "subtitle": "12:00:11: a request is sent to a closed port",
+        "focus": [
+          "client",
+          "lb",
+          "app2"
+        ],
+        "down": [
+          "app2"
+        ],
+        "text": "A customer opens their cart. It is app server 2's turn, and HAProxy still believes it is up, so the request goes there. The connection is **refused**: nothing is listening.\n\nBy default HAProxy tries the same server again, up to three times (`retries 3`), and then answers `503 Service Unavailable` itself. The customer waited about 3 seconds for an error page. *Load Balancer* showed the usual help: let a retry go to another server, which in HAProxy is `option redispatch`. That saves a refused connection. It cannot save a request the server had already begun when it died.\n\nThe next two customers notice nothing, because their requests go to app servers 1 and 3. With three servers in rotation, **one request in three** fails for as long as the gap lasts.",
+        "facts": [
+          [
+            "Request",
+            "GET /cart, sent to app2"
+          ],
+          [
+            "Connection",
+            "refused: nothing listens on 3000"
+          ],
+          [
+            "HAProxy answers",
+            "503 Service Unavailable"
+          ],
+          [
+            "Failing now",
+            "1 request in 3"
+          ]
+        ],
+        "callouts": {
+          "app2": "connection refused",
+          "lb": "gives up and answers 503 itself"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "app2"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 2: GET /cart. The connection is refused",
+            "drop": true
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "503 Service Unavailable",
+            "kind": "error",
+            "info": "HAProxy → customer: 503 Service Unavailable, after its retries failed"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "app1"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Another customer → HAProxy → app server 1: GET /products/42"
+          },
+          {
+            "path": [
+              "app1",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 1 → customer: 200 OK, the product page"
+          }
+        ],
+        "artefact": {
+          "title": "curl -i https://shop.example.com/cart",
+          "text": "HTTP/2 503\ncontent-length: 107\ncache-control: no-cache\ncontent-type: text/html\n\n<html><body><h1>503 Service Unavailable</h1>\nNo server is available to handle this request.\n</body></html>"
+        }
+      },
+      {
+        "title": "Three checks fail in a row",
+        "subtitle": "12:00:11, 12:00:13, 12:00:15: one, two, three",
+        "focus": [
+          "lb",
+          "app2"
+        ],
+        "down": [
+          "app2"
+        ],
+        "text": "Meanwhile the health checks keep running. The check of 12:00:11 is refused, like the customer's request. HAProxy does **not** act on it yet. One failed check could be a lost packet or a short pause, and throwing out a healthy server for that would be a failure of its own.\n\nSo it counts. `fall 3` means: mark the server down after **three failed checks in a row**. The log shows the countdown: `2/3 UP`, then `1/3 UP`. One passed check in between would reset it.\n\nThat sets the **detection time**: roughly the interval times the fall count, here 2 s × 3 = 6 s. This crash came one second before a check was due, so the third failure arrives at 12:00:15, 5 seconds after the crash.",
+        "facts": [
+          [
+            "Check at 12:00:11",
+            "failed: 2/3 UP"
+          ],
+          [
+            "Check at 12:00:13",
+            "failed: 1/3 UP"
+          ],
+          [
+            "Check at 12:00:15",
+            "failed: the third in a row"
+          ],
+          [
+            "Detection time",
+            "about interval × fall: 6 s"
+          ]
+        ],
+        "callouts": {
+          "lb": "counts failures: 1, 2, 3",
+          "app2": "no answer to any check"
+        },
+        "badges": {
+          "app2": "3 checks failed"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health (12:00:11)",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health. Refused: the first failed check",
+            "drop": true
+          },
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health (12:00:13)",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health. Refused: the second failed check",
+            "drop": true
+          },
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health (12:00:15)",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health. Refused: the third failed check",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/haproxy.log",
+          "text": "Nov 13 12:00:11 lb1 haproxy[1423]: Health check for server be_shop/app2\n    failed, reason: Layer4 connection problem,\n    info: \"Connection refused\", check duration: 0ms, status: 2/3 UP.\nNov 13 12:00:13 lb1 haproxy[1423]: Health check for server be_shop/app2\n    failed, reason: Layer4 connection problem,\n    info: \"Connection refused\", check duration: 0ms, status: 1/3 UP."
+        }
+      },
+      {
+        "title": "HAProxy takes the server out, and traffic moves",
+        "subtitle": "12:00:15: the third failure marks app server 2 DOWN",
+        "down": [
+          "app2"
+        ],
+        "text": "The third failed check marks app server 2 **DOWN**. From this moment HAProxy shares requests between app servers 1 and 3 only. That move is the **failover**, and customers stop seeing errors.\n\nAdd up the gap. For 5 seconds a third of the shop's requests went to a dead server. At 300 requests a second that is 100 a second: about 500 failed requests, from a crash that no human had to deal with.\n\nThe log says what is left: `2 active and 0 backup servers left`. Those two now carry half of the traffic each, where they carried a third. They must have room for that, which is the subject of the third example.",
+        "facts": [
+          [
+            "App server 2",
+            "DOWN at 12:00:15"
+          ],
+          [
+            "Gap",
+            "5 s from crash to failover"
+          ],
+          [
+            "Lost in the gap",
+            "about 500 requests, at 300 a second"
+          ],
+          [
+            "Traffic now",
+            "half each to app1 and app3"
+          ]
+        ],
+        "callouts": {
+          "lb": "app2 is DOWN: use app1 and app3",
+          "app1": "now takes half of the traffic",
+          "app3": "now takes half of the traffic"
+        },
+        "badges": {
+          "app2": "DOWN",
+          "lb": "2 of 3 in rotation"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "app1"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 1: GET /cart"
+          },
+          {
+            "path": [
+              "app1",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 1 → customer: 200 OK, the cart"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "app3"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 3: GET /products/42"
+          },
+          {
+            "path": [
+              "app3",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 3 → customer: 200 OK, the product page"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/haproxy.log",
+          "text": "Nov 13 12:00:15 lb1 haproxy[1423]: Health check for server be_shop/app2\n    failed, reason: Layer4 connection problem,\n    info: \"Connection refused\", check duration: 0ms, status: 0/2 DOWN.\nNov 13 12:00:15 lb1 haproxy[1423]: Server be_shop/app2 is DOWN. 2 active\n    and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining\n    in queue."
+        }
+      },
+      {
+        "title": "The server is back, and must pass two checks",
+        "subtitle": "12:00:40: running again, but not trusted yet",
+        "focus": [
+          "lb",
+          "app2"
+        ],
+        "text": "The process is restarted and needs half a minute to load. At 12:00:40 app server 2 listens again. HAProxy never stopped checking it, every 2 seconds, and at 12:00:41 a check passes for the first time.\n\nOne pass is not enough. `rise 2` means two passed checks in a row before the server gets requests again. A server that has just started may crash again at once, or may still be warming up. Sending it customers on the strength of one answer is how a server **flaps**: in, out, in, out.\n\nThe check of 12:00:43 passes too. HAProxy marks app server 2 **UP**, and three servers take turns again.",
+        "facts": [
+          [
+            "Listening again",
+            "12:00:40"
+          ],
+          [
+            "Check at 12:00:41",
+            "passed: 1/2 DOWN"
+          ],
+          [
+            "Check at 12:00:43",
+            "passed: marked UP"
+          ],
+          [
+            "Out of rotation for",
+            "28 s"
+          ]
+        ],
+        "callouts": {
+          "app2": "passes twice in a row: trusted again",
+          "lb": "wants 2 passes first (rise 2)"
+        },
+        "badges": {
+          "lb": "3 of 3 in rotation"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health (12:00:41)",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health"
+          },
+          {
+            "path": [
+              "app2",
+              "lb"
+            ],
+            "label": "200 OK: 1 of 2",
+            "kind": "response",
+            "info": "App server 2 → HAProxy: 200 OK. The first pass, not trusted yet"
+          },
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health (12:00:43)",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health"
+          },
+          {
+            "path": [
+              "app2",
+              "lb"
+            ],
+            "label": "200 OK: 2 of 2",
+            "kind": "response",
+            "info": "App server 2 → HAProxy: 200 OK. The second pass: back in rotation"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/haproxy.log",
+          "text": "Nov 13 12:00:41 lb1 haproxy[1423]: Health check for server be_shop/app2\n    succeeded, reason: Layer7 check passed, code: 200,\n    check duration: 2ms, status: 1/2 DOWN.\nNov 13 12:00:43 lb1 haproxy[1423]: Health check for server be_shop/app2\n    succeeded, reason: Layer7 check passed, code: 200,\n    check duration: 1ms, status: 3/3 UP.\nNov 13 12:00:43 lb1 haproxy[1423]: Server be_shop/app2 is UP. 3 active and\n    0 backup servers online. 0 sessions requeued, 0 total in queue."
+        }
+      },
+      {
+        "title": "Four numbers decide how long the gap is",
+        "subtitle": "Interval, timeout, fall and rise",
+        "text": "A dead server was found and replaced without any human, at the price of 5 seconds of errors on a third of the requests. Four numbers set that price.\n\n**Interval**: how often to ask. **Timeout**: how long to wait for an answer before the check counts as failed. This server refused the connection at once, but a frozen server says nothing at all, and each check then waits out the whole timeout. **Fall**: failed checks before the server is out. **Rise**: passed checks before it is back in.\n\nSmaller numbers shrink the gap and make false alarms more likely: the third example weighs that. The next example asks a different question: what should `/health` actually test?",
+        "facts": [
+          [
+            "Interval",
+            "2 s (HAProxy's default)"
+          ],
+          [
+            "Fall",
+            "3 (default)"
+          ],
+          [
+            "Rise",
+            "2 (default)"
+          ],
+          [
+            "Timeout",
+            "the interval, unless timeout check is set"
+          ]
+        ],
+        "callouts": {
+          "lb": "gap ≈ interval × fall",
+          "app2": "back in rotation"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "app2"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 2: GET /cart"
+          },
+          {
+            "path": [
+              "app2",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 2 → customer: 200 OK, the cart"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "deep-check-empties-rotation",
+    "title": "A database blip takes every server out",
+    "level": "associate",
+    "kind": "failure",
+    "summary": "The health check also tests the database. When the database restarts for 20 seconds, every app server fails its check at once and the whole shop answers 503, although most pages needed no database.",
+    "overview": {
+      "text": "Last month one app server lost its database connection and served error pages for an hour, while its health check stayed green. So the team made the check **deeper**: `/health` now runs a query on the database.\n\nIt looked like a clear improvement. Then the database restarted for a routine update. Watch what a health check does when the thing it tests is shared by every server.",
+      "facts": [
+        [
+          "/health now runs",
+          "SELECT 1 on the database"
+        ],
+        [
+          "Database restart",
+          "20 seconds"
+        ],
+        [
+          "Requests that need the database",
+          "about 1 in 3"
+        ],
+        [
+          "Requests that failed",
+          "all of them"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The check that was too shallow",
+        "subtitle": "Last month: a broken server stayed in rotation for an hour",
+        "show": [
+          "client",
+          "lb",
+          "app1",
+          "app2",
+          "app3",
+          "db"
+        ],
+        "focus": [
+          "client",
+          "lb",
+          "app3",
+          "db"
+        ],
+        "cut": [
+          [
+            "app3",
+            "db"
+          ]
+        ],
+        "text": "Last month app server 3 lost its connection to the database and could not get it back. Every page that needed the database came out as `500 Internal Server Error`. Its health check stayed green, because `/health` did nothing but answer `200 OK`: the process was alive.\n\nFor an hour, one cart or checkout in three failed. HAProxy saw nothing wrong and kept sending customers.\n\nThat is a check that is **too shallow**. It proves that the process answers. It does not prove that the server can do its job.",
+        "facts": [
+          [
+            "/health tested",
+            "that the process answers"
+          ],
+          [
+            "App server 3",
+            "could not reach the database"
+          ],
+          [
+            "Customers saw",
+            "500 on carts and checkouts"
+          ],
+          [
+            "HAProxy saw",
+            "200 OK on every check"
+          ]
+        ],
+        "callouts": {
+          "app3": "alive, but cut off from the database",
+          "lb": "check passes: keeps sending customers"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app3"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 3: GET /health"
+          },
+          {
+            "path": [
+              "app3",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 3 → HAProxy: 200 OK. The process is alive, so the check passes"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "app3"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 3: GET /cart"
+          },
+          {
+            "path": [
+              "app3",
+              "db"
+            ],
+            "label": "SELECT … cart",
+            "kind": "request",
+            "info": "App server 3 → database: read the cart. The connection is broken",
+            "drop": true
+          },
+          {
+            "path": [
+              "app3",
+              "lb",
+              "client"
+            ],
+            "label": "500 Internal Server Error",
+            "kind": "error",
+            "info": "App server 3 → customer: 500 Internal Server Error"
+          }
+        ],
+        "artefact": {
+          "title": "src/health.js   (the shallow check)",
+          "text": "app.get('/health', (req, res) => {\n  res.sendStatus(200)        // the process is up: that is all this says\n})"
+        }
+      },
+      {
+        "title": "The fix: make the check ask the database",
+        "subtitle": "A deep check: /health now runs a query",
+        "focus": [
+          "lb",
+          "app1",
+          "db"
+        ],
+        "text": "The team makes `/health` **deep**. It now runs `SELECT 1` on the database and answers `200` only if that works. If it does not, it answers `503`.\n\nA server that cannot reach the database now fails its check and leaves rotation within seconds. Last month's incident cannot happen again.\n\nThe team tests it by breaking one server's database connection. That server is taken out and the other two carry on. Nobody tests the other case: the database itself going away, for all three servers at once.",
+        "facts": [
+          [
+            "/health now runs",
+            "SELECT 1"
+          ],
+          [
+            "Query works",
+            "200 OK"
+          ],
+          [
+            "Query fails",
+            "503 Service Unavailable"
+          ],
+          [
+            "Tested with",
+            "one server cut off"
+          ]
+        ],
+        "callouts": {
+          "app1": "asks the database before it answers",
+          "db": "every health check now ends here"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app1"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 1: GET /health"
+          },
+          {
+            "path": [
+              "app1",
+              "db"
+            ],
+            "label": "SELECT 1",
+            "kind": "internal",
+            "info": "App server 1 → database: SELECT 1, are you there?"
+          },
+          {
+            "path": [
+              "db",
+              "app1"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Database → app server 1: one row. The database answers"
+          },
+          {
+            "path": [
+              "app1",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 1 → HAProxy: 200 OK, the check passed"
+          }
+        ],
+        "artefact": {
+          "title": "src/health.js   (the deep check)",
+          "text": "app.get('/health', async (req, res) => {\n  try {\n    await db.query('SELECT 1')     // can this server reach PostgreSQL?\n    res.sendStatus(200)\n  } catch (err) {\n    res.sendStatus(503)            // no: ask HAProxy to stop using us\n  }\n})"
+        }
+      },
+      {
+        "title": "The database restarts",
+        "subtitle": "13 November, 12:00:00: a routine update, 20 seconds",
+        "down": [
+          "db"
+        ],
+        "text": "At 12:00:00 the database restarts to apply a small update. It will be back in 20 seconds.\n\nFor those 20 seconds, pages that need the database cannot be built: carts and checkouts, about one request in three. That much cannot be helped. The other two in three are product pages, and each app server keeps those in its own memory for a minute. They need no database at all.\n\nSo the damage to expect is: a third of the requests fail for 20 seconds. Now watch the health checks.",
+        "facts": [
+          [
+            "Database",
+            "restarting, back in 20 s"
+          ],
+          [
+            "Need the database",
+            "carts and checkouts: 1 request in 3"
+          ],
+          [
+            "Served from memory",
+            "product pages: 2 requests in 3"
+          ],
+          [
+            "Damage to expect",
+            "a third of requests, for 20 s"
+          ]
+        ],
+        "callouts": {
+          "db": "restarting: back at 12:00:20",
+          "app1": "still serves product pages from memory"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "app1"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 1: GET /products/42"
+          },
+          {
+            "path": [
+              "app1",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK (from memory)",
+            "kind": "response",
+            "info": "App server 1 → customer: 200 OK, the product page from its own memory"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "app2"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 2: GET /cart"
+          },
+          {
+            "path": [
+              "app2",
+              "db"
+            ],
+            "label": "SELECT … cart",
+            "kind": "request",
+            "info": "App server 2 → database: read the cart. Refused: the database is restarting",
+            "drop": true
+          },
+          {
+            "path": [
+              "app2",
+              "lb",
+              "client"
+            ],
+            "label": "500 Internal Server Error",
+            "kind": "error",
+            "info": "App server 2 → customer: 500 Internal Server Error. The cart needs the database"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/shop/app.log   (on app server 2)",
+          "text": "12:00:03.118 INFO  GET /products/42 -> 200 (2 ms) memory\n12:00:03.402 ERROR GET /cart -> 500 (3 ms)\n    Error: connect ECONNREFUSED 10.0.3.10:5432"
+        }
+      },
+      {
+        "title": "Every server fails the same check",
+        "subtitle": "12:00:01, 12:00:03, 12:00:05: three checks, three servers",
+        "focus": [
+          "lb",
+          "app1",
+          "app2",
+          "app3",
+          "db"
+        ],
+        "down": [
+          "db"
+        ],
+        "text": "The health checks run every 2 seconds on every server, and each one now asks the database. The database is down, so `/health` answers `503` on app server 1. And on app server 2. And on app server 3.\n\nA health check exists to find the **one** server that differs from the others. This check tests something all three **share**, so it cannot tell them apart. They pass together and they fail together.\n\nHAProxy counts as it always does: three failures in a row, for each server. At 12:00:05 all three counts reach three.",
+        "facts": [
+          [
+            "Check at 12:00:01",
+            "503 from all three"
+          ],
+          [
+            "Check at 12:00:03",
+            "503 from all three"
+          ],
+          [
+            "Check at 12:00:05",
+            "503 from all three"
+          ],
+          [
+            "Servers that are broken",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "lb": "all three fail together: 1, 2, 3",
+          "db": "the only part that is really down"
+        },
+        "badges": {
+          "app1": "3 checks failed",
+          "app2": "3 checks failed",
+          "app3": "3 checks failed"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app1"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 1: GET /health"
+          },
+          {
+            "path": [
+              "app1",
+              "db"
+            ],
+            "label": "SELECT 1",
+            "kind": "internal",
+            "info": "App server 1 → database: SELECT 1. Refused: the database is restarting",
+            "drop": true
+          },
+          {
+            "path": [
+              "app1",
+              "lb"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "App server 1 → HAProxy: 503, I cannot reach the database"
+          },
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health"
+          },
+          {
+            "path": [
+              "app2",
+              "lb"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "App server 2 → HAProxy: 503, I cannot reach the database"
+          },
+          {
+            "path": [
+              "lb",
+              "app3"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 3: GET /health"
+          },
+          {
+            "path": [
+              "app3",
+              "lb"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "App server 3 → HAProxy: 503, I cannot reach the database"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/haproxy.log",
+          "text": "Nov 13 12:00:05 lb1 haproxy[1423]: Health check for server be_shop/app1\n    failed, reason: Layer7 wrong status, code: 503,\n    info: \"Service Unavailable\", check duration: 3ms, status: 0/2 DOWN.\nNov 13 12:00:05 lb1 haproxy[1423]: Server be_shop/app1 is DOWN. 2 active\n    and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining\n    in queue."
+        }
+      },
+      {
+        "title": "HAProxy has no server left",
+        "subtitle": "12:00:05: the whole shop answers 503",
+        "down": [
+          "db"
+        ],
+        "text": "Within one second HAProxy marks all three servers DOWN. Its list of servers to send requests to is **empty**, so it answers every request itself with `503 Service Unavailable`.\n\nThe product page that an app server could have served from memory in 2 ms: 503. The home page: 503. The damage to expect was a third of the requests. The damage done is **all of them**.\n\nThree healthy servers stand idle, taken out by the mechanism that was built to protect customers from broken ones. In the log, the server name is `<NOSRV>`: no server was even tried.",
+        "facts": [
+          [
+            "In rotation",
+            "0 of 3"
+          ],
+          [
+            "Product pages",
+            "503, though they need no database"
+          ],
+          [
+            "Expected to fail",
+            "1 request in 3"
+          ],
+          [
+            "Failing",
+            "3 requests in 3"
+          ]
+        ],
+        "callouts": {
+          "lb": "no server left: answers 503 itself",
+          "app1": "healthy and idle: could serve product pages"
+        },
+        "badges": {
+          "lb": "0 of 3 in rotation",
+          "app1": "DOWN",
+          "app2": "DOWN",
+          "app3": "DOWN"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → HAProxy: GET /products/42. No server is in rotation",
+            "drop": true
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "503 Service Unavailable",
+            "kind": "error",
+            "info": "HAProxy → customer: 503 Service Unavailable. No app server was asked"
+          },
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /",
+            "kind": "request",
+            "info": "Customer → HAProxy: GET /, the home page. No server is in rotation",
+            "drop": true
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "503 Service Unavailable",
+            "kind": "error",
+            "info": "HAProxy → customer: 503 Service Unavailable"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/haproxy.log",
+          "text": "Nov 13 12:00:05 lb1 haproxy[1423]: backend be_shop has no server\n    available!\nNov 13 12:00:06 lb1 haproxy[1423]: 198.51.100.24:51422\n    [13/Nov/2026:12:00:06.214] fe_shop~ be_shop/<NOSRV> 0/-1/-1/-1/0\n    503 217 - - SC-- 2/2/0/0/0 0/0 \"GET /products/42 HTTP/1.1\""
+        }
+      },
+      {
+        "title": "The database is back. The shop is not",
+        "subtitle": "12:00:20 to 12:00:23: every server needs two passes first",
+        "focus": [
+          "lb",
+          "app1",
+          "db"
+        ],
+        "text": "At 12:00:20 the database is back. The shop is not: each server must first pass **two** checks in a row (`rise 2`). The checks of 12:00:21 and 12:00:23 pass, and only then does HAProxy send requests again.\n\nThe database was away for 20 seconds. The shop was fully down for 18 seconds, from 12:00:05 to 12:00:23, and partly down for the 5 seconds before that.\n\nThe counts that guard against false alarms, three failures to go out and two passes to come back, work as designed here. They only make the outage longer.",
+        "facts": [
+          [
+            "Database down",
+            "12:00:00 to 12:00:20"
+          ],
+          [
+            "Every request failed",
+            "12:00:05 to 12:00:23: 18 s"
+          ],
+          [
+            "Back in rotation after",
+            "2 passed checks"
+          ]
+        ],
+        "callouts": {
+          "db": "back at 12:00:20",
+          "lb": "waits for 2 passes from each server"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app1"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 1: GET /health"
+          },
+          {
+            "path": [
+              "app1",
+              "db"
+            ],
+            "label": "SELECT 1",
+            "kind": "internal",
+            "info": "App server 1 → database: SELECT 1"
+          },
+          {
+            "path": [
+              "db",
+              "app1"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Database → app server 1: one row. The database is back"
+          },
+          {
+            "path": [
+              "app1",
+              "lb"
+            ],
+            "label": "200 OK: 2 of 2",
+            "kind": "response",
+            "info": "App server 1 → HAProxy: 200 OK. The second pass: back in rotation"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/haproxy.log",
+          "text": "Nov 13 12:00:23 lb1 haproxy[1423]: Server be_shop/app1 is UP. 1 active and\n    0 backup servers online. 0 sessions requeued, 0 total in queue.\nNov 13 12:00:23 lb1 haproxy[1423]: Server be_shop/app2 is UP. 2 active and\n    0 backup servers online. 0 sessions requeued, 0 total in queue.\nNov 13 12:00:23 lb1 haproxy[1423]: Server be_shop/app3 is UP. 3 active and\n    0 backup servers online. 0 sessions requeued, 0 total in queue."
+        }
+      },
+      {
+        "title": "The fix: check only what is the server's own",
+        "subtitle": "What every server shares does not belong in /health",
+        "text": "A check that removes servers should test only what **one** server can get wrong by itself. Taking servers out cannot repair a problem they all share, so a shared problem must not take them out.\n\nThe team splits the question in two. `/health`, the one HAProxy calls, goes back to testing this server alone. The database test moves to a second address, `/health/deep`, which HAProxy never calls. The monitoring system calls it, compares the three servers and alerts a human. One server failing alone can be taken out. All three failing together means: leave them in and look at the database.\n\nAt the next database restart a third of the requests fail for 20 seconds, and product pages keep working.",
+        "facts": [
+          [
+            "/health (for HAProxy)",
+            "this server only"
+          ],
+          [
+            "/health/deep (for monitoring)",
+            "also the database: alerts, removes nothing"
+          ],
+          [
+            "One server fails alone",
+            "take it out"
+          ],
+          [
+            "All fail together",
+            "leave them in, fix what they share"
+          ]
+        ],
+        "callouts": {
+          "lb": "checks only what is each server's own",
+          "db": "watched by monitoring, not by /health"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app1"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 1: GET /health, which no longer asks the database"
+          },
+          {
+            "path": [
+              "app1",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 1 → HAProxy: 200 OK"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "app2"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 2: GET /products/42"
+          },
+          {
+            "path": [
+              "app2",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK (from memory)",
+            "kind": "response",
+            "info": "App server 2 → customer: 200 OK, the product page from its own memory"
+          }
+        ],
+        "artefact": {
+          "title": "src/health.js   (two questions, two addresses)",
+          "text": "app.get('/health', (req, res) => {       // HAProxy: this server only\n  res.sendStatus(200)\n})\n\napp.get('/health/deep', async (req, res) => {   // monitoring: alert only\n  try {\n    await db.query('SELECT 1')\n    res.sendStatus(200)\n  } catch (err) { res.sendStatus(503) }\n})"
+        }
+      }
+    ]
+  },
+  {
+    "id": "fast-checks-false-alarms",
+    "title": "Fast detection against false alarms",
+    "level": "associate",
+    "kind": "tradeoff",
+    "summary": "Checking every second and removing a server after one failed check finds a crash in a second. It also throws out servers that were only slow for a moment, and on a busy evening that empties the rotation.",
+    "overview": {
+      "text": "Six seconds of errors after a crash felt too long, so the team turned the dials: check every second, and take a server out after a **single** failed check.\n\nA crash is now noticed within a second. But a health check cannot tell *dead* from *slow for a moment*, and on a busy Friday evening the difference matters. This example shows what impatience costs, and what the survivors of a failover need.",
+      "facts": [
+        [
+          "Before",
+          "inter 2s fall 3: about 6 s to notice"
+        ],
+        [
+          "After",
+          "inter 1s fall 1: about 1 s to notice"
+        ],
+        [
+          "Friday evening",
+          "900 requests a second"
+        ],
+        [
+          "One server can answer",
+          "about 500 a second"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Six seconds felt too long",
+        "subtitle": "The team asks more often, and acts on the first failure",
+        "show": [
+          "client",
+          "lb",
+          "app1",
+          "app2",
+          "app3"
+        ],
+        "focus": [
+          "lb",
+          "app1",
+          "app2",
+          "app3"
+        ],
+        "text": "After the crash in the first example the team did the sum: about 500 lost requests in a 5 second gap. The gap is roughly interval × fall, so they shrink both numbers: `inter 1s` and `fall 1`. `default-server` sets them once for all three servers.\n\nThey test it by killing app server 2. One second later it is out of rotation. At 300 requests a second that is about 100 lost requests where there were 500.\n\nIt looks like a pure win. The test asked one question only: is a **dead** server found fast?",
+        "facts": [
+          [
+            "Interval",
+            "2 s → 1 s"
+          ],
+          [
+            "Fall",
+            "3 → 1"
+          ],
+          [
+            "Time to notice a crash",
+            "about 6 s → about 1 s"
+          ],
+          [
+            "Lost per crash, at 300 a second",
+            "about 500 → about 100"
+          ]
+        ],
+        "callouts": {
+          "lb": "asks every second, acts on one failure"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app1"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 1: GET /health, now every second"
+          },
+          {
+            "path": [
+              "app1",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 1 → HAProxy: 200 OK"
+          },
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health"
+          },
+          {
+            "path": [
+              "app2",
+              "lb"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 2 → HAProxy: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/haproxy/haproxy.cfg   (the impatient settings)",
+          "text": "backend be_shop\n    balance roundrobin\n    option httpchk GET /health\n    http-check expect status 200\n    option log-health-checks\n    default-server inter 1s fall 1 rise 2\n    server app1 10.0.1.11:3000 check\n    server app2 10.0.1.12:3000 check\n    server app3 10.0.1.13:3000 check"
+        }
+      },
+      {
+        "title": "A slow answer looks like a dead server",
+        "subtitle": "Friday, 20:00:06: app server 2 is busy for 1.4 seconds",
+        "focus": [
+          "lb",
+          "app2"
+        ],
+        "text": "Friday evening, 900 requests a second. A customer exports a year of orders. Building that file keeps app server 2's single Node.js thread busy for 1.4 seconds, and for that long it answers nothing, not even `/health`.\n\nThe check sent at 20:00:06 waits 1 second, the whole timeout (here the same as the interval), and counts as failed. With `fall 1` that is all it takes: HAProxy marks app server 2 **DOWN**. The server was never dead. It would have answered 0.4 seconds later.\n\nA health check sees only *answered in time* or *did not*. It cannot tell a crash from a pause. The patience in `fall 3` was what told them apart.",
+        "facts": [
+          [
+            "App server 2",
+            "busy for 1.4 s, then fine"
+          ],
+          [
+            "Check timeout",
+            "1 s"
+          ],
+          [
+            "Failed checks needed",
+            "1"
+          ],
+          [
+            "Result",
+            "a healthy server marked DOWN"
+          ]
+        ],
+        "callouts": {
+          "app2": "busy for 1.4 s: not dead",
+          "lb": "no answer within 1 s: marks it DOWN"
+        },
+        "badges": {
+          "app2": "DOWN, but alive"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health. No answer within 1 second",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/haproxy.log",
+          "text": "Nov 13 20:00:07 lb1 haproxy[1423]: Health check for server be_shop/app2\n    failed, reason: Layer7 timeout, check duration: 1001ms,\n    status: 0/2 DOWN.\nNov 13 20:00:07 lb1 haproxy[1423]: Server be_shop/app2 is DOWN. 2 active\n    and 0 backup servers left. 14 sessions active, 0 requeued, 0 remaining\n    in queue."
+        }
+      },
+      {
+        "title": "Flapping: out, in, out, in",
+        "subtitle": "20:00 to 20:04: every heavy request removes a server",
+        "focus": [
+          "lb",
+          "app1",
+          "app2",
+          "app3"
+        ],
+        "text": "Two seconds later app server 2 has passed two checks and is back. A minute after that another heavy request arrives, and it is out again. Then it is app server 3's turn. This is **flapping**: servers that go in and out of rotation without ever being broken.\n\nEach flap moves traffic. With three servers in rotation each one gets 300 requests a second. With two, each gets 450. Every false alarm pushes the other two servers from 60% to 90% of what they can answer, and back again two seconds later.\n\nNothing has failed yet. But the spare room that was meant for a real failure is now spent on false ones.",
+        "facts": [
+          [
+            "3 in rotation",
+            "300 a second each"
+          ],
+          [
+            "2 in rotation",
+            "450 a second each"
+          ],
+          [
+            "Room on one server",
+            "about 500 a second"
+          ],
+          [
+            "False alarms in 4 minutes",
+            "3"
+          ]
+        ],
+        "callouts": {
+          "app2": "out for 2 s, then back, again and again",
+          "app1": "jumps from 300 to 450 a second",
+          "app3": "jumps from 300 to 450 a second"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health"
+          },
+          {
+            "path": [
+              "app2",
+              "lb"
+            ],
+            "label": "200 OK: 2 of 2",
+            "kind": "response",
+            "info": "App server 2 → HAProxy: 200 OK. The second pass: back in rotation"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "app2"
+            ],
+            "label": "GET /orders/export",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 2: GET /orders/export, a heavy request"
+          },
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health. No answer within 1 second: out again",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "awk '/ is (UP|DOWN)/ {print $3,$6,$7,$8,$9}' /var/log/haproxy.log",
+          "text": "20:00:07 Server be_shop/app2 is DOWN.\n20:00:09 Server be_shop/app2 is UP.\n20:01:31 Server be_shop/app2 is DOWN.\n20:01:33 Server be_shop/app2 is UP.\n20:03:02 Server be_shop/app3 is DOWN.\n20:03:04 Server be_shop/app3 is UP."
+        }
+      },
+      {
+        "title": "A real crash, then a false alarm",
+        "subtitle": "20:04:10: app server 1 dies. 20:04:25: app server 2 pauses",
+        "focus": [
+          "client",
+          "lb",
+          "app1",
+          "app2",
+          "app3"
+        ],
+        "down": [
+          "app1"
+        ],
+        "text": "At 20:04:10 app server 1 really crashes. HAProxy takes it out within a second, as designed. Two servers now carry 450 requests a second each. That is what the third server was for: the shop can lose one.\n\nAt 20:04:25 app server 2 gets another heavy request, misses one check and is marked DOWN. It is a false alarm, but the traffic moves all the same. App server 3 now gets all 900 requests a second and can answer about 500.\n\nThe shop was sized to survive **one** failure. The impatient check has just supplied a second one.",
+        "facts": [
+          [
+            "App server 1",
+            "crashed: a real failure"
+          ],
+          [
+            "App server 2",
+            "paused: a false alarm"
+          ],
+          [
+            "App server 3 receives",
+            "900 a second"
+          ],
+          [
+            "App server 3 can answer",
+            "about 500 a second"
+          ]
+        ],
+        "callouts": {
+          "app1": "really dead",
+          "app2": "alive, marked DOWN after one slow check",
+          "app3": "900 a second on room for 500"
+        },
+        "badges": {
+          "app1": "DOWN",
+          "app2": "DOWN, but alive",
+          "lb": "1 of 3 in rotation"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "app3"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 3: GET /cart"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "app3"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 3: GET /products/42"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "app3"
+            ],
+            "label": "GET /checkout",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 3: GET /checkout. Every request goes here now"
+          },
+          {
+            "path": [
+              "app3",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK, but late",
+            "kind": "response",
+            "info": "App server 3 → customer: 200 OK, later and later as requests pile up"
+          }
+        ],
+        "artefact": {
+          "title": "grep 'is DOWN' /var/log/haproxy.log   (the last two lines)",
+          "text": "Nov 13 20:04:11 lb1 haproxy[1423]: Server be_shop/app1 is DOWN. 2 active\n    and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining\n    in queue.\nNov 13 20:04:26 lb1 haproxy[1423]: Server be_shop/app2 is DOWN. 1 active\n    and 0 backup servers left. 31 sessions active, 0 requeued, 0 remaining\n    in queue."
+        }
+      },
+      {
+        "title": "The last server falls, and the failure spreads",
+        "subtitle": "20:04:27: an overloaded server answers its check too late",
+        "down": [
+          "app1"
+        ],
+        "text": "App server 3 is not broken. It is **full**. Requests pile up inside it, every answer comes late, and that includes its answer to `/health`. The check sent at 20:04:26 gets no answer within a second, and one failed check is enough: HAProxy marks the last server DOWN. The whole shop answers `503`.\n\nA second later app server 2 has passed two checks and is back. It gets all 900 requests a second alone, is overwhelmed and fails its next check. Then app server 3 returns, and the same thing happens to it.\n\nThis is a failure that **spreads**: each server that falls adds its load to the ones left, which makes them fall too. Only one server ever broke.",
+        "facts": [
+          [
+            "In rotation",
+            "0 of 3"
+          ],
+          [
+            "Servers really broken",
+            "1"
+          ],
+          [
+            "Whoever returns first",
+            "gets all 900 a second alone"
+          ],
+          [
+            "Customers see",
+            "503 Service Unavailable"
+          ]
+        ],
+        "callouts": {
+          "app3": "full, so its check answer is late",
+          "lb": "no server left: answers 503 itself",
+          "app2": "comes back alone and is flooded"
+        },
+        "badges": {
+          "lb": "0 of 3 in rotation",
+          "app1": "DOWN",
+          "app2": "DOWN, but alive",
+          "app3": "DOWN, but alive"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app3"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 3: GET /health. The answer is late: the check fails",
+            "drop": true
+          },
+          {
+            "path": [
+              "client",
+              "lb"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → HAProxy: GET /cart. No server is in rotation",
+            "drop": true
+          },
+          {
+            "path": [
+              "lb",
+              "client"
+            ],
+            "label": "503 Service Unavailable",
+            "kind": "error",
+            "info": "HAProxy → customer: 503 Service Unavailable"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/haproxy.log",
+          "text": "Nov 13 20:04:27 lb1 haproxy[1423]: Health check for server be_shop/app3\n    failed, reason: Layer7 timeout, check duration: 1001ms,\n    status: 0/2 DOWN.\nNov 13 20:04:27 lb1 haproxy[1423]: Server be_shop/app3 is DOWN. 0 active\n    and 0 backup servers left. 212 sessions active, 0 requeued, 0\n    remaining in queue.\nNov 13 20:04:27 lb1 haproxy[1423]: backend be_shop has no server\n    available!"
+        }
+      },
+      {
+        "title": "Calmer settings, and a gentle return",
+        "subtitle": "Patience on the way out, proof and a slow start on the way in",
+        "focus": [
+          "lb",
+          "app2"
+        ],
+        "text": "The team goes back to **patient** numbers. `inter 2s fall 3`: a server must miss three checks in a row. `timeout check 1s` still gives each answer 1 second, so a 1.4 second pause costs one failed check. The next check passes and resets the count. Only a server that stays silent for about 6 seconds is taken out.\n\nComing back gets stricter. `rise 3` asks for three passes. `slowstart 30s` then raises the server's share of requests step by step over 30 seconds, so a server that returns is not handed a full share while it is still warming up.\n\nThe price is the old one: a real crash again costs about 6 seconds of errors on that server's share.",
+        "facts": [
+          [
+            "Out after",
+            "3 failed checks in a row: about 6 s"
+          ],
+          [
+            "A 1.4 s pause",
+            "1 failed check, then reset"
+          ],
+          [
+            "Back in after",
+            "3 passed checks"
+          ],
+          [
+            "Then",
+            "its share grows over 30 s (slowstart)"
+          ]
+        ],
+        "callouts": {
+          "lb": "one missed check: wait and ask again",
+          "app2": "back to a full share over 30 s"
+        },
+        "badges": {
+          "app2": "1 of 3 checks failed"
+        },
+        "packets": [
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health. No answer in time: one failed check",
+            "drop": true
+          },
+          {
+            "path": [
+              "lb",
+              "app2"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "HAProxy → app server 2: GET /health, two seconds later"
+          },
+          {
+            "path": [
+              "app2",
+              "lb"
+            ],
+            "label": "200 OK: count reset",
+            "kind": "response",
+            "info": "App server 2 → HAProxy: 200 OK. The failure count goes back to zero"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/haproxy/haproxy.cfg   (the calmer settings)",
+          "text": "backend be_shop\n    balance roundrobin\n    option httpchk GET /health\n    http-check expect status 200\n    option log-health-checks\n    timeout check 1s\n    default-server inter 2s fall 3 rise 3 slowstart 30s\n    server app1 10.0.1.11:3000 check\n    server app2 10.0.1.12:3000 check\n    server app3 10.0.1.13:3000 check"
+        }
+      },
+      {
+        "title": "Choosing the numbers",
+        "subtitle": "Speed, false alarms, and room to fail over",
+        "text": "Detection time is a budget of roughly interval × fall. Spend less and a real crash hurts for a shorter time. Spend too little and the check starts to remove healthy servers, which can do more damage than the crash.\n\nA common rule: a timeout well above the slowest normal answer, a `fall` of 2 or 3 so that one bad moment is forgiven, and a `rise` that makes a returning server prove itself.\n\nThen do the sum for the survivors. A peak of 900 requests a second on servers that answer 500 needs two servers, so run three: one may fail. If two may fail at once, or a deploy takes one out while another crashes, run four. Failover moves load. It never removes it.",
+        "facts": [
+          [
+            "Faster checks",
+            "shorter gap, more false alarms"
+          ],
+          [
+            "Slower checks",
+            "longer gap, fewer false alarms"
+          ],
+          [
+            "Peak 900 a second, 500 per server",
+            "2 needed, run 3"
+          ],
+          [
+            "With one server out",
+            "450 each: 90% full"
+          ]
+        ],
+        "callouts": {
+          "lb": "patient out, careful back in",
+          "app1": "three servers: one may fail"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "lb",
+              "app1"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 1: GET /cart"
+          },
+          {
+            "path": [
+              "app1",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 1 → customer: 200 OK, the cart"
+          },
+          {
+            "path": [
+              "client",
+              "lb",
+              "app2"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → HAProxy → app server 2: GET /products/42"
+          },
+          {
+            "path": [
+              "app2",
+              "lb",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App server 2 → customer: 200 OK, the product page"
+          }
+        ]
+      }
+    ]
+  }
+]

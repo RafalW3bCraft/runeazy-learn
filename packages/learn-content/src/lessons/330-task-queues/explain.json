@@ -1,0 +1,693 @@
+[
+  {
+    "kind": "storyboard",
+    "title": "One refund, done in the background",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "customer",
+          "label": "Customer",
+          "shape": "user",
+          "at": [
+            80,
+            200
+          ],
+          "small": [
+            45,
+            165
+          ],
+          "detail": "Asks for a refund."
+        },
+        {
+          "id": "api",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            270,
+            90
+          ],
+          "small": [
+            140,
+            80
+          ],
+          "detail": "InsertTx."
+        },
+        {
+          "id": "postgres",
+          "label": "PostgreSQL",
+          "shape": "database",
+          "at": [
+            430,
+            260
+          ],
+          "small": [
+            215,
+            230
+          ],
+          "detail": "river_job table."
+        },
+        {
+          "id": "workers",
+          "label": "River workers",
+          "shape": "queue",
+          "at": [
+            620,
+            90
+          ],
+          "small": [
+            300,
+            80
+          ],
+          "detail": "Claim and run."
+        },
+        {
+          "id": "stripe",
+          "label": "Stripe",
+          "shape": "service",
+          "at": [
+            820,
+            200
+          ],
+          "small": [
+            360,
+            165
+          ],
+          "detail": "POST /v1/refunds."
+        },
+        {
+          "id": "riverui",
+          "label": "River UI",
+          "shape": "service",
+          "at": [
+            220,
+            330
+          ],
+          "small": [
+            110,
+            260
+          ],
+          "detail": "Jobs by state."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Ask for a refund",
+        "say": "The customer asks for a refund of order 5521. The API writes the refund and a refund_order job in one transaction and answers 202.",
+        "moves": [
+          {
+            "from": "customer",
+            "to": "api",
+            "label": "POST refund"
+          },
+          {
+            "from": "api",
+            "to": "postgres",
+            "label": "INSERT x2",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "A worker claims it",
+        "say": "A River worker fetches available jobs with FOR UPDATE SKIP LOCKED. Job 8812 becomes running, attempt 1.",
+        "moves": [
+          {
+            "from": "workers",
+            "to": "postgres",
+            "label": "fetch"
+          },
+          {
+            "from": "postgres",
+            "to": "workers",
+            "label": "job 8812",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "Stripe fails, the job waits",
+        "say": "The call to Stripe times out 3 times. Each error marks the job retryable and pushes scheduled_at out by attempt^4 seconds: 1, 16, 81.",
+        "moves": [
+          {
+            "from": "workers",
+            "to": "stripe",
+            "label": "timeout",
+            "tone": "bad"
+          },
+          {
+            "from": "workers",
+            "to": "postgres",
+            "label": "retryable",
+            "tone": "slow"
+          }
+        ]
+      },
+      {
+        "title": "Attempt 4 succeeds",
+        "say": "On attempt 4 Stripe returns the refund. The worker marks the job completed: that row update is the acknowledgement.",
+        "moves": [
+          {
+            "from": "workers",
+            "to": "stripe",
+            "label": "200",
+            "tone": "ok"
+          },
+          {
+            "from": "workers",
+            "to": "postgres",
+            "label": "completed",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Retry wait",
+          "value": "1 + 16 + 81 = 98 s"
+        }
+      }
+    ],
+    "idea": "overview"
+  },
+  {
+    "kind": "storyboard",
+    "title": "The job commits with its data",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "customer",
+          "label": "Customer",
+          "shape": "user",
+          "at": [
+            80,
+            200
+          ],
+          "small": [
+            45,
+            165
+          ],
+          "detail": "Asks for a refund."
+        },
+        {
+          "id": "api",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            270,
+            90
+          ],
+          "small": [
+            140,
+            80
+          ],
+          "detail": "InsertTx."
+        },
+        {
+          "id": "postgres",
+          "label": "PostgreSQL",
+          "shape": "database",
+          "at": [
+            430,
+            260
+          ],
+          "small": [
+            215,
+            230
+          ],
+          "detail": "river_job table."
+        },
+        {
+          "id": "workers",
+          "label": "River workers",
+          "shape": "queue",
+          "at": [
+            620,
+            90
+          ],
+          "small": [
+            300,
+            80
+          ],
+          "detail": "Claim and run."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "One transaction",
+        "say": "BEGIN, INSERT the refund row, InsertTx the refund_order job on the same transaction, COMMIT.",
+        "moves": [
+          {
+            "from": "api",
+            "to": "postgres",
+            "label": "BEGIN",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "Invisible until COMMIT",
+        "say": "Until the commit, no worker can see the job row. A job can never run before the refund it pays exists.",
+        "states": {
+          "postgres": {
+            "text": "uncommitted",
+            "tone": "slow"
+          }
+        }
+      },
+      {
+        "title": "Rollback takes both",
+        "say": "If the refund insert fails a check and the transaction rolls back, the job row goes with it. There is no orphan job and no refund without one.",
+        "states": {
+          "postgres": {
+            "text": "both or none",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "Committed and woken",
+        "say": "After COMMIT, River sends a NOTIFY so idle workers fetch at once; they also poll every second as a fallback.",
+        "moves": [
+          {
+            "from": "postgres",
+            "to": "workers",
+            "label": "NOTIFY",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Dual write",
+          "value": "none: one commit"
+        }
+      }
+    ],
+    "idea": "enqueue-in-the-same-transaction"
+  },
+  {
+    "kind": "storyboard",
+    "title": "Two workers, never the same job",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "postgres",
+          "label": "PostgreSQL",
+          "shape": "database",
+          "at": [
+            430,
+            260
+          ],
+          "small": [
+            215,
+            230
+          ],
+          "detail": "river_job table."
+        },
+        {
+          "id": "workers",
+          "label": "River workers",
+          "shape": "queue",
+          "at": [
+            620,
+            90
+          ],
+          "small": [
+            300,
+            80
+          ],
+          "detail": "Claim and run."
+        },
+        {
+          "id": "w2",
+          "label": "Worker 2",
+          "shape": "queue",
+          "at": [
+            620,
+            320
+          ],
+          "small": [
+            300,
+            250
+          ],
+          "detail": "Another process."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Both fetch at once",
+        "say": "Two worker processes run the same fetch query at the same moment.",
+        "moves": [
+          {
+            "from": "workers",
+            "to": "postgres",
+            "label": "fetch"
+          },
+          {
+            "from": "w2",
+            "to": "postgres",
+            "label": "fetch"
+          }
+        ]
+      },
+      {
+        "title": "The first locks the row",
+        "say": "Worker 1 locks job 8812’s row with FOR UPDATE and sets it running, attempt + 1.",
+        "states": {
+          "postgres": {
+            "text": "8812 locked",
+            "tone": "now"
+          }
+        },
+        "moves": [
+          {
+            "from": "postgres",
+            "to": "workers",
+            "label": "job 8812",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "The second skips it",
+        "say": "SKIP LOCKED makes worker 2 pass over the locked row instead of waiting on it. It takes job 8813, the next available one.",
+        "moves": [
+          {
+            "from": "postgres",
+            "to": "w2",
+            "label": "job 8813",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "Done is the ack",
+        "say": "Each worker records the outcome on its own row: completed, retryable or discarded. No separate broker holds delivery state.",
+        "moves": [
+          {
+            "from": "workers",
+            "to": "postgres",
+            "label": "completed",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Each job runs on",
+          "value": "one worker at a time"
+        }
+      }
+    ],
+    "idea": "claim-jobs-with-skip-locked"
+  },
+  {
+    "idea": "retry-with-quartic-backoff",
+    "kind": "grid",
+    "title": "River’s default retry schedule",
+    "setup": {
+      "cols": [
+        "wait after (s)",
+        "total (s)",
+        "total"
+      ],
+      "rows": [
+        "1",
+        "2",
+        "3",
+        "5",
+        "10",
+        "24"
+      ],
+      "rowHeading": "error no."
+    },
+    "steps": [
+      {
+        "say": "Count the errors a job has had so far.",
+        "cells": [
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "errors"
+      },
+      {
+        "say": "After error n, River waits n^4 seconds before the next attempt, give or take 10% jitter.",
+        "cells": [
+          [
+            "1",
+            "",
+            ""
+          ],
+          [
+            "16",
+            "",
+            ""
+          ],
+          [
+            "81",
+            "",
+            ""
+          ],
+          [
+            "625",
+            "",
+            ""
+          ],
+          [
+            "10,000",
+            "",
+            ""
+          ],
+          [
+            "331,776",
+            "",
+            ""
+          ]
+        ],
+        "note": "n^4"
+      },
+      {
+        "say": "Add them up to see how long the job has been retrying.",
+        "cells": [
+          [
+            "1",
+            "1",
+            ""
+          ],
+          [
+            "16",
+            "17",
+            ""
+          ],
+          [
+            "81",
+            "98",
+            ""
+          ],
+          [
+            "625",
+            "979",
+            ""
+          ],
+          [
+            "10,000",
+            "25,333",
+            ""
+          ],
+          [
+            "331,776",
+            "1,763,020",
+            ""
+          ]
+        ],
+        "note": "running total"
+      },
+      {
+        "say": "After 24 errors the 25th and last attempt runs about 20d 9h in: River’s “about three weeks”. Early retries are quick; late ones give a long outage time to end.",
+        "cells": [
+          [
+            "1",
+            "1",
+            "1s"
+          ],
+          [
+            "16",
+            "17",
+            "17s"
+          ],
+          [
+            "81",
+            "98",
+            "1m 38s"
+          ],
+          [
+            "625",
+            "979",
+            "16m 19s"
+          ],
+          [
+            "10,000",
+            "25,333",
+            "7h 2m"
+          ],
+          [
+            "331,776",
+            "1,763,020",
+            "20d 9h"
+          ]
+        ],
+        "note": "about 3 weeks"
+      }
+    ]
+  },
+  {
+    "kind": "storyboard",
+    "title": "Stuck jobs come back, dead ones are kept",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "postgres",
+          "label": "PostgreSQL",
+          "shape": "database",
+          "at": [
+            430,
+            260
+          ],
+          "small": [
+            215,
+            230
+          ],
+          "detail": "river_job table."
+        },
+        {
+          "id": "workers",
+          "label": "River workers",
+          "shape": "queue",
+          "at": [
+            620,
+            90
+          ],
+          "small": [
+            300,
+            80
+          ],
+          "detail": "Claim and run."
+        },
+        {
+          "id": "riverui",
+          "label": "River UI",
+          "shape": "service",
+          "at": [
+            220,
+            330
+          ],
+          "small": [
+            110,
+            260
+          ],
+          "detail": "Jobs by state."
+        },
+        {
+          "id": "stripe",
+          "label": "Stripe",
+          "shape": "service",
+          "at": [
+            820,
+            200
+          ],
+          "small": [
+            360,
+            165
+          ],
+          "detail": "POST /v1/refunds."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "A worker dies mid-job",
+        "say": "The pod running job 8790 is OOM-killed. Its row still says running, and nothing will finish it.",
+        "states": {
+          "workers": {
+            "text": "killed",
+            "tone": "bad"
+          },
+          "postgres": {
+            "text": "8790 running",
+            "tone": "slow"
+          }
+        }
+      },
+      {
+        "title": "The rescuer",
+        "say": "River’s elected leader runs the rescuer. A job running longer than 1 hour is set retryable, so another worker picks it up.",
+        "moves": [
+          {
+            "from": "workers",
+            "to": "postgres",
+            "label": "rescue",
+            "tone": "slow"
+          }
+        ]
+      },
+      {
+        "title": "Same key, same refund",
+        "say": "If the dead worker had already reached Stripe, the retry sends the same Idempotency-Key and Stripe returns the first refund instead of making a second.",
+        "moves": [
+          {
+            "from": "workers",
+            "to": "stripe",
+            "label": "same key",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "Last attempt fails: discarded",
+        "say": "A job whose final allowed attempt fails is discarded, with every error kept on the row. River UI lists it; an operator fixes the cause and retries it.",
+        "moves": [
+          {
+            "from": "riverui",
+            "to": "postgres",
+            "label": "discarded",
+            "tone": "bad"
+          }
+        ],
+        "result": {
+          "label": "Discarded jobs kept",
+          "value": "7 days"
+        }
+      }
+    ],
+    "idea": "rescue-stuck-jobs-discard-dead-ones"
+  }
+]

@@ -1,0 +1,250 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Authentication: who is calling?",
+        "subtitle": "The gateway reads the signed token and knows it is Ana.",
+        "focus": ["app", "gateway", "orders"],
+        "callouts": { "gateway": "token valid: the caller is Ana" },
+        "packets": [
+          { "path": ["app", "gateway"], "label": "GET /v1/orders/1001 + Bearer", "kind": "request", "info": "Ana's app asks for order 1001 and sends her access token." },
+          { "path": ["gateway", "orders"], "label": "GET /v1/orders/1001", "kind": "request", "info": "The token is good, so the gateway passes the request on." }
+        ]
+      },
+      {
+        "title": "Authorisation: may Ana read this order?",
+        "subtitle": "A separate check, made where the orders live.",
+        "focus": ["gateway", "orders", "db"],
+        "callouts": { "orders": "owner of 1001 = caller? yes" },
+        "packets": [
+          { "path": ["orders", "db"], "label": "SELECT … WHERE id = 1001", "kind": "request", "info": "The order API reads order 1001, with the customer it belongs to." },
+          { "path": ["db", "orders"], "label": "1 row · customer_id = Ana", "kind": "response", "info": "Order 1001 belongs to Ana, and Ana is the caller." },
+          { "path": ["orders", "gateway", "app"], "label": "200 OK · order 1001", "kind": "response", "info": "Both questions are answered yes, so Ana gets her order." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "401 and 403",
+    "steps": [
+      {
+        "title": "401: I do not know who you are",
+        "subtitle": "No token, so the gateway refuses before any service is asked.",
+        "focus": ["app", "gateway", "orders"],
+        "callouts": { "gateway": "no token: 401, nothing goes further" },
+        "badges": { "orders": "never sees the request" },
+        "packets": [
+          { "path": ["app", "gateway"], "label": "GET /v1/orders/1001", "kind": "request", "info": "The app asks for an order before anyone has signed in." },
+          { "path": ["gateway", "app"], "label": "401 Jwt is missing", "kind": "error", "info": "401 Unauthorized: the gateway cannot tell who is calling." }
+        ]
+      },
+      {
+        "title": "403: I know you, and you may not",
+        "subtitle": "Ben is signed in, but order 1001 is Ana's.",
+        "badges": { "attacker": "Ben, signed in" },
+        "callouts": { "gateway": "Ben's token is valid: passes it on", "orders": "order 1001 is Ana's: 403" },
+        "packets": [
+          { "path": ["attacker", "gateway", "orders"], "label": "GET /v1/orders/1001", "kind": "request", "info": "Ben asks for Ana's order with his own valid token." },
+          { "path": ["orders", "db", "orders"], "label": "1 row · Ana's order", "kind": "response", "info": "The order API finds that the order belongs to someone else." },
+          { "path": ["orders", "gateway", "attacker"], "label": "403 Forbidden", "kind": "error", "info": "403: the caller is known and is not allowed. Only the order API can say this." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Server-side session",
+    "steps": [
+      {
+        "title": "A random id in a cookie, looked up each time",
+        "subtitle": "The id means nothing by itself: every request costs one lookup.",
+        "show": ["browser", "sessions"],
+        "focus": ["browser", "gateway", "orders", "sessions"],
+        "callouts": { "browser": "cookie: HttpOnly and Secure", "sessions": "session id → customer" },
+        "packets": [
+          { "path": ["browser", "gateway", "orders"], "label": "GET /v1/orders/1001 + cookie", "kind": "request", "info": "The website sends the session cookie with every request." },
+          { "path": ["orders", "sessions"], "label": "GET sess:Q2hhcmxp…", "kind": "request", "info": "The order API asks Redis who this session id belongs to." },
+          { "path": ["sessions", "orders"], "label": "Ana's customer id", "kind": "response", "info": "The session belongs to Ana." },
+          { "path": ["orders", "gateway", "browser"], "label": "200 OK · order 1001", "kind": "response", "info": "Ana owns order 1001, so she gets it." }
+        ]
+      },
+      {
+        "title": "Delete the entry: signed out at once",
+        "subtitle": "The very next request finds nothing in the store.",
+        "focus": ["browser", "gateway", "orders", "sessions"],
+        "callouts": { "sessions": "entry gone" },
+        "packets": [
+          { "path": ["orders", "sessions"], "label": "DEL sess:Q2hhcmxp…", "kind": "internal", "info": "Signing Ana out is one delete in Redis." },
+          { "path": ["browser", "gateway", "orders"], "label": "GET /v1/orders/1001 + cookie", "kind": "request", "info": "The browser still sends the old cookie." },
+          { "path": ["orders", "sessions", "orders"], "label": "(nil)", "kind": "error", "info": "The lookup finds nothing: the session no longer exists." },
+          { "path": ["orders", "gateway", "browser"], "label": "401 Unauthorized", "kind": "error", "info": "The request is refused. The cookie stopped working the moment the entry went." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Signed token (JWT)",
+    "steps": [
+      {
+        "title": "The auth server signs the claims",
+        "subtitle": "The token itself says who it is about and when it expires.",
+        "focus": ["app", "auth"],
+        "callouts": { "auth": "signs with its private key (RS256)", "app": "sub Ana · aud orders-api · exp 12:05:09" },
+        "packets": [
+          { "path": ["app", "auth"], "label": "POST /token", "kind": "request", "info": "After Ana signs in, the app asks Keycloak for a token." },
+          { "path": ["auth", "app"], "label": "header.payload.signature", "kind": "response", "info": "A JWT: three parts. The payload holds the claims iss, sub, aud, exp and iat." }
+        ]
+      },
+      {
+        "title": "The gateway checks it with no lookup",
+        "subtitle": "It needs only the auth server's public key.",
+        "focus": ["app", "gateway", "auth", "orders"],
+        "callouts": { "gateway": "signature, exp, aud: all good" },
+        "badges": { "auth": "not asked" },
+        "packets": [
+          { "path": ["app", "gateway"], "label": "GET /v1/orders/1001 + Bearer", "kind": "request", "info": "The app sends the token in the Authorization header." },
+          { "path": ["gateway", "orders"], "label": "GET /v1/orders/1001", "kind": "request", "info": "The gateway checks the signature by itself and passes the request on." },
+          { "path": ["orders", "gateway", "app"], "label": "200 OK · order 1001", "kind": "response", "info": "Keycloak was not called once for this request." }
+        ]
+      },
+      {
+        "title": "Change one claim and the signature breaks",
+        "subtitle": "Anyone can read the payload. Nobody can alter it unnoticed.",
+        "focus": ["attacker", "gateway", "orders"],
+        "callouts": { "attacker": "edits sub to Ana's id", "gateway": "signature does not match: 401" },
+        "badges": { "orders": "never sees the request" },
+        "packets": [
+          { "path": ["attacker", "gateway"], "label": "GET /v1/orders/1001 + Bearer", "kind": "request", "info": "Ben changes the sub in his own token and sends it." },
+          { "path": ["gateway", "attacker"], "label": "401 Unauthorized", "kind": "error", "info": "The signature no longer fits the payload, so the token counts as forged." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Lifetime and refresh tokens",
+    "steps": [
+      {
+        "title": "A 12-hour token outlives the sign-out",
+        "subtitle": "Ana is signed out at 09:40. Her stolen token works until 21:10.",
+        "badges": { "auth": "Ana: signed out 09:40", "attacker": "token valid to 21:10" },
+        "callouts": { "gateway": "signature still good: 200", "auth": "knows Ana signed out, is never asked" },
+        "packets": [
+          { "path": ["attacker", "gateway"], "label": "GET /v1/orders + Ana's token", "kind": "request", "info": "The attacker uses Ana's stolen access token after she was signed out." },
+          { "path": ["gateway", "orders"], "label": "GET /v1/orders", "kind": "request", "info": "Signature, aud and exp are still fine, so the gateway lets it through." },
+          { "path": ["orders", "gateway", "attacker"], "label": "200 OK · Ana's orders", "kind": "response", "info": "Nothing in the token changed, so nothing refuses it." }
+        ]
+      },
+      {
+        "title": "Short tokens: 5 minutes, then a refresh",
+        "subtitle": "Each refresh is a call to the auth server, which can say no.",
+        "focus": ["app", "auth", "gateway"],
+        "callouts": { "auth": "every refresh: is the session alive?", "app": "refreshes every 5 minutes" },
+        "packets": [
+          { "path": ["app", "auth"], "label": "grant_type=refresh_token", "kind": "request", "info": "The access token has expired, so the app presents its refresh token." },
+          { "path": ["auth", "app"], "label": "200 · expires_in 300", "kind": "response", "info": "The session is alive: a new access token for 300 seconds." }
+        ]
+      },
+      {
+        "title": "After sign-out, the refresh is refused",
+        "subtitle": "A stolen access token now dies within 5 minutes.",
+        "badges": { "auth": "Ana: signed out", "attacker": "stolen token: expired" },
+        "callouts": { "auth": "Ana's sessions: gone" },
+        "packets": [
+          { "path": ["app", "auth"], "label": "POST /token refresh_token", "kind": "request", "info": "Ana's app presents the refresh token of the session that support ended." },
+          { "path": ["auth", "app"], "label": "400 invalid_grant", "kind": "error", "info": "Keycloak says no: that session is gone. Ana signs in again." },
+          { "path": ["attacker", "gateway"], "label": "GET /v1/orders + Ana's token", "kind": "request", "info": "The attacker tries the stolen access token once its 5 minutes are over." },
+          { "path": ["gateway", "attacker"], "label": "401 Jwt is expired", "kind": "error", "info": "Its exp has passed, and the attacker cannot get a new one." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "OAuth 2.0 with PKCE",
+    "steps": [
+      {
+        "title": "The app sends a hash and gets a code",
+        "subtitle": "Ana types her password into Keycloak, never into the app.",
+        "focus": ["app", "auth"],
+        "callouts": { "app": "keeps the verifier, sends its hash", "auth": "shows the sign-in page" },
+        "packets": [
+          { "path": ["app", "auth"], "label": "GET …/auth?code_challenge=…", "kind": "request", "info": "The app opens the sign-in page and sends the SHA-256 hash of its code_verifier." },
+          { "path": ["auth", "app"], "label": "302 → redirect_uri?code=…", "kind": "response", "info": "Ana signed in. Keycloak sends back a one-time authorization code." }
+        ]
+      },
+      {
+        "title": "Swap the code, and show the verifier",
+        "subtitle": "A stolen code is useless without the verifier behind the hash.",
+        "focus": ["app", "auth", "attacker"],
+        "callouts": { "auth": "hash of the verifier = the challenge", "attacker": "a stolen code, no verifier: refused" },
+        "packets": [
+          { "path": ["app", "auth"], "label": "POST /token + code_verifier", "kind": "request", "info": "The app swaps the code for tokens and proves itself with the code_verifier." },
+          { "path": ["auth", "app"], "label": "200 access + refresh token", "kind": "response", "info": "The hash matches: an access token for 300 s and a refresh token." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Object-level authorisation",
+    "steps": [
+      {
+        "title": "No owner check: change the id, read the order",
+        "subtitle": "Ben's token is valid. Nobody asks whether order 1001 is his.",
+        "badges": { "attacker": "Ben, signed in", "orders": "no owner check" },
+        "callouts": { "attacker": "Ben's own token, Ana's order id", "orders": "never asked: is 1001 Ben's?" },
+        "packets": [
+          { "path": ["attacker", "gateway", "orders"], "label": "GET /v1/orders/1001", "kind": "request", "info": "Ben changes /v1/orders/1002 to /v1/orders/1001. The gateway sees a valid token." },
+          { "path": ["orders", "db"], "label": "SELECT … WHERE id = 1001", "kind": "request", "info": "The order API finds the order by its id, and nothing more." },
+          { "path": ["db", "orders"], "label": "1 row · Ana's order", "kind": "response", "info": "The row says the order is Ana's. The handler does not look." },
+          { "path": ["orders", "gateway", "attacker"], "label": "200 OK · Ana's address", "kind": "response", "info": "Ben reads Ana's order. Every check that existed passed." }
+        ]
+      },
+      {
+        "title": "A loop reads the whole table",
+        "subtitle": "One valid token, every id from 1 to 9000, and no error anywhere.",
+        "badges": { "attacker": "8,412 orders read", "gateway": "token valid · 200" },
+        "packets": [
+          { "path": ["attacker", "gateway", "orders"], "label": "GET /v1/orders/3117", "kind": "request", "info": "The next id in Ben's script." },
+          { "path": ["orders", "gateway", "attacker"], "label": "200 OK · order 3117", "kind": "response", "info": "Another customer's order, saved to a file." }
+        ]
+      },
+      {
+        "title": "The fix: owner = caller, or 403",
+        "subtitle": "The handler compares the order's customer_id with the token's sub.",
+        "focus": ["attacker", "gateway", "orders", "db"],
+        "callouts": { "orders": "order 1001 is Ana's: 403", "db": "customer_id decides, not the URL" },
+        "packets": [
+          { "path": ["attacker", "gateway", "orders"], "label": "GET /v1/orders/1001", "kind": "request", "info": "The same request, with the same valid token." },
+          { "path": ["orders", "db", "orders"], "label": "customer_id = Ana", "kind": "response", "info": "The order API reads the owner and compares it with the caller: Ben." },
+          { "path": ["orders", "gateway", "attacker"], "label": "403 Forbidden", "kind": "error", "info": "Not the owner, so the answer is no." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Where each check lives",
+    "steps": [
+      {
+        "title": "The gateway: bad tokens, once for all",
+        "subtitle": "No service behind it has to check a signature or an expiry.",
+        "focus": ["app", "gateway", "orders"],
+        "callouts": { "gateway": "checks every token, for every service" },
+        "badges": { "orders": "never sees the request" },
+        "packets": [
+          { "path": ["app", "gateway"], "label": "GET /v1/orders/1001 + Bearer", "kind": "request", "info": "Ana's app sends a token whose exp passed a minute ago." },
+          { "path": ["gateway", "app"], "label": "401 Jwt is expired", "kind": "error", "info": "The gateway refuses it. The order API does no work for it." }
+        ]
+      },
+      {
+        "title": "The service: its own objects, against sub",
+        "subtitle": "Only the order API knows who owns which order.",
+        "focus": ["gateway", "orders", "db"],
+        "callouts": { "gateway": "passes the claims on in a header", "orders": "compares sub with customer_id", "db": "customer_id on every order row" },
+        "packets": [
+          { "path": ["gateway", "orders"], "label": "GET … + x-jwt-payload", "kind": "request", "info": "With a fresh token the request goes on, and the claims travel with it." },
+          { "path": ["orders", "db", "orders"], "label": "customer_id = Ana", "kind": "response", "info": "The order API reads the order's owner. The gateway could not know this." },
+          { "path": ["orders", "gateway", "app"], "label": "200 OK · order 1001", "kind": "response", "info": "The sub in the token is Ana, the owner is Ana: allowed." }
+        ]
+      }
+    ]
+  }
+]

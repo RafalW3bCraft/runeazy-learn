@@ -1,0 +1,109 @@
+[
+  {
+    "do": [
+      "Press play and watch the shop with a **Static list of addresses**: nothing to change yet."
+    ],
+    "watch": ["Failed orders / s", "Plaintext calls", "Canary share"],
+    "see": [
+      "Calls go from the **CHECKOUT SERVICE** straight to an **INVENTORY** instance and a **PAYMENT** instance, and green answers come back.",
+      "Every 5 seconds **CONSUL** sends a pink health check to each instance.",
+      "Nothing moves, so the list is right: **Failed orders / s** stays at 0.",
+      "**Plaintext calls** is 100%.",
+      "The **PAYMENT v2 CANARY** gets about one payment call in three: **Canary share** is near 33%, whatever the **Canary split** slider says."
+    ],
+    "why": "The addresses were written into the checkout service's config at deploy time, and as long as no instance moves they stay right. The client opens its own plain connections and balances by count, so three payment instances get a third each, canary or not.",
+    "wait": 10,
+    "idea": "Why discovery",
+    "expect": [
+      { "stat": "Failed orders / s", "node": "checkout", "goes": "zero" },
+      { "stat": "Plaintext calls", "node": "checkout", "goes": "above", "value": 90 },
+      { "stat": "Canary share", "node": "pay3", "goes": "above", "value": 10 },
+      { "stat": "Canary share", "node": "pay3", "goes": "below", "value": 60 }
+    ]
+  },
+  {
+    "do": [
+      "Drag **Instance churn** to 6 a minute."
+    ],
+    "watch": ["Dead-address calls / s", "Failed orders / s", "Order p99", "Discovery lag"],
+    "see": [
+      "About every 10 seconds one instance deregisters, drains for 2 seconds and is replaced by a new one on a new IP.",
+      "Calls now go to addresses where nothing answers and flash red: **Dead-address calls / s** and **Failed orders / s** on the **CHECKOUT SERVICE** climb.",
+      "**Order p99** jumps from under 100 ms to 1000 ms, the client's connect timeout.",
+      "**Discovery lag** on **CONSUL** climbs and keeps climbing."
+    ],
+    "why": "The static list never changes. Consul knows about every replacement within a second, but nobody asks it: the list will never catch up, and each replaced instance is one more address in the list where nothing answers.",
+    "wait": 30,
+    "idea": "Why discovery",
+    "expect": [
+      { "stat": "Dead-address calls / s", "node": "checkout", "goes": "up" },
+      { "stat": "Failed orders / s", "node": "checkout", "goes": "above", "value": 0.3 },
+      { "stat": "Order p99", "node": "checkout", "goes": "above", "value": 500 },
+      { "stat": "Discovery lag", "node": "consul", "goes": "up" }
+    ]
+  },
+  {
+    "do": [
+      "Set **Discovery** to **DNS, TTL 30 s**, keeping the churn."
+    ],
+    "watch": ["Discovery lag", "Failed orders / s", "DNS lookups / s"],
+    "see": [
+      "The checkout service now looks names up in Consul's DNS (purple) and caches each answer for 30 seconds.",
+      "Failures come in bursts: after each replacement, the cached old address fails until the cache expires.",
+      "Then the errors stop until the next one.",
+      "**Discovery lag** settles between about 5 and 15 s, far better than the static list and still seconds of failed orders after every deploy step."
+    ],
+    "why": "Consul's DNS answers only with passing instances, so every fresh lookup is right. The cache is what goes stale: a replaced instance stays in it until the answer's TTL runs out, and a new one gets no calls until then.",
+    "then": "A shorter TTL shrinks the bursts and multiplies the lookups. Some clients ignore the TTL and keep an answer for the life of the process, which makes DNS as bad as the static list.",
+    "wait": 40,
+    "idea": "DNS and its TTL",
+    "expect": [
+      { "stat": "Discovery lag", "node": "consul", "goes": "above", "value": 4 }
+    ]
+  },
+  {
+    "do": [
+      "Set **Discovery** to **Registry with health checks**.",
+      "Click **INVENTORY 2** and press **Simulate failure**."
+    ],
+    "watch": ["Discovery lag", "Failed orders / s", "Healthy instances"],
+    "see": [
+      "The checkout service now holds a watch on Consul and gets each change within about a second.",
+      "Churn causes no failures at all: after about 30 seconds **Discovery lag** on **CONSUL** is about 1 s and **Failed orders / s** is 0.",
+      "The crash is different: calls to **INVENTORY 2** fail until two health checks have failed, 5 to 10 seconds, and **Healthy instances** drops."
+    ],
+    "why": "A replacement deregisters before it drains, so the caller drops the old address while it still answers. A crashed process deregisters nothing: only the registry's health check can notice it, and that takes as long as the check interval times the failures it waits for.",
+    "wait": 30,
+    "idea": "Service registry",
+    "expect": [
+      { "stat": "Discovery lag", "node": "consul", "goes": "below", "value": 2 },
+      { "stat": "Failed orders / s", "node": "checkout", "goes": "below", "value": 0.5 }
+    ]
+  },
+  {
+    "do": [
+      "Set **Discovery** to **Service mesh (Envoy sidecar)**.",
+      "Bring **INVENTORY 2** back and set **Canary split** to 5%.",
+      "Fail **INVENTORY 1**."
+    ],
+    "watch": ["Plaintext calls", "Retried calls", "Canary share", "Added by sidecars"],
+    "see": [
+      "Calls now go through the **ENVOY SIDECAR** in blue: **Plaintext calls** falls to 0%.",
+      "Calls to the crashed instance fail, and Envoy sends each one again, in orange, to another instance: **Retried calls** climbs.",
+      "After 3 failures in a row the host is ejected, and **Failed orders / s** is 0 once **INVENTORY 2** is back in rotation.",
+      "**Canary share** falls to about 5%.",
+      "The price shows on the sidecar: **Added by sidecars** is about 1.8 ms at p99."
+    ],
+    "why": "The checkout service's code did not change: it calls its sidecar on localhost. The sidecar does mTLS, retries on another host within the retry budget, ejects the failing host before the health check would, and follows the route's weights rather than the number of instances.",
+    "then": "Turn off **mTLS between services** and **Plaintext calls** goes back to 100%. Drag **Retry budget** to 0 and fail an instance again: now every call to it fails an order.",
+    "wait": 20,
+    "idea": "Retries, timeouts, ejection",
+    "expect": [
+      { "stat": "Plaintext calls", "node": "checkout", "goes": "below", "value": 10 },
+      { "stat": "Retried calls", "node": "envoy", "goes": "up" },
+      { "stat": "Canary share", "node": "pay3", "goes": "below", "value": 15 },
+      { "stat": "Added by sidecars", "node": "envoy", "goes": "above", "value": 1 },
+      { "stat": "Failed orders / s", "node": "checkout", "goes": "below", "value": 0.5 }
+    ]
+  }
+]

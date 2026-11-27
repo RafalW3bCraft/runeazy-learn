@@ -1,0 +1,336 @@
+[
+  {
+    "id": "nginx-upstream",
+    "part": "nginx",
+    "title": "Inside NGINX: choosing a replica",
+    "summary": "Round robin takes turns; hash on a cookie picks the same server for the same key.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "ups",
+        "kind": "table",
+        "label": "upstream cart",
+        "cols": [
+          "server",
+          "gets"
+        ]
+      },
+      {
+        "id": "req",
+        "kind": "vars",
+        "label": "This request"
+      }
+    ],
+    "code": {
+      "title": "/etc/nginx/conf.d/cart.conf",
+      "lang": "nginx",
+      "text": "upstream cart {\n    hash $cookie_cartid consistent;\n    server 10.0.4.11:8080;  # cart1\n    server 10.0.4.12:8080;  # cart2\n}\nserver {\n    location /cart/ { proxy_pass http://cart; }\n}"
+    },
+    "real": {
+      "label": "NGINX: upstream hash",
+      "url": "https://nginx.org/en/docs/http/ngx_http_upstream_module.html#hash",
+      "text": "hash key consistent uses ketama consistent hashing, so adding or removing a server remaps only a few keys."
+    },
+    "steps": [
+      {
+        "title": "Two servers",
+        "text": "Leave out line 2 and the upstream uses its default, weighted round robin. Both servers have weight 1.",
+        "set": {
+          "ups": [
+            {
+              "id": "s1",
+              "text": "cart1",
+              "sub": "0 adds"
+            },
+            {
+              "id": "s2",
+              "text": "cart2",
+              "sub": "0 adds"
+            }
+          ],
+          "req": [
+            {
+              "id": "m",
+              "text": "method",
+              "sub": "round robin"
+            }
+          ]
+        },
+        "hi": [
+          "s1",
+          "s2"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Round robin",
+        "text": "Still without line 2: add 1 goes to cart1, add 2 to cart2, then back again. The cookie is ignored.",
+        "set": {
+          "ups": [
+            {
+              "id": "s1",
+              "text": "cart1",
+              "sub": "adds 1, 3"
+            },
+            {
+              "id": "s2",
+              "text": "cart2",
+              "sub": "adds 2, 4"
+            }
+          ],
+          "req": [
+            {
+              "id": "m",
+              "text": "method",
+              "sub": "round robin"
+            },
+            {
+              "id": "c",
+              "text": "cookie",
+              "sub": "ignored"
+            }
+          ]
+        },
+        "hi": [
+          "s2"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Hash the cookie",
+        "text": "With hash $cookie_cartid the key is the cookie value, u42. Its hash always points to the same server.",
+        "set": {
+          "req": [
+            {
+              "id": "m",
+              "text": "method",
+              "sub": "hash"
+            },
+            {
+              "id": "c",
+              "text": "key",
+              "sub": "u42"
+            },
+            {
+              "id": "to",
+              "text": "server",
+              "sub": "cart1"
+            }
+          ]
+        },
+        "hi": [
+          "c",
+          "to"
+        ],
+        "line": 2
+      },
+      {
+        "title": "All four to cart1",
+        "text": "Every add for u42 reaches cart1. Other shoppers hash to cart2, so total load is shared, unevenly.",
+        "set": {
+          "ups": [
+            {
+              "id": "s1",
+              "text": "cart1",
+              "sub": "adds 1 to 4"
+            },
+            {
+              "id": "s2",
+              "text": "cart2",
+              "sub": "other users"
+            }
+          ]
+        },
+        "hi": [
+          "s1"
+        ],
+        "line": 2
+      },
+      {
+        "title": "A third server",
+        "text": "Scaling to three replicas: consistent hashing moves only some keys to the new server, but those shoppers arrive where their cart is not.",
+        "set": {
+          "ups": [
+            {
+              "id": "s1",
+              "text": "cart1",
+              "sub": "most keys"
+            },
+            {
+              "id": "s2",
+              "text": "cart2",
+              "sub": "most keys"
+            },
+            {
+              "id": "s3",
+              "text": "cart3",
+              "sub": "moved keys"
+            }
+          ]
+        },
+        "bad": [
+          "s3"
+        ],
+        "line": 2
+      }
+    ]
+  },
+  {
+    "id": "cart-memory-vs-redis",
+    "part": "cart1",
+    "title": "Inside the cart service: memory or Redis",
+    "summary": "The same handler, with the cart in a map or in a Redis list.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "mem",
+        "kind": "table",
+        "label": "cart1 process memory",
+        "cols": [
+          "key",
+          "items"
+        ]
+      },
+      {
+        "id": "rds",
+        "kind": "table",
+        "label": "Redis",
+        "cols": [
+          "key",
+          "length"
+        ]
+      }
+    ],
+    "code": {
+      "title": "cart.go",
+      "lang": "go",
+      "text": "var mu sync.Mutex\nvar carts = map[string][]string{} // lives in this process\n\nfunc addLocal(user, sku string) int {\n\tmu.Lock(); defer mu.Unlock()\n\tcarts[user] = append(carts[user], sku)\n\treturn len(carts[user])\n}\n\nfunc addRedis(ctx context.Context, user, sku string) int64 {\n\treturn rdb.RPush(ctx, \"cart:\"+user, sku).Val()\n}"
+    },
+    "real": {
+      "label": "The Twelve-Factor App: Processes",
+      "url": "https://12factor.net/processes",
+      "text": "Twelve-factor processes are stateless and share-nothing; data that must persist is stored in a stateful backing service."
+    },
+    "steps": [
+      {
+        "title": "Add 1, in memory",
+        "text": "addLocal appends KB-104 to carts[\"u42\"] in cart1’s heap and returns 1.",
+        "set": {
+          "mem": [
+            {
+              "id": "m1",
+              "text": "u42",
+              "sub": "1: KB-104"
+            }
+          ],
+          "rds": []
+        },
+        "hi": [
+          "m1"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "Add 2, in memory",
+        "text": "With sticky routing add 2 also lands here: the slice grows to 2.",
+        "set": {
+          "mem": [
+            {
+              "id": "m1",
+              "text": "u42",
+              "sub": "2 items"
+            }
+          ]
+        },
+        "hi": [
+          "m1"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Restart",
+        "text": "A rolling update replaces the pod. The new process runs the package initialiser again: an empty map.",
+        "set": {
+          "mem": [
+            {
+              "id": "m1",
+              "text": "u42",
+              "sub": "(gone)"
+            }
+          ]
+        },
+        "bad": [
+          "m1"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Add 3 starts over",
+        "text": "Add 3 creates a new slice for u42. The response says 1 item.",
+        "set": {
+          "mem": [
+            {
+              "id": "m1",
+              "text": "u42",
+              "sub": "1: HD-310"
+            }
+          ]
+        },
+        "bad": [
+          "m1"
+        ],
+        "line": [
+          6,
+          7
+        ]
+      },
+      {
+        "title": "In Redis",
+        "text": "With addRedis each add is RPUSH cart:u42. The list lives in Redis, outside every replica.",
+        "set": {
+          "mem": [],
+          "rds": [
+            {
+              "id": "r1",
+              "text": "cart:u42",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "r1"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "Restart again",
+        "text": "cart1 restarts; the list is untouched. Add 3 from either replica returns 3, add 4 returns 4.",
+        "set": {
+          "rds": [
+            {
+              "id": "r1",
+              "text": "cart:u42",
+              "sub": "4"
+            }
+          ]
+        },
+        "hi": [
+          "r1"
+        ],
+        "line": 11
+      }
+    ]
+  }
+]

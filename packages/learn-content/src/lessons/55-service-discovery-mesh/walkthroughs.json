@@ -1,0 +1,1132 @@
+[
+  {
+    "id": "one-order-through-the-mesh",
+    "title": "One order through the mesh",
+    "level": "professional",
+    "kind": "normal",
+    "summary": "Follow one payment call from the checkout service through two Envoy sidecars to a payment instance, and see what the mesh adds on the way without any change to the code.",
+    "overview": {
+      "text": "The shop runs Consul as its registry and control plane, and every pod has an Envoy sidecar. The checkout service has just been given a sidecar: its code now calls `localhost` instead of a payment address.\n\nYou follow order 5120: how the sidecar learnt where payment runs, how it picks an instance and encrypts the call, how the payment side checks who is calling, and what the two extra hops cost.",
+      "facts": [
+        [
+          "Registry and control plane",
+          "Consul, 3 servers"
+        ],
+        [
+          "Data plane",
+          "Envoy sidecar in every pod"
+        ],
+        [
+          "Payment instances",
+          "2 of v1, 1 of v2 (canary at 5%)"
+        ],
+        [
+          "Checkout code changed",
+          "one URL: http://127.0.0.1:9192"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Every instance is registered and checked",
+        "subtitle": "The registry is the source of truth for where things run",
+        "show": [
+          "shoppers",
+          "checkout",
+          "envoy",
+          "consul",
+          "inv1",
+          "inv2",
+          "pay1",
+          "pay2",
+          "pay3"
+        ],
+        "text": "Each inventory and payment instance registered with Consul when it started: service name, address, port, and an HTTP health check every 5 seconds. Consul keeps that catalog on three servers that agree through Raft, so losing one of them loses nothing.\n\nThe catalog for payment now says: 10.0.1.13 and 10.0.1.14 run v1, 10.0.1.15 runs v2, all three passing. Nothing in the checkout service holds those addresses.",
+        "facts": [
+          [
+            "payment-1",
+            "10.0.1.13, v1, passing"
+          ],
+          [
+            "payment-2",
+            "10.0.1.14, v1, passing"
+          ],
+          [
+            "payment-v2-1",
+            "10.0.1.15, v2, passing"
+          ],
+          [
+            "Check",
+            "GET /health every 5 s"
+          ]
+        ],
+        "callouts": {
+          "consul": "catalog: 5 instances, all passing"
+        },
+        "packets": [
+          {
+            "path": [
+              "consul",
+              "pay1"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "Consul checks payment-1: 200 OK."
+          },
+          {
+            "path": [
+              "consul",
+              "pay3"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "And the v2 canary: 200 OK."
+          }
+        ],
+        "artefact": {
+          "title": "$ consul catalog nodes -service=payment -detailed",
+          "text": "Node        Address    Meta\nnode-a7     10.0.1.13  version=v1\nnode-b2     10.0.1.14  version=v1\nnode-c9     10.0.1.15  version=v2"
+        }
+      },
+      {
+        "title": "The control plane pushes the sidecar its config",
+        "subtitle": "Clusters, endpoints, routes and certificates over xDS",
+        "focus": [
+          "consul",
+          "envoy"
+        ],
+        "text": "Consul turns the catalog and the mesh rules into Envoy config and streams it to the checkout sidecar over the xDS APIs: a **cluster** per upstream service, its **endpoints**, a **route** with the canary weights, and a short-lived **certificate** that names the sidecar as the checkout service.\n\nWhen the catalog changes, a new version is pushed within about a second, and the sidecar acknowledges it. If Consul went down now, the sidecar would keep serving on the config it has.",
+        "facts": [
+          [
+            "Config version",
+            "v8"
+          ],
+          [
+            "Clusters",
+            "inventory, payment-v1, payment-v2"
+          ],
+          [
+            "Canary weight",
+            "5% to payment-v2"
+          ],
+          [
+            "Certificate",
+            "valid 72 h, renewed automatically"
+          ]
+        ],
+        "callouts": {
+          "envoy": "config v8: 3 payment endpoints"
+        },
+        "packets": [
+          {
+            "path": [
+              "consul",
+              "envoy"
+            ],
+            "label": "CDS + EDS v8",
+            "kind": "internal",
+            "info": "Clusters and endpoints for inventory and payment."
+          },
+          {
+            "path": [
+              "consul",
+              "envoy"
+            ],
+            "label": "RDS: 95 / 5",
+            "kind": "internal",
+            "info": "The route that splits payment calls by weight."
+          },
+          {
+            "path": [
+              "envoy",
+              "consul"
+            ],
+            "label": "ACK v8",
+            "kind": "response",
+            "info": "The sidecar applied the config and says so."
+          }
+        ],
+        "artefact": {
+          "title": "$ curl -s localhost:19000/config_dump | jq ... (trimmed)",
+          "text": "\"weighted_clusters\": {\n  \"clusters\": [\n    { \"name\": \"payment-v1\", \"weight\": 95 },\n    { \"name\": \"payment-v2\", \"weight\": 5 }\n  ]\n},\n\"retry_policy\": { \"retry_on\": \"connect-failure,unavailable\",\n  \"num_retries\": 2, \"retry_budget\": { \"budget_percent\": 20 } }"
+        }
+      },
+      {
+        "title": "Checkout calls localhost",
+        "subtitle": "12:00:03.120: order 5120 needs a charge",
+        "focus": [
+          "shoppers",
+          "checkout",
+          "envoy"
+        ],
+        "text": "The shopper pays, and the checkout service calls `http://127.0.0.1:9192/v1/charge`. That is its own sidecar, in the same pod. The call never leaves the machine on this hop, and the code knows nothing of instances, versions or certificates.\n\nThe sidecar matches the route: 95% to payment-v1, 5% to payment-v2. This call draws v1, and among the two v1 endpoints the balancer picks 10.0.1.14, the one with fewer requests in flight.",
+        "facts": [
+          [
+            "App calls",
+            "127.0.0.1:9192"
+          ],
+          [
+            "Route picks",
+            "payment-v1 (95%)"
+          ],
+          [
+            "Balancer",
+            "least requests"
+          ],
+          [
+            "Host",
+            "10.0.1.14"
+          ]
+        ],
+        "callouts": {
+          "checkout": "code unchanged: one localhost URL"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "checkout"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Order 5120 arrives at the checkout service."
+          },
+          {
+            "path": [
+              "checkout",
+              "envoy"
+            ],
+            "label": "POST /v1/charge",
+            "kind": "request",
+            "info": "The checkout service hands the call to its sidecar on localhost."
+          }
+        ]
+      },
+      {
+        "title": "mTLS to the other sidecar",
+        "subtitle": "Both sides prove who they are",
+        "focus": [
+          "envoy",
+          "pay2",
+          "consul"
+        ],
+        "text": "The checkout sidecar opens (or reuses) a TLS connection to the sidecar in front of payment-2. Both present certificates signed by the mesh CA: one names the checkout service, the other the payment service. The connection is encrypted, and each side knows exactly who is at the other end.\n\nThe payment sidecar then checks the policy, which Consul calls an **intention**: checkout may call payment. A call from any other service would be refused here with a 403, before it reached the payment code.",
+        "facts": [
+          [
+            "Client identity",
+            "spiffe://shop/.../svc/checkout"
+          ],
+          [
+            "Server identity",
+            "spiffe://shop/.../svc/payment"
+          ],
+          [
+            "Intention",
+            "checkout -> payment: allow"
+          ],
+          [
+            "Handshake",
+            "reused connection: no new handshake"
+          ]
+        ],
+        "callouts": {
+          "pay2": "caller verified: checkout, allowed"
+        },
+        "badges": {
+          "envoy": "mTLS"
+        },
+        "packets": [
+          {
+            "path": [
+              "envoy",
+              "pay2"
+            ],
+            "label": "charge (mTLS)",
+            "kind": "request",
+            "info": "Encrypted call to payment-2, with the checkout certificate."
+          }
+        ],
+        "artefact": {
+          "title": "Checking the policy",
+          "text": "$ consul intention check checkout payment\nAllowed\n$ consul intention check reviews payment\nDenied"
+        }
+      },
+      {
+        "title": "The answer, and a trace of every hop",
+        "subtitle": "12:00:03.143: 200 OK, 23 ms end to end",
+        "text": "Payment-2 charges the card and answers. Both sidecars log the call and record its timing, so the mesh knows for every pair of services how many calls, how many errors and how slow, without any metrics code in either service. They also pass the trace headers along, so the call appears as spans in the order's trace.\n\nThe checkout service gets its 200 and finishes the order. Inventory was reserved the same way, in parallel.",
+        "facts": [
+          [
+            "Payment work",
+            "19.8 ms"
+          ],
+          [
+            "Both sidecars, both ways",
+            "1.4 ms"
+          ],
+          [
+            "Total",
+            "23 ms"
+          ],
+          [
+            "Metrics",
+            "per source, destination and status"
+          ]
+        ],
+        "callouts": {
+          "envoy": "logged: 200, 23 ms, upstream 10.0.1.14"
+        },
+        "packets": [
+          {
+            "path": [
+              "pay2",
+              "envoy"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Payment-2 answers through its sidecar."
+          },
+          {
+            "path": [
+              "envoy",
+              "checkout"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "The checkout sidecar hands the answer to the app."
+          },
+          {
+            "path": [
+              "checkout",
+              "shoppers"
+            ],
+            "label": "order 5120 placed",
+            "kind": "response",
+            "info": "The shopper sees the confirmation."
+          }
+        ],
+        "artefact": {
+          "title": "Envoy access log, checkout sidecar",
+          "text": "[2026-11-17T12:00:03.120Z] \"POST /v1/charge HTTP/1.1\" 200 - 412 96\n23 22 \"10.0.1.21\" \"checkout/2.4\" \"7f3c1a\" \"payment\" \"10.0.1.14:8080\"\noutbound|8080|v1|payment"
+        }
+      },
+      {
+        "title": "What the mesh added, and what it cost",
+        "subtitle": "Looking back at order 5120",
+        "focus": [
+          "checkout",
+          "envoy",
+          "pay2"
+        ],
+        "text": "Without a line of code in either service, the call was routed by weight, encrypted, authorised, timed and traced, and it would have been retried on another host had payment-2 refused it.\n\nThe price is in the same numbers: two extra proxies on the path, about 1.4 ms of this call, a sidecar in every pod using memory and CPU, and a control plane the whole shop now depends on for every change. For a shop with dozens of services and teams that is a good trade. For three services it might not be.",
+        "facts": [
+          [
+            "Added latency",
+            "1.4 ms of 23 ms"
+          ],
+          [
+            "Sidecar memory",
+            "about 60 MB per pod here"
+          ],
+          [
+            "Code changes",
+            "none in payment, one URL in checkout"
+          ],
+          [
+            "New system to run",
+            "control plane, CA, config"
+          ]
+        ],
+        "callouts": {
+          "envoy": "+1.4 ms, one proxy per pod"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "envoy",
+              "pay1"
+            ],
+            "label": "next charge",
+            "kind": "request",
+            "info": "The next order draws payment-1; the same steps repeat."
+          },
+          {
+            "path": [
+              "pay1",
+              "envoy",
+              "checkout"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Another answer, another log line and span."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "dns-cache-during-deploy",
+    "title": "A DNS cache fails orders during a deploy",
+    "level": "professional",
+    "kind": "failure",
+    "summary": "The checkout service finds payment through Consul DNS and caches answers for 30 seconds. A rolling deploy of payment then fails orders for over a minute, though Consul was right the whole time.",
+    "overview": {
+      "text": "The checkout service resolves `payment.service.consul` and keeps each answer for its TTL, 30 seconds. It worked for months, because payment was rarely deployed.\n\nThen the payment team moved to small daily releases, rolling one instance at a time, 30 seconds apart. You follow one release: what Consul knew, what the checkout service still believed, why every step of the deploy failed orders, and the fix.",
+      "facts": [
+        [
+          "Discovery",
+          "Consul DNS, TTL 30 s"
+        ],
+        [
+          "Payment deploy",
+          "3 instances, one every 30 s"
+        ],
+        [
+          "Connect timeout",
+          "1 s"
+        ],
+        [
+          "Orders failed in the deploy",
+          "about 70"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Thursday 14:00: the cache is fresh",
+        "subtitle": "Three payment addresses, cached for 30 s",
+        "show": [
+          "shoppers",
+          "checkout",
+          "envoy",
+          "consul",
+          "inv1",
+          "inv2",
+          "pay1",
+          "pay2",
+          "pay3"
+        ],
+        "text": "At 14:00:00 the checkout service resolves `payment.service.consul`. Consul answers with the three passing instances, 10.0.1.13, .14 and .15, and a TTL of 30 seconds. Until 14:00:30 the checkout service will not ask again.\n\nThat is the point of a TTL: about 3 orders a second would otherwise mean 6 DNS queries a second for inventory and payment, from every checkout instance.",
+        "facts": [
+          [
+            "Answer",
+            ".13, .14, .15"
+          ],
+          [
+            "TTL",
+            "30 s"
+          ],
+          [
+            "Cached until",
+            "14:00:30"
+          ],
+          [
+            "Queries saved",
+            "about 6 a second"
+          ]
+        ],
+        "callouts": {
+          "checkout": "cache: .13 .14 .15 until 14:00:30"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "consul"
+            ],
+            "label": "A? payment.service.consul",
+            "kind": "request",
+            "info": "A DNS query to the local Consul agent on port 8600."
+          },
+          {
+            "path": [
+              "consul",
+              "checkout"
+            ],
+            "label": ".13 .14 .15, TTL 30",
+            "kind": "response",
+            "info": "Three passing instances, to be cached for 30 seconds."
+          }
+        ],
+        "artefact": {
+          "title": "$ dig @127.0.0.1 -p 8600 payment.service.consul +noall +answer",
+          "text": "payment.service.consul. 30 IN A 10.0.1.13\npayment.service.consul. 30 IN A 10.0.1.14\npayment.service.consul. 30 IN A 10.0.1.15"
+        }
+      },
+      {
+        "title": "14:00:04: payment-1 is replaced",
+        "subtitle": "Consul is right at once; the cache is not",
+        "focus": [
+          "checkout",
+          "consul",
+          "pay1"
+        ],
+        "text": "The deploy starts. Payment-1 deregisters, drains for 2 seconds and exits; its replacement starts on 10.0.1.41 and passes its first check at 14:00:09. Consul's DNS answer changed within a second of each event.\n\nThe checkout service still has 26 seconds of cache. From 14:00:06, when the old process exits, one payment call in three goes to 10.0.1.13, where nothing answers.",
+        "facts": [
+          [
+            "Deregistered",
+            "14:00:04"
+          ],
+          [
+            "Old process exits",
+            "14:00:06"
+          ],
+          [
+            "New instance passing",
+            "14:00:09 on 10.0.1.41"
+          ],
+          [
+            "Cache still says",
+            ".13 .14 .15"
+          ]
+        ],
+        "callouts": {
+          "consul": "already answers .41 .14 .15",
+          "checkout": "still calls 10.0.1.13"
+        },
+        "badges": {
+          "pay1": ".13 gone, .41 booting"
+        },
+        "packets": [
+          {
+            "path": [
+              "pay1",
+              "consul"
+            ],
+            "label": "deregister .13",
+            "kind": "internal",
+            "info": "The old instance leaves the catalog as it shuts down."
+          },
+          {
+            "path": [
+              "pay1",
+              "consul"
+            ],
+            "label": "register .41",
+            "kind": "internal",
+            "info": "The replacement registers on its new address."
+          },
+          {
+            "path": [
+              "checkout",
+              "pay1"
+            ],
+            "label": "connect 10.0.1.13",
+            "kind": "error",
+            "info": "A cached address: nobody answers, the call waits.",
+            "drop": true
+          }
+        ]
+      },
+      {
+        "title": "Each failed call costs a full second",
+        "subtitle": "14:00:06 to 14:00:30: connect timeouts",
+        "focus": [
+          "shoppers",
+          "checkout",
+          "pay1"
+        ],
+        "text": "An address with no machine behind it does not refuse the connection; it never answers. Each call to 10.0.1.13 waits the full 1 second connect timeout and fails, and the order fails with it. The client does not retry, because nobody wrote a retry for a charge.\n\nFor 24 seconds about one order in three fails, and those orders take a second to do it: the p99 of checkout jumps from 40 ms to over 1000 ms.",
+        "facts": [
+          [
+            "Calls to .13",
+            "about 1 a second"
+          ],
+          [
+            "Each one",
+            "1000 ms, then ETIMEDOUT"
+          ],
+          [
+            "Checkout p99",
+            "40 ms to 1004 ms"
+          ],
+          [
+            "Orders failed",
+            "about 24"
+          ]
+        ],
+        "callouts": {
+          "checkout": "connect ETIMEDOUT 10.0.1.13:8080"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "checkout"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Another order arrives."
+          },
+          {
+            "path": [
+              "checkout",
+              "pay1"
+            ],
+            "label": "connect 10.0.1.13",
+            "kind": "error",
+            "info": "The random pick is the dead address again.",
+            "drop": true
+          },
+          {
+            "path": [
+              "checkout",
+              "shoppers"
+            ],
+            "label": "502 payment failed",
+            "kind": "error",
+            "info": "The order fails after a second."
+          }
+        ],
+        "artefact": {
+          "title": "checkout service log",
+          "text": "14:00:06 Error: connect ETIMEDOUT 10.0.1.13:8080 (payment)\n14:00:07 Error: connect ETIMEDOUT 10.0.1.13:8080 (payment)\n14:00:09 Error: connect ETIMEDOUT 10.0.1.13:8080 (payment)"
+        }
+      },
+      {
+        "title": "The cache expires, the deploy moves on",
+        "subtitle": "14:00:30: a fresh answer, then the next step",
+        "focus": [
+          "checkout",
+          "consul",
+          "pay2"
+        ],
+        "text": "At 14:00:30 the cache expires and the next lookup returns .41, .14 and .15. The errors stop.\n\nFour seconds later the deploy replaces payment-2. Consul drops .14 at once, but the checkout service has just cached an answer that holds it until 14:01:00, so from 14:00:36 calls to .14 time out. At 14:01:04 payment-3 is replaced, and the same happens again until 14:01:30. Each step of the deploy opens a new window of up to 30 seconds of failures, and the deploy takes a minute and a half.",
+        "facts": [
+          [
+            "14:00:30 answer",
+            ".41 .14 .15, right for now"
+          ],
+          [
+            "Deploy steps",
+            "14:00:04, 14:00:34, 14:01:04"
+          ],
+          [
+            "Windows of failures",
+            "3, about 24 s each"
+          ],
+          [
+            "Whole deploy",
+            "about 70 failed orders"
+          ]
+        ],
+        "callouts": {
+          "checkout": "every deploy step: a new stale window"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "consul"
+            ],
+            "label": "A? payment.service.consul",
+            "kind": "request",
+            "info": "The cache has expired: a new lookup."
+          },
+          {
+            "path": [
+              "consul",
+              "checkout"
+            ],
+            "label": ".41 .14 .15, TTL 30",
+            "kind": "response",
+            "info": "The fresh answer, right for now."
+          },
+          {
+            "path": [
+              "pay2",
+              "consul"
+            ],
+            "label": "deregister .14",
+            "kind": "internal",
+            "info": "At 14:00:34 the next step of the deploy replaces payment-2."
+          }
+        ]
+      },
+      {
+        "title": "Why no alarm said \"discovery\"",
+        "subtitle": "Everything looked healthy where people looked",
+        "text": "Consul showed every instance passing. The payment service showed no errors at all: the failed calls never reached it. Only the checkout service saw them, as timeouts to an address nobody recognised.\n\nThe tell is in the timing: failures start a couple of seconds after each deregistration and stop at a 30 second boundary. Comparing the DNS answer with the addresses in the error log shows the cause in one command.",
+        "facts": [
+          [
+            "Consul",
+            "all passing"
+          ],
+          [
+            "Payment service errors",
+            "0"
+          ],
+          [
+            "Checkout errors",
+            "timeouts to .13, then .14"
+          ],
+          [
+            "Pattern",
+            "starts ~2 s after deregister, ends at TTL"
+          ]
+        ],
+        "callouts": {
+          "pay2": "no errors: the calls never arrived",
+          "consul": "right all along"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "pay2"
+            ],
+            "label": "connect 10.0.1.14",
+            "kind": "error",
+            "info": "During the second step, the cached .14 fails the same way.",
+            "drop": true
+          },
+          {
+            "path": [
+              "consul",
+              "pay2"
+            ],
+            "label": "GET /health",
+            "kind": "internal",
+            "info": "Meanwhile Consul checks the new payment-2: passing."
+          }
+        ],
+        "artefact": {
+          "title": "Comparing the two",
+          "text": "$ dig @127.0.0.1 -p 8600 payment.service.consul +short\n10.0.1.41\n10.0.1.42\n10.0.1.15\n$ grep -o \"ETIMEDOUT [0-9.]*\" checkout.log | sort | uniq -c\n     24 ETIMEDOUT 10.0.1.13\n     21 ETIMEDOUT 10.0.1.14"
+        }
+      },
+      {
+        "title": "The fix: watch the registry, drain first",
+        "subtitle": "Changes reach the caller in about a second",
+        "focus": [
+          "checkout",
+          "consul",
+          "pay1",
+          "pay2",
+          "pay3"
+        ],
+        "text": "The team replaced the DNS lookup with a blocking query on `/v1/health/service/payment?passing`: Consul answers the moment the list changes, about a second after a deregistration. Each payment instance deregisters and then keeps serving for 2 seconds before it exits, so the checkout service has dropped the address before it stops answering.\n\nThe next deploy failed no orders. A mesh would have done the same, plus a retry on another host for anything that still slipped through. Lowering the TTL to 5 seconds would only have shrunk the windows.",
+        "facts": [
+          [
+            "Discovery",
+            "blocking query, index-based"
+          ],
+          [
+            "Lag after a change",
+            "about 1 s"
+          ],
+          [
+            "Drain before exit",
+            "2 s"
+          ],
+          [
+            "Orders failed in next deploy",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "checkout": "list updated 1 s after deregister"
+        },
+        "packets": [
+          {
+            "path": [
+              "pay1",
+              "consul"
+            ],
+            "label": "deregister .41",
+            "kind": "internal",
+            "info": "The next deploy step: deregister first, then drain."
+          },
+          {
+            "path": [
+              "consul",
+              "checkout"
+            ],
+            "label": "payment: 2 passing, index 941",
+            "kind": "response",
+            "info": "The blocking query returns at once with the new list."
+          },
+          {
+            "path": [
+              "checkout",
+              "pay2"
+            ],
+            "label": "charge 42.00",
+            "kind": "request",
+            "info": "Calls go only to instances that will be there."
+          }
+        ],
+        "artefact": {
+          "title": "/srv/checkout/config/upstreams.yaml",
+          "text": "payment:\n  watch: /v1/health/service/payment?passing\n  balancer: round-robin\n# and in each payment instance:\n# on SIGTERM: consul services deregister; sleep 2; exit"
+        }
+      }
+    ]
+  },
+  {
+    "id": "adding-a-mesh",
+    "title": "Adding a mesh: what it buys and costs",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "The shop moves from a registry client in every service to an Envoy mesh. Retries, mTLS and canaries come free; a millisecond per call, memory in every pod and a strict-mTLS outage come with them.",
+    "overview": {
+      "text": "The shop has grown to 40 services in three languages. Each one has its own Consul client, its own retry code and its own idea of timeouts, and none of the calls between them is encrypted.\n\nThe platform team rolls out a mesh. You follow what the shop gains, what it pays in latency and memory, the incident that strict mTLS caused, and the rule the team ended with.",
+      "facts": [
+        [
+          "Services",
+          "40, in Node.js, Go and Java"
+        ],
+        [
+          "Before",
+          "a Consul client and retry code in each"
+        ],
+        [
+          "After",
+          "an Envoy sidecar in every pod"
+        ],
+        [
+          "Rollout",
+          "4 weeks, one namespace at a time"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Before: discovery and retries in every codebase",
+        "subtitle": "Three languages, three behaviours",
+        "show": [
+          "shoppers",
+          "checkout",
+          "envoy",
+          "consul",
+          "inv1",
+          "inv2",
+          "pay1",
+          "pay2",
+          "pay3"
+        ],
+        "text": "Every service watched Consul with a library for its language. The Node.js checkout retried three times with no budget, the Go inventory not at all, the Java payment twice with backoff. Timeouts ranged from 1 to 30 seconds.\n\nA fix to retry behaviour meant three pull requests in three languages, and a service that forgot to upgrade kept the old bug. And every call between services went over the network in plain text.",
+        "facts": [
+          [
+            "Retry policies",
+            "3 different ones"
+          ],
+          [
+            "Timeouts",
+            "1 s to 30 s"
+          ],
+          [
+            "Encrypted calls",
+            "0%"
+          ],
+          [
+            "Changing a policy",
+            "a release of every service"
+          ]
+        ],
+        "callouts": {
+          "checkout": "3 retries, no budget",
+          "inv1": "no retries at all"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "consul"
+            ],
+            "label": "watch payment",
+            "kind": "request",
+            "info": "Each service runs its own Consul client."
+          },
+          {
+            "path": [
+              "checkout",
+              "pay1"
+            ],
+            "label": "charge (plain)",
+            "kind": "request",
+            "info": "Calls go direct, unencrypted."
+          }
+        ]
+      },
+      {
+        "title": "Inject the sidecars",
+        "subtitle": "One proxy per pod, configured from one place",
+        "focus": [
+          "checkout",
+          "envoy",
+          "consul"
+        ],
+        "text": "The team enables sidecar injection namespace by namespace. Each pod restarts with an Envoy next to the app, and the apps call `localhost`. Retries, timeouts and ejection are now one policy in the control plane, the same for every language.\n\nThe bill arrives in the pods: each sidecar takes memory and CPU, and with 40 services at about 8 pods each, that is 320 proxies.",
+        "facts": [
+          [
+            "Sidecars",
+            "about 320"
+          ],
+          [
+            "Memory each",
+            "about 60 MB"
+          ],
+          [
+            "Memory in all",
+            "about 19 GB"
+          ],
+          [
+            "CPU each",
+            "0.05 to 0.1 core under load"
+          ]
+        ],
+        "callouts": {
+          "envoy": "one policy, every language"
+        },
+        "packets": [
+          {
+            "path": [
+              "consul",
+              "envoy"
+            ],
+            "label": "config v1",
+            "kind": "internal",
+            "info": "The control plane pushes the first config to the new sidecar."
+          },
+          {
+            "path": [
+              "checkout",
+              "envoy"
+            ],
+            "label": "POST /v1/charge",
+            "kind": "request",
+            "info": "The app now calls its sidecar on localhost."
+          }
+        ],
+        "artefact": {
+          "title": "$ kubectl top pod checkout-7d9f4 --containers",
+          "text": "POD            NAME         CPU(cores)   MEMORY(bytes)\ncheckout-7d9f4 checkout     212m         184Mi\ncheckout-7d9f4 envoy        48m          61Mi"
+        }
+      },
+      {
+        "title": "Latency: two hops on every call",
+        "subtitle": "Small per call, and it adds up along a chain",
+        "focus": [
+          "checkout",
+          "envoy",
+          "pay2"
+        ],
+        "text": "Each call now passes two proxies, the caller's and the callee's, and mTLS on top. Measured in the shop, that added about 0.6 ms at the median and 1.8 ms at p99 per call.\n\nThat is nothing for one call. But a page that makes six calls one after another pays it six times, and a hot path that was 4 ms gets measurably slower. The team moved two latency-critical calls to batch requests rather than fight the proxies.",
+        "facts": [
+          [
+            "Added at p50",
+            "about 0.6 ms per call"
+          ],
+          [
+            "Added at p99",
+            "about 1.8 ms per call"
+          ],
+          [
+            "Chain of 6 calls",
+            "up to about 11 ms at p99"
+          ],
+          [
+            "Payment p99",
+            "31 ms to 33 ms"
+          ]
+        ],
+        "callouts": {
+          "envoy": "+1.8 ms at p99, per call"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "envoy",
+              "pay2"
+            ],
+            "label": "charge (mTLS)",
+            "kind": "request",
+            "info": "Out through one sidecar and in through another."
+          },
+          {
+            "path": [
+              "pay2",
+              "envoy",
+              "checkout"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "And back the same way."
+          }
+        ]
+      },
+      {
+        "title": "Strict mTLS breaks a batch job",
+        "subtitle": "Monday 03:00: the nightly reconciliation fails",
+        "focus": [
+          "consul",
+          "envoy",
+          "pay3"
+        ],
+        "text": "With every service on the mesh, the team switches mTLS to strict: plain text is refused. At 03:00 the nightly reconciliation job, which runs outside the mesh on a VM, calls payment directly in plain text. The payment sidecar refuses every connection, and the job fails for an hour before anyone looks.\n\nThe mesh did exactly what it was told. The inventory of who calls whom was incomplete.",
+        "facts": [
+          [
+            "Mode",
+            "PERMISSIVE to STRICT"
+          ],
+          [
+            "Caller outside the mesh",
+            "reconcile job on a VM"
+          ],
+          [
+            "Result",
+            "every connection reset"
+          ],
+          [
+            "Fix",
+            "sidecar on the VM, then strict again"
+          ]
+        ],
+        "callouts": {
+          "pay3": "plain text refused: TLS required"
+        },
+        "packets": [
+          {
+            "path": [
+              "consul",
+              "envoy"
+            ],
+            "label": "mTLS: STRICT",
+            "kind": "internal",
+            "info": "The new policy goes out to every sidecar."
+          },
+          {
+            "path": [
+              "checkout",
+              "pay3"
+            ],
+            "label": "plain HTTP",
+            "kind": "error",
+            "info": "A caller without a sidecar (drawn here from checkout) is refused.",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "payment sidecar log",
+          "text": "[2026-11-17T03:00:01.004Z] \"- - -\" 0 - 0 0 1 - \"-\" \"-\" \"-\" \"-\" \"-\"\n  connection_termination_details: tls_inspector: plaintext\n  on a listener that requires TLS"
+        }
+      },
+      {
+        "title": "Canaries by weight, retries with a budget",
+        "subtitle": "What the team could not easily do before",
+        "focus": [
+          "envoy",
+          "pay1",
+          "pay2",
+          "pay3"
+        ],
+        "text": "The payment team now ships v2 to 1% of calls, then 5%, then 25%, by changing one weight, whatever the number of v2 instances. Before, one v2 pod among two v1 pods meant a third of the traffic on the first try.\n\nRetries became one policy: 2 retries on another host, within a 20% budget, so an outage of a whole service adds a fifth to its load instead of tripling it.",
+        "facts": [
+          [
+            "Canary steps",
+            "1%, 5%, 25%, 100%"
+          ],
+          [
+            "Without a mesh",
+            "1 of 3 pods = 33%"
+          ],
+          [
+            "Retries",
+            "2, other host, budget 20%"
+          ],
+          [
+            "Ejection",
+            "3 failures in a row, 30 s"
+          ]
+        ],
+        "callouts": {
+          "pay3": "5% of payment calls",
+          "envoy": "retries: max 20% extra"
+        },
+        "packets": [
+          {
+            "path": [
+              "envoy",
+              "pay1"
+            ],
+            "label": "charge (v1)",
+            "kind": "request",
+            "info": "Most calls go to version 1."
+          },
+          {
+            "path": [
+              "envoy",
+              "pay3"
+            ],
+            "label": "charge (v2)",
+            "kind": "request",
+            "info": "One in twenty goes to the canary."
+          },
+          {
+            "path": [
+              "envoy",
+              "pay2"
+            ],
+            "label": "retry: charge",
+            "kind": "retry",
+            "info": "A refused call is tried once more on another host."
+          }
+        ],
+        "artefact": {
+          "title": "service-splitter for payment (Consul config entry)",
+          "text": "Kind = \"service-splitter\"\nName = \"payment\"\nSplits = [\n  { Weight = 95, ServiceSubset = \"v1\" },\n  { Weight = 5,  ServiceSubset = \"v2\" },\n]"
+        }
+      },
+      {
+        "title": "The rule the team ended with",
+        "subtitle": "A mesh for many services; a library for a few",
+        "text": "After a quarter the team wrote down when the mesh pays off: many services, several languages, a need for encryption between services, and teams that want canaries without asking the platform team. All four applied to the shop.\n\nThey also wrote down what it costs every month: a control plane on call, certificate rotation, about 19 GB of memory, a millisecond or two per call, and an upgrade of every sidecar several times a year. A shop with three services would be better off with a registry and one good client library.",
+        "facts": [
+          [
+            "Worth it with",
+            "many services, languages, teams"
+          ],
+          [
+            "Not worth it with",
+            "a handful of services, one team"
+          ],
+          [
+            "Monthly cost",
+            "proxies, control plane, upgrades"
+          ],
+          [
+            "Kept",
+            "retry budget, mTLS, canary weights"
+          ]
+        ],
+        "callouts": {
+          "consul": "control plane: now on call 24/7"
+        },
+        "packets": [
+          {
+            "path": [
+              "consul",
+              "envoy"
+            ],
+            "label": "config v212",
+            "kind": "internal",
+            "info": "Policies change in one place and reach every sidecar."
+          },
+          {
+            "path": [
+              "checkout",
+              "envoy",
+              "inv2"
+            ],
+            "label": "reserve (mTLS)",
+            "kind": "request",
+            "info": "Every call between services, encrypted and measured."
+          }
+        ]
+      }
+    ]
+  }
+]

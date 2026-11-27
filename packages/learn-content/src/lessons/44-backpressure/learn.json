@@ -1,0 +1,256 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "No limit: the backlog grows in memory",
+        "subtitle": "40 photos a second arrive and 20 leave. The rest pile up until it is killed.",
+        "callouts": { "resizer": "takes every job it is sent, at once" },
+        "badges": { "queue": "0 ready", "resizer": "850 MiB of 1 GiB" },
+        "packets": [
+          { "path": ["customers", "api"], "label": "POST photo", "kind": "request", "info": "A customer adds a photo to a review." },
+          { "path": ["api", "queue"], "label": "publish job", "kind": "request", "info": "The API publishes one job for the photo." },
+          { "path": ["api", "customers"], "label": "202 Accepted", "kind": "response", "info": "The customer is told 202, as always." },
+          { "path": ["queue", "resizer"], "label": "job", "kind": "request", "info": "The queue hands the job over at once. Nothing tells it to wait." },
+          { "path": ["queue", "resizer"], "label": "job", "kind": "request", "info": "And the next. The thumbnailer does 20 a second and is sent 40." }
+        ]
+      },
+      {
+        "title": "A limit sends the signal upstream",
+        "subtitle": "The full queue refuses, the API answers 503, and nothing grows without end.",
+        "callouts": { "resizer": "holds only what it asked for", "api": "turns a full queue into a 503" },
+        "badges": { "queue": "60 of 60", "resizer": "280 MB" },
+        "packets": [
+          { "path": ["resizer", "queue"], "label": "basic.ack", "kind": "response", "info": "The thumbnailer finishes one job. Only now is there room for one more." },
+          { "path": ["queue", "resizer"], "label": "job", "kind": "request", "info": "The queue sends exactly one more job." },
+          { "path": ["api", "queue"], "label": "publish job", "kind": "request", "drop": true, "info": "A new job arrives at a queue that is full." },
+          { "path": ["queue", "api"], "label": "basic.nack", "kind": "error", "info": "The queue refuses it. The signal moves one stage upstream." },
+          { "path": ["api", "customers"], "label": "503 · Retry-After: 60", "kind": "error", "info": "At the edge the signal becomes a refusal: try again in 60 seconds." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "The slowest stage sets the pace",
+    "steps": [
+      {
+        "title": "40 photos in, 20 photos out",
+        "subtitle": "The queue grows by the difference: 20 jobs every second.",
+        "focus": ["api", "queue", "resizer", "store"],
+        "badges": { "queue": "+20 jobs / s", "resizer": "20 photos / s" },
+        "callouts": { "resizer": "20 photos a second, never more" },
+        "packets": [
+          { "path": ["api", "queue"], "label": "publish job", "kind": "request", "info": "One of 40 jobs published this second." },
+          { "path": ["api", "queue"], "label": "publish job", "kind": "request", "info": "And another. The API can accept far more than 40 a second." },
+          { "path": ["queue", "resizer"], "label": "job", "kind": "request", "info": "Only 20 jobs a second leave the queue." },
+          { "path": ["resizer", "store"], "label": "PUT 3 thumbnails", "kind": "request", "info": "The thumbnailer stores the thumbnails, at its own pace." }
+        ]
+      },
+      {
+        "title": "After a minute, a photo waits a minute",
+        "subtitle": "1,200 jobs wait at 20 a second: 60 seconds for the newest one.",
+        "focus": ["api", "queue", "resizer", "store"],
+        "badges": { "queue": "1,200 waiting" },
+        "callouts": { "queue": "1,200 jobs ÷ 20 a second = 60 s" },
+        "packets": [
+          { "path": ["api", "queue"], "label": "publish job", "kind": "request", "info": "The newest photo joins the back of 1,200 jobs." },
+          { "path": ["queue", "resizer"], "label": "job, 60 s old", "kind": "request", "info": "The job that reaches the thumbnailer now has waited a minute." },
+          { "path": ["resizer", "store"], "label": "PUT 3 thumbnails", "kind": "request", "info": "Its thumbnails are stored a minute after the upload." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Bounded buffer",
+    "steps": [
+      {
+        "title": "A limit of 60 jobs is 3 seconds",
+        "subtitle": "60 jobs at 20 a second: no photo waits longer than 3 seconds.",
+        "focus": ["api", "queue", "resizer"],
+        "badges": { "queue": "59 of 60" },
+        "callouts": { "queue": "limit 60: at most 3 s of waiting" },
+        "packets": [
+          { "path": ["api", "queue"], "label": "publish r8812-1", "kind": "request", "info": "A job arrives while there is still room." },
+          { "path": ["queue", "api"], "label": "basic.ack", "kind": "response", "info": "The queue takes it. It is now full: 60 of 60." },
+          { "path": ["queue", "resizer"], "label": "job r8812-1", "kind": "request", "info": "At most 3 seconds later the job reaches the thumbnailer." }
+        ]
+      },
+      {
+        "title": "Job 61 is refused, not stored",
+        "subtitle": "The worst case is known in advance: 60 jobs of memory, 3 seconds of waiting.",
+        "focus": ["api", "queue", "resizer"],
+        "badges": { "queue": "60 of 60" },
+        "callouts": { "queue": "full: refuses the new job" },
+        "packets": [
+          { "path": ["api", "queue"], "label": "publish r9301-1", "kind": "request", "drop": true, "info": "One more job, for a queue that is at its limit." },
+          { "path": ["queue", "api"], "label": "basic.nack", "kind": "error", "info": "Refused. The queue never holds more than 60 jobs." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Push or pull",
+    "steps": [
+      {
+        "title": "Push: the sender decides how much",
+        "subtitle": "The queue hands over every job as it arrives and floods the receiver.",
+        "focus": ["queue", "resizer"],
+        "badges": { "queue": "0 ready", "resizer": "200 jobs in memory" },
+        "callouts": { "resizer": "has no say in how much arrives" },
+        "packets": [
+          { "path": ["queue", "resizer"], "label": "job", "kind": "request", "info": "A job is forwarded at once." },
+          { "path": ["queue", "resizer"], "label": "job", "kind": "request", "info": "And the next, with nothing to wait for." },
+          { "path": ["queue", "resizer"], "label": "job", "kind": "request", "info": "And the next. The backlog is now inside the thumbnailer." }
+        ]
+      },
+      {
+        "title": "Pull: the receiver asks for 20",
+        "subtitle": "It is never sent more than it asked for, so it cannot be flooded.",
+        "focus": ["queue", "resizer"],
+        "badges": { "resizer": "20 of 20 held" },
+        "callouts": { "resizer": "asks for 20 jobs, holds at most 20", "queue": "keeps the rest, sends no more" },
+        "packets": [
+          { "path": ["resizer", "queue"], "label": "basic.qos prefetch=20", "kind": "internal", "info": "The thumbnailer says: send me at most 20 unacknowledged jobs." },
+          { "path": ["queue", "resizer"], "label": "20 jobs", "kind": "request", "info": "The queue sends 20 jobs and then stops." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Credit",
+    "steps": [
+      {
+        "title": "Each finished job gives one credit back",
+        "subtitle": "One ack in, one job out: the sender may send exactly one more.",
+        "focus": ["queue", "resizer", "store"],
+        "callouts": { "resizer": "ack: room for one more", "queue": "one ack in, one job out" },
+        "packets": [
+          { "path": ["resizer", "store"], "label": "PUT 3 thumbnails", "kind": "request", "info": "The thumbnailer finishes job r8812-1." },
+          { "path": ["resizer", "queue"], "label": "basic.ack r8812-1", "kind": "response", "info": "The ack gives back one unit of credit." },
+          { "path": ["queue", "resizer"], "label": "job r8813-1", "kind": "request", "info": "The queue spends that credit on one more job." }
+        ]
+      },
+      {
+        "title": "TCP does the same with bytes",
+        "subtitle": "A receive window of 0 stops the sender until there is room again.",
+        "focus": ["customers", "api"],
+        "callouts": { "api": "buffer full: advertises win 0", "customers": "the phone's upload pauses" },
+        "packets": [
+          { "path": ["customers", "api"], "label": "1448 bytes of JPEG", "kind": "request", "info": "The phone sends the next TCP segment of a photo." },
+          { "path": ["api", "customers"], "label": "ACK, win 0", "kind": "internal", "info": "Received, but there is no room for more. The phone stops sending." },
+          { "path": ["api", "customers"], "label": "ACK, win 2048", "kind": "internal", "info": "There is room for 2,048 bytes again." },
+          { "path": ["customers", "api"], "label": "1448 bytes of JPEG", "kind": "request", "info": "The upload continues." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "At the edge",
+    "steps": [
+      {
+        "title": "At the edge the signal becomes a 503",
+        "subtitle": "A person cannot be told to slow down, so the API refuses and says when.",
+        "focus": ["customers", "api", "queue"],
+        "badges": { "queue": "60 of 60" },
+        "callouts": { "api": "nack becomes 503 + Retry-After" },
+        "packets": [
+          { "path": ["customers", "api"], "label": "POST /v1/reviews/9301/photos", "kind": "request", "info": "A customer uploads a photo for review 9301." },
+          { "path": ["api", "queue"], "label": "publish r9301-1", "kind": "request", "drop": true, "info": "The API tries to queue the job." },
+          { "path": ["queue", "api"], "label": "basic.nack", "kind": "error", "info": "The queue is full and refuses it." },
+          { "path": ["api", "customers"], "label": "503 · Retry-After: 60", "kind": "error", "info": "The API passes the signal on: 503, try again in 60 seconds." }
+        ]
+      },
+      {
+        "title": "The app keeps the photo and tries again",
+        "subtitle": "After the wait there is room, and the same upload gets a 202.",
+        "focus": ["customers", "api", "queue"],
+        "badges": { "queue": "has room again" },
+        "callouts": { "customers": "kept the photo, waited 60 s" },
+        "packets": [
+          { "path": ["customers", "api"], "label": "POST photo (again)", "kind": "retry", "info": "The app sends the same photo again, 60 seconds later." },
+          { "path": ["api", "queue"], "label": "publish r9301-1", "kind": "request", "info": "This time the queue has room." },
+          { "path": ["queue", "api"], "label": "basic.ack", "kind": "response", "info": "The job is in the queue." },
+          { "path": ["api", "customers"], "label": "202 Accepted", "kind": "response", "info": "The customer gets a 202. No photo was lost." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Block, drop newest, drop oldest, sample",
+    "steps": [
+      {
+        "title": "Block: the sender waits",
+        "subtitle": "Nothing is lost, but the customer waits on a spinner too.",
+        "focus": ["customers", "api"],
+        "callouts": { "api": "no room: makes the sender wait", "customers": "waits on a spinner" },
+        "packets": [
+          { "path": ["customers", "api"], "label": "POST photo", "kind": "request", "info": "A photo arrives while the buffer is full." },
+          { "path": ["api", "customers"], "label": "ACK, win 0", "kind": "internal", "info": "Block: the API takes no more bytes until there is room." }
+        ]
+      },
+      {
+        "title": "Drop newest, or drop oldest",
+        "subtitle": "One refuses the new job. The other accepts it and loses an old one.",
+        "focus": ["api", "queue", "resizer"],
+        "badges": { "queue": "60 of 60" },
+        "callouts": { "queue": "full: which job has to go?", "resizer": "never sees the oldest job" },
+        "packets": [
+          { "path": ["api", "queue"], "label": "publish r9301-1", "kind": "request", "drop": true, "info": "Drop newest: a new job reaches the full queue." },
+          { "path": ["queue", "api"], "label": "basic.nack", "kind": "error", "info": "It is refused, and the API knows it." },
+          { "path": ["api", "queue"], "label": "publish r9302-1", "kind": "request", "info": "Drop oldest: another new job reaches the full queue." },
+          { "path": ["queue", "api"], "label": "basic.ack", "kind": "response", "info": "It is accepted. Nothing says what it cost." },
+          { "path": ["queue", "resizer"], "label": "job r1207-1 (oldest)", "kind": "error", "drop": true, "info": "The oldest job is discarded to make room. It is never delivered." }
+        ]
+      },
+      {
+        "title": "Sample: keep one item in ten",
+        "subtitle": "For counts and charts, one view in ten tells almost as much.",
+        "show": ["analytics"],
+        "focus": ["api", "analytics"],
+        "callouts": { "analytics": "gets 1 view in 10, weighted 10" },
+        "packets": [
+          { "path": ["api", "analytics"], "label": "view 42, weight 10", "kind": "request", "info": "One sampled view of product 42. It counts as 10." },
+          { "path": ["api", "analytics"], "label": "view 17, weight 10", "kind": "request", "info": "Another sampled view. The other nine were never sent." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Acknowledge after the work",
+    "steps": [
+      {
+        "title": "Automatic ack: the job dies with the worker",
+        "subtitle": "The queue deleted the job as it sent it, so nothing can bring it back.",
+        "focus": ["queue", "resizer"],
+        "down": ["resizer"],
+        "badges": { "queue": "0 ready, 0 unacked" },
+        "callouts": { "resizer": "killed: its jobs die with it", "queue": "deleted them already: nothing to requeue" },
+        "packets": [
+          { "path": ["queue", "resizer"], "label": "job (auto-acked)", "kind": "error", "drop": true, "info": "Sent as the process dies, and already deleted from the queue. It is gone." }
+        ]
+      },
+      {
+        "title": "Ack after the work: the job goes back",
+        "subtitle": "The worker dies before the ack, so the queue still has the job.",
+        "focus": ["queue", "resizer"],
+        "down": ["resizer"],
+        "badges": { "queue": "r9104-1 requeued" },
+        "callouts": { "queue": "never acknowledged: back in the queue" },
+        "packets": [
+          { "path": ["queue", "resizer"], "label": "job r9104-1", "kind": "error", "drop": true, "info": "The worker dies while it holds the job. No ack ever comes." }
+        ]
+      },
+      {
+        "title": "The worker returns and finishes the job",
+        "subtitle": "The queue deletes the job only when the work is done.",
+        "focus": ["queue", "resizer", "store"],
+        "callouts": { "resizer": "acks when the thumbnails are stored" },
+        "packets": [
+          { "path": ["queue", "resizer"], "label": "job r9104-1 (again)", "kind": "retry", "info": "The queue delivers the same job again." },
+          { "path": ["resizer", "store"], "label": "PUT 3 thumbnails", "kind": "request", "info": "This time the thumbnails are made and stored." },
+          { "path": ["resizer", "queue"], "label": "basic.ack r9104-1", "kind": "response", "info": "Done. Now the queue may delete the job." }
+        ]
+      }
+    ]
+  }
+]

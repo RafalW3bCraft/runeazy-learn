@@ -1,0 +1,241 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "One search asks every shard",
+        "subtitle": "The front end sends 20 calls and waits for all 20.",
+        "callouts": { "front": "20 calls out, waits for all 20" },
+        "badges": { "rack-a": "shards 1 to 5", "rack-b": "shards 6 to 10", "rack-c": "shards 11 to 15", "rack-d": "shards 16 to 20" },
+        "packets": [
+          { "path": ["client", "front"], "label": "GET /search?q=blue+mug", "kind": "request", "info": "A customer searches for blue mugs." },
+          { "path": ["front", "rack-a"], "label": "Query shards 1-5", "kind": "request", "info": "One call to each of shards 1 to 5." },
+          { "path": ["front", "rack-b"], "label": "Query shards 6-10", "kind": "request", "info": "One call to each of shards 6 to 10." },
+          { "path": ["front", "rack-c"], "label": "Query shards 11-15", "kind": "request", "info": "One call to each of shards 11 to 15." },
+          { "path": ["front", "rack-d"], "label": "Query shards 16-20", "kind": "request", "info": "One call to each of shards 16 to 20." }
+        ]
+      },
+      {
+        "title": "It is as slow as the slowest shard",
+        "subtitle": "Nineteen shards answer within 62 ms. Shard 13 is paused, so the page takes 645.",
+        "callouts": { "front": "19 of 20 in, still waiting", "rack-c": "shard 13: no answer yet" },
+        "badges": { "rack-c": "shard 13 · 641 ms" },
+        "packets": [
+          { "path": ["rack-a", "front"], "label": "5 results (48 ms)", "kind": "response", "info": "Shards 1 to 5 answer, the slowest after 48 ms." },
+          { "path": ["rack-b", "front"], "label": "5 results (55 ms)", "kind": "response", "info": "Shards 6 to 10 answer, the slowest after 55 ms." },
+          { "path": ["rack-d", "front"], "label": "5 results (62 ms)", "kind": "response", "info": "Shards 16 to 20 answer, the slowest after 62 ms." },
+          { "path": ["rack-c", "front"], "label": "5 results (641 ms)", "kind": "response", "info": "Shards 11 to 15, held up by shard 13 for 641 ms." },
+          { "path": ["front", "client"], "label": "200 OK (645 ms)", "kind": "response", "info": "The customer waits 645 ms: the time of the slowest shard." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Percentiles",
+    "steps": [
+      {
+        "title": "p50: half of the searches beat it",
+        "subtitle": "A typical search takes 71 ms. That is the median.",
+        "focus": ["client", "front"],
+        "badges": { "front": "p50 71 ms" },
+        "packets": [
+          { "path": ["client", "front", "client"], "label": "200 OK (64 ms)", "kind": "response", "info": "A search that is faster than the p50." },
+          { "path": ["client", "front", "client"], "label": "200 OK (71 ms)", "kind": "response", "info": "A search right at the p50: half are faster, half are slower." },
+          { "path": ["client", "front", "client"], "label": "200 OK (78 ms)", "kind": "response", "info": "A search that is a little slower than the p50." }
+        ]
+      },
+      {
+        "title": "p99: one search in 100 is slower",
+        "subtitle": "The average is 87 ms and looks fine. The p99 is 842 ms.",
+        "focus": ["client", "front"],
+        "badges": { "front": "p50 71 ms · p99 842 ms" },
+        "callouts": { "front": "the average looks fine, the p99 does not" },
+        "packets": [
+          { "path": ["client", "front"], "label": "GET /search?q=blue+mug", "kind": "request", "info": "The search that lands in the tail." },
+          { "path": ["front", "client"], "label": "200 OK (842 ms)", "kind": "response", "info": "It takes 842 ms. The 99 fast searches outvote it in the average." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Why one request is slow",
+    "steps": [
+      {
+        "title": "A garbage-collection pause",
+        "subtitle": "The server is healthy. For 612 ms it is simply not running.",
+        "focus": ["front", "rack-c"],
+        "badges": { "rack-c": "GC pause · 612 ms" },
+        "callouts": { "rack-c": "JVM paused 612 ms: every thread stopped" },
+        "packets": [
+          { "path": ["front", "rack-c"], "label": "Query shard 13", "kind": "request", "info": "A call arrives just as shard 13 starts a pause." },
+          { "path": ["rack-c", "front"], "label": "shard 13 results (641 ms)", "kind": "response", "info": "The answer comes after 641 ms. No bug, no error." }
+        ]
+      },
+      {
+        "title": "A busy neighbour or a background job",
+        "subtitle": "Something else takes the CPU or the disk the request needs.",
+        "focus": ["front", "rack-b"],
+        "badges": { "rack-b": "steal 31%" },
+        "callouts": { "rack-b": "a neighbour's batch job takes the CPU" },
+        "packets": [
+          { "path": ["front", "rack-b"], "label": "Query shard 9", "kind": "request", "info": "A call to a shard that shares its host with a batch job." },
+          { "path": ["rack-b", "front"], "label": "shard 9 results, late", "kind": "response", "info": "The shard did nothing wrong. It had to wait for its turn on the CPU." }
+        ]
+      },
+      {
+        "title": "Queueing spreads the delay",
+        "subtitle": "Every call that arrives behind a slow one is slow too.",
+        "focus": ["front", "rack-c"],
+        "badges": { "rack-c": "3 calls waiting" },
+        "callouts": { "rack-c": "one slow call, three in line behind it" },
+        "packets": [
+          { "path": ["front", "rack-c"], "label": "Query shard 13", "kind": "request", "info": "The next search calls the same shard while it is still paused." },
+          { "path": ["front", "rack-c"], "label": "Query shard 13", "kind": "request", "info": "And the one after. Both wait in line." },
+          { "path": ["rack-c", "front"], "label": "shard 13 results, late", "kind": "response", "info": "Each answer is late, though only the first call met the pause." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Fan-out amplification",
+    "steps": [
+      {
+        "title": "One call: slow 1 time in 100",
+        "subtitle": "A request that waits for a single shard is fast 99 times in 100.",
+        "focus": ["front", "rack-a"],
+        "badges": { "rack-a": "slow 1% of calls" },
+        "packets": [
+          { "path": ["front", "rack-a"], "label": "Query shard 1", "kind": "request", "info": "One call to one shard." },
+          { "path": ["rack-a", "front"], "label": "results (48 ms)", "kind": "response", "info": "Fast, as it is 99 times in 100." }
+        ]
+      },
+      {
+        "title": "100 calls: slow 63 times in 100",
+        "subtitle": "All 100 must be fast, and 1 - 0.99^100 is a 63% chance that one is not.",
+        "callouts": { "front": "fast only if all 100 calls are fast" },
+        "badges": { "rack-a": "25 shards", "rack-b": "1 of 25 paused", "rack-c": "25 shards", "rack-d": "25 shards" },
+        "packets": [
+          { "path": ["front", "rack-a", "front"], "label": "25 results (48 ms)", "kind": "response", "info": "Rack A: 25 calls, all fast." },
+          { "path": ["front", "rack-c", "front"], "label": "25 results (55 ms)", "kind": "response", "info": "Rack C: 25 calls, all fast." },
+          { "path": ["front", "rack-d", "front"], "label": "25 results (62 ms)", "kind": "response", "info": "Rack D: 25 calls, all fast." },
+          { "path": ["front", "rack-b", "front"], "label": "25 results (690 ms)", "kind": "response", "info": "Rack B: one of its 25 shards is paused. That one call takes 690 ms." },
+          { "path": ["front", "client"], "label": "200 OK, slow", "kind": "response", "info": "99 fast calls do not help. The search waits for the slow one." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Hedged request",
+    "steps": [
+      {
+        "title": "No answer after the p95 wait: ask a copy",
+        "subtitle": "Whichever answer comes first is used. The paused shard no longer counts.",
+        "focus": ["client", "front", "rack-c", "rack-d"],
+        "badges": { "rack-c": "shard 13 paused", "rack-d": "copy of shard 13" },
+        "callouts": { "front": "66 ms, no answer: ask the copy" },
+        "packets": [
+          { "path": ["front", "rack-c"], "label": "Query shard 13", "kind": "request", "info": "The first call lands on a paused server." },
+          { "path": ["front", "rack-d"], "label": "hedge: shard 13 (copy)", "kind": "retry", "info": "After 66 ms the same call goes to the copy of shard 13 in rack D." },
+          { "path": ["rack-d", "front"], "label": "shard 13 results (47 ms)", "kind": "response", "info": "The copy answers 47 ms later and wins." },
+          { "path": ["front", "rack-c"], "label": "cancel", "kind": "internal", "info": "The first call is cancelled. Its answer is no longer needed." },
+          { "path": ["front", "client"], "label": "200 OK (117 ms)", "kind": "response", "info": "The customer has the page in 117 ms, not 645." }
+        ]
+      },
+      {
+        "title": "Only 5 calls in 100 get a second copy",
+        "subtitle": "Waiting until the p95 costs about 5% more load for a much shorter tail.",
+        "focus": ["front", "rack-a", "rack-b", "rack-c", "rack-d"],
+        "badges": { "front": "p99 131 ms" },
+        "callouts": { "front": "p99 131 ms, for 5% more calls" },
+        "packets": [
+          { "path": ["front", "rack-a", "front"], "label": "5 results (48 ms)", "kind": "response", "info": "These calls answer before the hedge delay. No copy is sent." },
+          { "path": ["front", "rack-b", "front"], "label": "5 results (55 ms)", "kind": "response", "info": "The same here. About 95 calls in 100 never need a hedge." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Tied request",
+    "steps": [
+      {
+        "title": "Two copies, each naming the other",
+        "subtitle": "Both servers get the call for shard 2 at almost the same moment.",
+        "focus": ["front", "rack-a", "rack-b"],
+        "callouts": { "rack-a": "knows its twin is in rack B", "rack-b": "knows its twin is in rack A" },
+        "packets": [
+          { "path": ["front", "rack-a"], "label": "Query shard 2 (tied)", "kind": "request", "info": "The call for shard 2, tied to the copy in rack B." },
+          { "path": ["front", "rack-b"], "label": "Query shard 2 (tied)", "kind": "retry", "info": "The same call, tied to the copy in rack A." }
+        ]
+      },
+      {
+        "title": "The first to start cancels its twin",
+        "subtitle": "The work is done once. Cancelling the loser keeps hedging cheap.",
+        "focus": ["front", "rack-a", "rack-b"],
+        "callouts": { "rack-a": "started first: tells its twin", "rack-b": "drops its queued copy" },
+        "packets": [
+          { "path": ["rack-a", "rack-b"], "label": "cancel: I started", "kind": "internal", "info": "Rack A starts the work and tells rack B to drop its copy." },
+          { "path": ["rack-a", "front"], "label": "shard 2 results", "kind": "response", "info": "One answer comes back, from the server that started first." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Hedging is not retrying",
+    "steps": [
+      {
+        "title": "A retry waits for the timeout",
+        "subtitle": "The second call goes out only after the first has failed, a full second in.",
+        "focus": ["front", "rack-c", "rack-d"],
+        "badges": { "rack-c": "shard 13 paused" },
+        "callouts": { "front": "waits 1 s, then tries again" },
+        "packets": [
+          { "path": ["front", "rack-c"], "label": "Query shard 13", "kind": "request", "info": "The call lands in a pause." },
+          { "path": ["rack-c", "front"], "label": "no answer, 1 s timeout", "kind": "error", "info": "Nothing comes back. After 1 s the front end gives up on the call." },
+          { "path": ["front", "rack-d"], "label": "retry: shard 13 (copy)", "kind": "retry", "info": "Only now does the second call go out." },
+          { "path": ["rack-d", "front"], "label": "shard 13 results", "kind": "response", "info": "The answer arrives, more than a second after the search began." }
+        ]
+      },
+      {
+        "title": "A hedge races the first call",
+        "subtitle": "The second copy goes out at 66 ms, while the first is still running.",
+        "focus": ["front", "rack-c", "rack-d"],
+        "badges": { "rack-c": "shard 13 paused" },
+        "callouts": { "front": "hedge at 66 ms, not retry at 1 s", "rack-c": "the first copy is still waiting" },
+        "packets": [
+          { "path": ["front", "rack-c"], "label": "Query shard 13", "kind": "request", "info": "The same call lands in the same pause." },
+          { "path": ["front", "rack-d"], "label": "hedge after 66 ms", "kind": "retry", "info": "The hedge does not wait for an error. It goes out after 66 ms." },
+          { "path": ["rack-d", "front"], "label": "shard 13 results", "kind": "response", "info": "The hedge wins the race. Safe here, because a search is a read." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Hedging under overload",
+    "steps": [
+      {
+        "title": "Every rack is busy, so hedges add load",
+        "subtitle": "Slower calls mean more hedges, and more hedges mean slower calls.",
+        "badges": { "rack-a": "busy 97%", "rack-b": "busy 99%", "rack-c": "busy 98%", "rack-d": "busy 97%" },
+        "callouts": { "front": "more calls pass 66 ms: more hedges", "rack-b": "queue growing" },
+        "packets": [
+          { "path": ["front", "rack-b"], "label": "Query shards 6-10", "kind": "request", "info": "Calls that will wait in a queue. Nothing is paused, all of it is busy." },
+          { "path": ["front", "rack-c"], "label": "hedge: shard 9 (copy)", "kind": "retry", "info": "A hedge, sent because the call is merely queued." },
+          { "path": ["front", "rack-a"], "label": "Query shards 1-5", "kind": "request", "info": "Rack A is just as busy, so these calls pass 66 ms too." },
+          { "path": ["front", "rack-b"], "label": "hedge: shard 2 (copy)", "kind": "retry", "info": "Another hedge, to a rack that is already at 99%." },
+          { "path": ["front", "client"], "label": "200 OK (1 s, partial)", "kind": "error", "info": "The 1-second deadline passes. The customer gets incomplete results." }
+        ]
+      },
+      {
+        "title": "A budget caps hedges at 10% of calls",
+        "subtitle": "With the budget spent, a late call just waits and no load is added.",
+        "badges": { "front": "hedges: 10% of calls" },
+        "callouts": { "front": "budget spent: no more hedges" },
+        "packets": [
+          { "path": ["front", "rack-b"], "label": "Query shards 6-10", "kind": "request", "info": "The same queued calls, with a hedge budget of 10%." },
+          { "path": ["rack-b", "front"], "label": "5 results, late", "kind": "response", "info": "No hedge goes out. The calls answer late, and rack C is left alone." },
+          { "path": ["front", "client"], "label": "200 OK, complete", "kind": "response", "info": "The search is slow but complete, and the overload does not feed itself." }
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,221 @@
+[
+  {
+    "do": [
+      "Watch it run for a few seconds: nothing to change yet."
+    ],
+    "watch": [
+      "Overbooked slots",
+      "Failed / s",
+      "Serialization failures / s",
+      "Reports that don't add up"
+    ],
+    "see": [
+      "At the default level, **Checkout: one transaction** packets go from **CUSTOMERS** through the **CHECKOUT SERVICE** to **POSTGRESQL**, and come back green: **Booked (committed)**.",
+      "Each slot has room for 5 orders, and customers pick from 2.",
+      "**Overbooked slots** on **POSTGRESQL** climbs every few seconds, yet **Failed / s** on the **CHECKOUT SERVICE** and **Serialization failures / s** stay at 0.",
+      "On the **REPORT JOB**, about half of the reports come back red: **Reports that don't add up** climbs."
+    ],
+    "why": "Two checkouts both saw the last place free, and both took it. At read committed nothing makes one of them wait or fail: each counts the orders, then inserts a row of its own. The report goes wrong because its two reads saw different snapshots: each statement sees what was committed before it began, and a checkout committed in between.",
+    "wait": 20,
+    "idea": "Read committed (the default)",
+    "expect": [
+      {
+        "stat": "Overbooked slots",
+        "goes": "up"
+      },
+      {
+        "stat": "Failed / s",
+        "goes": "zero"
+      },
+      {
+        "stat": "Serialization failures / s",
+        "goes": "zero"
+      },
+      {
+        "stat": "Reports that don't add up",
+        "goes": "up"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Isolation level** to **Repeatable read**."
+    ],
+    "watch": [
+      "Reports that don't add up",
+      "Overbooked slots"
+    ],
+    "see": [
+      "Every count starts again when you change the level.",
+      "The report's answers stay blue and **Reports that don't add up** on the **REPORT JOB** stays at 0.",
+      "But **Overbooked slots** on **POSTGRESQL** keeps climbing much as before, and still nothing fails."
+    ],
+    "why": "The report reads from one snapshot now, so its two reads agree. The overbooking is write skew: two checkouts insert two different rows, so a snapshot cannot see the clash. Repeatable read only stops a transaction that changes a row another one has changed since its snapshot, and neither checkout touches the other's row.",
+    "wait": 25,
+    "idea": "Write skew",
+    "expect": [
+      {
+        "stat": "Reports that don't add up",
+        "goes": "zero"
+      },
+      {
+        "stat": "Overbooked slots",
+        "goes": "above",
+        "value": 0.5
+      },
+      {
+        "stat": "Failed / s",
+        "goes": "zero"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Isolation level** to **Serializable**."
+    ],
+    "watch": [
+      "Overbooked slots",
+      "Serialization failures / s",
+      "Retries / s",
+      "Answer time"
+    ],
+    "see": [
+      "**Overbooked slots** on **POSTGRESQL** stays at 0 and so does **Reports that don't add up**.",
+      "Now orange **40001: run it all again** packets go back to the **CHECKOUT SERVICE**.",
+      "**Serialization failures / s** shows a few a second and **Retries / s** matches it.",
+      "A retry counts again, and now and then finds the slot full: a purple packet, and **Told slot is full / s** on **CUSTOMERS** blips above 0.",
+      "**Answer time** rises a little."
+    ],
+    "why": "At serializable the result must be the same as if the checkouts had run one at a time. When two checkouts overlap on one slot, PostgreSQL lets the first one commit and rolls the other back with 40001, because run one after the other, the second would have counted one more order. The app then runs that whole checkout again from the count, which takes a little longer.",
+    "wait": 12,
+    "idea": "Serializable",
+    "expect": [
+      {
+        "stat": "Overbooked slots",
+        "goes": "zero"
+      },
+      {
+        "stat": "Reports that don't add up",
+        "goes": "zero"
+      },
+      {
+        "stat": "Serialization failures / s",
+        "goes": "above",
+        "value": 0.1
+      },
+      {
+        "stat": "Retries / s",
+        "goes": "above",
+        "value": 0.1
+      },
+      {
+        "stat": "Answer time",
+        "goes": "above",
+        "value": 290
+      }
+    ]
+  },
+  {
+    "do": [
+      "Keep **Serializable**.",
+      "Drag **Checkouts per second** to 12.",
+      "Drag **Slots customers pick from** to 1."
+    ],
+    "watch": [
+      "Serialization failures / s",
+      "Booked / s",
+      "Answer time",
+      "Failed / s"
+    ],
+    "see": [
+      "**Serialization failures / s** on **POSTGRESQL** jumps well above 12, often to 20 or more: more failures than there are checkouts.",
+      "**Booked / s** on the **CHECKOUT SERVICE** stays near 3 or 4, and **Answer time** climbs to about 800 ms.",
+      "Now and then **Failed / s** counts a checkout that failed 5 times and gave up."
+    ],
+    "why": "Every checkout now overlaps others on the same slot, and of the checkouts that overlap only the first to commit gets through. The others are rolled back and run again, straight into the next overlap, so one checkout can fail several times. Nothing is overbooked; the price is wasted work.",
+    "wait": 15,
+    "idea": "Retry the whole transaction",
+    "expect": [
+      {
+        "stat": "Serialization failures / s",
+        "goes": "above",
+        "value": 12
+      },
+      {
+        "stat": "Booked / s",
+        "goes": "above",
+        "value": 2.5
+      },
+      {
+        "stat": "Booked / s",
+        "goes": "below",
+        "value": 4.5
+      },
+      {
+        "stat": "Answer time",
+        "goes": "above",
+        "value": 600
+      },
+      {
+        "stat": "Answer time",
+        "goes": "below",
+        "value": 1000
+      },
+      {
+        "stat": "Overbooked slots",
+        "goes": "zero"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Keep 12 checkouts a second on 1 slot.",
+      "Set **Isolation level** to **Read committed + FOR UPDATE**."
+    ],
+    "watch": [
+      "Serialization failures / s",
+      "Waiting for a lock",
+      "Answer time",
+      "Reports that don't add up"
+    ],
+    "see": [
+      "**Serialization failures / s** on **POSTGRESQL** drops to 0 and **Overbooked slots** stays at 0.",
+      "But **Waiting for a lock** is often 10 or more: checkouts queue for the slot's row.",
+      "**Answer time** on the **CHECKOUT SERVICE** climbs to about 1,200 ms and **Failed / s** counts those cancelled after 2 seconds of waiting.",
+      "Look at the **REPORT JOB**: **Reports that don't add up** climbs again."
+    ],
+    "why": "A checkout now locks the slot's own row before it counts, so the checkouts for that slot take turns: each one counts after the one before it has committed, so nothing is overbooked and nothing has to run again. The price is waiting, because only one checkout at a time can work on the slot. The reports go wrong again because the lock guards the slot and nothing else: the level is still read committed.",
+    "wait": 12,
+    "idea": "Explicit locks instead",
+    "expect": [
+      {
+        "stat": "Serialization failures / s",
+        "goes": "zero"
+      },
+      {
+        "stat": "Overbooked slots",
+        "goes": "zero"
+      },
+      {
+        "stat": "Waiting for a lock",
+        "goes": "above",
+        "value": 3
+      },
+      {
+        "stat": "Answer time",
+        "goes": "above",
+        "value": 900
+      },
+      {
+        "stat": "Answer time",
+        "goes": "below",
+        "value": 1500
+      },
+      {
+        "stat": "Reports that don't add up",
+        "goes": "above",
+        "value": 1
+      }
+    ]
+  }
+]

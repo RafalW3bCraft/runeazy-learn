@@ -1,0 +1,839 @@
+[
+  {
+    "id": "baseline",
+    "title": "A refund through a short Stripe outage",
+    "summary": "Stripe fails 3 times, then recovers. The job waits 98 s in backoff and completes on attempt 4.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "Stripe fails 3 times, then recovers. The job waits 98 s in backoff and completes on attempt 4. River keeps each job as a row in PostgreSQL, claims it with SKIP LOCKED and retries it after attempt^4 seconds until max_attempts.",
+      "facts": [
+        [
+          "Stripe errors",
+          "3"
+        ],
+        [
+          "Max attempts",
+          "25"
+        ],
+        [
+          "Retry wait s",
+          "98"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Refund and job, one commit",
+        "subtitle": "InsertTx inside the same transaction.",
+        "show": [
+          "customer",
+          "api",
+          "postgres"
+        ],
+        "focus": [
+          "customer",
+          "api",
+          "postgres"
+        ],
+        "text": "The customer asks to refund order **5521**. The **Orders API** opens a transaction, inserts the refund row, inserts a refund_order job with River’s **InsertTx** on the same transaction and commits. Only then does it answer 202. Had anything failed, both rows would have rolled back together.",
+        "callouts": {
+          "api": "202"
+        },
+        "facts": [
+          [
+            "Rows in one commit",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Go, simplified",
+          "text": "tx, _ := pool.Begin(ctx)\ninsertRefund(ctx, tx, 5521)\nclient.InsertTx(ctx, tx, RefundArgs{OrderID: 5521}, nil)\ntx.Commit(ctx)"
+        },
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "api",
+              "postgres"
+            ],
+            "label": "POST refund",
+            "kind": "request",
+            "info": "Two rows, one transaction."
+          },
+          {
+            "path": [
+              "api",
+              "customer"
+            ],
+            "label": "202",
+            "kind": "response",
+            "info": "Accepted, not yet paid."
+          }
+        ]
+      },
+      {
+        "title": "A worker claims the job",
+        "subtitle": "FOR UPDATE SKIP LOCKED.",
+        "show": [
+          "workers"
+        ],
+        "focus": [
+          "workers",
+          "postgres"
+        ],
+        "text": "A **River worker** fetches available jobs ordered by priority, scheduled_at and id, locking them with **FOR UPDATE SKIP LOCKED**. Job **8812** becomes running with attempt 1. A second worker fetching at the same moment skips the locked row and takes another job.",
+        "callouts": {
+          "postgres": "running"
+        },
+        "facts": [
+          [
+            "State",
+            "running"
+          ],
+          [
+            "Attempt",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "The fetch, in short",
+          "text": "SELECT * FROM river_job\nWHERE state = 'available'\nORDER BY priority, scheduled_at, id\nLIMIT 10 FOR UPDATE SKIP LOCKED;"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "fetch",
+            "kind": "request",
+            "info": "Claim available jobs."
+          },
+          {
+            "path": [
+              "postgres",
+              "workers"
+            ],
+            "label": "job 8812",
+            "kind": "response",
+            "info": "Now running."
+          }
+        ]
+      },
+      {
+        "title": "Stripe fails 3 times",
+        "subtitle": "Each error: retryable, attempt^4 s later.",
+        "show": [
+          "stripe"
+        ],
+        "focus": [
+          "workers",
+          "stripe",
+          "postgres"
+        ],
+        "text": "The call to Stripe **times out** on 3 attempts, a connection error that Stripe’s docs say is safe to repeat with the same Idempotency-Key. After each error River appends it to the row’s errors and, unless the attempt was the last allowed, marks the job **retryable** with scheduled_at pushed out by the error count to the power 4: **1 + 16 + 81** = **98 s** in all. The scheduler moves it back to available when that time comes.",
+        "callouts": {
+          "stripe": "Errors: 3"
+        },
+        "facts": [
+          [
+            "Errors",
+            "3"
+          ],
+          [
+            "Retry wait s",
+            "98"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "job=8812 attempt=1 err=\"stripe: i/o timeout\" next_in=1s\njob=8812 attempt=2 err=\"stripe: i/o timeout\" next_in=16s\njob=8812 attempt=3 err=\"stripe: i/o timeout\" next_in=81s"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "stripe"
+            ],
+            "label": "POST /v1/refunds",
+            "kind": "retry",
+            "info": "The call times out."
+          },
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "retryable",
+            "kind": "retry",
+            "info": "scheduled_at moved out."
+          }
+        ]
+      },
+      {
+        "title": "Completed",
+        "subtitle": "Attempt 4 of 25.",
+        "show": [
+          "riverui"
+        ],
+        "focus": [
+          "workers",
+          "postgres",
+          "riverui"
+        ],
+        "text": "Attempt **4** reaches Stripe, which returns the refund. The worker marks job 8812 **completed**, the acknowledgement that lets River forget it; the cleaner deletes completed rows after 24 hours. Every retry carried the same Stripe Idempotency-Key, refund-5521: within Stripe’s 24-hour key window a repeat returns the first result, never a second refund.",
+        "callouts": {
+          "workers": "Attempts: 4"
+        },
+        "facts": [
+          [
+            "Attempts",
+            "4"
+          ],
+          [
+            "Final state",
+            "completed"
+          ]
+        ],
+        "artefact": {
+          "title": "Stripe request",
+          "text": "POST /v1/refunds\nIdempotency-Key: refund-5521\n200 re_3QxF..."
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "stripe"
+            ],
+            "label": "POST /v1/refunds",
+            "kind": "request",
+            "info": "The last attempt."
+          },
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "completed",
+            "kind": "response",
+            "info": "The final state."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Commit, claim, retry, finish.",
+        "text": "One commit wrote the refund and its job; SKIP LOCKED gave the job to one worker at a time; **3** errors cost **98 s** of backoff; attempt **4** ended it as **completed**. Every state lives on one PostgreSQL row, so a backup, a query or River UI shows exactly where each job is.",
+        "callouts": {
+          "postgres": "98 s wait"
+        },
+        "facts": [
+          [
+            "Retry wait s",
+            "98"
+          ],
+          [
+            "Attempts",
+            "4"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "api",
+              "postgres"
+            ],
+            "label": "POST refund",
+            "kind": "request",
+            "info": "The next refund."
+          },
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "fetch",
+            "kind": "request",
+            "info": "Its job is claimed."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "tight",
+    "title": "Too few attempts",
+    "summary": "Same outage, but the job allows only 3 attempts. It waits 17 s, fails a third time and is discarded for a person to look at.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Same outage, but the job allows only 3 attempts. It waits 17 s, fails a third time and is discarded for a person to look at. River keeps each job as a row in PostgreSQL, claims it with SKIP LOCKED and retries it after attempt^4 seconds until max_attempts.",
+      "facts": [
+        [
+          "Stripe errors",
+          "3"
+        ],
+        [
+          "Max attempts",
+          "3"
+        ],
+        [
+          "Retry wait s",
+          "17"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Refund and job, one commit",
+        "subtitle": "InsertTx inside the same transaction.",
+        "show": [
+          "customer",
+          "api",
+          "postgres"
+        ],
+        "focus": [
+          "customer",
+          "api",
+          "postgres"
+        ],
+        "text": "The customer asks to refund order **5521**. The **Orders API** opens a transaction, inserts the refund row, inserts a refund_order job with River’s **InsertTx** on the same transaction and commits. Only then does it answer 202. Had anything failed, both rows would have rolled back together.",
+        "callouts": {
+          "api": "202"
+        },
+        "facts": [
+          [
+            "Rows in one commit",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Go, simplified",
+          "text": "tx, _ := pool.Begin(ctx)\ninsertRefund(ctx, tx, 5521)\nclient.InsertTx(ctx, tx, RefundArgs{OrderID: 5521}, nil)\ntx.Commit(ctx)"
+        },
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "api",
+              "postgres"
+            ],
+            "label": "POST refund",
+            "kind": "request",
+            "info": "Two rows, one transaction."
+          },
+          {
+            "path": [
+              "api",
+              "customer"
+            ],
+            "label": "202",
+            "kind": "response",
+            "info": "Accepted, not yet paid."
+          }
+        ]
+      },
+      {
+        "title": "A worker claims the job",
+        "subtitle": "FOR UPDATE SKIP LOCKED.",
+        "show": [
+          "workers"
+        ],
+        "focus": [
+          "workers",
+          "postgres"
+        ],
+        "text": "A **River worker** fetches available jobs ordered by priority, scheduled_at and id, locking them with **FOR UPDATE SKIP LOCKED**. Job **8812** becomes running with attempt 1. A second worker fetching at the same moment skips the locked row and takes another job.",
+        "callouts": {
+          "postgres": "running"
+        },
+        "facts": [
+          [
+            "State",
+            "running"
+          ],
+          [
+            "Attempt",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "The fetch, in short",
+          "text": "SELECT * FROM river_job\nWHERE state = 'available'\nORDER BY priority, scheduled_at, id\nLIMIT 10 FOR UPDATE SKIP LOCKED;"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "fetch",
+            "kind": "request",
+            "info": "Claim available jobs."
+          },
+          {
+            "path": [
+              "postgres",
+              "workers"
+            ],
+            "label": "job 8812",
+            "kind": "response",
+            "info": "Now running."
+          }
+        ]
+      },
+      {
+        "title": "Stripe fails 3 times",
+        "subtitle": "Each error: retryable, attempt^4 s later.",
+        "show": [
+          "stripe"
+        ],
+        "focus": [
+          "workers",
+          "stripe",
+          "postgres"
+        ],
+        "text": "The call to Stripe **times out** on 3 attempts, a connection error that Stripe’s docs say is safe to repeat with the same Idempotency-Key. After each error River appends it to the row’s errors and, unless the attempt was the last allowed, marks the job **retryable** with scheduled_at pushed out by the error count to the power 4: **1 + 16** = **17 s** in all. The scheduler moves it back to available when that time comes.",
+        "callouts": {
+          "stripe": "Errors: 3"
+        },
+        "facts": [
+          [
+            "Errors",
+            "3"
+          ],
+          [
+            "Retry wait s",
+            "17"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "job=8812 attempt=1 err=\"stripe: i/o timeout\" next_in=1s\njob=8812 attempt=2 err=\"stripe: i/o timeout\" next_in=16s\njob=8812 attempt=3 err=\"stripe: i/o timeout\" next_in=81s"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "stripe"
+            ],
+            "label": "POST /v1/refunds",
+            "kind": "retry",
+            "info": "The call times out."
+          },
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "retryable",
+            "kind": "retry",
+            "info": "scheduled_at moved out."
+          }
+        ]
+      },
+      {
+        "title": "Discarded",
+        "subtitle": "Attempt 3 of 3.",
+        "show": [
+          "riverui"
+        ],
+        "focus": [
+          "workers",
+          "postgres",
+          "riverui"
+        ],
+        "text": "Attempt **3** fails too, and it was the last one allowed. River marks job 8812 **discarded** and keeps all 3 errors on the row; it schedules nothing more. Every retry carried the same Stripe Idempotency-Key, refund-5521: within Stripe’s 24-hour key window a repeat returns the first result, never a second refund.",
+        "callouts": {
+          "workers": "Attempts: 3"
+        },
+        "facts": [
+          [
+            "Attempts",
+            "3"
+          ],
+          [
+            "Final state",
+            "discarded"
+          ]
+        ],
+        "artefact": {
+          "title": "Stripe request",
+          "text": "POST /v1/refunds\nIdempotency-Key: refund-5521\ni/o timeout"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "stripe"
+            ],
+            "label": "POST /v1/refunds",
+            "kind": "retry",
+            "info": "The last attempt."
+          },
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "discarded",
+            "kind": "retry",
+            "info": "The final state."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Commit, claim, retry, finish.",
+        "text": "One commit wrote the refund and its job; SKIP LOCKED gave the job to one worker at a time; **3** errors cost **17 s** of backoff; attempt **3** ended it as **discarded**. Every state lives on one PostgreSQL row, so a backup, a query or River UI shows exactly where each job is.",
+        "callouts": {
+          "postgres": "17 s wait"
+        },
+        "facts": [
+          [
+            "Retry wait s",
+            "17"
+          ],
+          [
+            "Attempts",
+            "3"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "api",
+              "postgres"
+            ],
+            "label": "POST refund",
+            "kind": "request",
+            "info": "The next refund."
+          },
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "fetch",
+            "kind": "request",
+            "info": "Its job is claimed."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "crash",
+    "title": "A worker dies mid-refund",
+    "summary": "Stripe fails 3 times as before, and one worker pod is killed while it holds another refund job. The rescuer brings that job back.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Stripe fails 3 times as before, and one worker pod is killed while it holds another refund job. The rescuer brings that job back. River keeps each job as a row in PostgreSQL, claims it with SKIP LOCKED and retries it after attempt^4 seconds until max_attempts.",
+      "facts": [
+        [
+          "Stripe errors",
+          "3"
+        ],
+        [
+          "Max attempts",
+          "25"
+        ],
+        [
+          "Retry wait s",
+          "98"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Refund and job, one commit",
+        "subtitle": "InsertTx inside the same transaction.",
+        "show": [
+          "customer",
+          "api",
+          "postgres"
+        ],
+        "focus": [
+          "customer",
+          "api",
+          "postgres"
+        ],
+        "text": "The customer asks to refund order **5521**. The **Orders API** opens a transaction, inserts the refund row, inserts a refund_order job with River’s **InsertTx** on the same transaction and commits. Only then does it answer 202. Had anything failed, both rows would have rolled back together.",
+        "callouts": {
+          "api": "202"
+        },
+        "facts": [
+          [
+            "Rows in one commit",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Go, simplified",
+          "text": "tx, _ := pool.Begin(ctx)\ninsertRefund(ctx, tx, 5521)\nclient.InsertTx(ctx, tx, RefundArgs{OrderID: 5521}, nil)\ntx.Commit(ctx)"
+        },
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "api",
+              "postgres"
+            ],
+            "label": "POST refund",
+            "kind": "request",
+            "info": "Two rows, one transaction."
+          },
+          {
+            "path": [
+              "api",
+              "customer"
+            ],
+            "label": "202",
+            "kind": "response",
+            "info": "Accepted, not yet paid."
+          }
+        ]
+      },
+      {
+        "title": "A worker claims the job",
+        "subtitle": "FOR UPDATE SKIP LOCKED.",
+        "show": [
+          "workers"
+        ],
+        "focus": [
+          "workers",
+          "postgres"
+        ],
+        "text": "A **River worker** fetches available jobs ordered by priority, scheduled_at and id, locking them with **FOR UPDATE SKIP LOCKED**. Job **8812** becomes running with attempt 1. A second worker fetching at the same moment skips the locked row and takes another job.",
+        "callouts": {
+          "postgres": "running"
+        },
+        "facts": [
+          [
+            "State",
+            "running"
+          ],
+          [
+            "Attempt",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "The fetch, in short",
+          "text": "SELECT * FROM river_job\nWHERE state = 'available'\nORDER BY priority, scheduled_at, id\nLIMIT 10 FOR UPDATE SKIP LOCKED;"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "fetch",
+            "kind": "request",
+            "info": "Claim available jobs."
+          },
+          {
+            "path": [
+              "postgres",
+              "workers"
+            ],
+            "label": "job 8812",
+            "kind": "response",
+            "info": "Now running."
+          }
+        ]
+      },
+      {
+        "title": "Stripe fails 3 times",
+        "subtitle": "Each error: retryable, attempt^4 s later.",
+        "show": [
+          "stripe"
+        ],
+        "focus": [
+          "workers",
+          "stripe",
+          "postgres"
+        ],
+        "text": "The call to Stripe **times out** on 3 attempts, a connection error that Stripe’s docs say is safe to repeat with the same Idempotency-Key. After each error River appends it to the row’s errors and, unless the attempt was the last allowed, marks the job **retryable** with scheduled_at pushed out by the error count to the power 4: **1 + 16 + 81** = **98 s** in all. The scheduler moves it back to available when that time comes.",
+        "callouts": {
+          "stripe": "Errors: 3"
+        },
+        "facts": [
+          [
+            "Errors",
+            "3"
+          ],
+          [
+            "Retry wait s",
+            "98"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "job=8812 attempt=1 err=\"stripe: i/o timeout\" next_in=1s\njob=8812 attempt=2 err=\"stripe: i/o timeout\" next_in=16s\njob=8812 attempt=3 err=\"stripe: i/o timeout\" next_in=81s"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "stripe"
+            ],
+            "label": "POST /v1/refunds",
+            "kind": "retry",
+            "info": "The call times out."
+          },
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "retryable",
+            "kind": "retry",
+            "info": "scheduled_at moved out."
+          }
+        ]
+      },
+      {
+        "title": "Completed",
+        "subtitle": "Attempt 4 of 25.",
+        "show": [
+          "riverui"
+        ],
+        "focus": [
+          "workers",
+          "postgres",
+          "riverui"
+        ],
+        "text": "Attempt **4** reaches Stripe, which returns the refund. The worker marks job 8812 **completed**, the acknowledgement that lets River forget it; the cleaner deletes completed rows after 24 hours. Every retry carried the same Stripe Idempotency-Key, refund-5521: within Stripe’s 24-hour key window a repeat returns the first result, never a second refund.",
+        "callouts": {
+          "workers": "Attempts: 4"
+        },
+        "facts": [
+          [
+            "Attempts",
+            "4"
+          ],
+          [
+            "Final state",
+            "completed"
+          ]
+        ],
+        "artefact": {
+          "title": "Stripe request",
+          "text": "POST /v1/refunds\nIdempotency-Key: refund-5521\n200 re_3QxF..."
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "stripe"
+            ],
+            "label": "POST /v1/refunds",
+            "kind": "request",
+            "info": "The last attempt."
+          },
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "completed",
+            "kind": "response",
+            "info": "The final state."
+          }
+        ]
+      },
+      {
+        "title": "A running job with no worker",
+        "subtitle": "Rescued after 1 hour.",
+        "show": [],
+        "focus": [
+          "workers",
+          "postgres",
+          "stripe"
+        ],
+        "text": "Job **8790** was running on a pod that was OOM-killed. Its row still says running, and no ack will ever come. River’s leader runs the **rescuer**, which finds jobs running longer than RescueStuckJobsAfter, **1 hour** by default, and marks them retryable (or discarded if their attempts are spent). The retry sends the same Idempotency-Key, so if the dead pod had already reached Stripe, Stripe replays that refund instead of making a second one.",
+        "callouts": {
+          "postgres": "rescued"
+        },
+        "facts": [
+          [
+            "Rescue after",
+            "1 h"
+          ],
+          [
+            "Job timeout",
+            "60 s"
+          ]
+        ],
+        "artefact": {
+          "title": "Log",
+          "text": "rescuer: job=8790 state=running for 1h0m\nrescuer: job=8790 -> retryable\njob=8790 attempt=2 ok (idempotent replay)"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "rescue",
+            "kind": "retry",
+            "info": "The stuck job is retryable again."
+          },
+          {
+            "path": [
+              "workers",
+              "stripe"
+            ],
+            "label": "same key",
+            "kind": "request",
+            "info": "No double refund."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Commit, claim, retry, finish.",
+        "text": "One commit wrote the refund and its job; SKIP LOCKED gave the job to one worker at a time; **3** errors cost **98 s** of backoff; attempt **4** ended it as **completed**. Every state lives on one PostgreSQL row, so a backup, a query or River UI shows exactly where each job is.",
+        "callouts": {
+          "postgres": "98 s wait"
+        },
+        "facts": [
+          [
+            "Retry wait s",
+            "98"
+          ],
+          [
+            "Attempts",
+            "4"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "customer",
+              "api",
+              "postgres"
+            ],
+            "label": "POST refund",
+            "kind": "request",
+            "info": "The next refund."
+          },
+          {
+            "path": [
+              "workers",
+              "postgres"
+            ],
+            "label": "fetch",
+            "kind": "request",
+            "info": "Its job is claimed."
+          }
+        ]
+      }
+    ]
+  }
+]

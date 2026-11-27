@@ -1,0 +1,212 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Three shards, each with a third of the users",
+        "subtitle": "A request for one user goes to the one shard that holds them.",
+        "badges": { "s1": "about 20 M users", "s2": "about 20 M users", "s3": "about 20 M users", "s4": "spare" },
+        "packets": [
+          { "path": ["client", "app", "s2"], "label": "GET /users/42/orders", "kind": "request", "info": "User 42 lives on shard 2, so only shard 2 is asked." },
+          { "path": ["s2", "app", "client"], "label": "200 OK · 3 orders", "kind": "response", "info": "Shard 2 answers. It searched a third of the data, not all of it." },
+          { "path": ["client", "app", "s1"], "label": "POST /users/7/orders", "kind": "request", "info": "User 7 lives on shard 1. This write lands on that shard only." },
+          { "path": ["s1", "app", "client"], "label": "201 Created", "kind": "response", "info": "Each shard takes a third of the writes." }
+        ]
+      },
+      {
+        "title": "Divided, not copied: shard 2 goes down",
+        "subtitle": "Its users lose access, because their rows exist nowhere else.",
+        "down": ["s2"],
+        "callouts": { "s2": "down: user 42's rows exist nowhere else" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /users/42/orders", "kind": "request", "info": "User 42 asks for their orders." },
+          { "path": ["app", "s2"], "label": "SELECT orders, user 42", "kind": "request", "drop": true, "info": "Shard 2 is down. Connection refused." },
+          { "path": ["app", "client"], "label": "503", "kind": "error", "info": "User 42 gets 503. No other shard has a copy." },
+          { "path": ["client", "app", "s1"], "label": "GET /users/7/orders", "kind": "request", "info": "User 7 is on shard 1 and notices nothing." },
+          { "path": ["s1", "app", "client"], "label": "200 OK", "kind": "response", "info": "Shard 1 works as always." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Shard key",
+    "steps": [
+      {
+        "title": "The user id in the request picks the shard",
+        "subtitle": "All of a user's orders share that key, so one shard has them all.",
+        "callouts": { "app": "hash(42) % 3 = 1: that is shard 2" },
+        "badges": { "s1": "not asked", "s2": "1 query · 1.9 ms", "s3": "not asked" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /users/42/orders", "kind": "request", "info": "The request names the shard key: user_id 42." },
+          { "path": ["app", "s2"], "label": "SELECT orders, user 42", "kind": "request", "info": "The router works out the shard from the key and asks only shard 2." },
+          { "path": ["s2", "app"], "label": "3 rows", "kind": "response", "info": "Shard 2 returns 3 rows in 1.9 ms." },
+          { "path": ["app", "client"], "label": "200 OK · 3 orders", "kind": "response", "info": "One query, one shard." }
+        ]
+      },
+      {
+        "title": "No key in the query: ask every shard",
+        "subtitle": "A top-10 report names no user, so all three shards must answer.",
+        "callouts": { "app": "no user_id: which shard? all of them" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /admin/top-orders", "kind": "request", "info": "An admin asks for today's 10 biggest orders, across all users." },
+          { "path": ["app", "s1", "app"], "label": "10 rows · 12 ms", "kind": "response", "info": "Shard 1 returns its own top 10 after 12 ms." },
+          { "path": ["app", "s2", "app"], "label": "10 rows · 15 ms", "kind": "response", "info": "Shard 2 returns its own top 10 after 15 ms." },
+          { "path": ["app", "s3", "app"], "label": "10 rows · 480 ms", "kind": "response", "info": "Shard 3 is busy and takes 480 ms." },
+          { "path": ["app", "client"], "label": "200 OK · top 10", "kind": "response", "info": "The app merges 30 rows. The request was as slow as the slowest shard." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Hash vs range sharding",
+    "steps": [
+      {
+        "title": "Hash: users spread evenly over the shards",
+        "subtitle": "100,000 test users land almost exactly a third on each.",
+        "focus": ["app", "s1", "s2", "s3"],
+        "callouts": { "app": "hash(user_id) % 3 picks the shard" },
+        "badges": { "s1": "33,483 users", "s2": "33,105 users", "s3": "33,412 users" },
+        "packets": [
+          { "path": ["app", "s1"], "label": "SELECT orders, user 7", "kind": "request", "info": "User 7 hashes to shard 1." },
+          { "path": ["app", "s2"], "label": "SELECT orders, user 42", "kind": "request", "info": "User 42 hashes to shard 2." },
+          { "path": ["app", "s3"], "label": "SELECT cart, user 17", "kind": "request", "info": "User 17 hashes to shard 3. The hash scatters ids across the shards." }
+        ]
+      },
+      {
+        "title": "Range: easy range queries, one busy end",
+        "subtitle": "New users get the highest ids, so they all pile onto shard 3.",
+        "focus": ["app", "s1", "s2", "s3"],
+        "callouts": { "s3": "every new sign-up lands here" },
+        "badges": { "s1": "ids 1 to 20 M", "s2": "ids 20 M to 40 M", "s3": "ids 40 M and up" },
+        "packets": [
+          { "path": ["app", "s1", "app"], "label": "users 100 to 200", "kind": "response", "info": "A range of ids sits together on one shard, so one query fetches it." },
+          { "path": ["app", "s3"], "label": "INSERT user 60000001", "kind": "request", "info": "A new sign-up gets the next id. It belongs to the last range." },
+          { "path": ["app", "s3"], "label": "INSERT user 60000002", "kind": "request", "info": "The next sign-up goes to shard 3 as well." },
+          { "path": ["app", "s3"], "label": "INSERT user 60000003", "kind": "request", "info": "And the next. Shards 1 and 2 get none of the new writes." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Hotspots",
+    "steps": [
+      {
+        "title": "One account floods one shard",
+        "subtitle": "A reseller's flash sale: 2,700 queries a second, all for user 9000.",
+        "callouts": { "app": "user 9000: shard 2, every single time" },
+        "badges": { "s1": "400 queries/s", "s2": "3,100 queries/s", "s3": "400 queries/s" },
+        "packets": [
+          { "path": ["client", "app", "s2"], "label": "POST /users/9000/orders", "kind": "request", "info": "The reseller's account 9000 places an order. It goes to shard 2." },
+          { "path": ["client", "app", "s2"], "label": "GET /users/9000/orders", "kind": "request", "info": "An order status for the same account: the same shard." },
+          { "path": ["client", "app", "s2"], "label": "POST /users/9000/orders", "kind": "request", "info": "Another order: the same shard again. One key cannot be spread out." },
+          { "path": ["s2", "app", "client"], "label": "201 Created", "kind": "response", "info": "Shard 2 answers, with far more work than the other two." }
+        ]
+      },
+      {
+        "title": "Shard 2 drowns while the others sit idle",
+        "subtitle": "Every other user on shard 2 pays for the one busy account.",
+        "callouts": { "s2": "87% of the work here is for one account", "s1": "CPU 20%: spare capacity, unused" },
+        "badges": { "s1": "CPU 20%", "s2": "CPU 100% · pool full", "s3": "CPU 20%" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /users/42/orders", "kind": "request", "info": "User 42 also lives on shard 2." },
+          { "path": ["app", "s2"], "label": "SELECT orders, user 42", "kind": "request", "drop": true, "info": "No free connection to shard 2 for 2 s. The query is never sent." },
+          { "path": ["app", "client"], "label": "503", "kind": "error", "info": "User 42 gets 503 Service Unavailable." },
+          { "path": ["client", "app", "s1"], "label": "GET /users/1200/orders", "kind": "request", "info": "User 1200 lives on shard 1." },
+          { "path": ["s1", "app", "client"], "label": "200 OK", "kind": "response", "info": "Shard 1 answers in 3 ms. It has room to spare." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Why hash % N hurts",
+    "steps": [
+      {
+        "title": "With 3 shards, user 42 is on shard 2",
+        "subtitle": "The router computes hash % 3 and finds the orders there.",
+        "focus": ["client", "app", "s1", "s2"],
+        "callouts": { "app": "2714814184 % 3 = 1: shard 2" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /users/42/orders", "kind": "request", "info": "User 42 asks for their orders." },
+          { "path": ["app", "s2"], "label": "SELECT orders, user 42", "kind": "request", "info": "hash % 3 = 1, so the router asks shard 2." },
+          { "path": ["s2", "app"], "label": "3 rows", "kind": "response", "info": "Shard 2 has the 3 orders." },
+          { "path": ["app", "client"], "label": "200 OK · 3 orders", "kind": "response", "info": "The right answer." }
+        ]
+      },
+      {
+        "title": "With 4 shards, the same hash points elsewhere",
+        "subtitle": "74.9% of users now map to a shard that does not have their data.",
+        "focus": ["client", "app", "s1", "s2"],
+        "callouts": { "app": "2714814184 % 4 = 0: shard 1", "s1": "asked, but has no user 42", "s2": "the 3 orders are still here" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /users/42/orders", "kind": "request", "info": "Shard 4 was added. User 42 asks for their orders again." },
+          { "path": ["app", "s1"], "label": "SELECT orders, user 42", "kind": "request", "info": "hash % 4 = 0, so the router now asks shard 1. The wrong one." },
+          { "path": ["s1", "app"], "label": "0 rows", "kind": "response", "info": "Shard 1 has never stored user 42." },
+          { "path": ["app", "client"], "label": "200 OK · 0 orders", "kind": "response", "info": "An empty order history, until three users in four have been moved." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Consistent hashing",
+    "steps": [
+      {
+        "title": "Each key goes to the next shard on the ring",
+        "subtitle": "Each shard has 100 points on the ring, which keeps the split even.",
+        "callouts": { "app": "walk clockwise to the next point: shard 2" },
+        "badges": { "s1": "100 points on the ring", "s2": "100 points on the ring", "s3": "100 points on the ring", "s4": "not on the ring yet" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /users/42/orders", "kind": "request", "info": "User 42 asks for their orders." },
+          { "path": ["app", "s2"], "label": "SELECT orders, user 42", "kind": "request", "info": "hash(42) lands on the ring. The next point clockwise belongs to shard 2." },
+          { "path": ["s2", "app", "client"], "label": "200 OK · 3 orders", "kind": "response", "info": "Shard 2 has the orders." }
+        ]
+      },
+      {
+        "title": "Shard 4 joins and takes only a quarter",
+        "subtitle": "25% of users move, all of them to shard 4. Everyone else stays put.",
+        "show": ["mover"],
+        "callouts": { "s4": "takes 25% of the users, from all three", "s2": "user 42 stays put" },
+        "badges": { "s4": "on the ring" },
+        "packets": [
+          { "path": ["s1", "mover", "s4"], "label": "copy 9.7 M users", "kind": "internal", "info": "Shard 4 takes over 9.7 million users from shard 1." },
+          { "path": ["s2", "mover", "s4"], "label": "copy 6.3 M users", "kind": "internal", "info": "6.3 million from shard 2." },
+          { "path": ["s3", "mover", "s4"], "label": "copy 6.5 M users", "kind": "internal", "info": "And 6.5 million from shard 3. Nothing moves between the old shards." },
+          { "path": ["client", "app", "s2"], "label": "GET /users/42/orders", "kind": "request", "info": "User 42 was not taken over, so the ring still says shard 2." },
+          { "path": ["s2", "app", "client"], "label": "200 OK · 3 orders", "kind": "response", "info": "The same shard as before, and the same 3 orders." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Resharding cost",
+    "steps": [
+      {
+        "title": "hash % N: 3.6 TB to copy, about 10 hours",
+        "subtitle": "67 million users cross the network, most between the old shards.",
+        "show": ["mover"],
+        "callouts": { "mover": "moving 67 million users takes 10 hours" },
+        "badges": { "mover": "3.6 TB to copy" },
+        "packets": [
+          { "path": ["s2", "mover", "s1"], "label": "copy user 42", "kind": "internal", "info": "User 42's rows are read from shard 2 and written to shard 1." },
+          { "path": ["s1", "mover", "s4"], "label": "copy user 7", "kind": "internal", "info": "User 7's rows go from shard 1 to shard 4." },
+          { "path": ["s3", "mover", "s2"], "label": "copy user 99", "kind": "internal", "info": "User 99's rows go from shard 3 to shard 2." },
+          { "path": ["s1", "mover", "s2"], "label": "copy user 77", "kind": "internal", "info": "User 77's rows go from shard 1 to shard 2. Every copy costs disk and network." }
+        ]
+      },
+      {
+        "title": "The shop stays open during the copy",
+        "subtitle": "Move less and it is over sooner: the ring copies 1.2 TB in 3 h 20 min.",
+        "focus": ["client", "app", "s2", "s4", "mover"],
+        "callouts": { "app": "nothing on shard 4 yet: try the old shard" },
+        "badges": { "s4": "copy in progress", "mover": "1.2 TB to copy" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /users/5/orders", "kind": "request", "info": "User 5 is one of the users moving to shard 4." },
+          { "path": ["app", "s4"], "label": "SELECT orders, user 5", "kind": "request", "info": "The new layout says shard 4." },
+          { "path": ["s4", "app"], "label": "0 rows", "kind": "response", "info": "User 5 has not been copied yet." },
+          { "path": ["app", "s2"], "label": "SELECT orders, user 5", "kind": "retry", "info": "The app falls back to the user's old shard." },
+          { "path": ["s2", "app", "client"], "label": "200 OK · 2 orders", "kind": "response", "info": "Shard 2 still has the 2 orders." },
+          { "path": ["s2", "mover", "s4"], "label": "copy user 5 · 2 orders", "kind": "internal", "info": "Later the copy job reaches user 5 and moves the rows to shard 4." }
+        ]
+      }
+    ]
+  }
+]

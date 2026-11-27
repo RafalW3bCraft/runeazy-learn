@@ -1,0 +1,815 @@
+[
+  {
+    "id": "baseline",
+    "title": "Three replicas, one run each",
+    "summary": "3 scheduler replicas for availability, 3 DAGs due at 02:00, and exactly 3 runs.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "3 scheduler replicas for availability, 3 DAGs due at 02:00, and exactly 3 runs. Airflow schedulers find due DAGs in PostgreSQL, create runs keyed by their intended time, queue tasks to Celery workers through Redis and record results through the API server.",
+      "facts": [
+        [
+          "Scheduler replicas",
+          "3"
+        ],
+        [
+          "Unique run key",
+          "On"
+        ],
+        [
+          "Runs created",
+          "3"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "02:00: who is due?",
+        "subtitle": "3 replicas ask the database.",
+        "show": [
+          "scheduler",
+          "db"
+        ],
+        "focus": [
+          "scheduler",
+          "db"
+        ],
+        "text": "Every scheduler loop asks PostgreSQL for DAGs whose next run time has passed: nightly_report, billing_export, cleanup_tmp. Replica 1 locks the **3** due rows with SELECT ... FOR UPDATE SKIP LOCKED; the other 2 skip them and get 0 rows back. The database, not any one process, decides who acts.",
+        "callouts": {
+          "scheduler": "3 replicas"
+        },
+        "facts": [
+          [
+            "Scheduler replicas",
+            "3"
+          ],
+          [
+            "DAGs due",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "Due DAGs query",
+          "text": "SELECT dag_id FROM dag\n WHERE next_dagrun_create_after <= now()\n FOR UPDATE SKIP LOCKED;"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "db"
+            ],
+            "label": "SKIP LOCKED",
+            "kind": "request",
+            "info": "Which DAGs are due."
+          },
+          {
+            "path": [
+              "db",
+              "scheduler"
+            ],
+            "label": "3 due",
+            "kind": "response",
+            "info": "The due rows."
+          }
+        ]
+      },
+      {
+        "title": "3 runs created",
+        "subtitle": "One per slot, or one per replica.",
+        "show": [],
+        "focus": [
+          "scheduler",
+          "db"
+        ],
+        "text": "The replica holding the locks inserts one dag_run per DAG with run_id **scheduled__2026-11-23T02:00:00+00:00** and moves each DAG on to the next night. **3 runs** exist; a stray second insert for the same slot would fail on the unique key.",
+        "callouts": {
+          "db": "Runs created: 3"
+        },
+        "facts": [
+          [
+            "Runs created",
+            "3"
+          ],
+          [
+            "Duplicate runs",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "dag_run",
+          "text": "nightly_report  scheduled__2026-11-23T02:00:00+\nbilling_export  scheduled__2026-11-23T02:00:00+\ncleanup_tmp  scheduled__2026-11-23T02:00:00+"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "db"
+            ],
+            "label": "INSERT dag_run",
+            "kind": "request",
+            "info": "One per DAG."
+          },
+          {
+            "path": [
+              "db",
+              "scheduler"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "The row is accepted."
+          }
+        ]
+      },
+      {
+        "title": "Tasks to the broker",
+        "subtitle": "3 messages in Redis.",
+        "show": [
+          "broker",
+          "workers"
+        ],
+        "focus": [
+          "scheduler",
+          "broker",
+          "workers"
+        ],
+        "text": "Each run has one task ready. With the **CeleryExecutor** the scheduler sends each task instance to the Redis broker and goes back to scheduling. **3** messages wait; Celery workers take them as they have free slots.",
+        "callouts": {
+          "broker": "Tasks queued: 3"
+        },
+        "facts": [
+          [
+            "Tasks queued",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "airflow.cfg",
+          "text": "[core]\nexecutor = CeleryExecutor\n[celery]\nbroker_url = redis://redis:6379/0"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "broker"
+            ],
+            "label": "queue task",
+            "kind": "request",
+            "info": "One per task instance."
+          },
+          {
+            "path": [
+              "broker",
+              "workers"
+            ],
+            "label": "billing_export",
+            "kind": "internal",
+            "info": "A worker takes it."
+          }
+        ]
+      },
+      {
+        "title": "Workers run and report",
+        "subtitle": "Heartbeats and state through the API server.",
+        "show": [
+          "api"
+        ],
+        "focus": [
+          "workers",
+          "api",
+          "db"
+        ],
+        "text": "A worker runs the task, heartbeats while it runs and reports success through the **API server**, which writes the task instance state. billing_export ran once, so one invoice file exists for the night of 23 November.",
+        "callouts": {
+          "workers": "ran once"
+        },
+        "facts": [
+          [
+            "billing_export runs",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "Running <TaskInstance: billing_export.export\n  scheduled__2026-11-23T02:00:00+00:00 [running]>\nMarking task as SUCCESS"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "api"
+            ],
+            "label": "heartbeat",
+            "kind": "internal",
+            "info": "Still running."
+          },
+          {
+            "path": [
+              "workers",
+              "api",
+              "db"
+            ],
+            "label": "success",
+            "kind": "response",
+            "info": "Final state."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Decide once in the database, run anywhere.",
+        "text": "3 scheduler replicas looked at the same 3 DAGs due at 02:00, and the outcome was decided by the database, not by the processes. Row locks gave the work to one of them and the run key named each run after its slot, so **3 runs** were created and run once each.",
+        "callouts": {
+          "db": "3 runs"
+        },
+        "facts": [
+          [
+            "Runs created",
+            "3"
+          ],
+          [
+            "Duplicate runs",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "db"
+            ],
+            "label": "next loop",
+            "kind": "request",
+            "info": "The loop runs again."
+          },
+          {
+            "path": [
+              "broker",
+              "workers"
+            ],
+            "label": "next task",
+            "kind": "internal",
+            "info": "Workers keep draining."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "no-key",
+    "title": "A scheduler without a run key",
+    "summary": "The same 3 replicas without row locks or a unique key: 9 runs for 3 DAGs, and billing runs three times.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "The same 3 replicas without row locks or a unique key: 9 runs for 3 DAGs, and billing runs three times. Airflow schedulers find due DAGs in PostgreSQL, create runs keyed by their intended time, queue tasks to Celery workers through Redis and record results through the API server.",
+      "facts": [
+        [
+          "Scheduler replicas",
+          "3"
+        ],
+        [
+          "Unique run key",
+          "Off"
+        ],
+        [
+          "Runs created",
+          "9"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "02:00: who is due?",
+        "subtitle": "3 replicas ask the database.",
+        "show": [
+          "scheduler",
+          "db"
+        ],
+        "focus": [
+          "scheduler",
+          "db"
+        ],
+        "text": "Every scheduler loop asks PostgreSQL for DAGs whose next run time has passed: nightly_report, billing_export, cleanup_tmp. There is no lock and no key: each of the **3** replicas reads the same 3 due DAGs and decides on its own to create runs. The database, not any one process, decides who acts.",
+        "callouts": {
+          "scheduler": "3 replicas"
+        },
+        "facts": [
+          [
+            "Scheduler replicas",
+            "3"
+          ],
+          [
+            "DAGs due",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "Due DAGs query",
+          "text": "SELECT dag_id FROM dag\n WHERE next_dagrun_create_after <= now();"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "db"
+            ],
+            "label": "SELECT due",
+            "kind": "request",
+            "info": "Which DAGs are due."
+          },
+          {
+            "path": [
+              "db",
+              "scheduler"
+            ],
+            "label": "3 due",
+            "kind": "response",
+            "info": "The due rows."
+          }
+        ]
+      },
+      {
+        "title": "9 runs created",
+        "subtitle": "One per slot, or one per replica.",
+        "show": [],
+        "focus": [
+          "scheduler",
+          "db"
+        ],
+        "text": "Each replica inserts its own dag_run for every due DAG with an ID of its own, so the database accepts all of them: **9 runs**, **6 duplicates**. Nothing errors; the mistake only shows as repeated work.",
+        "callouts": {
+          "db": "Runs created: 9"
+        },
+        "facts": [
+          [
+            "Runs created",
+            "9"
+          ],
+          [
+            "Duplicate runs",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "dag_run",
+          "text": "nightly_report  run a91f\nnightly_report  run 0c3e\nbilling_export  run 7d22\nbilling_export  run e410"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "db"
+            ],
+            "label": "INSERT dag_run",
+            "kind": "request",
+            "info": "One per DAG."
+          },
+          {
+            "path": [
+              "db",
+              "scheduler"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "The row is accepted."
+          }
+        ]
+      },
+      {
+        "title": "Tasks to the broker",
+        "subtitle": "9 messages in Redis.",
+        "show": [
+          "broker",
+          "workers"
+        ],
+        "focus": [
+          "scheduler",
+          "broker",
+          "workers"
+        ],
+        "text": "Each run has one task ready. With the **CeleryExecutor** the scheduler sends each task instance to the Redis broker and goes back to scheduling. **9** messages wait; Celery workers take them as they have free slots.",
+        "callouts": {
+          "broker": "Tasks queued: 9"
+        },
+        "facts": [
+          [
+            "Tasks queued",
+            "9"
+          ]
+        ],
+        "artefact": {
+          "title": "airflow.cfg",
+          "text": "[core]\nexecutor = CeleryExecutor\n[celery]\nbroker_url = redis://redis:6379/0"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "broker"
+            ],
+            "label": "queue task",
+            "kind": "request",
+            "info": "One per task instance."
+          },
+          {
+            "path": [
+              "broker",
+              "workers"
+            ],
+            "label": "billing_export",
+            "kind": "internal",
+            "info": "A worker takes it."
+          }
+        ]
+      },
+      {
+        "title": "Workers run and report",
+        "subtitle": "Heartbeats and state through the API server.",
+        "show": [
+          "api"
+        ],
+        "focus": [
+          "workers",
+          "api",
+          "db"
+        ],
+        "text": "A worker runs the task, heartbeats while it runs and reports success through the **API server**, which writes the task instance state. billing_export ran **3 times**: 3 invoice files for one night, each correct on its own, and customers billed 3 times.",
+        "callouts": {
+          "workers": "ran 3 times"
+        },
+        "facts": [
+          [
+            "billing_export runs",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "Running <TaskInstance: billing_export.export\n  scheduled__2026-11-23T02:00:00+00:00 [running]>\nMarking task as SUCCESS"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "api"
+            ],
+            "label": "heartbeat",
+            "kind": "internal",
+            "info": "Still running."
+          },
+          {
+            "path": [
+              "workers",
+              "api",
+              "db"
+            ],
+            "label": "success",
+            "kind": "response",
+            "info": "Final state."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Decide once in the database, run anywhere.",
+        "text": "3 scheduler replicas looked at the same 3 DAGs due at 02:00, and the outcome was decided by the database, not by the processes. With no lock and no key each replica acted alone: **9 runs**, 6 of them duplicates, all executed by the workers.",
+        "callouts": {
+          "db": "9 runs"
+        },
+        "facts": [
+          [
+            "Runs created",
+            "9"
+          ],
+          [
+            "Duplicate runs",
+            "6"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "db"
+            ],
+            "label": "next loop",
+            "kind": "request",
+            "info": "The loop runs again."
+          },
+          {
+            "path": [
+              "broker",
+              "workers"
+            ],
+            "label": "next task",
+            "kind": "internal",
+            "info": "Workers keep draining."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "lost-worker",
+    "title": "A worker dies mid-export",
+    "summary": "With the key on, a Celery worker is killed halfway through billing_export. The run is still unique; the task is retried, so it must be safe to repeat.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "With the key on, a Celery worker is killed halfway through billing_export. The run is still unique; the task is retried, so it must be safe to repeat. Airflow schedulers find due DAGs in PostgreSQL, create runs keyed by their intended time, queue tasks to Celery workers through Redis and record results through the API server.",
+      "facts": [
+        [
+          "Scheduler replicas",
+          "3"
+        ],
+        [
+          "Unique run key",
+          "On"
+        ],
+        [
+          "Runs created",
+          "3"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "02:00: who is due?",
+        "subtitle": "3 replicas ask the database.",
+        "show": [
+          "scheduler",
+          "db"
+        ],
+        "focus": [
+          "scheduler",
+          "db"
+        ],
+        "text": "Every scheduler loop asks PostgreSQL for DAGs whose next run time has passed: nightly_report, billing_export, cleanup_tmp. Replica 1 locks the **3** due rows with SELECT ... FOR UPDATE SKIP LOCKED; the other 2 skip them and get 0 rows back. The database, not any one process, decides who acts.",
+        "callouts": {
+          "scheduler": "3 replicas"
+        },
+        "facts": [
+          [
+            "Scheduler replicas",
+            "3"
+          ],
+          [
+            "DAGs due",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "Due DAGs query",
+          "text": "SELECT dag_id FROM dag\n WHERE next_dagrun_create_after <= now()\n FOR UPDATE SKIP LOCKED;"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "db"
+            ],
+            "label": "SKIP LOCKED",
+            "kind": "request",
+            "info": "Which DAGs are due."
+          },
+          {
+            "path": [
+              "db",
+              "scheduler"
+            ],
+            "label": "3 due",
+            "kind": "response",
+            "info": "The due rows."
+          }
+        ]
+      },
+      {
+        "title": "3 runs created",
+        "subtitle": "One per slot, or one per replica.",
+        "show": [],
+        "focus": [
+          "scheduler",
+          "db"
+        ],
+        "text": "The replica holding the locks inserts one dag_run per DAG with run_id **scheduled__2026-11-23T02:00:00+00:00** and moves each DAG on to the next night. **3 runs** exist; a stray second insert for the same slot would fail on the unique key.",
+        "callouts": {
+          "db": "Runs created: 3"
+        },
+        "facts": [
+          [
+            "Runs created",
+            "3"
+          ],
+          [
+            "Duplicate runs",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "dag_run",
+          "text": "nightly_report  scheduled__2026-11-23T02:00:00+\nbilling_export  scheduled__2026-11-23T02:00:00+\ncleanup_tmp  scheduled__2026-11-23T02:00:00+"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "db"
+            ],
+            "label": "INSERT dag_run",
+            "kind": "request",
+            "info": "One per DAG."
+          },
+          {
+            "path": [
+              "db",
+              "scheduler"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "The row is accepted."
+          }
+        ]
+      },
+      {
+        "title": "Tasks to the broker",
+        "subtitle": "3 messages in Redis.",
+        "show": [
+          "broker",
+          "workers"
+        ],
+        "focus": [
+          "scheduler",
+          "broker",
+          "workers"
+        ],
+        "text": "Each run has one task ready. With the **CeleryExecutor** the scheduler sends each task instance to the Redis broker and goes back to scheduling. **3** messages wait; Celery workers take them as they have free slots.",
+        "callouts": {
+          "broker": "Tasks queued: 3"
+        },
+        "facts": [
+          [
+            "Tasks queued",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "airflow.cfg",
+          "text": "[core]\nexecutor = CeleryExecutor\n[celery]\nbroker_url = redis://redis:6379/0"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "broker"
+            ],
+            "label": "queue task",
+            "kind": "request",
+            "info": "One per task instance."
+          },
+          {
+            "path": [
+              "broker",
+              "workers"
+            ],
+            "label": "billing_export",
+            "kind": "internal",
+            "info": "A worker takes it."
+          }
+        ]
+      },
+      {
+        "title": "Workers run and report",
+        "subtitle": "Heartbeats and state through the API server.",
+        "show": [
+          "api"
+        ],
+        "focus": [
+          "workers",
+          "api",
+          "db"
+        ],
+        "text": "A worker runs the task, heartbeats while it runs and reports success through the **API server**, which writes the task instance state. billing_export ran once, so one invoice file exists for the night of 23 November.",
+        "callouts": {
+          "workers": "ran once"
+        },
+        "facts": [
+          [
+            "billing_export runs",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "Running <TaskInstance: billing_export.export\n  scheduled__2026-11-23T02:00:00+00:00 [running]>\nMarking task as SUCCESS"
+        },
+        "packets": [
+          {
+            "path": [
+              "workers",
+              "api"
+            ],
+            "label": "heartbeat",
+            "kind": "internal",
+            "info": "Still running."
+          },
+          {
+            "path": [
+              "workers",
+              "api",
+              "db"
+            ],
+            "label": "success",
+            "kind": "response",
+            "info": "Final state."
+          }
+        ]
+      },
+      {
+        "title": "Heartbeats stop",
+        "subtitle": "The task is lost, then retried.",
+        "show": [],
+        "focus": [
+          "workers",
+          "api",
+          "db"
+        ],
+        "text": "The node running billing_export is terminated. Its heartbeats stop arriving at the API server. After the heartbeat timeout, 5 minutes by default, the scheduler marks the try as failed and, because the task has retries=2, queues try 2. The first try had already written half its file, so the task writes to a path named by the run and overwrites it.",
+        "callouts": {
+          "workers": "try 2"
+        },
+        "facts": [
+          [
+            "Heartbeat timeout",
+            "300 s"
+          ],
+          [
+            "Tries",
+            "2 of 3"
+          ]
+        ],
+        "artefact": {
+          "title": "Task code",
+          "text": "path = f\"s3://billing/{run_id}/invoices.csv\"\n# same run, same path: a retry overwrites"
+        },
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "broker"
+            ],
+            "label": "try 2",
+            "kind": "request",
+            "info": "Retry queued."
+          },
+          {
+            "path": [
+              "broker",
+              "workers"
+            ],
+            "label": "billing_export",
+            "kind": "internal",
+            "info": "Another worker takes it."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Decide once in the database, run anywhere.",
+        "text": "3 scheduler replicas looked at the same 3 DAGs due at 02:00, and the outcome was decided by the database, not by the processes. Row locks gave the work to one of them and the run key named each run after its slot, so **3 runs** were created and run once each.",
+        "callouts": {
+          "db": "3 runs"
+        },
+        "facts": [
+          [
+            "Runs created",
+            "3"
+          ],
+          [
+            "Duplicate runs",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "scheduler",
+              "db"
+            ],
+            "label": "next loop",
+            "kind": "request",
+            "info": "The loop runs again."
+          },
+          {
+            "path": [
+              "broker",
+              "workers"
+            ],
+            "label": "next task",
+            "kind": "internal",
+            "info": "Workers keep draining."
+          }
+        ]
+      }
+    ]
+  }
+]

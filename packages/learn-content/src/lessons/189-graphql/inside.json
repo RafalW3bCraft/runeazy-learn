@@ -1,0 +1,409 @@
+[
+  {
+    "id": "resolver-calls",
+    "part": "server",
+    "title": "Inside the executor: a resolver for every field",
+    "summary": "Follow graphql-js through a query for four posts and count the queries it causes.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "calls",
+        "kind": "table",
+        "label": "Resolver calls, in order",
+        "cols": [
+          "resolver",
+          "sends"
+        ]
+      },
+      {
+        "id": "count",
+        "kind": "vars",
+        "label": "This request"
+      }
+    ],
+    "code": {
+      "title": "resolvers.js",
+      "lang": "js",
+      "text": "const resolvers = {\n  Query: {\n    posts: (_, { first }) =>\n      db.any('SELECT * FROM posts LIMIT $1', [first]),\n  },\n  Post: {\n    // title: default resolver, reads post.title\n    author: (post) =>  // runs once per post\n      db.one('SELECT * FROM authors WHERE id = $1',\n        [post.author_id]),\n  },\n}"
+    },
+    "real": {
+      "label": "GraphQL specification: executing fields",
+      "url": "https://spec.graphql.org/October2021/#sec-Executing-Fields",
+      "text": "The executor resolves each requested field of each object by calling its resolver; list items are resolved one by one."
+    },
+    "steps": [
+      {
+        "title": "Query.posts",
+        "text": "The root field runs first: one SQL query returns four posts.",
+        "set": {
+          "calls": [
+            {
+              "id": "c0",
+              "text": "Query.posts",
+              "sub": "SELECT posts"
+            }
+          ],
+          "count": [
+            {
+              "id": "q",
+              "text": "SQL queries",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "c0"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Post.title, four times",
+        "text": "title has no resolver of its own: the default one reads post.title from the row. No query.",
+        "set": {
+          "calls": [
+            {
+              "id": "c0",
+              "text": "Query.posts",
+              "sub": "SELECT posts"
+            },
+            {
+              "id": "c1",
+              "text": "Post.title × 4",
+              "sub": "no query"
+            }
+          ]
+        },
+        "hi": [
+          "c1"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Post.author for post 1",
+        "text": "author has a resolver. For post 1 it sends SELECT ... WHERE id = 1.",
+        "set": {
+          "calls": [
+            {
+              "id": "c0",
+              "text": "Query.posts",
+              "sub": "SELECT posts"
+            },
+            {
+              "id": "c1",
+              "text": "Post.title × 4",
+              "sub": "no query"
+            },
+            {
+              "id": "a1",
+              "text": "Post.author (1)",
+              "sub": "SELECT author 1"
+            }
+          ],
+          "count": [
+            {
+              "id": "q",
+              "text": "SQL queries",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "a1"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "And for every other post",
+        "text": "The same resolver runs for posts 2, 3 and 4, each with its own query.",
+        "set": {
+          "calls": [
+            {
+              "id": "c0",
+              "text": "Query.posts",
+              "sub": "SELECT posts"
+            },
+            {
+              "id": "c1",
+              "text": "Post.title × 4",
+              "sub": "no query"
+            },
+            {
+              "id": "a1",
+              "text": "Post.author (1)",
+              "sub": "SELECT author 1"
+            },
+            {
+              "id": "a2",
+              "text": "Post.author (2)",
+              "sub": "SELECT author 2"
+            },
+            {
+              "id": "a3",
+              "text": "Post.author (3)",
+              "sub": "SELECT author 3"
+            },
+            {
+              "id": "a4",
+              "text": "Post.author (4)",
+              "sub": "SELECT author 4"
+            }
+          ],
+          "count": [
+            {
+              "id": "q",
+              "text": "SQL queries",
+              "sub": "5"
+            }
+          ]
+        },
+        "bad": [
+          "a2",
+          "a3",
+          "a4"
+        ],
+        "line": 8
+      },
+      {
+        "title": "One plus N",
+        "text": "One query for the list plus one per item: 5 for 4 posts, 17 for 16. The fix is not a faster query but fewer of them.",
+        "set": {
+          "count": [
+            {
+              "id": "q",
+              "text": "SQL queries",
+              "sub": "5 = 1 + 4"
+            },
+            {
+              "id": "n16",
+              "text": "with 16 posts",
+              "sub": "17"
+            }
+          ]
+        },
+        "hi": [
+          "q",
+          "n16"
+        ],
+        "line": [
+          6,
+          11
+        ]
+      }
+    ]
+  },
+  {
+    "id": "dataloader-batch",
+    "part": "loader",
+    "title": "Inside DataLoader: one batch, answers in key order",
+    "summary": "Four load() calls for authors 3, 7, 3, 9 become one query for 3 keys.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "Keys collected this tick",
+        "ends": [
+          "first",
+          "last"
+        ]
+      },
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "Rows from PostgreSQL",
+        "cols": [
+          "id",
+          "name"
+        ]
+      },
+      {
+        "id": "out",
+        "kind": "vars",
+        "label": "Returned to resolvers"
+      }
+    ],
+    "code": {
+      "title": "loaders.js",
+      "lang": "js",
+      "text": "const authorsLoader = () => new DataLoader(async (ids) => {\n  const rows = await db.any(\n    'SELECT * FROM authors WHERE id = ANY($1)', [ids])\n  const byId = new Map(rows.map((r) => [r.id, r]))\n  // one result per key, in key order\n  return ids.map((id) => byId.get(id) ?? null)\n})\n\n// per request: context.authors = authorsLoader()\nconst author = (post, _, ctx) =>\n  ctx.authors.load(post.author_id)"
+    },
+    "real": {
+      "label": "graphql/dataloader README",
+      "url": "https://github.com/graphql/dataloader",
+      "text": "DataLoader coalesces all loads that occur within a single tick into one call of the batch function, and caches each key for the life of the loader."
+    },
+    "steps": [
+      {
+        "title": "load(3)",
+        "text": "Post 1’s resolver calls load(3). DataLoader records key 3 and returns a promise. No query yet.",
+        "set": {
+          "queue": [
+            {
+              "id": "k3",
+              "text": "3"
+            }
+          ],
+          "out": [
+            {
+              "id": "p",
+              "text": "pending",
+              "sub": "1 promise"
+            }
+          ]
+        },
+        "hi": [
+          "k3"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "load(7), load(3), load(9)",
+        "text": "The other three posts ask for 7, 3 and 9. Key 3 is already queued, so the second load(3) shares its promise. Keys: 3, 7, 9.",
+        "set": {
+          "queue": [
+            {
+              "id": "k3",
+              "text": "3"
+            },
+            {
+              "id": "k7",
+              "text": "7"
+            },
+            {
+              "id": "k9",
+              "text": "9"
+            }
+          ],
+          "out": [
+            {
+              "id": "p",
+              "text": "pending",
+              "sub": "4 promises, 3 keys"
+            }
+          ]
+        },
+        "hi": [
+          "k7",
+          "k9"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "The tick ends: one query",
+        "text": "With nothing left to run in this tick, DataLoader calls the batch function once with [3, 7, 9].",
+        "set": {
+          "out": [
+            {
+              "id": "p",
+              "text": "pending",
+              "sub": "4 promises, 3 keys"
+            },
+            {
+              "id": "sql",
+              "text": "query",
+              "sub": "id = ANY({3,7,9})"
+            }
+          ]
+        },
+        "hi": [
+          "sql"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "Rows arrive in any order",
+        "text": "PostgreSQL returns the rows in its own order: 9, 7, 3. Returning them as they are would give posts the wrong authors.",
+        "set": {
+          "rows": [
+            {
+              "id": "r9",
+              "text": "9",
+              "sub": "Chen"
+            },
+            {
+              "id": "r7",
+              "text": "7",
+              "sub": "Ben"
+            },
+            {
+              "id": "r3",
+              "text": "3",
+              "sub": "Ana"
+            }
+          ]
+        },
+        "hi": [
+          "r9",
+          "r7",
+          "r3"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "Map back to key order",
+        "text": "byId lets the batch function return one author per key, in key order. Each waiting promise resolves with its own author.",
+        "set": {
+          "out": [
+            {
+              "id": "res",
+              "text": "results",
+              "sub": "Ana, Ben, Chen"
+            },
+            {
+              "id": "sql",
+              "text": "queries",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "res"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "Per request, never shared",
+        "text": "The loader is created per request in the context. Its cache holds Ana, Ben and Chen until the response is sent, then it is thrown away with the request.",
+        "set": {
+          "out": [
+            {
+              "id": "res",
+              "text": "results",
+              "sub": "Ana, Ben, Chen"
+            },
+            {
+              "id": "cache",
+              "text": "cache",
+              "sub": "this request only"
+            }
+          ]
+        },
+        "hi": [
+          "cache"
+        ],
+        "line": 9
+      }
+    ]
+  }
+]

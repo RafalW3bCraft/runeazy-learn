@@ -1,0 +1,104 @@
+[
+  {
+    "do": ["Press play and watch the order page read from **Normalised tables (PostgreSQL)**: nothing to change yet."],
+    "watch": ["Rows read per page", "CPU", "Page latency", "Copies per rename"],
+    "see": [
+      "Page reads go from **SHOPPERS** through the **SHOP APP** to **POSTGRESQL** and come back green.",
+      "**Tables per page** is 4 and **Rows read per page** 71: one customer, 10 orders, 30 lines and 30 products.",
+      "**CPU** on **POSTGRESQL** sits near 60% and **Page latency** near 14 ms.",
+      "Every 10 seconds a pink rename goes from the **CATALOGUE TOOL** to **POSTGRESQL**, and **Copies per rename** on the **COPY UPDATER** stays at 0."
+    ],
+    "why": "Each fact is stored once, so the page is put back together at read time: joined in one statement, with an index lookup for every row it touches. A rename is one row, because no other copy of the name exists anywhere.",
+    "wait": 10,
+    "idea": "Joins and their cost",
+    "expect": [
+      { "stat": "Rows read per page", "goes": "above", "value": 70 },
+      { "stat": "Rows read per page", "goes": "below", "value": 72 },
+      { "stat": "CPU", "node": "pg", "goes": "above", "value": 50 },
+      { "stat": "CPU", "node": "pg", "goes": "below", "value": 70 },
+      { "stat": "Page latency", "goes": "above", "value": 11 },
+      { "stat": "Page latency", "goes": "below", "value": 18 },
+      { "stat": "Copies per rename", "goes": "zero" }
+    ]
+  },
+  {
+    "do": ["Set **Order page reads from** to **Wide row by customer (Cassandra)**."],
+    "watch": ["Rows read per page", "Page latency", "CPU", "Copies per rename"],
+    "see": [
+      "Each page is now one partition: **Rows read per page** falls to 30, **Tables per page** to 1 and **Page latency** to about 2.4 ms.",
+      "**CPU** on **POSTGRESQL** drops to nearly 0.",
+      "The price shows on the right: **Copies per rename** is now 1,000.",
+      "After each rename a blue event goes to **KAFKA** and the **COPY UPDATER** sends pink batches into **CASSANDRA**; **Copy writes / s** rises above 0."
+    ],
+    "why": "The page was stored already joined, with the product names copied onto each line, and keyed by the customer it is asked for. So one read of one partition answers it. Every copy of a name is one more write when the name changes.",
+    "wait": 15,
+    "idea": "Denormalisation",
+    "expect": [
+      { "stat": "Rows read per page", "goes": "down" },
+      { "stat": "Rows read per page", "goes": "below", "value": 31 },
+      { "stat": "Page latency", "goes": "below", "value": 3.5 },
+      { "stat": "CPU", "node": "pg", "goes": "below", "value": 3 },
+      { "stat": "Copies per rename", "goes": "above", "value": 999 }
+    ]
+  },
+  {
+    "do": ["Keep the wide row.", "Drag **Product renames per minute** to 30 and **Orders holding each product** to 5,000."],
+    "watch": ["Copy writes / s", "Stale copies", "Stale names shown", "Page latency"],
+    "see": [
+      "**Copy writes / s** stays pinned near 1,500.",
+      "**Stale copies** on **CASSANDRA** climbs past 10,000.",
+      "Orange answers reach the shoppers: **Stale names shown** on the **SHOP APP** climbs above 30%.",
+      "The reads are as fast as before; the writes have fallen behind."
+    ],
+    "why": "Each rename now needs 5,000 writes, 2,500 a second in all, and the **COPY UPDATER** manages 1,500. The work arrives faster than it can be done, so the copies still to rewrite pile up, and more and more pages hold one of them.",
+    "wait": 20,
+    "idea": "Keeping copies in step",
+    "expect": [
+      { "stat": "Copy writes / s", "goes": "above", "value": 1300 },
+      { "stat": "Stale copies", "node": "cass", "goes": "above", "value": 10000 },
+      { "stat": "Stale names shown", "goes": "above", "value": 30 },
+      { "stat": "Page latency", "goes": "below", "value": 3.5 }
+    ]
+  },
+  {
+    "do": [
+      "Set **Order page reads from** to **Embedded documents (MongoDB)** and take the **COPY UPDATER** down.",
+      "Also set **Product renames per minute** to 12 and **Orders holding each product** to 1,000."
+    ],
+    "watch": ["Events waiting", "Stale copies", "Stale names shown", "Page latency"],
+    "see": [
+      "Renames still succeed in **POSTGRESQL**, but their events pile up: **Events waiting** on **KAFKA** climbs.",
+      "**Stale copies** on **MONGODB** climbs by about 200 a second, and **Stale names shown** rises above 5%.",
+      "**Page latency** stays near 3 ms: nothing looks slow, the pages are just wrong."
+    ],
+    "why": "Each order document embeds its lines with a copy of each product's name. The source of truth changed, but the only process that rewrites the copies is down, so every rename leaves 1,000 documents holding the old name. Nothing errors, which is what makes an update anomaly hard to spot.",
+    "then": "Bring the updater back and it works through the events and the copies.",
+    "wait": 20,
+    "idea": "Embedding or referencing",
+    "expect": [
+      { "stat": "Events waiting", "goes": "above", "value": 1.5 },
+      { "stat": "Stale copies", "node": "mongo", "goes": "above", "value": 2000 },
+      { "stat": "Stale names shown", "goes": "above", "value": 5 },
+      { "stat": "Page latency", "goes": "below", "value": 4 }
+    ]
+  },
+  {
+    "do": ["Set **Order page reads from** to **Wide row by order id (Cassandra)**, with the updater back."],
+    "watch": ["Rows read per page", "CPU", "Page latency", "Errors / s"],
+    "see": [
+      "**Rows read per page** jumps to 120,000 and **CPU** on **CASSANDRA** hits 100%.",
+      "**Page latency** reaches 5000 ms, the read timeout.",
+      "**Errors / s** climbs to nearly every page."
+    ],
+    "why": "The data is the same, but the key is not the question: the page asks by customer, so the query needs `ALLOW FILTERING` and reads every partition. A key-based store can only go straight to the rows whose partition key you give it.",
+    "then": "Run the `cqlsh` command to see Cassandra refuse the query first.",
+    "wait": 15,
+    "idea": "Partition and sort keys",
+    "expect": [
+      { "stat": "Rows read per page", "goes": "above", "value": 100000 },
+      { "stat": "CPU", "node": "cass", "goes": "above", "value": 95 },
+      { "stat": "Page latency", "goes": "above", "value": 1000 },
+      { "stat": "Errors / s", "goes": "above", "value": 3 }
+    ]
+  }
+]

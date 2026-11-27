@@ -1,0 +1,688 @@
+[
+  {
+    "id": "read-check",
+    "part": "api",
+    "title": "Inside the API: is this paste still alive?",
+    "level": "beginner",
+    "summary": "A read tries the cache, then the row; an expired row is refused before the body is ever fetched.",
+    "boxes": [
+      {
+        "id": "req",
+        "kind": "vars",
+        "label": "This read"
+      },
+      {
+        "id": "cache",
+        "kind": "table",
+        "label": "Redis: cached pastes",
+        "cols": [
+          "key",
+          "TTL left"
+        ]
+      },
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "PostgreSQL: pastes",
+        "cols": [
+          "id",
+          "expires_at"
+        ]
+      }
+    ],
+    "code": {
+      "title": "get.go",
+      "lang": "go",
+      "text": "func Get(ctx Ctx, id string) ([]byte, error) {\n    if body, ok := cache.Get(ctx, \"paste:\"+id); ok {\n        return body, nil              // TTL ends at expiry\n    }\n    row, err := db.Paste(ctx, id)     // SELECT ... WHERE id\n    if err == ErrNoRows {\n        return nil, ErrNotFound\n    }\n    if !row.ExpiresAt.After(now()) {  // gone, swept or not\n        return nil, ErrNotFound       // 404\n    }\n    body := blobs.Get(ctx, row.BodyKey)\n    left := row.ExpiresAt.Sub(now())\n    cache.Set(ctx, \"paste:\"+id, body, min(left, time.Hour))\n    return body, nil\n}"
+    },
+    "steps": [
+      {
+        "title": "A read arrives",
+        "text": "At 12:06:30 a reader opens /p/p3mjWV0a, the paste made at 12:06.",
+        "set": {
+          "req": [
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "12:06:30"
+            },
+            {
+              "id": "id",
+              "text": "id",
+              "sub": "p3mjWV0a"
+            }
+          ]
+        },
+        "hi": [
+          "id"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Cache hit",
+        "text": "The cache holds it with 270 seconds left, which is exactly the time until it expires at 12:11. The text comes straight back.",
+        "set": {
+          "cache": [
+            {
+              "id": "c6",
+              "text": "paste:p3mjWV0a",
+              "sub": "270 s"
+            },
+            {
+              "id": "c5",
+              "text": "paste:U3x6Oh4t",
+              "sub": "210 s"
+            }
+          ]
+        },
+        "hi": [
+          "c6"
+        ],
+        "line": [
+          2,
+          4
+        ],
+        "flow": [
+          {
+            "from": "req",
+            "to": "cache",
+            "label": "GET",
+            "kind": "ask"
+          },
+          {
+            "from": "cache",
+            "to": "req",
+            "label": "hit",
+            "kind": "answer"
+          }
+        ]
+      },
+      {
+        "title": "The oldest paste misses",
+        "text": "Now /p/QWRIlPaH, made at 12:00. Its cache entry expired at 12:05, so the API reads the row.",
+        "set": {
+          "req": [
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "12:06:30"
+            },
+            {
+              "id": "id",
+              "text": "id",
+              "sub": "QWRIlPaH"
+            }
+          ],
+          "rows": [
+            {
+              "id": "rQWRIlPaH",
+              "text": "QWRIlPaH",
+              "sub": "expires 12:05"
+            },
+            {
+              "id": "rdILXX0SK",
+              "text": "dILXX0SK",
+              "sub": "expires 12:06"
+            },
+            {
+              "id": "r0l8UHWIF",
+              "text": "0l8UHWIF",
+              "sub": "expires 12:07"
+            },
+            {
+              "id": "rGrc7fzNs",
+              "text": "Grc7fzNs",
+              "sub": "expires 12:08"
+            },
+            {
+              "id": "rkMXMQcZj",
+              "text": "kMXMQcZj",
+              "sub": "expires 12:09"
+            }
+          ]
+        },
+        "hi": [
+          "rQWRIlPaH"
+        ],
+        "line": [
+          5,
+          8
+        ],
+        "flow": [
+          {
+            "from": "req",
+            "to": "rows",
+            "label": "SELECT",
+            "kind": "ask"
+          }
+        ]
+      },
+      {
+        "title": "Past its expiry: 404",
+        "text": "The row exists, but 12:05 is before 12:06:30. The API answers 404 without fetching the body. The sweeper has not run yet and it does not matter.",
+        "set": {
+          "req": [
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "12:06:30"
+            },
+            {
+              "id": "id",
+              "text": "id",
+              "sub": "QWRIlPaH"
+            },
+            {
+              "id": "ans",
+              "text": "answer",
+              "sub": "404"
+            }
+          ]
+        },
+        "hi": [
+          "ans"
+        ],
+        "bad": [
+          "rQWRIlPaH"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "A live miss is cached for its time left",
+        "text": "/p/kMXMQcZj was made at 12:04 and expires at 12:09. It is alive, so the body is fetched and cached for 150 seconds: the time it has left.",
+        "set": {
+          "req": [
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "12:06:30"
+            },
+            {
+              "id": "id",
+              "text": "id",
+              "sub": "kMXMQcZj"
+            },
+            {
+              "id": "ans",
+              "text": "answer",
+              "sub": "200"
+            }
+          ],
+          "cache": [
+            {
+              "id": "c6",
+              "text": "paste:p3mjWV0a",
+              "sub": "270 s"
+            },
+            {
+              "id": "c5",
+              "text": "paste:U3x6Oh4t",
+              "sub": "210 s"
+            },
+            {
+              "id": "c4",
+              "text": "paste:kMXMQcZj",
+              "sub": "150 s"
+            }
+          ]
+        },
+        "hi": [
+          "c4",
+          "ans"
+        ],
+        "line": [
+          12,
+          15
+        ],
+        "flow": [
+          {
+            "from": "req",
+            "to": "cache",
+            "label": "SET EX 150",
+            "kind": "ask"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "sweeper",
+    "part": "sweeper",
+    "title": "Inside the sweeper: deleting in batches",
+    "level": "associate",
+    "summary": "Expired rows are deleted a batch at a time through an index on expires_at, then their bodies are removed.",
+    "boxes": [
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "PostgreSQL: pastes by expires_at",
+        "cols": [
+          "id",
+          "expires_at"
+        ]
+      },
+      {
+        "id": "run",
+        "kind": "vars",
+        "label": "This sweep"
+      },
+      {
+        "id": "blobs",
+        "kind": "list",
+        "label": "Object storage: bodies deleted",
+        "ends": [
+          "first",
+          "last"
+        ]
+      }
+    ],
+    "code": {
+      "title": "sweep.go",
+      "lang": "go",
+      "text": "func Sweep(ctx Ctx) {                 // every minute\n    for {\n        gone := db.Query(ctx, `DELETE FROM pastes\n          WHERE id IN (SELECT id FROM pastes\n            WHERE expires_at <= now() LIMIT 500)\n          RETURNING id, body_key`)\n        for _, g := range gone {\n            blobs.Delete(ctx, g.BodyKey)\n        }\n        if len(gone) < 500 { return } // caught up\n    }\n}"
+    },
+    "steps": [
+      {
+        "title": "The table at the sweep",
+        "text": "At 12:06:30 the table holds seven rows. Two have an expires_at before now; reads of them already get 404.",
+        "set": {
+          "rows": [
+            {
+              "id": "rQWRIlPaH",
+              "text": "QWRIlPaH",
+              "sub": "expires 12:05"
+            },
+            {
+              "id": "rdILXX0SK",
+              "text": "dILXX0SK",
+              "sub": "expires 12:06"
+            },
+            {
+              "id": "r0l8UHWIF",
+              "text": "0l8UHWIF",
+              "sub": "expires 12:07"
+            },
+            {
+              "id": "rGrc7fzNs",
+              "text": "Grc7fzNs",
+              "sub": "expires 12:08"
+            },
+            {
+              "id": "rkMXMQcZj",
+              "text": "kMXMQcZj",
+              "sub": "expires 12:09"
+            },
+            {
+              "id": "rU3x6Oh4t",
+              "text": "U3x6Oh4t",
+              "sub": "expires 12:10"
+            },
+            {
+              "id": "rp3mjWV0a",
+              "text": "p3mjWV0a",
+              "sub": "expires 12:11"
+            }
+          ],
+          "run": [
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "12:06:30"
+            }
+          ]
+        },
+        "hi": [
+          "rQWRIlPaH",
+          "rdILXX0SK"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Find a batch through the index",
+        "text": "An index on expires_at lets the inner SELECT read only the expired end of the table, never the live rows. LIMIT 500 keeps each transaction short.",
+        "set": {
+          "run": [
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "12:06:30"
+            },
+            {
+              "id": "batch",
+              "text": "batch",
+              "sub": "2 of at most 500"
+            }
+          ]
+        },
+        "hi": [
+          "batch"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Delete and return the body keys",
+        "text": "One DELETE removes the rows and RETURNING hands back their body keys, so the sweeper knows which objects to remove.",
+        "set": {
+          "rows": [
+            {
+              "id": "r0l8UHWIF",
+              "text": "0l8UHWIF",
+              "sub": "expires 12:07"
+            },
+            {
+              "id": "rGrc7fzNs",
+              "text": "Grc7fzNs",
+              "sub": "expires 12:08"
+            },
+            {
+              "id": "rkMXMQcZj",
+              "text": "kMXMQcZj",
+              "sub": "expires 12:09"
+            },
+            {
+              "id": "rU3x6Oh4t",
+              "text": "U3x6Oh4t",
+              "sub": "expires 12:10"
+            },
+            {
+              "id": "rp3mjWV0a",
+              "text": "p3mjWV0a",
+              "sub": "expires 12:11"
+            }
+          ],
+          "run": [
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "12:06:30"
+            },
+            {
+              "id": "batch",
+              "text": "deleted",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "batch"
+        ],
+        "line": [
+          3,
+          6
+        ],
+        "flow": [
+          {
+            "from": "run",
+            "to": "rows",
+            "label": "DELETE ... RETURNING",
+            "kind": "ask"
+          }
+        ]
+      },
+      {
+        "title": "Remove the bodies",
+        "text": "Each returned key is deleted from object storage. If the sweeper crashes here, a few bodies are left without rows; a bucket lifecycle rule or a later scan removes those orphans.",
+        "set": {
+          "blobs": [
+            {
+              "id": "b0",
+              "text": "pastes/QWRIlPaH"
+            },
+            {
+              "id": "b1",
+              "text": "pastes/dILXX0SK"
+            }
+          ]
+        },
+        "hi": [
+          "b0",
+          "b1"
+        ],
+        "line": [
+          7,
+          9
+        ],
+        "flow": [
+          {
+            "from": "run",
+            "to": "blobs",
+            "label": "DELETE objects",
+            "kind": "ask"
+          }
+        ]
+      },
+      {
+        "title": "Caught up",
+        "text": "The batch held 2 rows, fewer than 500, so the loop ends until the next minute. After a backlog it would keep taking batches of 500 until one comes back short.",
+        "set": {
+          "run": [
+            {
+              "id": "now",
+              "text": "now",
+              "sub": "12:06:30"
+            },
+            {
+              "id": "batch",
+              "text": "deleted",
+              "sub": "2"
+            },
+            {
+              "id": "done",
+              "text": "next run",
+              "sub": "12:07:30"
+            }
+          ]
+        },
+        "hi": [
+          "done"
+        ],
+        "line": 10
+      }
+    ]
+  },
+  {
+    "id": "random-ids",
+    "part": "api",
+    "title": "Inside id generation: random, checked by the key",
+    "level": "associate",
+    "summary": "Eight random base62 characters give hundreds of trillions of ids; the primary key catches the rare clash.",
+    "boxes": [
+      {
+        "id": "space",
+        "kind": "vars",
+        "label": "The id space"
+      },
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "PostgreSQL: pastes (id is the primary key)",
+        "cols": [
+          "id",
+          "created"
+        ]
+      }
+    ],
+    "code": {
+      "title": "new.go",
+      "lang": "go",
+      "text": "const b62 = \"0-9A-Za-z\"                // 62 characters\n\nfunc NewPaste(ctx Ctx, p Paste) (string, error) {\n    for try := 0; try < 3; try++ {\n        id := randomString(b62, 8)    // crypto/rand\n        err := db.Insert(ctx, id, p)\n        if isUniqueViolation(err) {\n            continue                  // clash: draw again\n        }\n        return id, err\n    }\n    return \"\", ErrNoFreeID\n}"
+    },
+    "steps": [
+      {
+        "title": "62 characters, 8 places",
+        "text": "Digits, upper-case and lower-case letters make 62 characters. Eight of them make 62^8 possible ids.",
+        "set": {
+          "space": [
+            {
+              "id": "chars",
+              "text": "characters",
+              "sub": "62"
+            },
+            {
+              "id": "len",
+              "text": "length",
+              "sub": "8"
+            },
+            {
+              "id": "ids",
+              "text": "possible ids",
+              "sub": "218,340,105,584,896"
+            }
+          ]
+        },
+        "hi": [
+          "ids"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Draw one from a secure source",
+        "text": "Each character is drawn with crypto/rand, so nobody can predict the next id from earlier ones. This one is p3mjWV0a.",
+        "set": {
+          "space": [
+            {
+              "id": "chars",
+              "text": "characters",
+              "sub": "62"
+            },
+            {
+              "id": "len",
+              "text": "length",
+              "sub": "8"
+            },
+            {
+              "id": "ids",
+              "text": "possible ids",
+              "sub": "218,340,105,584,896"
+            },
+            {
+              "id": "new",
+              "text": "new id",
+              "sub": "p3mjWV0a"
+            }
+          ]
+        },
+        "hi": [
+          "new"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Insert: the key checks uniqueness",
+        "text": "The insert succeeds because no row has this id. There is no separate \"does it exist?\" query to race against.",
+        "set": {
+          "rows": [
+            {
+              "id": "rQWRIlPaH",
+              "text": "QWRIlPaH",
+              "sub": "12:00"
+            },
+            {
+              "id": "rdILXX0SK",
+              "text": "dILXX0SK",
+              "sub": "12:01"
+            },
+            {
+              "id": "r0l8UHWIF",
+              "text": "0l8UHWIF",
+              "sub": "12:02"
+            },
+            {
+              "id": "rGrc7fzNs",
+              "text": "Grc7fzNs",
+              "sub": "12:03"
+            },
+            {
+              "id": "rkMXMQcZj",
+              "text": "kMXMQcZj",
+              "sub": "12:04"
+            },
+            {
+              "id": "rU3x6Oh4t",
+              "text": "U3x6Oh4t",
+              "sub": "12:05"
+            },
+            {
+              "id": "rp3mjWV0a",
+              "text": "p3mjWV0a",
+              "sub": "12:06"
+            }
+          ]
+        },
+        "hi": [
+          "rp3mjWV0a"
+        ],
+        "line": 6,
+        "flow": [
+          {
+            "from": "space",
+            "to": "rows",
+            "label": "INSERT",
+            "kind": "ask"
+          }
+        ]
+      },
+      {
+        "title": "How likely is a clash?",
+        "text": "With a billion pastes stored, a new id clashes with probability 10^9 / 62^8, about 1 in 218,340. Rare, but over billions of writes it will happen.",
+        "set": {
+          "space": [
+            {
+              "id": "ids",
+              "text": "possible ids",
+              "sub": "218,340,105,584,896"
+            },
+            {
+              "id": "stored",
+              "text": "pastes stored",
+              "sub": "1,000,000,000"
+            },
+            {
+              "id": "p",
+              "text": "clash chance",
+              "sub": "1 in 218,340"
+            }
+          ]
+        },
+        "hi": [
+          "p"
+        ],
+        "line": [
+          7,
+          9
+        ]
+      },
+      {
+        "title": "A clash is just a retry",
+        "text": "If it happens, the insert fails with a unique violation (SQLSTATE 23505) and the loop draws another id. Three failures in a row would mean something is badly wrong, so it gives up.",
+        "set": {
+          "space": [
+            {
+              "id": "ids",
+              "text": "possible ids",
+              "sub": "218,340,105,584,896"
+            },
+            {
+              "id": "err",
+              "text": "insert",
+              "sub": "23505: retry"
+            }
+          ]
+        },
+        "bad": [
+          "err"
+        ],
+        "line": [
+          7,
+          12
+        ]
+      }
+    ]
+  }
+]

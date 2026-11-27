@@ -1,0 +1,1398 @@
+[
+  {
+    "id": "webhook-worker",
+    "part": "worker",
+    "title": "The webhook worker: once, and only forward",
+    "summary": "The worker that applies the PSP's webhooks: it records each event id to skip repeats, and moves a payment only from a state that allows it.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "msg",
+        "kind": "vars",
+        "label": "The message from the queue"
+      },
+      {
+        "id": "allowed",
+        "kind": "table",
+        "label": "ALLOWED_FROM: the moves allowed",
+        "cols": [
+          "to",
+          "from"
+        ]
+      },
+      {
+        "id": "payments",
+        "kind": "table",
+        "label": "payments table",
+        "cols": [
+          "id",
+          "state"
+        ]
+      },
+      {
+        "id": "events",
+        "kind": "list",
+        "label": "processed_events: ids already handled",
+        "ends": [
+          "older",
+          "newest"
+        ]
+      }
+    ],
+    "code": {
+      "title": "webhook-worker.ts",
+      "lang": "ts",
+      "text": "queue.consume('psp-webhooks', async (msg) => {\n  const event = JSON.parse(msg.body)\n  await db.tx(async (tx) => {\n    const fresh = await tx.query(\n      `INSERT INTO processed_events (id) VALUES ($1)\n       ON CONFLICT DO NOTHING`, [event.id])\n    if (fresh.rowCount === 0) return     // seen it: skip\n\n    const to = STATE_FOR[event.type]     // 'captured', ...\n    const moved = await tx.query(\n      `UPDATE payments SET state = $1\n       WHERE id = $2 AND state = ANY($3)`,\n      [to, event.data.payment, ALLOWED_FROM[to]])\n    if (moved.rowCount === 0) {\n      return log.warn('move refused', event.id)\n    }\n    if (to === 'captured') await bookCapture(tx, event.data)\n  })\n  msg.ack()                    // only after the commit\n})"
+    },
+    "steps": [
+      {
+        "title": "A webhook waits in the queue",
+        "text": "The PSP says `pay_9101` was captured. The service had timed out on that charge and left it `unknown`. The endpoint answered 200 and queued the event; now the worker takes it.",
+        "set": {
+          "msg": [
+            {
+              "id": "m-id",
+              "text": "event.id",
+              "sub": "evt_8Kd4"
+            },
+            {
+              "id": "m-type",
+              "text": "event.type",
+              "sub": "payment.captured"
+            },
+            {
+              "id": "m-pay",
+              "text": "data.payment",
+              "sub": "pay_9101"
+            }
+          ],
+          "allowed": [
+            {
+              "id": "al-auth",
+              "text": "authorised",
+              "sub": "from created, unknown"
+            },
+            {
+              "id": "al-cap",
+              "text": "captured",
+              "sub": "from created, unknown, authorised"
+            },
+            {
+              "id": "al-fail",
+              "text": "failed",
+              "sub": "from created, unknown"
+            },
+            {
+              "id": "al-ref",
+              "text": "refunded",
+              "sub": "from captured"
+            }
+          ],
+          "payments": [
+            {
+              "id": "pay_9001",
+              "text": "pay_9001",
+              "sub": "captured"
+            },
+            {
+              "id": "pay_9101",
+              "text": "pay_9101",
+              "sub": "unknown"
+            }
+          ],
+          "events": [
+            {
+              "id": "e1",
+              "text": "evt_7Hq2",
+              "sub": "pay_9001 captured"
+            }
+          ]
+        },
+        "hi": [
+          "m-id",
+          "pay_9101"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Record the event id first",
+        "text": "Inside one transaction, the worker inserts the event id. It is new, so one row goes in. A primary key on `id` makes this the one place a repeat is caught.",
+        "set": {
+          "events": [
+            {
+              "id": "e1",
+              "text": "evt_7Hq2",
+              "sub": "pay_9001 captured"
+            },
+            {
+              "id": "e2",
+              "text": "evt_8Kd4",
+              "sub": "pay_9101 captured"
+            }
+          ]
+        },
+        "hi": [
+          "e2"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "Where may it move from?",
+        "text": "The event type maps to the state `captured`. A payment may become captured only from `created`, `unknown` or `authorised`, never from `failed` or `refunded`.",
+        "hi": [
+          "al-cap"
+        ],
+        "line": 9
+      },
+      {
+        "title": "Move only from an allowed state",
+        "text": "One `UPDATE` both checks and moves: it matches only if the state is in the allowed list. `pay_9101` is `unknown`, so one row changes. A second worker on the same row waits for the lock, then finds the state already moved.",
+        "set": {
+          "payments": [
+            {
+              "id": "pay_9001",
+              "text": "pay_9001",
+              "sub": "captured"
+            },
+            {
+              "id": "pay_9101",
+              "text": "pay_9101",
+              "sub": "captured"
+            }
+          ]
+        },
+        "hi": [
+          "pay_9101"
+        ],
+        "line": [
+          10,
+          13
+        ]
+      },
+      {
+        "title": "Book the money, same transaction",
+        "text": "The capture is written to the ledger in the same transaction. If the worker dies before the commit, the event id, the new state and the entries all vanish together, and a redelivery does it all again.",
+        "hi": [
+          "pay_9101",
+          "e2"
+        ],
+        "line": 17
+      },
+      {
+        "title": "Ack only after the commit",
+        "text": "Only now does the worker tell the queue it is done. An ack sent before the commit could lose the event if the worker crashed in between.",
+        "line": 19
+      },
+      {
+        "title": "The same event, again",
+        "text": "The PSP did not see our 200 in time, so it sends `evt_8Kd4` again. The insert hits the existing id and adds nothing: 0 rows, so the worker skips it and acks.",
+        "set": {
+          "msg": [
+            {
+              "id": "m-id",
+              "text": "event.id",
+              "sub": "evt_8Kd4"
+            },
+            {
+              "id": "m-type",
+              "text": "event.type",
+              "sub": "payment.captured"
+            },
+            {
+              "id": "m-pay",
+              "text": "data.payment",
+              "sub": "pay_9101"
+            },
+            {
+              "id": "m-note",
+              "text": "delivery",
+              "sub": "second time"
+            }
+          ]
+        },
+        "hi": [
+          "e2",
+          "m-note"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "An old event arrives late",
+        "text": "`evt_6Pa0` says `pay_9001` was authorised. It was sent before the capture but arrives after it. Its id is new, but authorised is allowed only from `created` or `unknown`, so 0 rows change and the move is refused.",
+        "set": {
+          "msg": [
+            {
+              "id": "m-id",
+              "text": "event.id",
+              "sub": "evt_6Pa0"
+            },
+            {
+              "id": "m-type",
+              "text": "event.type",
+              "sub": "payment.authorised"
+            },
+            {
+              "id": "m-pay",
+              "text": "data.payment",
+              "sub": "pay_9001"
+            }
+          ],
+          "events": [
+            {
+              "id": "e1",
+              "text": "evt_7Hq2",
+              "sub": "pay_9001 captured"
+            },
+            {
+              "id": "e2",
+              "text": "evt_8Kd4",
+              "sub": "pay_9101 captured"
+            },
+            {
+              "id": "e3",
+              "text": "evt_6Pa0",
+              "sub": "pay_9001 authorised"
+            }
+          ]
+        },
+        "hi": [
+          "al-auth"
+        ],
+        "bad": [
+          "pay_9001"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "Two guards, two problems",
+        "text": "The event id catches the same event twice. The allowed states catch different events in the wrong order. Together, a payment never moves twice and never moves backwards.",
+        "hi": [
+          "events",
+          "allowed"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-ledger",
+    "part": "ledger",
+    "title": "Build it: a double-entry ledger",
+    "summary": "An append-only list of entries where every movement sums to zero, balances are sums, and a mistake is fixed by a new movement, never an edit.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "entries",
+        "kind": "list",
+        "label": "entries: the ledger, append only",
+        "ends": [
+          "first",
+          "newest"
+        ]
+      },
+      {
+        "id": "balances",
+        "kind": "table",
+        "label": "balance(): sum of each account, in cents",
+        "cols": [
+          "account",
+          "balance"
+        ]
+      },
+      {
+        "id": "check",
+        "kind": "vars",
+        "label": "The movement being posted"
+      }
+    ],
+    "code": {
+      "title": "ledger.ts",
+      "lang": "ts",
+      "text": "type Entry = { txn: string; account: string; cents: number }\nconst entries: Entry[] = []      // append only, never edited\n\nfunction post(txn: string, lines: [string, number][]) {\n  const sum = lines.reduce((s, [, c]) => s + c, 0)\n  if (sum !== 0) throw new Error(`${txn}: off by ${sum}`)\n  if (entries.some((e) => e.txn === txn)) return  // posted\n  for (const [account, cents] of lines) {\n    entries.push({ txn, account, cents })\n  }\n}\n\nfunction balance(account: string) {\n  return entries\n    .filter((e) => e.account === account)\n    .reduce((s, e) => s + e.cents, 0)\n}\n\nfunction reverse(txn: string) {    // the only way to undo\n  const old = entries.filter((e) => e.txn === txn)\n  post(`rev:${txn}`, old.map((e) => [e.account, -e.cents]))\n}"
+    },
+    "steps": [
+      {
+        "title": "An empty ledger",
+        "text": "The ledger is one list of entries. Each says which movement it belongs to, which account, and how many cents: plus is a debit, minus a credit. There is no balance column to update.",
+        "set": {
+          "entries": [],
+          "balances": [],
+          "check": []
+        },
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Post the capture of pay_9001",
+        "text": "The PSP captured $25.00. The shop is now owed 2500 cents by the PSP, and has made a 2500-cent sale. The two lines add up to 0, so the movement is balanced.",
+        "set": {
+          "check": [
+            {
+              "id": "k-txn",
+              "text": "txn",
+              "sub": "cap_9001"
+            },
+            {
+              "id": "k-lines",
+              "text": "lines",
+              "sub": "psp_receivable +2500, sales -2500"
+            },
+            {
+              "id": "k-sum",
+              "text": "sum",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "k-sum"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "Append, never overwrite",
+        "text": "Both entries go on the end of the list. Nothing that was there before changes, so every past balance can still be worked out.",
+        "set": {
+          "entries": [
+            {
+              "id": "x1",
+              "text": "psp_receivable +2500",
+              "sub": "cap_9001"
+            },
+            {
+              "id": "x2",
+              "text": "sales -2500",
+              "sub": "cap_9001"
+            }
+          ],
+          "balances": [
+            {
+              "id": "b-recv",
+              "text": "psp_receivable",
+              "sub": "+2500"
+            },
+            {
+              "id": "b-sales",
+              "text": "sales",
+              "sub": "-2500"
+            }
+          ]
+        },
+        "hi": [
+          "x1",
+          "x2"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      },
+      {
+        "title": "The webhook posts it again",
+        "text": "The webhook worker also books `cap_9001`. That movement is already in the ledger, so `post` returns without adding anything. In PostgreSQL a unique key on the movement id does this job.",
+        "hi": [
+          "x1",
+          "x2"
+        ],
+        "line": 7
+      },
+      {
+        "title": "A payout with the fee forgotten",
+        "text": "The PSP pays out $23.97 and keeps $1.03. Someone books the bank and the receivable but forgets the fee. The lines add up to -103, so `post` throws, and nothing is written.",
+        "set": {
+          "check": [
+            {
+              "id": "k-txn",
+              "text": "txn",
+              "sub": "out_9001"
+            },
+            {
+              "id": "k-lines",
+              "text": "lines",
+              "sub": "bank +2397, psp_receivable -2500"
+            },
+            {
+              "id": "k-sum",
+              "text": "sum",
+              "sub": "-103"
+            }
+          ]
+        },
+        "bad": [
+          "k-sum"
+        ],
+        "line": 6
+      },
+      {
+        "title": "The payout, balanced",
+        "text": "With the fee as its own line, the three lines add up to 0. They are appended, and the fee now has an account where it can be counted.",
+        "set": {
+          "check": [
+            {
+              "id": "k-txn",
+              "text": "txn",
+              "sub": "out_9001"
+            },
+            {
+              "id": "k-lines",
+              "text": "lines",
+              "sub": "bank +2397, psp_fees +103, psp_receivable -2500"
+            },
+            {
+              "id": "k-sum",
+              "text": "sum",
+              "sub": "0"
+            }
+          ],
+          "entries": [
+            {
+              "id": "x1",
+              "text": "psp_receivable +2500",
+              "sub": "cap_9001"
+            },
+            {
+              "id": "x2",
+              "text": "sales -2500",
+              "sub": "cap_9001"
+            },
+            {
+              "id": "x3",
+              "text": "bank +2397",
+              "sub": "out_9001"
+            },
+            {
+              "id": "x4",
+              "text": "psp_fees +103",
+              "sub": "out_9001"
+            },
+            {
+              "id": "x5",
+              "text": "psp_receivable -2500",
+              "sub": "out_9001"
+            }
+          ],
+          "balances": [
+            {
+              "id": "b-recv",
+              "text": "psp_receivable",
+              "sub": "0"
+            },
+            {
+              "id": "b-sales",
+              "text": "sales",
+              "sub": "-2500"
+            },
+            {
+              "id": "b-bank",
+              "text": "bank",
+              "sub": "+2397"
+            },
+            {
+              "id": "b-fees",
+              "text": "psp_fees",
+              "sub": "+103"
+            }
+          ]
+        },
+        "hi": [
+          "x3",
+          "x4",
+          "x5"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      },
+      {
+        "title": "A balance is a sum",
+        "text": "`psp_receivable` is +2500 then -2500: 0. The PSP owes nothing more for this payment. Ask why, and the answer is the two entries, with their movement ids.",
+        "hi": [
+          "b-recv",
+          "x1",
+          "x5"
+        ],
+        "line": [
+          13,
+          16
+        ]
+      },
+      {
+        "title": "Undo is a new movement",
+        "text": "Had `out_9001` been wrong, `reverse` would append `rev:out_9001`, the same three lines with the signs flipped. The mistake and its fix both stay in the history.",
+        "line": [
+          19,
+          21
+        ]
+      },
+      {
+        "title": "The whole ledger sums to zero",
+        "text": "Every movement sums to 0, so all entries together do too: 2500 - 2500 + 2397 + 103 - 2500 = 0. A nightly query that finds a movement that does not is a bug report.",
+        "hi": [
+          "entries",
+          "balances"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "pay-timeout-unknown",
+    "part": "pay",
+    "title": "The payment service: a timeout is not a no",
+    "summary": "The code that calls the PSP: a late answer moves the payment to unknown, and the same call with the same key finds out what happened.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "open",
+        "kind": "list",
+        "label": "Not settled yet: created or unknown"
+      },
+      {
+        "id": "done",
+        "kind": "list",
+        "label": "Settled, final: captured or failed"
+      },
+      {
+        "id": "psp",
+        "kind": "table",
+        "label": "At the PSP: each Idempotency-Key and its result",
+        "cols": [
+          "key",
+          "result"
+        ]
+      },
+      {
+        "id": "wait",
+        "kind": "meter",
+        "label": "Seconds waited for the PSP's answer",
+        "max": 10,
+        "unit": "s"
+      }
+    ],
+    "code": {
+      "title": "charge.ts",
+      "lang": "ts",
+      "text": "async function pay(order) {\n  const p = await db.insert('payments',      // save first\n    { id: newId('pay'), state: 'created', cents: order.cents })\n  return charge(p, 1)\n}\n\nasync function charge(p, attempt) {\n  const res = await psp.charge({ cents: p.cents }, {\n    headers: { 'Idempotency-Key': p.id },    // same every try\n    timeout: 10_000 }).catch(noAnswer)       // silence: no res\n  if (!res || res.status === 'processing') {\n    await setState(db, p.id, 'unknown', ['created'])\n    tellPhone(p.id, 'Confirming your payment')\n    if (attempt > 3) return                  // webhook or recon\n    await sleep(1000 * 2 ** (attempt - 1))   // 1, 2, 4 s\n    return charge(p, attempt + 1)            // ask again\n  }\n  // an answer, yes or no: the PSP has decided\n  const to = res.status === 'captured' ? 'captured' : 'failed'\n  await db.tx(async (tx) => {\n    const moved = await setState(tx, p.id, to,\n      ['created', 'unknown'])                // UPDATE 0 or 1\n    if (moved && to === 'captured') await bookCapture(tx, p)\n  })\n  tellPhone(p.id, to === 'captured' ? 'Paid' : 'Declined')\n}"
+    },
+    "real": {
+      "label": "Stripe API docs: Idempotent requests",
+      "url": "https://docs.stripe.com/api/idempotent_requests",
+      "text": "For API v1, Stripe saves the status code and body of the first request made with an idempotency key, and a retry with the same key returns the saved response. Keys may be removed once they are at least 24 hours old."
+    },
+    "steps": [
+      {
+        "title": "Save the payment first",
+        "text": "A customer taps Pay for $25.00. Before it asks anyone for money, the service saves `pay_9201` in state `created`. If it crashes a moment later, the row says a charge may have started.",
+        "set": {
+          "open": [
+            {
+              "id": "p9201",
+              "text": "pay_9201",
+              "sub": "created"
+            }
+          ],
+          "done": [
+            {
+              "id": "p9200",
+              "text": "pay_9200",
+              "sub": "captured"
+            }
+          ],
+          "psp": [
+            {
+              "id": "k9200",
+              "text": "pay_9200",
+              "sub": "captured, $18.00"
+            }
+          ],
+          "wait": 0
+        },
+        "hi": [
+          "p9201"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "Charge, with the id as the key",
+        "text": "The service calls the PSP with `Idempotency-Key: pay_9201` and waits at most 10 seconds. The PSP notes the key, then asks the card's bank. Usually the answer comes in about a second.",
+        "set": {
+          "psp": [
+            {
+              "id": "k9200",
+              "text": "pay_9200",
+              "sub": "captured, $18.00"
+            },
+            {
+              "id": "k9201",
+              "text": "pay_9201",
+              "sub": "asking the bank"
+            }
+          ],
+          "wait": 1
+        },
+        "hi": [
+          "k9201"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "Ten seconds, and no answer",
+        "text": "Tonight the card's bank is slow. The 10 seconds run out. The service knows one thing only: it did not hear. The card may have been charged, or not.",
+        "set": {
+          "wait": 10
+        },
+        "hi": [
+          "wait"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Silence is not a no: unknown",
+        "text": "The old code marked this `failed`, and the customer paid again. Now the payment moves to `unknown`, and the phone shows **Confirming your payment**. Nobody is told to try again.",
+        "set": {
+          "open": [
+            {
+              "id": "p9201",
+              "text": "pay_9201",
+              "sub": "unknown"
+            }
+          ]
+        },
+        "bad": [
+          "p9201"
+        ],
+        "line": [
+          11,
+          13
+        ]
+      },
+      {
+        "title": "The PSP finishes after all",
+        "text": "Half a second later the bank approves, and the PSP takes $25.00 from the card. It saves the result under the key. Its answer goes to a connection the service has already closed.",
+        "set": {
+          "psp": [
+            {
+              "id": "k9200",
+              "text": "pay_9200",
+              "sub": "captured, $18.00"
+            },
+            {
+              "id": "k9201",
+              "text": "pay_9201",
+              "sub": "captured, $25.00"
+            }
+          ]
+        },
+        "hi": [
+          "k9201"
+        ]
+      },
+      {
+        "title": "Ask again, with the same key",
+        "text": "One second after the timeout the service repeats the call: same payment, same key. The PSP finds `pay_9201` in its table and returns the saved result. It does not ask the bank again, and the card is charged once.",
+        "set": {
+          "wait": 0
+        },
+        "hi": [
+          "k9201"
+        ],
+        "line": [
+          15,
+          16
+        ]
+      },
+      {
+        "title": "An answer moves it: captured",
+        "text": "`captured` is an answer, so the payment may settle. One guarded `UPDATE` moves it from `unknown`, and the capture is booked in the same transaction. If the webhook worker got there first, the `UPDATE` changes 0 rows and nothing is booked twice.",
+        "set": {
+          "open": [],
+          "done": [
+            {
+              "id": "p9200",
+              "text": "pay_9200",
+              "sub": "captured"
+            },
+            {
+              "id": "p9201",
+              "text": "pay_9201",
+              "sub": "captured"
+            }
+          ]
+        },
+        "hi": [
+          "p9201"
+        ],
+        "line": [
+          19,
+          24
+        ]
+      },
+      {
+        "title": "The next card is declined",
+        "text": "The next customer pays, as `pay_9202`. This time the PSP answers within a second: the bank said no. That is an answer too, so nothing here is unknown.",
+        "set": {
+          "open": [
+            {
+              "id": "p9202",
+              "text": "pay_9202",
+              "sub": "created"
+            }
+          ],
+          "psp": [
+            {
+              "id": "k9200",
+              "text": "pay_9200",
+              "sub": "captured, $18.00"
+            },
+            {
+              "id": "k9201",
+              "text": "pay_9201",
+              "sub": "captured, $25.00"
+            },
+            {
+              "id": "k9202",
+              "text": "pay_9202",
+              "sub": "declined"
+            }
+          ],
+          "wait": 1
+        },
+        "hi": [
+          "k9202"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "A no is final; silence never is",
+        "text": "`pay_9202` moves to `failed`, a final state, and the phone shows **Declined**. The customer may pay again: a new payment with a new key, and safe, because the PSP said no. Only an answer makes a payment `failed`.",
+        "set": {
+          "open": [],
+          "done": [
+            {
+              "id": "p9200",
+              "text": "pay_9200",
+              "sub": "captured"
+            },
+            {
+              "id": "p9201",
+              "text": "pay_9201",
+              "sub": "captured"
+            },
+            {
+              "id": "p9202",
+              "text": "pay_9202",
+              "sub": "failed"
+            }
+          ]
+        },
+        "bad": [
+          "p9202"
+        ],
+        "line": 19
+      },
+      {
+        "title": "If no answer ever comes",
+        "text": "Say `pay_9203` hears nothing four times: the first call, then repeats after 1, 2 and 4 seconds. The service stops asking and leaves it `unknown`. The webhook can still settle it, and the daily reconciliation finds what is left.",
+        "set": {
+          "open": [
+            {
+              "id": "p9203",
+              "text": "pay_9203",
+              "sub": "unknown, 4 tries"
+            }
+          ],
+          "wait": 10
+        },
+        "bad": [
+          "p9203"
+        ],
+        "line": 14
+      }
+    ]
+  },
+  {
+    "id": "build-reconciliation",
+    "part": "recon",
+    "title": "Build it: reconcile the ledger with the PSP's file",
+    "summary": "The daily job that walks the PSP's settlement file against the ledger, and reports every payment the two records do not agree on.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "file",
+        "kind": "list",
+        "label": "file: the PSP's settlement lines, in cents"
+      },
+      {
+        "id": "book",
+        "kind": "table",
+        "label": "book: captures in our ledger that day",
+        "cols": [
+          "payment",
+          "cents"
+        ]
+      },
+      {
+        "id": "ok",
+        "kind": "list",
+        "label": "Matched: both records agree"
+      },
+      {
+        "id": "mis",
+        "kind": "list",
+        "label": "mismatches: someone must look"
+      }
+    ],
+    "code": {
+      "title": "reconcile.ts",
+      "lang": "ts",
+      "text": "async function reconcile(day) {\n  const file = await psp.settlementFile(day)  // their record\n  const book = new Map()                      // our record\n  for (const c of await ledger.captures(day)) {\n    book.set(c.payment, c.cents)\n  }\n  const mismatches = []\n  for (const line of file) {\n    const cents = book.get(line.payment)\n    if (cents === undefined) {\n      mismatches.push([line.payment, 'charged, not booked'])\n    } else if (cents !== line.cents) {\n      mismatches.push([line.payment, 'amounts differ'])\n    }\n    book.delete(line.payment)                 // seen\n  }\n  for (const payment of book.keys()) {        // ours only\n    mismatches.push([payment, 'booked, not charged'])\n  }\n  await report(day, file.length, mismatches)\n  return mismatches                           // 0 is the goal\n}"
+    },
+    "steps": [
+      {
+        "title": "The PSP's record of the day",
+        "text": "At 06:00 the PSP publishes its settlement file for yesterday: one line for every charge it made for the shop. It is made by the PSP alone, from its own data. That is what makes it worth comparing with.",
+        "set": {
+          "file": [
+            {
+              "id": "f9100",
+              "text": "pay_9100",
+              "sub": "1800"
+            },
+            {
+              "id": "f9101",
+              "text": "pay_9101",
+              "sub": "2500"
+            },
+            {
+              "id": "f9102",
+              "text": "pay_9102",
+              "sub": "2500"
+            },
+            {
+              "id": "f9117",
+              "text": "pay_9117",
+              "sub": "4000"
+            }
+          ],
+          "book": [],
+          "ok": [],
+          "mis": []
+        },
+        "line": 2
+      },
+      {
+        "title": "Our record, in a map",
+        "text": "The job reads every capture the ledger booked that day into a map, keyed by payment id. A lookup in a map is one step, so even a file of 170,000 lines takes one pass, not a search for each line.",
+        "set": {
+          "book": [
+            {
+              "id": "b9100",
+              "text": "pay_9100",
+              "sub": "1800"
+            },
+            {
+              "id": "b9102",
+              "text": "pay_9102",
+              "sub": "2500"
+            },
+            {
+              "id": "b9117",
+              "text": "pay_9117",
+              "sub": "4400"
+            },
+            {
+              "id": "b9140",
+              "text": "pay_9140",
+              "sub": "1200"
+            }
+          ]
+        },
+        "hi": [
+          "b9100",
+          "b9102",
+          "b9117",
+          "b9140"
+        ],
+        "line": [
+          3,
+          6
+        ]
+      },
+      {
+        "title": "pay_9100: both agree",
+        "text": "The first line says 1800 cents for `pay_9100`. The map says 1800 too. No mismatch. The entry is deleted from the map: it has been seen.",
+        "set": {
+          "file": [
+            {
+              "id": "f9101",
+              "text": "pay_9101",
+              "sub": "2500"
+            },
+            {
+              "id": "f9102",
+              "text": "pay_9102",
+              "sub": "2500"
+            },
+            {
+              "id": "f9117",
+              "text": "pay_9117",
+              "sub": "4000"
+            }
+          ],
+          "book": [
+            {
+              "id": "b9102",
+              "text": "pay_9102",
+              "sub": "2500"
+            },
+            {
+              "id": "b9117",
+              "text": "pay_9117",
+              "sub": "4400"
+            },
+            {
+              "id": "b9140",
+              "text": "pay_9140",
+              "sub": "1200"
+            }
+          ],
+          "ok": [
+            {
+              "id": "f9100",
+              "text": "pay_9100",
+              "sub": "1800"
+            }
+          ]
+        },
+        "hi": [
+          "f9100"
+        ],
+        "line": 15
+      },
+      {
+        "title": "pay_9101: charged, never booked",
+        "text": "The PSP took $25.00 for `pay_9101`. The map has no such payment: the old code timed out that evening and marked it `failed`. The customer paid, and the shop has no record of the money.",
+        "set": {
+          "file": [
+            {
+              "id": "f9102",
+              "text": "pay_9102",
+              "sub": "2500"
+            },
+            {
+              "id": "f9117",
+              "text": "pay_9117",
+              "sub": "4000"
+            }
+          ],
+          "mis": [
+            {
+              "id": "f9101",
+              "text": "pay_9101",
+              "sub": "charged, not booked"
+            }
+          ]
+        },
+        "bad": [
+          "f9101"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "pay_9102 matches, and hides nothing",
+        "text": "The same customer paid again one minute later, and that payment was booked: 2500 on both sides. Each line alone looks fine. Only the mismatch on `pay_9101` shows that this card was charged twice.",
+        "set": {
+          "file": [
+            {
+              "id": "f9117",
+              "text": "pay_9117",
+              "sub": "4000"
+            }
+          ],
+          "book": [
+            {
+              "id": "b9117",
+              "text": "pay_9117",
+              "sub": "4400"
+            },
+            {
+              "id": "b9140",
+              "text": "pay_9140",
+              "sub": "1200"
+            }
+          ],
+          "ok": [
+            {
+              "id": "f9100",
+              "text": "pay_9100",
+              "sub": "1800"
+            },
+            {
+              "id": "f9102",
+              "text": "pay_9102",
+              "sub": "2500"
+            }
+          ]
+        },
+        "hi": [
+          "f9102"
+        ],
+        "line": 15
+      },
+      {
+        "title": "pay_9117: the amounts differ",
+        "text": "The PSP charged 4000 cents; the ledger booked 4400. Someone booked the price before a $4.00 discount. The fix is a new movement that reverses the 400, never an edit to the old entries.",
+        "set": {
+          "file": [],
+          "book": [
+            {
+              "id": "b9140",
+              "text": "pay_9140",
+              "sub": "1200"
+            }
+          ],
+          "mis": [
+            {
+              "id": "f9101",
+              "text": "pay_9101",
+              "sub": "charged, not booked"
+            },
+            {
+              "id": "f9117",
+              "text": "pay_9117",
+              "sub": "4000 against 4400"
+            }
+          ]
+        },
+        "bad": [
+          "f9117"
+        ],
+        "line": [
+          12,
+          13
+        ]
+      },
+      {
+        "title": "What is left in the map is ours only",
+        "text": "The file is finished, and one entry was never deleted: `pay_9140`. The ledger says the shop was paid 1200 cents, and the PSP did not list it. It was captured at 23:59:58, so it may be in tomorrow's file. The job reports it either way.",
+        "set": {
+          "book": [],
+          "mis": [
+            {
+              "id": "f9101",
+              "text": "pay_9101",
+              "sub": "charged, not booked"
+            },
+            {
+              "id": "f9117",
+              "text": "pay_9117",
+              "sub": "4000 against 4400"
+            },
+            {
+              "id": "b9140",
+              "text": "pay_9140",
+              "sub": "booked, not charged"
+            }
+          ]
+        },
+        "bad": [
+          "b9140"
+        ],
+        "line": [
+          17,
+          19
+        ]
+      },
+      {
+        "title": "Report: 4 lines, 3 mismatches",
+        "text": "Each mismatch names a payment and what is wrong, so a person or a repair job can act: refund `pay_9101` or ship its order, reverse 400 cents on `pay_9117`, check `pay_9140` again tomorrow. On a good day the list is empty.",
+        "hi": [
+          "f9101",
+          "f9117",
+          "b9140"
+        ],
+        "line": [
+          20,
+          21
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rabbitmq-acks",
+    "part": "queue",
+    "title": "Inside RabbitMQ: a delivery waits for its ack",
+    "summary": "RabbitMQ keeps every message it hands to the worker until the worker acks it, and sends it again if the worker goes away first.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "Queue psp-webhooks: ready messages",
+        "ends": [
+          "next out",
+          "newest"
+        ]
+      },
+      {
+        "id": "unacked",
+        "kind": "table",
+        "label": "Unacked deliveries on this channel",
+        "cols": [
+          "tag",
+          "message"
+        ]
+      },
+      {
+        "id": "inflight",
+        "kind": "meter",
+        "label": "Unacked, out of prefetch 2",
+        "max": 2
+      },
+      {
+        "id": "fields",
+        "kind": "vars",
+        "label": "msg.fields of the delivery"
+      }
+    ],
+    "code": {
+      "title": "worker, with amqplib",
+      "lang": "ts",
+      "text": "const ch = await conn.createChannel()\nawait ch.prefetch(2)                // at most 2 unacked\nawait ch.consume('psp-webhooks', async (msg) => {\n  const tag = msg.fields.deliveryTag     // 1, 2, 3 per channel\n  const again = msg.fields.redelivered   // true: sent before\n  try {\n    await handle(JSON.parse(msg.content.toString()))\n    ch.ack(msg)                     // the broker deletes it\n  } catch (err) {\n    ch.nack(msg, false, true)       // back into the queue\n  }\n}, { noAck: false })                // manual acks"
+    },
+    "real": {
+      "label": "RabbitMQ docs: Consumer Acknowledgements",
+      "url": "https://www.rabbitmq.com/docs/confirms",
+      "text": "With manual acks, a delivery not acked is requeued when its channel or connection closes, and redelivered with the redeliver flag set. Prefetch caps unacked deliveries per channel. Consumers must handle redeliveries idempotently."
+    },
+    "steps": [
+      {
+        "title": "Three webhooks wait",
+        "text": "The endpoint has queued three PSP events. The worker opens a channel to RabbitMQ: deliveries and their tags belong to a channel.",
+        "set": {
+          "queue": [
+            {
+              "id": "ev4",
+              "text": "evt_8Kd4"
+            },
+            {
+              "id": "ev5",
+              "text": "evt_8Kd5"
+            },
+            {
+              "id": "ev6",
+              "text": "evt_8Kd6"
+            }
+          ],
+          "unacked": [],
+          "inflight": 0,
+          "fields": []
+        },
+        "line": 1
+      },
+      {
+        "title": "Prefetch 2: two go out",
+        "text": "The worker asks for manual acks and a prefetch of 2. RabbitMQ sends two messages and holds the third until one is acked. Sent messages are not deleted: they wait as unacked.",
+        "set": {
+          "queue": [
+            {
+              "id": "ev6",
+              "text": "evt_8Kd6"
+            }
+          ],
+          "unacked": [
+            {
+              "id": "ev4",
+              "text": "1",
+              "sub": "evt_8Kd4"
+            },
+            {
+              "id": "ev5",
+              "text": "2",
+              "sub": "evt_8Kd5"
+            }
+          ],
+          "inflight": 2
+        },
+        "hi": [
+          "ev4",
+          "ev5"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "Each delivery has a tag",
+        "text": "The first delivery is tag 1 on this channel, the next tag 2. `redelivered` is false: RabbitMQ has not sent these before.",
+        "set": {
+          "fields": [
+            {
+              "id": "f-tag",
+              "text": "deliveryTag",
+              "sub": "1"
+            },
+            {
+              "id": "f-re",
+              "text": "redelivered",
+              "sub": "false"
+            }
+          ]
+        },
+        "hi": [
+          "f-tag",
+          "f-re"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "Ack: now it is gone",
+        "text": "`evt_8Kd4` is handled and acked. Only now does RabbitMQ delete it. A slot is free under the prefetch, so `evt_8Kd6` goes out as tag 3.",
+        "set": {
+          "queue": [],
+          "unacked": [
+            {
+              "id": "ev5",
+              "text": "2",
+              "sub": "evt_8Kd5"
+            },
+            {
+              "id": "ev6",
+              "text": "3",
+              "sub": "evt_8Kd6"
+            }
+          ],
+          "inflight": 2
+        },
+        "hi": [
+          "ev6"
+        ],
+        "line": 8
+      },
+      {
+        "title": "The worker crashes",
+        "text": "The pod is killed while it handles tags 2 and 3. It had committed `evt_8Kd5` to the database, but the ack never left. Its connection to RabbitMQ closes.",
+        "bad": [
+          "ev5",
+          "ev6"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Unacked messages go back",
+        "text": "When a channel closes, RabbitMQ requeues every delivery on it that was not acked. Both events are ready again, marked as redelivered. With `noAck: true` they would have been lost.",
+        "set": {
+          "queue": [
+            {
+              "id": "ev5",
+              "text": "evt_8Kd5"
+            },
+            {
+              "id": "ev6",
+              "text": "evt_8Kd6"
+            }
+          ],
+          "unacked": [],
+          "inflight": 0
+        },
+        "hi": [
+          "ev5",
+          "ev6"
+        ],
+        "line": 12
+      },
+      {
+        "title": "A new channel, new tags",
+        "text": "The new pod opens its own channel. `evt_8Kd5` arrives as tag 1 again, since tags count per channel, and `redelivered` is true.",
+        "set": {
+          "queue": [
+            {
+              "id": "ev6",
+              "text": "evt_8Kd6"
+            }
+          ],
+          "unacked": [
+            {
+              "id": "ev5",
+              "text": "1",
+              "sub": "evt_8Kd5"
+            }
+          ],
+          "inflight": 1,
+          "fields": [
+            {
+              "id": "f-tag",
+              "text": "deliveryTag",
+              "sub": "1"
+            },
+            {
+              "id": "f-re",
+              "text": "redelivered",
+              "sub": "true"
+            }
+          ]
+        },
+        "hi": [
+          "f-re",
+          "ev5"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "Redelivered is not the same as undone",
+        "text": "`evt_8Kd5` was already applied before the crash. RabbitMQ cannot know that, and the docs say consumers must expect redeliveries. The worker skips it through `processed_events` and acks.",
+        "set": {
+          "unacked": [],
+          "inflight": 0
+        },
+        "hi": [
+          "ev5"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "A failure: put it back",
+        "text": "If the database is down, `handle` throws and the worker nacks with requeue, so the event waits for another try. A message that can never succeed should be nacked without requeue: it then goes to a dead letter exchange if one is set, or is dropped.",
+        "hi": [
+          "ev6"
+        ],
+        "line": 10
+      }
+    ]
+  }
+]

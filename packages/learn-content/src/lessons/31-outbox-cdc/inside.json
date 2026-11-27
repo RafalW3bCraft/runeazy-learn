@@ -1,0 +1,1601 @@
+[
+  {
+    "id": "polling-relay",
+    "part": "relay",
+    "title": "The relay: poll the outbox, publish, mark sent",
+    "summary": "A polling relay's loop: lock a batch of unsent outbox rows, publish them to Kafka, wait for the ack, then mark them sent in the same transaction.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "outbox",
+        "kind": "table",
+        "label": "PostgreSQL: outbox table",
+        "cols": [
+          "id",
+          "event"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in relayOnce"
+      },
+      {
+        "id": "kafka",
+        "kind": "list",
+        "label": "Kafka topic outbox.event.order",
+        "ends": [
+          "older",
+          "newer"
+        ]
+      }
+    ],
+    "code": {
+      "title": "relay.ts",
+      "lang": "ts",
+      "text": "async function relayOnce() {\n  await db.query('BEGIN')\n  const rows = await db.query(\n    `SELECT * FROM outbox WHERE sent_at IS NULL\n      ORDER BY created_at LIMIT 100\n      FOR UPDATE SKIP LOCKED`)\n  if (rows.length === 0) {\n    await db.query('COMMIT')\n    return 0                        // nothing new\n  }\n  await producer.send({             // resolves on Kafka's ack\n    topic: 'outbox.event.order',\n    messages: rows.map((r) => ({\n      key: r.aggregateid,           // order id: one partition\n      value: r.payload,\n      headers: { id: r.id },        // consumers dedupe on it\n    })),\n  })\n  await db.query(\n    'UPDATE outbox SET sent_at = now() WHERE id = ANY($1)',\n    [rows.map((r) => r.id)])\n  await db.query('COMMIT')\n  return rows.length\n}\n\nwhile (true) {\n  const n = await relayOnce()\n  if (n === 0) await sleep(500)    // poll every 500 ms\n}"
+    },
+    "steps": [
+      {
+        "title": "Rows wait in the outbox",
+        "text": "The order service wrote each order and its outbox row in one transaction. Two rows wait with `sent_at` empty: 7731 and 7732. The row for 7730 went out on an earlier poll.",
+        "set": {
+          "outbox": [
+            {
+              "id": "e0",
+              "text": "f19a03c2",
+              "sub": "7730 placed, sent 14:04:59"
+            },
+            {
+              "id": "e1",
+              "text": "0b7e5c1a",
+              "sub": "7731 placed, unsent"
+            },
+            {
+              "id": "e2",
+              "text": "4c19d2e7",
+              "sub": "7732 placed, unsent"
+            }
+          ],
+          "vars": [],
+          "kafka": [
+            {
+              "id": "e0",
+              "text": "7730 OrderPlaced",
+              "sub": "id f19a03c2"
+            }
+          ]
+        },
+        "hi": [
+          "e1",
+          "e2"
+        ],
+        "line": [
+          26,
+          27
+        ]
+      },
+      {
+        "title": "Lock a batch, skip locked rows",
+        "text": "The relay opens a transaction and selects up to 100 unsent rows, oldest first. `FOR UPDATE` locks them, and `SKIP LOCKED` makes a second relay pass over them instead of waiting.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-rows",
+              "text": "rows",
+              "sub": "[0b7e5c1a, 4c19d2e7]"
+            }
+          ]
+        },
+        "hi": [
+          "v-rows",
+          "e1",
+          "e2"
+        ],
+        "line": [
+          2,
+          6
+        ]
+      },
+      {
+        "title": "Publish, and wait for the ack",
+        "text": "Both rows go to Kafka, keyed by order id, with the event id in a header. `send` resolves only once Kafka has acknowledged the batch, so the relay knows the events are stored.",
+        "set": {
+          "kafka": [
+            {
+              "id": "e0",
+              "text": "7730 OrderPlaced",
+              "sub": "id f19a03c2"
+            },
+            {
+              "id": "e1",
+              "text": "7731 OrderPlaced",
+              "sub": "id 0b7e5c1a"
+            },
+            {
+              "id": "e2",
+              "text": "7732 OrderPlaced",
+              "sub": "id 4c19d2e7"
+            }
+          ]
+        },
+        "hi": [
+          "e1",
+          "e2"
+        ],
+        "line": [
+          11,
+          16
+        ]
+      },
+      {
+        "title": "Mark them sent, then commit",
+        "text": "One `UPDATE` sets `sent_at` on both rows, and the `COMMIT` saves it and releases the locks. The next poll will not pick them again.",
+        "set": {
+          "outbox": [
+            {
+              "id": "e0",
+              "text": "f19a03c2",
+              "sub": "7730 placed, sent 14:04:59"
+            },
+            {
+              "id": "e1",
+              "text": "0b7e5c1a",
+              "sub": "7731 placed, sent 14:05:01"
+            },
+            {
+              "id": "e2",
+              "text": "4c19d2e7",
+              "sub": "7732 placed, sent 14:05:01"
+            }
+          ]
+        },
+        "hi": [
+          "e1",
+          "e2"
+        ],
+        "line": [
+          19,
+          22
+        ]
+      },
+      {
+        "title": "Nothing new: wait 500 ms",
+        "text": "The next query finds no unsent rows, so the relay commits and sleeps. That is the cost of polling: a query twice a second, even at night when nobody orders.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-rows",
+              "text": "rows",
+              "sub": "[]"
+            },
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "v-n"
+        ],
+        "line": [
+          7,
+          9
+        ]
+      },
+      {
+        "title": "Order 7733, then a crash",
+        "text": "A new row for 7733 arrives. The relay locks it, publishes it, and Kafka acknowledges. Then a deploy kills the process before the `UPDATE` runs.",
+        "set": {
+          "outbox": [
+            {
+              "id": "e0",
+              "text": "f19a03c2",
+              "sub": "7730 placed, sent 14:04:59"
+            },
+            {
+              "id": "e1",
+              "text": "0b7e5c1a",
+              "sub": "7731 placed, sent 14:05:01"
+            },
+            {
+              "id": "e2",
+              "text": "4c19d2e7",
+              "sub": "7732 placed, sent 14:05:01"
+            },
+            {
+              "id": "e3",
+              "text": "9d03b6aa",
+              "sub": "7733 placed, unsent"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-rows",
+              "text": "rows",
+              "sub": "[9d03b6aa]"
+            }
+          ],
+          "kafka": [
+            {
+              "id": "e0",
+              "text": "7730 OrderPlaced",
+              "sub": "id f19a03c2"
+            },
+            {
+              "id": "e1",
+              "text": "7731 OrderPlaced",
+              "sub": "id 0b7e5c1a"
+            },
+            {
+              "id": "e2",
+              "text": "7732 OrderPlaced",
+              "sub": "id 4c19d2e7"
+            },
+            {
+              "id": "e3",
+              "text": "7733 OrderPlaced",
+              "sub": "id 9d03b6aa"
+            }
+          ]
+        },
+        "hi": [
+          "e3"
+        ],
+        "line": [
+          11,
+          16
+        ]
+      },
+      {
+        "title": "The transaction rolls back",
+        "text": "The connection dies, so PostgreSQL rolls back the open transaction: the lock is released and `sent_at` is still empty. The message stays in Kafka: nothing can take it back.",
+        "set": {
+          "vars": []
+        },
+        "bad": [
+          "e3"
+        ],
+        "line": [
+          20,
+          21
+        ]
+      },
+      {
+        "title": "Restart: 7733 is sent again",
+        "text": "The new relay's first poll finds the 7733 row unsent, publishes it again and marks it sent. Kafka now holds the same event twice, with the same id.",
+        "set": {
+          "outbox": [
+            {
+              "id": "e0",
+              "text": "f19a03c2",
+              "sub": "7730 placed, sent 14:04:59"
+            },
+            {
+              "id": "e1",
+              "text": "0b7e5c1a",
+              "sub": "7731 placed, sent 14:05:01"
+            },
+            {
+              "id": "e2",
+              "text": "4c19d2e7",
+              "sub": "7732 placed, sent 14:05:01"
+            },
+            {
+              "id": "e3",
+              "text": "9d03b6aa",
+              "sub": "7733 placed, sent 14:05:09"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-rows",
+              "text": "rows",
+              "sub": "[9d03b6aa]"
+            }
+          ],
+          "kafka": [
+            {
+              "id": "e0",
+              "text": "7730 OrderPlaced",
+              "sub": "id f19a03c2"
+            },
+            {
+              "id": "e1",
+              "text": "7731 OrderPlaced",
+              "sub": "id 0b7e5c1a"
+            },
+            {
+              "id": "e2",
+              "text": "7732 OrderPlaced",
+              "sub": "id 4c19d2e7"
+            },
+            {
+              "id": "e3",
+              "text": "7733 OrderPlaced",
+              "sub": "id 9d03b6aa"
+            },
+            {
+              "id": "e3b",
+              "text": "7733 OrderPlaced",
+              "sub": "id 9d03b6aa, again"
+            }
+          ]
+        },
+        "bad": [
+          "e3b"
+        ],
+        "line": [
+          2,
+          11
+        ]
+      },
+      {
+        "title": "At least once, never zero",
+        "text": "Wherever the relay dies, the row is either still unsent or sent twice. It is never lost. So the consumers skip a repeat by the `id` header.",
+        "hi": [
+          "e3",
+          "e3b"
+        ],
+        "line": 16
+      }
+    ]
+  },
+  {
+    "id": "outbox-transaction",
+    "part": "orders",
+    "title": "The order service: one commit, two rows",
+    "summary": "The handler that saves an order and its event row in one transaction, and what a crash leaves behind with it and without it.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "tx",
+        "kind": "list",
+        "label": "Open transaction: not committed yet"
+      },
+      {
+        "id": "orders",
+        "kind": "table",
+        "label": "PostgreSQL: orders",
+        "cols": [
+          "id",
+          "row"
+        ]
+      },
+      {
+        "id": "outbox",
+        "kind": "table",
+        "label": "PostgreSQL: outbox",
+        "cols": [
+          "id",
+          "event"
+        ]
+      },
+      {
+        "id": "kafka",
+        "kind": "list",
+        "label": "Kafka: order events",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      }
+    ],
+    "code": {
+      "title": "orders.ts",
+      "lang": "ts",
+      "text": "// before: two writes, with a gap between them\nasync function placeOrderDualWrite(order) {\n  await db.query(INSERT_ORDER, orderRow(order))  // commits\n  await producer.send(orderPlaced(order))        // crash: lost\n}\n\n// after: the event is a row in the same transaction\nasync function placeOrder(order) {\n  const tx = await db.begin()\n  try {\n    await tx.query(INSERT_ORDER, orderRow(order))\n    await tx.query(\n      `INSERT INTO outbox\n         (id, aggregatetype, aggregateid, type, payload)\n       VALUES ($1, 'order', $2, 'OrderPlaced', $3)`,\n      [randomUUID(), order.id, JSON.stringify(order)])\n    await tx.commit()               // both rows, or neither\n  } catch (err) {\n    await tx.rollback()\n    throw err\n  }\n  return { status: 201 }            // Kafka was not called\n}"
+    },
+    "real": {
+      "label": "Debezium docs: outbox event router",
+      "url": "https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html",
+      "text": "By default the router expects the columns id, aggregatetype, aggregateid, type and payload. aggregatetype picks the topic (outbox.event.order), aggregateid becomes the message key, and id is sent as a header."
+    },
+    "steps": [
+      {
+        "title": "The old handler: a dual write",
+        "text": "The old handler saves the order, then publishes `OrderPlaced` to Kafka itself. That is two writes to two systems, and no transaction covers both. Order 9119 went through fine.",
+        "set": {
+          "tx": [],
+          "orders": [
+            {
+              "id": "o9119",
+              "text": "9119",
+              "sub": "li, 24.00"
+            }
+          ],
+          "outbox": [],
+          "kafka": [
+            {
+              "id": "e9119",
+              "text": "OrderPlaced 9119",
+              "sub": "key 9119"
+            }
+          ]
+        },
+        "hi": [
+          "o9119",
+          "e9119"
+        ],
+        "line": [
+          2,
+          4
+        ]
+      },
+      {
+        "title": "A crash between the two writes",
+        "text": "Order 9120 is saved. Then a deploy stops the process before `producer.send` runs. The order exists, but its event was only in the memory of a process that is gone. No part reports an error.",
+        "set": {
+          "orders": [
+            {
+              "id": "o9119",
+              "text": "9119",
+              "sub": "li, 24.00"
+            },
+            {
+              "id": "o9120",
+              "text": "9120",
+              "sub": "ana, 59.00"
+            }
+          ]
+        },
+        "bad": [
+          "o9120"
+        ],
+        "line": 4
+      },
+      {
+        "title": "The fix: open one transaction",
+        "text": "The new handler opens a transaction and inserts order 9121. The row is written but not committed, so no other connection can see it yet.",
+        "set": {
+          "tx": [
+            {
+              "id": "o9121",
+              "text": "orders 9121",
+              "sub": "sam, 18.50"
+            }
+          ]
+        },
+        "hi": [
+          "o9121"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "The event is a row too",
+        "text": "In the same transaction it inserts the event into `outbox`: a new UUID, `order`, the order id, `OrderPlaced` and a JSON payload. The column names are the ones Debezium reads by default.",
+        "set": {
+          "tx": [
+            {
+              "id": "o9121",
+              "text": "orders 9121",
+              "sub": "sam, 18.50"
+            },
+            {
+              "id": "e9121",
+              "text": "outbox 3f9c2a71",
+              "sub": "OrderPlaced 9121"
+            }
+          ]
+        },
+        "hi": [
+          "e9121"
+        ],
+        "line": [
+          12,
+          16
+        ]
+      },
+      {
+        "title": "Commit: both rows, or neither",
+        "text": "One `COMMIT` saves both rows together. From now on the event exists exactly when the order does. The handler answers `201` and has not called Kafka at all.",
+        "set": {
+          "tx": [],
+          "orders": [
+            {
+              "id": "o9119",
+              "text": "9119",
+              "sub": "li, 24.00"
+            },
+            {
+              "id": "o9120",
+              "text": "9120",
+              "sub": "ana, 59.00"
+            },
+            {
+              "id": "o9121",
+              "text": "9121",
+              "sub": "sam, 18.50"
+            }
+          ],
+          "outbox": [
+            {
+              "id": "e9121",
+              "text": "3f9c2a71",
+              "sub": "OrderPlaced 9121"
+            }
+          ]
+        },
+        "hi": [
+          "o9121",
+          "e9121"
+        ],
+        "line": 17
+      },
+      {
+        "title": "A crash now loses nothing",
+        "text": "Suppose the process dies right after this commit. The event is a saved row, so the relay finds it and publishes it, keyed by the order id. The sender of the event no longer has to stay alive.",
+        "set": {
+          "kafka": [
+            {
+              "id": "e9119",
+              "text": "OrderPlaced 9119",
+              "sub": "key 9119"
+            },
+            {
+              "id": "e9121",
+              "text": "OrderPlaced 9121",
+              "sub": "key 9121"
+            }
+          ]
+        },
+        "hi": [
+          "e9121"
+        ],
+        "line": 22
+      },
+      {
+        "title": "Order 9122: a crash before the commit",
+        "text": "Order 9122 has both rows written when the process is killed. `tx.commit()` never runs, and the connection to PostgreSQL drops.",
+        "set": {
+          "tx": [
+            {
+              "id": "o9122",
+              "text": "orders 9122",
+              "sub": "kim, 32.00"
+            },
+            {
+              "id": "e9122",
+              "text": "outbox a41b07d2",
+              "sub": "OrderPlaced 9122"
+            }
+          ]
+        },
+        "bad": [
+          "o9122",
+          "e9122"
+        ],
+        "line": [
+          12,
+          16
+        ]
+      },
+      {
+        "title": "PostgreSQL rolls both back",
+        "text": "PostgreSQL aborts a transaction whose connection is gone. Neither row was ever visible: there is no order and no event, and the shopper tries again. An error inside `try` ends the same way, through `tx.rollback()`.",
+        "set": {
+          "tx": []
+        },
+        "line": [
+          18,
+          20
+        ]
+      },
+      {
+        "title": "Order 9120 is still unheard of",
+        "text": "The outbox protects the orders written through it. Order 9120, saved by the old handler, still has no event. Someone must find it by counting both sides, and publish it by hand.",
+        "bad": [
+          "o9120"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-log-decoder",
+    "part": "db",
+    "title": "Build it: read the WAL in commit order",
+    "summary": "How a CDC reader turns a mixed-up write-ahead log into events: hold each transaction's rows until it commits, drop rollbacks, and save how far it got.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "wal",
+        "kind": "list",
+        "label": "WAL records in write order (trimmed)",
+        "ends": [
+          "older",
+          "newer"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "open",
+        "kind": "table",
+        "label": "Held changes of open transactions",
+        "cols": [
+          "xid",
+          "outbox rows"
+        ]
+      },
+      {
+        "id": "kafka",
+        "kind": "list",
+        "label": "Sent to Kafka",
+        "ends": [
+          "first",
+          "latest"
+        ]
+      },
+      {
+        "id": "pos",
+        "kind": "vars",
+        "label": "Positions saved on disk"
+      }
+    ],
+    "code": {
+      "title": "decoder.ts",
+      "lang": "ts",
+      "text": "const open = new Map<number, Change[]>()  // xid -> changes\nlet { restart, confirmed } = loadPosition()\n\nfor await (const rec of wal.readFrom(restart)) {\n  if (rec.kind === 'change' && rec.table === 'outbox') {\n    const held = open.get(rec.xid) ?? []\n    open.set(rec.xid, [...held, rec])     // hold until commit\n  } else if (rec.kind === 'abort') {\n    open.delete(rec.xid)                  // rolled back: drop\n  } else if (rec.kind === 'commit') {\n    const changes = open.get(rec.xid) ?? []\n    open.delete(rec.xid)\n    if (rec.lsn <= confirmed) continue    // sent before a crash\n    for (const c of changes) await kafka.send(toMessage(c))\n    confirmed = rec.lsn\n  }\n  if (timeToSave()) {\n    restart = oldestLsn(open) ?? rec.lsn   // keep WAL from here\n    savePosition({ restart, confirmed })\n  }\n}"
+    },
+    "real": {
+      "label": "PostgreSQL docs: logical decoding output plugins",
+      "url": "https://www.postgresql.org/docs/current/logicaldecoding-output-plugin.html",
+      "text": "Concurrent transactions are decoded in commit order, and transactions that were rolled back never get decoded. A plugin gets a begin callback, one change callback per row, then a commit callback."
+    },
+    "steps": [
+      {
+        "title": "The WAL mixes transactions",
+        "text": "Three checkouts write at once, and the WAL holds their records in the order they happened. T905 starts first, T906 commits first, and T907 will roll back. The reader starts at its saved position, 0/A10.",
+        "set": {
+          "wal": [
+            {
+              "id": "w10",
+              "text": "T905 insert orders 7731",
+              "sub": "0/A10"
+            },
+            {
+              "id": "w28",
+              "text": "T905 insert outbox 7731",
+              "sub": "0/A28"
+            },
+            {
+              "id": "w40",
+              "text": "T906 insert outbox 7732",
+              "sub": "0/A40"
+            },
+            {
+              "id": "w58",
+              "text": "T907 insert outbox 7733",
+              "sub": "0/A58"
+            },
+            {
+              "id": "w70",
+              "text": "T906 COMMIT",
+              "sub": "0/A70"
+            },
+            {
+              "id": "w88",
+              "text": "T907 ABORT",
+              "sub": "0/A88"
+            },
+            {
+              "id": "wA0",
+              "text": "T905 COMMIT",
+              "sub": "0/AA0"
+            }
+          ],
+          "open": [],
+          "kafka": [],
+          "pos": [
+            {
+              "id": "p-restart",
+              "text": "restart",
+              "sub": "0/A10"
+            },
+            {
+              "id": "p-confirmed",
+              "text": "confirmed",
+              "sub": "0/A00"
+            }
+          ]
+        },
+        "hi": [
+          "wal"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Hold T905's outbox row",
+        "text": "T905's insert into `orders` is not the outbox, so it is skipped. Its outbox row for 7731 is held under xid 905. The transaction may still roll back, so nothing can be sent yet.",
+        "set": {
+          "open": [
+            {
+              "id": "x905",
+              "text": "905",
+              "sub": "7731 OrderPlaced"
+            }
+          ]
+        },
+        "hi": [
+          "w28",
+          "x905"
+        ],
+        "line": [
+          5,
+          7
+        ]
+      },
+      {
+        "title": "T906 and T907 are held too",
+        "text": "The outbox rows of T906 and T907 are held the same way, each under its own xid. Three transactions are open, and nothing has been sent.",
+        "set": {
+          "open": [
+            {
+              "id": "x905",
+              "text": "905",
+              "sub": "7731 OrderPlaced"
+            },
+            {
+              "id": "x906",
+              "text": "906",
+              "sub": "7732 OrderPlaced"
+            },
+            {
+              "id": "x907",
+              "text": "907",
+              "sub": "7733 OrderPlaced"
+            }
+          ]
+        },
+        "hi": [
+          "w40",
+          "w58",
+          "x906",
+          "x907"
+        ],
+        "line": [
+          5,
+          7
+        ]
+      },
+      {
+        "title": "T906 commits first: send 7732",
+        "text": "T906's commit record arrives, so its held row goes to Kafka. 7732 leaves before 7731, which was written earlier: events go out in commit order, the order in which they became true.",
+        "set": {
+          "open": [
+            {
+              "id": "x905",
+              "text": "905",
+              "sub": "7731 OrderPlaced"
+            },
+            {
+              "id": "x907",
+              "text": "907",
+              "sub": "7733 OrderPlaced"
+            }
+          ],
+          "kafka": [
+            {
+              "id": "w40",
+              "text": "7732 OrderPlaced"
+            }
+          ]
+        },
+        "hi": [
+          "w70",
+          "w40"
+        ],
+        "line": [
+          10,
+          15
+        ]
+      },
+      {
+        "title": "T907 rolls back: drop it",
+        "text": "Order 7733 never happened, so its row is dropped and never published. A table query would never have seen it, but a reader of the raw log must drop it itself.",
+        "set": {
+          "open": [
+            {
+              "id": "x905",
+              "text": "905",
+              "sub": "7731 OrderPlaced"
+            }
+          ]
+        },
+        "bad": [
+          "w88",
+          "x907"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      },
+      {
+        "title": "Save two positions",
+        "text": "`confirmed` is the last commit sent: 0/A70. `restart` is where reading must begin after a crash: T905 is still open, and its row at 0/A28 is not sent yet. The WAL from 0/A28 on must be kept.",
+        "set": {
+          "pos": [
+            {
+              "id": "p-restart",
+              "text": "restart",
+              "sub": "0/A28"
+            },
+            {
+              "id": "p-confirmed",
+              "text": "confirmed",
+              "sub": "0/A70"
+            }
+          ]
+        },
+        "hi": [
+          "p-restart",
+          "w28"
+        ],
+        "line": [
+          17,
+          19
+        ]
+      },
+      {
+        "title": "T905 commits, then a crash",
+        "text": "T905's commit sends 7731, and `confirmed` becomes 0/AA0, in memory only. The reader crashes before its next save. On disk the positions still say 0/A28 and 0/A70.",
+        "set": {
+          "open": [],
+          "kafka": [
+            {
+              "id": "w40",
+              "text": "7732 OrderPlaced"
+            },
+            {
+              "id": "w28",
+              "text": "7731 OrderPlaced"
+            }
+          ],
+          "pos": [
+            {
+              "id": "p-restart",
+              "text": "restart",
+              "sub": "0/A28"
+            },
+            {
+              "id": "p-confirmed",
+              "text": "confirmed",
+              "sub": "0/A70 (0/AA0 not saved)"
+            }
+          ]
+        },
+        "bad": [
+          "p-confirmed"
+        ],
+        "line": [
+          10,
+          15
+        ]
+      },
+      {
+        "title": "Restart: skip what was confirmed",
+        "text": "The new reader starts at 0/A28 and holds the rows of T905 and T906 again. T906's commit at 0/A70 is not after `confirmed`, so it is skipped: 7732 is not sent twice.",
+        "set": {
+          "open": [
+            {
+              "id": "x905",
+              "text": "905",
+              "sub": "7731 OrderPlaced"
+            }
+          ],
+          "pos": [
+            {
+              "id": "p-restart",
+              "text": "restart",
+              "sub": "0/A28"
+            },
+            {
+              "id": "p-confirmed",
+              "text": "confirmed",
+              "sub": "0/A70"
+            }
+          ]
+        },
+        "hi": [
+          "w70",
+          "p-confirmed"
+        ],
+        "line": 13
+      },
+      {
+        "title": "7731 goes out twice",
+        "text": "T905's commit at 0/AA0 is after `confirmed`, so 7731 is sent again: its first send was never saved. That is at least once, so consumers skip the repeat by its event id.",
+        "set": {
+          "open": [],
+          "kafka": [
+            {
+              "id": "w40",
+              "text": "7732 OrderPlaced"
+            },
+            {
+              "id": "w28",
+              "text": "7731 OrderPlaced"
+            },
+            {
+              "id": "w28b",
+              "text": "7731 OrderPlaced",
+              "sub": "again"
+            }
+          ]
+        },
+        "bad": [
+          "w28b"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "PostgreSQL does this part itself",
+        "text": "With logical decoding, PostgreSQL does the holding and dropping: rolled-back transactions are never decoded, and the rest arrive in commit order. Its slots keep the same two positions: `restart_lsn` and `confirmed_flush_lsn`.",
+        "hi": [
+          "pos"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "es-external-version",
+    "part": "search",
+    "title": "Inside Elasticsearch: the newer version wins",
+    "summary": "The search indexer writes each order with version_type=external, so Elasticsearch turns away a repeat or an older event instead of overwriting newer data.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "msgs",
+        "kind": "list",
+        "label": "Messages, in the order the indexer reads them",
+        "ends": [
+          "first",
+          "last"
+        ]
+      },
+      {
+        "id": "es",
+        "kind": "table",
+        "label": "Elasticsearch index orders",
+        "cols": [
+          "_id",
+          "_version: document"
+        ]
+      },
+      {
+        "id": "req",
+        "kind": "vars",
+        "label": "This request"
+      }
+    ],
+    "code": {
+      "title": "indexer.ts",
+      "lang": "ts",
+      "text": "for await (const msg of consumer) {         // search-indexer\n  const e = JSON.parse(msg.value) // { orderId, version, order }\n  const res = await http.put(\n    `/orders/_doc/${e.orderId}` +\n    `?version=${e.version}&version_type=external`,\n    e.order)\n  if (res.status === 409) {\n    // ES holds this version or a newer one: skip it\n  } else if (!res.ok) {\n    throw new Error(`index failed: ${res.status}`)  // retry\n  }\n  await consumer.commit(msg)\n}"
+    },
+    "real": {
+      "label": "Elasticsearch docs: index API, versioning",
+      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-index",
+      "text": "With version_type=external, a write succeeds only if its version is greater than the stored one, else it fails with a 409 conflict. The docs note that async indexing then needs no strict ordering."
+    },
+    "steps": [
+      {
+        "title": "Each event carries a version",
+        "text": "The order service bumps `orders.version` with every change and puts it in the outbox payload. Order 7731 was placed (version 1), then cancelled 80 ms later (version 2). Two relays published them backwards.",
+        "set": {
+          "msgs": [
+            {
+              "id": "m1",
+              "text": "7731 v2 cancelled",
+              "sub": "by relay-b"
+            },
+            {
+              "id": "m2",
+              "text": "7731 v1 placed",
+              "sub": "by relay-a"
+            },
+            {
+              "id": "m3",
+              "text": "7731 v2 cancelled",
+              "sub": "a repeat"
+            },
+            {
+              "id": "m4",
+              "text": "7731 v3 refunded"
+            }
+          ],
+          "es": [],
+          "req": []
+        },
+        "hi": [
+          "m1",
+          "m2"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Version 2 arrives first",
+        "text": "The indexer sends `PUT /orders/_doc/7731?version=2&version_type=external`. There is no document yet, so Elasticsearch stores it with `_version` 2. The result is `created`.",
+        "set": {
+          "es": [
+            {
+              "id": "d7731",
+              "text": "7731",
+              "sub": "2: cancelled"
+            }
+          ],
+          "req": [
+            {
+              "id": "r-v",
+              "text": "version",
+              "sub": "2"
+            },
+            {
+              "id": "r-res",
+              "text": "result",
+              "sub": "created"
+            }
+          ]
+        },
+        "hi": [
+          "m1",
+          "d7731"
+        ],
+        "line": [
+          3,
+          6
+        ]
+      },
+      {
+        "title": "Version 1 arrives late: 409",
+        "text": "Next comes the older event, placed, with version 1. 1 is not greater than the stored 2, so the write fails with a version conflict, HTTP 409. Placed never overwrites cancelled.",
+        "set": {
+          "req": [
+            {
+              "id": "r-v",
+              "text": "version",
+              "sub": "1"
+            },
+            {
+              "id": "r-res",
+              "text": "result",
+              "sub": "409 conflict"
+            }
+          ]
+        },
+        "bad": [
+          "m2",
+          "r-res"
+        ],
+        "line": [
+          3,
+          7
+        ]
+      },
+      {
+        "title": "A 409 is expected: move on",
+        "text": "For this indexer a 409 means Elasticsearch already holds this version or a newer one: nothing to do. It commits the offset and moves on. Any other error throws, and the message is read again later.",
+        "hi": [
+          "r-res"
+        ],
+        "line": [
+          7,
+          12
+        ]
+      },
+      {
+        "title": "A repeat is a 409 too",
+        "text": "The cancel event comes again after a relay restart. Version 2 equals the stored version, and only a greater one is accepted: 409 again. This consumer needs no table of seen event ids.",
+        "set": {
+          "req": [
+            {
+              "id": "r-v",
+              "text": "version",
+              "sub": "2"
+            },
+            {
+              "id": "r-res",
+              "text": "result",
+              "sub": "409 conflict"
+            }
+          ]
+        },
+        "hi": [
+          "m3",
+          "d7731"
+        ],
+        "line": [
+          3,
+          7
+        ]
+      },
+      {
+        "title": "Version 3 replaces it",
+        "text": "Later the order is refunded: version 3. It is greater than 2, so the document is replaced and `_version` becomes 3. The result is `updated`.",
+        "set": {
+          "es": [
+            {
+              "id": "d7731",
+              "text": "7731",
+              "sub": "3: refunded"
+            }
+          ],
+          "req": [
+            {
+              "id": "r-v",
+              "text": "version",
+              "sub": "3"
+            },
+            {
+              "id": "r-res",
+              "text": "result",
+              "sub": "updated"
+            }
+          ]
+        },
+        "hi": [
+          "m4",
+          "d7731"
+        ],
+        "line": [
+          3,
+          6
+        ]
+      },
+      {
+        "title": "Why not the default versions",
+        "text": "By default Elasticsearch counts its own versions from 1, and every write wins: the late placed event would have reopened a cancelled order. `external_gte` would accept an equal version, so repeats would write again.",
+        "hi": [
+          "es"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "slot-retains-wal",
+    "part": "db",
+    "title": "Inside PostgreSQL: a slot that fills the disk",
+    "summary": "A replication slot keeps every WAL file its reader has not confirmed, so a connector that stays down fills the disk unless a limit is set.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "wal",
+        "kind": "list",
+        "label": "WAL kept in pg_wal",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "disk",
+        "kind": "meter",
+        "label": "WAL disk used",
+        "max": 100,
+        "unit": "GB"
+      },
+      {
+        "id": "slot",
+        "kind": "vars",
+        "label": "pg_replication_slots: slot debezium"
+      }
+    ],
+    "code": {
+      "title": "checkpoint, in short",
+      "lang": "ts",
+      "text": "// at each checkpoint: which WAL may be removed?\nfunction removeOldWal() {\n  let keepFrom = lastCheckpoint.redoLsn  // for crash recovery\n  const limit = maxSlotWalKeepSize       // -1: no limit\n  for (const slot of slots) {\n    if (slot.invalidated) continue\n    const behind = currentLsn() - slot.restartLsn\n    if (limit >= 0 && behind > limit) {\n      slot.invalidated = 'wal_removed'   // wal_status: lost\n      continue\n    }\n    keepFrom = Math.min(keepFrom, slot.restartLsn)\n  }\n  for (const seg of walSegments()) {\n    if (seg.endLsn <= keepFrom) remove(seg)\n  }\n}\n\n// the reader confirms what it has safely passed on\nfunction onConfirm(slot: Slot, flushedLsn: number) {\n  slot.confirmedFlushLsn = flushedLsn\n  slot.restartLsn = oldestLsnStillNeeded(slot)  // moves on\n}"
+    },
+    "real": {
+      "label": "PostgreSQL docs: max_slot_wal_keep_size",
+      "url": "https://www.postgresql.org/docs/current/runtime-config-replication.html#GUC-MAX-SLOT-WAL-KEEP-SIZE",
+      "text": "The default is -1: slots may retain an unlimited amount of WAL. With a limit, a slot whose restart_lsn falls further behind loses its WAL at a checkpoint, and pg_replication_slots shows wal_status lost."
+    },
+    "steps": [
+      {
+        "title": "A slot holds WAL for its reader",
+        "text": "Debezium reads the WAL through the slot `debezium`. `restart_lsn` is the oldest WAL this reader may still need. A checkpoint removes old WAL files, but never from that position on.",
+        "set": {
+          "wal": [
+            {
+              "id": "w-fri-a",
+              "text": "Fri 17-20h",
+              "sub": "4 GB"
+            },
+            {
+              "id": "w-fri-b",
+              "text": "Fri 20-23h",
+              "sub": "4 GB"
+            }
+          ],
+          "disk": 8,
+          "slot": [
+            {
+              "id": "s-active",
+              "text": "active",
+              "sub": "t"
+            },
+            {
+              "id": "s-restart",
+              "text": "restart_lsn",
+              "sub": "16/B0000000"
+            },
+            {
+              "id": "s-status",
+              "text": "wal_status",
+              "sub": "reserved"
+            },
+            {
+              "id": "s-held",
+              "text": "WAL held back",
+              "sub": "8 GB"
+            }
+          ]
+        },
+        "hi": [
+          "s-restart"
+        ],
+        "line": 12
+      },
+      {
+        "title": "Confirmed WAL goes at a checkpoint",
+        "text": "The connector confirms what it has safely published. `restart_lsn` moves on by 4 GB, and the next checkpoint removes the WAL before it. While the reader keeps up, the slot costs almost nothing.",
+        "set": {
+          "wal": [
+            {
+              "id": "w-fri-b",
+              "text": "Fri 20-23h",
+              "sub": "4 GB"
+            }
+          ],
+          "disk": 4,
+          "slot": [
+            {
+              "id": "s-active",
+              "text": "active",
+              "sub": "t"
+            },
+            {
+              "id": "s-restart",
+              "text": "restart_lsn",
+              "sub": "17/B0000000"
+            },
+            {
+              "id": "s-status",
+              "text": "wal_status",
+              "sub": "reserved"
+            },
+            {
+              "id": "s-held",
+              "text": "WAL held back",
+              "sub": "4 GB"
+            }
+          ]
+        },
+        "hi": [
+          "s-restart"
+        ],
+        "line": [
+          20,
+          22
+        ]
+      },
+      {
+        "title": "Friday 23:00: the connector stops",
+        "text": "The Kafka Connect worker fails, and nobody is paged. The slot stays: it survives restarts and knows nothing about its reader. `active` turns to `f`, and `restart_lsn` stops moving.",
+        "set": {
+          "slot": [
+            {
+              "id": "s-active",
+              "text": "active",
+              "sub": "f"
+            },
+            {
+              "id": "s-restart",
+              "text": "restart_lsn",
+              "sub": "17/B0000000"
+            },
+            {
+              "id": "s-status",
+              "text": "wal_status",
+              "sub": "reserved"
+            },
+            {
+              "id": "s-held",
+              "text": "WAL held back",
+              "sub": "4 GB"
+            }
+          ]
+        },
+        "bad": [
+          "s-active"
+        ]
+      },
+      {
+        "title": "Checkpoints may remove nothing",
+        "text": "Orders keep coming, about 16 GB of WAL every 12 hours. Each checkpoint still keeps everything from `restart_lsn` on. By Saturday night the slot holds 36 GB, past this server's `max_wal_size` of 16 GB, so `wal_status` reads `extended`.",
+        "set": {
+          "wal": [
+            {
+              "id": "w-fri-b",
+              "text": "Fri 20-23h",
+              "sub": "4 GB"
+            },
+            {
+              "id": "w-sat-1",
+              "text": "Sat am",
+              "sub": "16 GB"
+            },
+            {
+              "id": "w-sat-2",
+              "text": "Sat pm",
+              "sub": "16 GB"
+            }
+          ],
+          "disk": 36,
+          "slot": [
+            {
+              "id": "s-active",
+              "text": "active",
+              "sub": "f"
+            },
+            {
+              "id": "s-restart",
+              "text": "restart_lsn",
+              "sub": "17/B0000000"
+            },
+            {
+              "id": "s-status",
+              "text": "wal_status",
+              "sub": "extended"
+            },
+            {
+              "id": "s-held",
+              "text": "WAL held back",
+              "sub": "36 GB"
+            }
+          ]
+        },
+        "hi": [
+          "s-status",
+          "s-held"
+        ],
+        "line": 12
+      },
+      {
+        "title": "Monday night: the disk is full",
+        "text": "With the default `max_slot_wal_keep_size = -1` nothing stops it. At 100 GB PostgreSQL cannot write WAL and shuts down with a PANIC. No committed order is lost, but the shop is offline until someone frees space.",
+        "set": {
+          "wal": [
+            {
+              "id": "w-fri-b",
+              "text": "Fri 20-23h",
+              "sub": "4 GB"
+            },
+            {
+              "id": "w-sat-1",
+              "text": "Sat am",
+              "sub": "16 GB"
+            },
+            {
+              "id": "w-sat-2",
+              "text": "Sat pm",
+              "sub": "16 GB"
+            },
+            {
+              "id": "w-sun-1",
+              "text": "Sun am",
+              "sub": "16 GB"
+            },
+            {
+              "id": "w-sun-2",
+              "text": "Sun pm",
+              "sub": "16 GB"
+            },
+            {
+              "id": "w-mon-1",
+              "text": "Mon am",
+              "sub": "16 GB"
+            },
+            {
+              "id": "w-mon-2",
+              "text": "Mon pm",
+              "sub": "16 GB"
+            }
+          ],
+          "disk": 100,
+          "slot": [
+            {
+              "id": "s-active",
+              "text": "active",
+              "sub": "f"
+            },
+            {
+              "id": "s-restart",
+              "text": "restart_lsn",
+              "sub": "17/B0000000"
+            },
+            {
+              "id": "s-status",
+              "text": "wal_status",
+              "sub": "extended"
+            },
+            {
+              "id": "s-held",
+              "text": "WAL held back",
+              "sub": "100 GB"
+            }
+          ]
+        },
+        "bad": [
+          "disk"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "The same weekend, with a limit",
+        "text": "Now replay it with `max_slot_wal_keep_size = 40GB`. At 02:00 on Sunday the slot holds 40 GB. The next WAL written puts it over the limit, and the checkpoint code no longer protects this reader.",
+        "set": {
+          "wal": [
+            {
+              "id": "w-fri-b",
+              "text": "Fri 20-23h",
+              "sub": "4 GB"
+            },
+            {
+              "id": "w-sat-1",
+              "text": "Sat am",
+              "sub": "16 GB"
+            },
+            {
+              "id": "w-sat-2",
+              "text": "Sat pm",
+              "sub": "16 GB"
+            },
+            {
+              "id": "w-sun-0",
+              "text": "Sun 00-02h",
+              "sub": "4 GB"
+            }
+          ],
+          "disk": 40,
+          "slot": [
+            {
+              "id": "s-active",
+              "text": "active",
+              "sub": "f"
+            },
+            {
+              "id": "s-restart",
+              "text": "restart_lsn",
+              "sub": "17/B0000000"
+            },
+            {
+              "id": "s-status",
+              "text": "wal_status",
+              "sub": "extended"
+            },
+            {
+              "id": "s-held",
+              "text": "WAL held back",
+              "sub": "40 GB"
+            }
+          ]
+        },
+        "hi": [
+          "s-held"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "Over the limit: the slot is lost",
+        "text": "At the next checkpoint the slot is too far behind, so PostgreSQL invalidates it. `wal_status` becomes `lost` and `invalidation_reason` says `wal_removed`. The database chose itself over one reader.",
+        "set": {
+          "slot": [
+            {
+              "id": "s-active",
+              "text": "active",
+              "sub": "f"
+            },
+            {
+              "id": "s-restart",
+              "text": "restart_lsn",
+              "sub": "17/B0000000"
+            },
+            {
+              "id": "s-status",
+              "text": "wal_status",
+              "sub": "lost"
+            },
+            {
+              "id": "s-held",
+              "text": "WAL held back",
+              "sub": "40 GB"
+            },
+            {
+              "id": "s-reason",
+              "text": "invalidation_reason",
+              "sub": "wal_removed"
+            }
+          ]
+        },
+        "bad": [
+          "s-status",
+          "s-reason"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "The old WAL is removed",
+        "text": "No slot holds the old files any more, so the same checkpoint removes them. The disk falls from 40 GB to 4 GB, and orders never stopped.",
+        "set": {
+          "wal": [
+            {
+              "id": "w-sun-0",
+              "text": "Sun 00-02h",
+              "sub": "4 GB"
+            }
+          ],
+          "disk": 4,
+          "slot": [
+            {
+              "id": "s-active",
+              "text": "active",
+              "sub": "f"
+            },
+            {
+              "id": "s-restart",
+              "text": "restart_lsn",
+              "sub": "17/B0000000"
+            },
+            {
+              "id": "s-status",
+              "text": "wal_status",
+              "sub": "lost"
+            },
+            {
+              "id": "s-held",
+              "text": "WAL held back",
+              "sub": "0 GB"
+            },
+            {
+              "id": "s-reason",
+              "text": "invalidation_reason",
+              "sub": "wal_removed"
+            }
+          ]
+        },
+        "hi": [
+          "disk"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "The price, and the alert to set",
+        "text": "A lost slot cannot be used again. The connector needs a new slot and a fresh copy of the outbox table to cover the gap. So alert long before either ending: on `active = f`, and on the WAL held back.",
+        "hi": [
+          "s-active",
+          "s-held"
+        ]
+      }
+    ]
+  }
+]

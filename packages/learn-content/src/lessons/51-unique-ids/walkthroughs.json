@@ -1,0 +1,1038 @@
+[
+  {
+    "id": "order-gets-snowflake",
+    "title": "One order gets its Snowflake id",
+    "level": "beginner",
+    "kind": "normal",
+    "summary": "Follow one kettle order from ORDER SERVICE 2 claiming its machine id at start-up, through making the id in memory, to the row in PostgreSQL and the number the customer sees.",
+    "overview": {
+      "text": "A customer orders a kettle at 12:00:30. ORDER SERVICE 2 has to give the order an id before it can insert it, and two other services are doing the same at the same moment.\n\nYou follow that one id. It is a **Snowflake id**: 64 bits made of the time, the service's machine id and a sequence. No ticket server is asked, so making it costs no network call. What makes it unique is set up long before the order: a machine id that no other running service has.",
+      "facts": [
+        [
+          "Order",
+          "one kettle, 39.00"
+        ],
+        [
+          "Id scheme",
+          "Snowflake: 41 + 10 + 12 bits"
+        ],
+        [
+          "Epoch",
+          "2024-01-01T00:00:00Z"
+        ],
+        [
+          "Machine id",
+          "2, leased in etcd"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Three order services, one orders table",
+        "subtitle": "Any of them may take any order",
+        "show": [
+          "shoppers",
+          "app1",
+          "app2",
+          "app3",
+          "orders"
+        ],
+        "text": "Shoppers' orders are spread over three Node.js order services, and all three insert into one PostgreSQL `orders` table whose primary key is `id`. Each service must make ids that the other two will never make, without asking them.\n\nWith one counter each order would first wait for a round trip to the counter. Here each service makes its ids itself, in memory. The price is paid once, at start-up: every service needs a machine id of its own.",
+        "facts": [
+          [
+            "Order services",
+            "3, any may take an order"
+          ],
+          [
+            "Orders table",
+            "one, primary key id bigint"
+          ],
+          [
+            "Ids per order",
+            "1, made before the INSERT"
+          ]
+        ],
+        "callouts": {
+          "orders": "id bigint PRIMARY KEY"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app2"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Shopper → ORDER SERVICE 2: one kettle, 39.00"
+          }
+        ],
+        "artefact": {
+          "title": "/srv/orders/migrations/0001_orders.sql",
+          "text": "CREATE TABLE orders (\n  id          bigint PRIMARY KEY,   -- B-tree index\n  customer_id bigint NOT NULL,\n  total_cents integer NOT NULL,\n  created_at  timestamptz NOT NULL DEFAULT now()\n);"
+        }
+      },
+      {
+        "title": "At start-up: claim machine id 2",
+        "subtitle": "A key in etcd, created only if nobody holds it",
+        "show": [
+          "etcd"
+        ],
+        "focus": [
+          "app2",
+          "etcd"
+        ],
+        "text": "When ORDER SERVICE 2 started this morning it asked etcd for a lease with a 10 second TTL. Then it ran a transaction: if `/shop/id-workers/1` does not exist, create it with my name. Id 1 was taken by service 1, so it tried 2, which was free.\n\nThe key is tied to the lease. The service renews the lease every few seconds. If it ever cannot, the key disappears with the lease, and the service must stop making ids, because another process may now claim 2.",
+        "facts": [
+          [
+            "Key",
+            "/shop/id-workers/2"
+          ],
+          [
+            "Lease TTL",
+            "10 s, renewed every 3 s"
+          ],
+          [
+            "Machine ids possible",
+            "1024 (10 bits)"
+          ]
+        ],
+        "callouts": {
+          "etcd": "/2 belongs to orders-2 while the lease lives",
+          "app2": "machine id 2"
+        },
+        "packets": [
+          {
+            "path": [
+              "app2",
+              "etcd"
+            ],
+            "label": "put if absent /2",
+            "kind": "internal",
+            "info": "ORDER SERVICE 2 → etcd: create the key for machine id 2, tied to its lease"
+          },
+          {
+            "path": [
+              "etcd",
+              "app2"
+            ],
+            "label": "succeeded",
+            "kind": "response",
+            "info": "etcd → ORDER SERVICE 2: the key is yours"
+          },
+          {
+            "path": [
+              "app2",
+              "etcd"
+            ],
+            "label": "lease keepalive",
+            "kind": "internal",
+            "info": "ORDER SERVICE 2 → etcd: renew the lease, as it does every 3 s"
+          }
+        ],
+        "artefact": {
+          "title": "$ etcdctl get --prefix /shop/id-workers/",
+          "text": "/shop/id-workers/1\norders-1 lease=694d8a3b2c1fa0 ttl=10s\n/shop/id-workers/2\norders-2 lease=694d8a3b2c1fb0 ttl=10s\n/shop/id-workers/3\norders-3 lease=694d8a3b2c1fc0 ttl=10s"
+        }
+      },
+      {
+        "title": "The id is made in memory",
+        "subtitle": "Time since the epoch, machine 2, sequence 0",
+        "focus": [
+          "app2"
+        ],
+        "text": "The order arrives at 12:00:30.004. The generator reads the clock: 90849630004 ms since the shop's epoch, 2024-01-01. It is a new millisecond for this service, so the sequence starts at 0.\n\nThe id is `(ms << 22) | (2 << 12) | 0`: 381050966524305408. It fits a signed 64-bit integer, so PostgreSQL stores it as a `bigint` in 8 bytes, half the size of a UUID. Making it took well under a microsecond and no network call.",
+        "facts": [
+          [
+            "Time",
+            "41 bits: 90849630004 ms"
+          ],
+          [
+            "Machine",
+            "10 bits: 2"
+          ],
+          [
+            "Sequence",
+            "12 bits: 0"
+          ],
+          [
+            "Id",
+            "381050966524305408"
+          ]
+        ],
+        "callouts": {
+          "app2": "(ms << 22) | (2 << 12) | 0"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app2"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "The kettle order reaches ORDER SERVICE 2 at 12:00:30.004"
+          }
+        ],
+        "artefact": {
+          "title": "$ node scripts/decode-id.js --newest",
+          "text": "id        381050966524305408\nbinary    0 00001010100100111000011110101011100110100 0000000010 000000000000\ntime      90849630004 ms after epoch = 2026-11-17T12:00:30.004Z\nmachine   2\nsequence  0"
+        }
+      },
+      {
+        "title": "INSERT at the right edge of the index",
+        "subtitle": "The newest id is the largest, so it is appended",
+        "focus": [
+          "app2",
+          "orders"
+        ],
+        "text": "ORDER SERVICE 2 inserts the order with its id. Ids made later have a larger time part, so this id is larger than nearly every id already in the table, and the B-tree adds it to its rightmost leaf page.\n\nIds from the three services in the same millisecond sort by machine id, so they are not in perfect order of arrival, only roughly. That is close enough to keep the leaf pages full and the hot part of the index small.",
+        "facts": [
+          [
+            "Key size",
+            "8 bytes"
+          ],
+          [
+            "Where it lands",
+            "rightmost leaf page"
+          ],
+          [
+            "Order",
+            "roughly by time: k-sorted"
+          ]
+        ],
+        "callouts": {
+          "orders": "appended at the right edge"
+        },
+        "packets": [
+          {
+            "path": [
+              "app2",
+              "orders"
+            ],
+            "label": "INSERT 3810…5408",
+            "kind": "request",
+            "info": "ORDER SERVICE 2 → PostgreSQL: INSERT the order with id 381050966524305408"
+          },
+          {
+            "path": [
+              "orders",
+              "app2"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "PostgreSQL → ORDER SERVICE 2: one row inserted"
+          }
+        ],
+        "artefact": {
+          "title": "PostgreSQL log (log_min_duration_statement = 0)",
+          "text": "2026-11-17 12:00:30.006 UTC [4121] LOG:  duration: 0.41 ms\n  statement: INSERT INTO orders (id, customer_id, total_cents)\n  VALUES (381050966524305408, 318, 3900)"
+        }
+      },
+      {
+        "title": "The customer gets the order number",
+        "subtitle": "201 Created, with the id in the URL",
+        "text": "The service answers `201 Created` with `Location: /orders/381050966524305408`. The id was known before the row was written, so the service could also have used it in a log line, a payment request or an event before the INSERT, which a database-made id would not allow.\n\nAt the same moment services 1 and 3 made their own ids for other orders, with machine ids 1 and 3. None of the three waited for another.",
+        "facts": [
+          [
+            "Answer",
+            "201 Created"
+          ],
+          [
+            "Round trips for the id",
+            "0"
+          ],
+          [
+            "Known before the INSERT",
+            "yes"
+          ]
+        ],
+        "callouts": {
+          "shoppers": "order 381050966524305408",
+          "app1": "machine 1: its own ids",
+          "app3": "machine 3: its own ids"
+        },
+        "packets": [
+          {
+            "path": [
+              "app2",
+              "shoppers"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "ORDER SERVICE 2 → shopper: 201 Created, Location /orders/381050966524305408"
+          },
+          {
+            "path": [
+              "shoppers",
+              "app1"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Another shopper: ORDER SERVICE 1 makes an id with machine id 1"
+          },
+          {
+            "path": [
+              "app1",
+              "orders"
+            ],
+            "label": "INSERT 3810…",
+            "kind": "request",
+            "info": "ORDER SERVICE 1 → PostgreSQL: its own id, never equal to service 2's"
+          }
+        ]
+      },
+      {
+        "title": "Newest first, from the id alone",
+        "subtitle": "ORDER BY id DESC is ORDER BY time",
+        "focus": [
+          "shoppers",
+          "app2",
+          "orders"
+        ],
+        "text": "The customer opens their order history. Because the time is the top bits, `ORDER BY id DESC` lists the newest orders first, and the next page is simply `WHERE id < <last id shown>`. Discord pages through messages exactly like this.\n\nThe same property cuts the other way: anyone who sees the id can read when the order was placed. That is usually fine for orders. It is a reason to think before using such ids for things whose timing is private.",
+        "facts": [
+          [
+            "Sort",
+            "by id = by time, roughly"
+          ],
+          [
+            "Paging",
+            "WHERE id < last shown"
+          ],
+          [
+            "Reveals",
+            "the creation time"
+          ]
+        ],
+        "callouts": {
+          "orders": "range scan on the primary key"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app2"
+            ],
+            "label": "GET /orders?before=…",
+            "kind": "request",
+            "info": "Shopper → ORDER SERVICE 2: the next page of my orders"
+          },
+          {
+            "path": [
+              "app2",
+              "orders"
+            ],
+            "label": "WHERE id < … LIMIT 20",
+            "kind": "request",
+            "info": "ORDER SERVICE 2 → PostgreSQL: a range scan on the primary key"
+          },
+          {
+            "path": [
+              "orders",
+              "app2"
+            ],
+            "label": "20 rows",
+            "kind": "response",
+            "info": "PostgreSQL → ORDER SERVICE 2: twenty orders, newest first"
+          }
+        ],
+        "artefact": {
+          "title": "$ psql -h orders-db",
+          "text": "=> SELECT id FROM orders WHERE customer_id = 318\n     ORDER BY id DESC LIMIT 3;\n         id\n--------------------\n 381050966524305408\n 380722714187390976\n 377410093580156929\n(3 rows)"
+        }
+      }
+    ]
+  },
+  {
+    "id": "copied-machine-id",
+    "title": "Two services with one machine id",
+    "level": "associate",
+    "kind": "failure",
+    "summary": "A new order service is started from a copy of service 1's config, machine id included, and now and then two orders get the very same id.",
+    "overview": {
+      "text": "On a busy Friday the team adds capacity fast: ORDER SERVICE 3 is started from a copy of service 1's configuration file. The file holds `machine_id: 1`.\n\nNothing fails at start-up and almost every order is fine. But whenever services 1 and 3 each make an id in the same millisecond, with the same sequence, the two ids are identical. You follow one such pair, see how PostgreSQL catches it, and how leasing machine ids in etcd makes it impossible.",
+      "facts": [
+        [
+          "Services",
+          "1 and 3, both machine id 1"
+        ],
+        [
+          "Clash needs",
+          "same ms and same sequence"
+        ],
+        [
+          "Caught by",
+          "orders_pkey unique index"
+        ],
+        [
+          "Fix",
+          "machine ids leased in etcd"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Service 3 starts with a copied config",
+        "subtitle": "machine_id: 1, the same as service 1",
+        "show": [
+          "shoppers",
+          "app1",
+          "app3",
+          "orders"
+        ],
+        "focus": [
+          "app1",
+          "app3"
+        ],
+        "text": "The Friday deploy script copies `/srv/orders/config/ids.yaml` from service 1 to the new machine. Service 3 reads `machine_id: 1` and starts making ids with it.\n\nNothing checks it. A Snowflake generator cannot know which other machines exist; it trusts the number it is given. Every id it makes is now also a possible id of service 1.",
+        "facts": [
+          [
+            "Service 1 machine id",
+            "1"
+          ],
+          [
+            "Service 3 machine id",
+            "1 (copied)"
+          ],
+          [
+            "Checks at start-up",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "app1": "machine_id: 1",
+          "app3": "machine_id: 1, copied"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app1"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "An ordinary order at service 1"
+          },
+          {
+            "path": [
+              "app1",
+              "orders"
+            ],
+            "label": "INSERT (t, 1, 0)",
+            "kind": "request",
+            "info": "Service 1 inserts with its id, as always"
+          }
+        ],
+        "artefact": {
+          "title": "/srv/orders/config/ids.yaml on service 3",
+          "text": "# copied from orders-1\nscheme: snowflake\nepoch_ms: 1704067200000   # 2024-01-01T00:00:00Z\nbits: { time: 41, machine: 10, sequence: 12 }\nmachine_id: 1\non_clock_backwards: refuse"
+        }
+      },
+      {
+        "title": "Two orders in the same millisecond",
+        "subtitle": "One at service 1, one at service 3, at 12:00:41.207",
+        "text": "Two customers press Buy at nearly the same moment. One request goes to service 1, the other to service 3, and both read the clock as 12:00:41.207.\n\nNeither has made an id in that millisecond yet, so both start the sequence at 0. Time, machine id and sequence are now equal on both machines.",
+        "facts": [
+          [
+            "Time on both",
+            "12:00:41.207"
+          ],
+          [
+            "Machine id on both",
+            "1"
+          ],
+          [
+            "Sequence on both",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "app1": "(.207, 1, 0)",
+          "app3": "(.207, 1, 0)"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app1"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer A → service 1 at 12:00:41.207"
+          },
+          {
+            "path": [
+              "shoppers",
+              "app3"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer B → service 3 in the same millisecond"
+          }
+        ]
+      },
+      {
+        "title": "The same id, twice",
+        "subtitle": "381051013513089024 on both",
+        "focus": [
+          "app1",
+          "app3",
+          "orders"
+        ],
+        "text": "Both services compute `(ms << 22) | (1 << 12) | 0` and get 381051013513089024. Service 1's INSERT arrives first and succeeds.\n\nService 3's INSERT carries the same primary key. PostgreSQL's unique index `orders_pkey` refuses it, and the order of customer B fails. Without a unique index, or in a store that silently overwrites by key, B's order would replace A's.",
+        "facts": [
+          [
+            "Id",
+            "381051013513089024"
+          ],
+          [
+            "First INSERT",
+            "succeeds"
+          ],
+          [
+            "Second INSERT",
+            "duplicate key, rolled back"
+          ]
+        ],
+        "callouts": {
+          "orders": "Key (id) already exists"
+        },
+        "packets": [
+          {
+            "path": [
+              "app1",
+              "orders"
+            ],
+            "label": "INSERT 3810…9024",
+            "kind": "request",
+            "info": "Service 1 → PostgreSQL: customer A's order"
+          },
+          {
+            "path": [
+              "orders",
+              "app1"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "PostgreSQL: the row is saved"
+          },
+          {
+            "path": [
+              "app3",
+              "orders"
+            ],
+            "label": "INSERT 3810…9024",
+            "kind": "request",
+            "info": "Service 3 → PostgreSQL: customer B's order, same id",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "PostgreSQL log",
+          "text": "2026-11-17 12:00:41.209 UTC [4121] ERROR:  duplicate key value violates\n  unique constraint \"orders_pkey\"\n2026-11-17 12:00:41.209 UTC [4121] DETAIL:  Key (id)=(381051013513089024)\n  already exists."
+        }
+      },
+      {
+        "title": "Customer B sees an error",
+        "subtitle": "Rare, random, and hard to reproduce",
+        "text": "Service 3 answers `500`. If customer B presses Buy again, the retry almost certainly lands in another millisecond and succeeds, so the bug looks like a flaky database.\n\nHow often it happens depends on load: it needs both services to make an id in the same millisecond with the same sequence. On a quiet night, almost never. On a busy Friday, many times an hour. On the stage, with its slowed-down clock, **Duplicate keys** climbs every few seconds.",
+        "facts": [
+          [
+            "Customer B sees",
+            "500, then a retry works"
+          ],
+          [
+            "More traffic",
+            "more clashes"
+          ],
+          [
+            "Error rate at night",
+            "close to 0"
+          ]
+        ],
+        "callouts": {
+          "shoppers": "customer B: 500 Internal Server Error"
+        },
+        "packets": [
+          {
+            "path": [
+              "app3",
+              "shoppers"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "Service 3 → customer B: the insert failed"
+          },
+          {
+            "path": [
+              "shoppers",
+              "app3"
+            ],
+            "label": "POST /orders (retry)",
+            "kind": "retry",
+            "info": "Customer B tries again, a few hundred ms later"
+          },
+          {
+            "path": [
+              "app3",
+              "orders"
+            ],
+            "label": "INSERT (t2, 1, 0)",
+            "kind": "request",
+            "info": "A new millisecond: a new id, and it goes through"
+          }
+        ]
+      },
+      {
+        "title": "The fix: lease machine ids in etcd",
+        "subtitle": "Create /shop/id-workers/<n> only if nobody holds it",
+        "show": [
+          "etcd",
+          "app2"
+        ],
+        "focus": [
+          "app1",
+          "app2",
+          "app3",
+          "etcd"
+        ],
+        "text": "The team removes `machine_id` from the config. At start-up each service grants itself a lease and runs a transaction in etcd: create `/shop/id-workers/<n>` only if it does not exist. Service 3 tries 1, finds it taken, then 2, taken by service 2, then 3, and gets it.\n\nA copied config can no longer copy an id. A service that loses its lease stops making ids before another can claim its number.",
+        "facts": [
+          [
+            "Ids in config",
+            "none"
+          ],
+          [
+            "Claimed with",
+            "etcd transaction + lease"
+          ],
+          [
+            "Service 3 now",
+            "machine id 3"
+          ]
+        ],
+        "callouts": {
+          "etcd": "1, 2 taken: service 3 gets /3"
+        },
+        "packets": [
+          {
+            "path": [
+              "app3",
+              "etcd"
+            ],
+            "label": "put if absent /1",
+            "kind": "internal",
+            "info": "Service 3 → etcd: try machine id 1",
+            "drop": true
+          },
+          {
+            "path": [
+              "app3",
+              "etcd"
+            ],
+            "label": "put if absent /3",
+            "kind": "internal",
+            "info": "Service 3 → etcd: 2 is also taken, try 3"
+          },
+          {
+            "path": [
+              "etcd",
+              "app3"
+            ],
+            "label": "succeeded",
+            "kind": "response",
+            "info": "etcd → service 3: machine id 3 is yours"
+          }
+        ],
+        "artefact": {
+          "title": "$ etcdctl get --prefix /shop/id-workers/",
+          "text": "/shop/id-workers/1\norders-1 lease=694d8a3b2c1fa0 ttl=10s\n/shop/id-workers/2\norders-2 lease=694d8a3b2c1fb0 ttl=10s\n/shop/id-workers/3\norders-3 lease=694d8a3b2c1fc0 ttl=10s"
+        }
+      },
+      {
+        "title": "Same millisecond, different ids",
+        "subtitle": "Machine bits 1 and 3 keep them apart",
+        "text": "The same race again: two orders at 12:05:12.880, one at service 1 and one at service 3, both with sequence 0. The ids now differ in the machine bits, 1 against 3, so both inserts succeed.\n\nIt is worth alerting on unique-key errors on id columns anyway. A duplicate id is never bad luck in a correct Snowflake set-up: it means two live processes share a machine id, or a clock went backwards without the guard.",
+        "facts": [
+          [
+            "Service 1 id",
+            "(.880, 1, 0)"
+          ],
+          [
+            "Service 3 id",
+            "(.880, 3, 0)"
+          ],
+          [
+            "Duplicate keys",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "orders": "two inserts, two different ids"
+        },
+        "packets": [
+          {
+            "path": [
+              "app1",
+              "orders"
+            ],
+            "label": "INSERT (.880, 1, 0)",
+            "kind": "request",
+            "info": "Service 1 → PostgreSQL: machine bits 1"
+          },
+          {
+            "path": [
+              "app3",
+              "orders"
+            ],
+            "label": "INSERT (.880, 3, 0)",
+            "kind": "request",
+            "info": "Service 3 → PostgreSQL: machine bits 3, a different id"
+          },
+          {
+            "path": [
+              "orders",
+              "app3"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Both are saved"
+          }
+        ],
+        "artefact": {
+          "title": "An alert rule on unique violations (Prometheus)",
+          "text": "- alert: DuplicateOrderIds\n  expr: increase(pg_errors_total{code=\"23505\",table=\"orders\"}[5m]) > 0\n  annotations:\n    summary: two processes may share a Snowflake machine id"
+        }
+      }
+    ]
+  },
+  {
+    "id": "uuid-v4-index",
+    "title": "Random UUIDs and a growing index",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "The team drops the ticket server for UUIDv4 keys: ids need no round trip any more, but the primary key index grows, splits and stops fitting in memory, until UUIDv7 puts time first.",
+    "overview": {
+      "text": "The ticket server was a single point of failure, so the team switches the orders table to `uuid` keys made with `gen_random_uuid()`, a version 4 UUID. Every service can now make ids alone, and the ticket server can go.\n\nFor weeks all is well. Then insert latency creeps up as the table grows. You follow why: where random keys land in the B-tree, what that does to pages, cache and disk, and what changes with **UUIDv7**, which keeps the independence and puts the time first.",
+      "facts": [
+        [
+          "Before",
+          "bigint from a ticket server"
+        ],
+        [
+          "After",
+          "uuid v4, then uuid v7"
+        ],
+        [
+          "Key size",
+          "8 bytes, then 16"
+        ],
+        [
+          "Watch",
+          "leaf density, page splits"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "No ticket server any more",
+        "subtitle": "Each service makes a random 128-bit id",
+        "show": [
+          "shoppers",
+          "app1",
+          "app2",
+          "ticket",
+          "orders"
+        ],
+        "down": [
+          "ticket"
+        ],
+        "text": "The services now call `crypto.randomUUID()`: 122 random bits, made in memory. The ticket server is switched off and nothing notices: no order waits for it, and none fails with it.\n\nTwo services making the same UUIDv4 is so unlikely that nobody plans for it. That part of the trade is real and good: no coordination, no round trip, no machine ids to hand out.",
+        "facts": [
+          [
+            "Random bits",
+            "122 of 128"
+          ],
+          [
+            "Round trips per id",
+            "0"
+          ],
+          [
+            "Ticket server",
+            "switched off"
+          ]
+        ],
+        "callouts": {
+          "ticket": "switched off, nobody notices",
+          "app1": "crypto.randomUUID()"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app1"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "An order at service 1"
+          },
+          {
+            "path": [
+              "app1",
+              "orders"
+            ],
+            "label": "INSERT 3d1f99a0-…",
+            "kind": "request",
+            "info": "Service 1 → PostgreSQL: a version 4 UUID as the key"
+          },
+          {
+            "path": [
+              "orders",
+              "app1"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "PostgreSQL: the row is saved"
+          }
+        ],
+        "artefact": {
+          "title": "The migration",
+          "text": "ALTER TABLE orders ADD COLUMN uid uuid NOT NULL DEFAULT gen_random_uuid();\n-- new orders use uid as the primary key from now on\n-- gen_random_uuid(): version 4, 122 random bits"
+        }
+      },
+      {
+        "title": "Every insert lands somewhere random",
+        "subtitle": "A new key sorts between two old ones, anywhere",
+        "focus": [
+          "app1",
+          "app2",
+          "orders"
+        ],
+        "text": "In a B-tree the leaf pages hold the keys in order. A counter's next key is always the largest, so it goes into the rightmost page. A random UUID's next key is anywhere between the smallest and the largest, so it goes into a random page.\n\nWhile the whole index fits in shared buffers, that costs little. Each insert touches a different page, though, so every page of the index is hot, and each one is written out at the next checkpoint.",
+        "facts": [
+          [
+            "Counter key goes to",
+            "the rightmost page"
+          ],
+          [
+            "UUIDv4 key goes to",
+            "a random page"
+          ],
+          [
+            "Hot pages",
+            "all of them"
+          ]
+        ],
+        "callouts": {
+          "orders": "every leaf page is hot"
+        },
+        "packets": [
+          {
+            "path": [
+              "app1",
+              "orders"
+            ],
+            "label": "INSERT 0a1c…",
+            "kind": "request",
+            "info": "A key near the start of the index"
+          },
+          {
+            "path": [
+              "app2",
+              "orders"
+            ],
+            "label": "INSERT f1b9…",
+            "kind": "request",
+            "info": "A key near the end"
+          },
+          {
+            "path": [
+              "app1",
+              "orders"
+            ],
+            "label": "INSERT 8a15…",
+            "kind": "request",
+            "info": "And one in the middle"
+          }
+        ]
+      },
+      {
+        "title": "Full pages split, and stay part empty",
+        "subtitle": "Leaf density falls to about 70%",
+        "focus": [
+          "orders"
+        ],
+        "text": "A key that lands in a full page in the middle splits it into two half-full pages. Random inserts fill those halves only slowly, so on average the leaves stay about 70% full, against about 90% for keys that only grow, where PostgreSQL's fast path keeps old leaves full.\n\nThe index is therefore bigger than its data needs, on top of each key being 16 bytes instead of 8. `pgstatindex` shows it.",
+        "facts": [
+          [
+            "Leaf density, UUIDv4",
+            "about 70%"
+          ],
+          [
+            "Leaf density, growing keys",
+            "about 90%"
+          ],
+          [
+            "Key size",
+            "16 bytes against 8"
+          ]
+        ],
+        "callouts": {
+          "orders": "pages split, about 70% full"
+        },
+        "packets": [
+          {
+            "path": [
+              "app2",
+              "orders"
+            ],
+            "label": "INSERT 3d1f…",
+            "kind": "request",
+            "info": "This key lands in a full page in the middle"
+          },
+          {
+            "path": [
+              "orders",
+              "app2"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Saved, after splitting that page in two"
+          }
+        ],
+        "artefact": {
+          "title": "=> SELECT * FROM pgstatindex('orders_pkey');",
+          "text": " version | tree_level | leaf_pages | avg_leaf_density | leaf_fragmentation\n---------+------------+------------+------------------+--------------------\n       4 |          3 |    1250412 |            70.81 |              49.97"
+        }
+      },
+      {
+        "title": "The index outgrows memory",
+        "subtitle": "Now a random page is often a disk read",
+        "focus": [
+          "app1",
+          "orders"
+        ],
+        "text": "The table keeps growing and one day the primary key index no longer fits in memory. With a counter only the rightmost pages are needed for inserts, so that never mattered. With random keys any page may be needed, so many inserts must first read their page from disk.\n\nInsert latency rises with the table, and the checkpoints write far more pages than before. Nothing is broken; the key is just in the wrong order for a B-tree.",
+        "facts": [
+          [
+            "Pages an insert may need",
+            "any page of the index"
+          ],
+          [
+            "Shows as",
+            "rising insert latency"
+          ],
+          [
+            "Also",
+            "more pages to write at checkpoints"
+          ]
+        ],
+        "callouts": {
+          "orders": "read page from disk, then insert",
+          "app1": "INSERT now 3 ms, was 0.4 ms"
+        },
+        "badges": {
+          "orders": "index > memory"
+        },
+        "packets": [
+          {
+            "path": [
+              "app1",
+              "orders"
+            ],
+            "label": "INSERT 5e2a…",
+            "kind": "request",
+            "info": "This key's page is not in memory"
+          },
+          {
+            "path": [
+              "orders",
+              "app1"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Saved, after a disk read"
+          }
+        ],
+        "artefact": {
+          "title": "PostgreSQL log",
+          "text": "2026-11-17 12:14:02.311 UTC [4121] LOG:  duration: 3.12 ms\n  statement: INSERT INTO orders (uid, customer_id, total_cents)\n  VALUES ('5e2a07c1-9b4d-4f6e-8a3c-2d71e0b9c4f8', 318, 3900)"
+        }
+      },
+      {
+        "title": "UUIDv7: time first, still no coordination",
+        "subtitle": "48 bits of milliseconds, then 74 random bits",
+        "focus": [
+          "app1",
+          "app2",
+          "orders"
+        ],
+        "text": "The team keeps `uuid` and changes the generator to version 7 (RFC 9562). Its first 48 bits are the Unix time in milliseconds, so ids made later sort later, and inserts go back to the right edge of the index almost like a counter.\n\nServices still make ids alone, with no machine ids and no ticket server. Ids from two services in the same millisecond sort randomly between themselves, which barely matters to a B-tree.",
+        "facts": [
+          [
+            "Time part",
+            "48 bits, Unix ms"
+          ],
+          [
+            "Random part",
+            "74 bits"
+          ],
+          [
+            "Where new keys land",
+            "the rightmost pages"
+          ]
+        ],
+        "callouts": {
+          "orders": "new keys append on the right again"
+        },
+        "packets": [
+          {
+            "path": [
+              "app1",
+              "orders"
+            ],
+            "label": "INSERT 01a1e960-d600…",
+            "kind": "request",
+            "info": "Made at 12:00:00.000: the first 12 hex digits are the time"
+          },
+          {
+            "path": [
+              "app2",
+              "orders"
+            ],
+            "label": "INSERT 01a1e960-d601…",
+            "kind": "request",
+            "info": "One millisecond later, so it sorts after"
+          }
+        ],
+        "artefact": {
+          "title": "PostgreSQL 18",
+          "text": "ALTER TABLE orders ALTER COLUMN uid SET DEFAULT uuidv7();\n\n=> SELECT uuidv7();\n                uuidv7\n--------------------------------------\n 01a1e960-d600-7a1c-9f3e-5b2d8c4a1e07"
+        }
+      },
+      {
+        "title": "What each choice costs",
+        "subtitle": "Size, order, coordination and what the id reveals",
+        "text": "A counter or Snowflake id is 8 bytes and sorts by time, but needs a ticket server or machine ids. UUIDv4 needs nothing and reveals nothing, but is 16 bytes and random in the index. UUIDv7 needs nothing and sorts by time, at 16 bytes, and anyone holding the id can read when it was made.\n\nThe shop keeps UUIDv7 for orders. Ids that must not reveal a time, such as password reset tokens, stay random.",
+        "facts": [
+          [
+            "Counter or Snowflake",
+            "8 bytes, ordered, needs coordination"
+          ],
+          [
+            "UUIDv4",
+            "16 bytes, random, reveals nothing"
+          ],
+          [
+            "UUIDv7",
+            "16 bytes, ordered, reveals the time"
+          ]
+        ],
+        "callouts": {
+          "orders": "uuid v7 keys, pages full again",
+          "app2": "no ticket server, no machine id"
+        }
+      }
+    ]
+  }
+]

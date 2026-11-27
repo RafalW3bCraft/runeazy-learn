@@ -1,0 +1,1357 @@
+[
+  {
+    "id": "one-lease-one-token",
+    "title": "One leader, one lease, one token",
+    "level": "expert",
+    "kind": "normal",
+    "summary": "Follow the stock worker as it takes an etcd lease, wins an election, keeps the lease alive, and writes to PostgreSQL with a fencing token that the database checks.",
+    "overview": {
+      "text": "The shop's stock worker keeps stock levels in memory and writes them to PostgreSQL. Exactly one copy may write. Three copies run on three machines, and an etcd cluster decides which one leads.\n\nYou follow worker 1 from start-up to its first write: the lease it takes, the key it creates, the renewals that keep the key alive, and the number it sends with every write so that the database can refuse a leader whose time is up. Then worker 1 hands over, and you see the number go up.",
+      "facts": [
+        [
+          "Lock service",
+          "etcd, 3 members"
+        ],
+        [
+          "Lease TTL",
+          "10 s, renewed about every 3.3 s"
+        ],
+        [
+          "Leader",
+          "the key with the lowest revision"
+        ],
+        [
+          "Fencing token",
+          "that key's creation revision"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One writer, three copies",
+        "subtitle": "Why the stock worker must be the only one",
+        "show": [
+          "w1",
+          "w2",
+          "w3",
+          "db"
+        ],
+        "text": "Only one copy of the stock worker may write, because each copy keeps its own stock levels in memory and writes them as plain numbers.\n\nThe worker reads paid orders and the warehouse's deliveries, keeps the current level of every product in memory, and writes the levels that changed: `qty = 40` for `MUG-01`. Two copies would each work from their own numbers and overwrite each other. That is the lost update from *Transactions and locks*, between whole programs.\n\nOne copy alone is a single point of failure: if it crashes, stock stops changing and the shop sells things it does not have. So the shop runs three copies, on `10.0.2.11`, `.12` and `.13`, and lets one of them lead.",
+        "facts": [
+          [
+            "Copies",
+            "3, on 10.0.2.11 to 10.0.2.13"
+          ],
+          [
+            "Writers allowed",
+            "1"
+          ],
+          [
+            "Each write",
+            "UPDATE stock SET qty = ..."
+          ],
+          [
+            "Two writers",
+            "overwrite each other's numbers"
+          ]
+        ],
+        "callouts": {
+          "w1": "keeps stock levels in memory",
+          "db": "must hear from one writer only"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "MUG-01 qty = 40",
+            "kind": "request",
+            "info": "Worker 1 → database: set MUG-01 to 40, from its own numbers"
+          },
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "MUG-01 qty = 43",
+            "kind": "error",
+            "info": "Worker 2 → database: set MUG-01 to 43, from different numbers. This is what must not happen"
+          }
+        ]
+      },
+      {
+        "title": "A lease: a lock that runs out by itself",
+        "subtitle": "12:00:00: worker 1 starts and asks etcd for a lease",
+        "show": [
+          "lock"
+        ],
+        "focus": [
+          "w1",
+          "lock"
+        ],
+        "text": "Worker 1's first call to etcd asks for a **lease** with a TTL of 10 seconds: a promise that lasts 10 seconds unless it is renewed.\n\nA lease solves the hardest part of a lock across a network: a holder that dies cannot release anything. With a lease nobody has to decide that the holder is dead. It stops renewing, the lease runs out, and etcd deletes every key attached to it.\n\nThe etcd cluster has three members, `10.0.3.21` to `.23`, that agree on every change through a consensus protocol (see *Consensus and Raft*). Losing one member does not lose the lease. etcd treats the TTL as advisory: the TTL it grants can be longer than the one asked for.",
+        "facts": [
+          [
+            "Asked for",
+            "TTL 10 s"
+          ],
+          [
+            "Granted",
+            "lease 694d8a3f2c1b7e05, TTL 10 s"
+          ],
+          [
+            "When it expires",
+            "etcd deletes its keys"
+          ],
+          [
+            "etcd members",
+            "3, agreeing by consensus"
+          ]
+        ],
+        "callouts": {
+          "lock": "grants a lease that ends by itself"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "lock"
+            ],
+            "label": "LeaseGrant TTL=10",
+            "kind": "request",
+            "info": "Worker 1 → etcd: grant me a lease with a TTL of 10 seconds"
+          },
+          {
+            "path": [
+              "lock",
+              "w1"
+            ],
+            "label": "lease 694d…7e05 · 10 s",
+            "kind": "response",
+            "info": "etcd → worker 1: lease 694d8a3f2c1b7e05, TTL 10 seconds"
+          }
+        ],
+        "artefact": {
+          "title": "etcdctl lease grant 10   (the same call, from a shell)",
+          "text": "$ etcdctl lease grant 10\nlease 694d8a3f2c1b7e05 granted with TTL(10s)"
+        }
+      },
+      {
+        "title": "Each copy campaigns; the oldest key leads",
+        "subtitle": "One key per candidate, ordered by revision",
+        "focus": [
+          "w1",
+          "w2",
+          "w3",
+          "lock"
+        ],
+        "text": "Each worker creates a key under `stock-sync/`, named after its own lease, and the worker whose key has the **lowest creation revision** leads.\n\netcd numbers every change it makes with a **revision**, one cluster-wide counter that only goes up. Worker 1's key was created at revision 1834, worker 2's at 1835, worker 3's at 1836. Worker 1 leads. Worker 2 watches the key just before its own and waits for it to be deleted; worker 3 waits behind worker 2. This is how etcd's election and lock recipes work, and what `etcdctl elect` does.\n\nBecause every key hangs on a lease, a dead candidate leaves the line on its own: its lease expires and its key is deleted.",
+        "facts": [
+          [
+            "worker 1",
+            "stock-sync/694d…7e05, rev 1834"
+          ],
+          [
+            "worker 2",
+            "stock-sync/694d…7e0b, rev 1835"
+          ],
+          [
+            "worker 3",
+            "stock-sync/694d…7e11, rev 1836"
+          ],
+          [
+            "Leader",
+            "lowest revision: worker 1"
+          ]
+        ],
+        "callouts": {
+          "w1": "rev 1834: leads",
+          "w2": "rev 1835: waits for 1834 to go",
+          "w3": "rev 1836: waits for 1835"
+        },
+        "badges": {
+          "w1": "leader · 1834",
+          "w2": "waiting · 1835",
+          "w3": "waiting · 1836"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "lock"
+            ],
+            "label": "PUT stock-sync/694d…7e05",
+            "kind": "request",
+            "info": "Worker 1 → etcd: create my key, attached to my lease"
+          },
+          {
+            "path": [
+              "lock",
+              "w1"
+            ],
+            "label": "rev 1834: you lead",
+            "kind": "response",
+            "info": "etcd → worker 1: created at revision 1834, the lowest under stock-sync/"
+          },
+          {
+            "path": [
+              "w2",
+              "lock"
+            ],
+            "label": "PUT stock-sync/694d…7e0b",
+            "kind": "request",
+            "info": "Worker 2 → etcd: create my key, attached to my own lease"
+          },
+          {
+            "path": [
+              "lock",
+              "w2"
+            ],
+            "label": "rev 1835: wait",
+            "kind": "response",
+            "info": "etcd → worker 2: created at 1835. Watch 1834 and wait for it to be deleted"
+          }
+        ],
+        "artefact": {
+          "title": "etcdctl get stock-sync/ --prefix -w fields   (trimmed)",
+          "text": "\"Key\" : \"stock-sync/694d8a3f2c1b7e05\"\n\"CreateRevision\" : 1834\n\"Value\" : \"worker-1 10.0.2.11\"\n\"Key\" : \"stock-sync/694d8a3f2c1b7e0b\"\n\"CreateRevision\" : 1835\n\"Value\" : \"worker-2 10.0.2.12\"\n\"Key\" : \"stock-sync/694d8a3f2c1b7e11\"\n\"CreateRevision\" : 1836\n\"Value\" : \"worker-3 10.0.2.13\""
+        }
+      },
+      {
+        "title": "Keepalives hold the lease, and the lock",
+        "subtitle": "A renewal about every 3.3 seconds",
+        "focus": [
+          "w1",
+          "lock"
+        ],
+        "text": "As long as worker 1 renews its lease in time, its key stays and it stays leader. etcd's client sends a keepalive a third of the way into the TTL: about every 3.3 seconds for a 10 second lease.\n\nEach answer carries the new TTL, 10 seconds from now. Workers 2 and 3 renew their own leases in the same way, so that their places in line survive too.\n\nNotice what this means. Leadership is not a fact that worker 1 owns. It is a promise from etcd that is never more than 10 seconds old, and worker 1 only knows the promise was good when the last answer came back.",
+        "facts": [
+          [
+            "Keepalive every",
+            "TTL / 3, about 3.3 s"
+          ],
+          [
+            "Each answer",
+            "TTL back to 10 s"
+          ],
+          [
+            "Missed renewals",
+            "the lease ends 10 s after the last"
+          ]
+        ],
+        "callouts": {
+          "w1": "renews every 3.3 s",
+          "lock": "10 s more, from now"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "lock"
+            ],
+            "label": "LeaseKeepAlive 694d…7e05",
+            "kind": "request",
+            "info": "Worker 1 → etcd: keep lease 694d8a3f2c1b7e05 alive"
+          },
+          {
+            "path": [
+              "lock",
+              "w1"
+            ],
+            "label": "TTL 10",
+            "kind": "response",
+            "info": "etcd → worker 1: renewed, 10 seconds from now"
+          }
+        ],
+        "artefact": {
+          "title": "etcdctl lease timetolive 694d8a3f2c1b7e05 --keys",
+          "text": "lease 694d8a3f2c1b7e05 granted with TTL(10s), remaining(8s),\n    attached keys([stock-sync/694d8a3f2c1b7e05])"
+        }
+      },
+      {
+        "title": "The key's revision is the fencing token",
+        "subtitle": "The database refuses any token lower than one it has seen",
+        "focus": [
+          "w1",
+          "db"
+        ],
+        "text": "Worker 1 sends its key's revision, **1834**, with every write, and PostgreSQL refuses a write whose number is lower than the highest it has already accepted.\n\nThat number is the **fencing token**. A later leader always has a higher one, because its key was created later. The database keeps the highest token in one row, `stock_fence`, and every write starts by moving that row forward in the same transaction. `UPDATE 1` means no newer leader has written: go on. `UPDATE 0` means one has: roll back.\n\nThe check sits in the database on purpose. It happens at the moment the write is applied, so no pause in the worker and no delay in the network can come between the check and the write.",
+        "facts": [
+          [
+            "Token",
+            "1834, the key's CreateRevision"
+          ],
+          [
+            "Stored in",
+            "stock_fence, one row"
+          ],
+          [
+            "UPDATE 1",
+            "token is current: write"
+          ],
+          [
+            "UPDATE 0",
+            "a newer leader wrote: roll back"
+          ]
+        ],
+        "callouts": {
+          "db": "keeps the highest token it accepted",
+          "w1": "sends 1834 with every write"
+        },
+        "badges": {
+          "db": "fence 1834"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "BEGIN · fence 1834 · MUG-01",
+            "kind": "request",
+            "info": "Worker 1 → database: one transaction, move the fence to 1834, then set MUG-01 to 40"
+          },
+          {
+            "path": [
+              "db",
+              "w1"
+            ],
+            "label": "UPDATE 1 · COMMIT",
+            "kind": "response",
+            "info": "Database → worker 1: the fence moved, the stock is written"
+          }
+        ],
+        "artefact": {
+          "title": "What worker 1 sends for each write",
+          "text": "BEGIN;\nUPDATE stock_fence SET token = 1834\n WHERE name = 'stock-sync' AND token <= 1834;\n-- UPDATE 1: carry on.  UPDATE 0: ROLLBACK, a newer leader wrote\nUPDATE stock SET qty = 40 WHERE sku = 'MUG-01';\nCOMMIT;"
+        }
+      },
+      {
+        "title": "A handover: worker 2 leads with 1835",
+        "subtitle": "13:30: worker 1 is stopped for a deploy",
+        "focus": [
+          "w1",
+          "w2",
+          "lock",
+          "db"
+        ],
+        "text": "When worker 1 is stopped for a deploy it **resigns**: it deletes its key, worker 2's watch fires at once, and worker 2 leads with token 1835.\n\nworker 2 now holds the lowest key. Its first write moves `stock_fence` from 1834 to 1835. From that moment any write that still carries 1834, from a request that was slow on the network, is refused with `UPDATE 0`.\n\nA clean handover takes milliseconds. A crash takes longer: nobody deletes the key, so worker 2 waits for worker 1's lease to run out, up to 10 seconds.",
+        "facts": [
+          [
+            "Resign",
+            "worker 1 deletes its key"
+          ],
+          [
+            "New leader",
+            "worker 2, token 1835"
+          ],
+          [
+            "After a crash",
+            "up to 10 s, the lease TTL"
+          ]
+        ],
+        "callouts": {
+          "w2": "watch fired: leads with 1835",
+          "db": "fence moves to 1835"
+        },
+        "badges": {
+          "w1": "stopped",
+          "w2": "leader · 1835",
+          "db": "fence 1835"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "lock"
+            ],
+            "label": "Resign: DELETE key",
+            "kind": "request",
+            "info": "Worker 1 → etcd: delete stock-sync/694d8a3f2c1b7e05, I am stopping"
+          },
+          {
+            "path": [
+              "lock",
+              "w2"
+            ],
+            "label": "1834 deleted: you lead",
+            "kind": "response",
+            "info": "etcd → worker 2: the key you watched is gone; yours is now the lowest"
+          },
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "BEGIN · fence 1835 · MUG-01",
+            "kind": "request",
+            "info": "Worker 2 → database: move the fence to 1835 and write"
+          },
+          {
+            "path": [
+              "db",
+              "w2"
+            ],
+            "label": "UPDATE 1 · COMMIT",
+            "kind": "response",
+            "info": "Database → worker 2: 1835 is the highest token so far. Written"
+          }
+        ],
+        "artefact": {
+          "title": "psql shop",
+          "text": "shop=> SELECT name, token FROM stock_fence;\n    name    | token\n------------+-------\n stock-sync |  1835\n(1 row)"
+        }
+      },
+      {
+        "title": "Two questions, two answers",
+        "subtitle": "The lease says who should write. The token makes it stick",
+        "text": "The lease and the token answer different questions, and the shop needs both.\n\nThe **lease** decides who *should* lead, and makes sure a dead leader is replaced within 10 seconds without anyone deciding it is dead. But it lives in etcd, and the database never sees it.\n\nThe **token** carries that decision to the place where the damage would happen. The database cannot know whether worker 1 is alive, and it does not need to: it only needs to know that it has already seen a higher number. The next example shows why that second half is not optional.",
+        "facts": [
+          [
+            "Lease",
+            "who should lead, for 10 s at a time"
+          ],
+          [
+            "Token",
+            "who may still write, checked on write"
+          ],
+          [
+            "etcd keys",
+            "1 per candidate, on its own lease"
+          ],
+          [
+            "Database cost",
+            "one extra UPDATE per write"
+          ]
+        ],
+        "callouts": {
+          "lock": "decides who leads",
+          "db": "enforces it on every write"
+        },
+        "badges": {
+          "w2": "leader · 1835",
+          "w3": "waiting · 1836",
+          "db": "fence 1835"
+        },
+        "packets": [
+          {
+            "path": [
+              "w2",
+              "lock"
+            ],
+            "label": "LeaseKeepAlive",
+            "kind": "request",
+            "info": "Worker 2 → etcd: keep my lease alive"
+          },
+          {
+            "path": [
+              "lock",
+              "w2"
+            ],
+            "label": "TTL 10",
+            "kind": "response",
+            "info": "etcd → worker 2: renewed for 10 seconds"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gc-pause-two-leaders",
+    "title": "A GC pause makes two leaders",
+    "level": "expert",
+    "kind": "failure",
+    "summary": "Worker 1 stops for a 14 second garbage collection with a 10 second lease. Worker 2 takes over, worker 1 wakes still sure it leads, and its write puts back five mugs the shop no longer has.",
+    "overview": {
+      "text": "This is the shop's stock worker as it was before fencing tokens: etcd elected the leader, and the leader wrote to PostgreSQL with a plain `UPDATE`. It ran for months without a problem.\n\nThen worker 1's Java process stopped for a 14 second full garbage collection while it held a 10 second lease. Follow how two workers came to lead at once, why nothing reported an error, why checking the lease before writing could not have prevented it, and the fix.",
+      "facts": [
+        [
+          "Lease TTL",
+          "10 s"
+        ],
+        [
+          "GC pause",
+          "14.2 s, every thread stopped"
+        ],
+        [
+          "Leaders at once",
+          "2, for about half a second"
+        ],
+        [
+          "Damage",
+          "MUG-01 shows 39, really 34"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Worker 1 leads, and writes without a token",
+        "subtitle": "12:00:02: a normal minute at the shop",
+        "show": [
+          "w1",
+          "w2",
+          "w3",
+          "lock",
+          "db"
+        ],
+        "text": "Worker 1 holds the lock and writes stock levels with a plain `UPDATE`, which the database accepts from anyone.\n\nIts lease is renewed about every 3.3 seconds; the last renewal reaches etcd at 12:00:02.4. Worker 2 holds the next key, at revision 1835, and waits for worker 1's to disappear.\n\nWorker 1 runs on a JVM with a 16 GB heap and the G1 collector. Most collections stop the program for a few milliseconds. A **full** collection stops every thread until the whole heap has been compacted, and on a heap this size that can take many seconds.",
+        "facts": [
+          [
+            "Leader",
+            "worker 1, key rev 1834"
+          ],
+          [
+            "Last renewal at etcd",
+            "12:00:02.4"
+          ],
+          [
+            "Lease ends, if not renewed",
+            "12:00:12.4"
+          ],
+          [
+            "Heap",
+            "16 GB, G1"
+          ]
+        ],
+        "callouts": {
+          "w1": "leader: renews, then writes",
+          "db": "accepts any UPDATE"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "lock"
+            ],
+            "label": "LeaseKeepAlive",
+            "kind": "request",
+            "info": "Worker 1 → etcd: keep my lease alive"
+          },
+          {
+            "path": [
+              "lock",
+              "w1"
+            ],
+            "label": "TTL 10",
+            "kind": "response",
+            "info": "etcd → worker 1: renewed until 12:00:12.4"
+          },
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "MUG-01 qty = 40",
+            "kind": "request",
+            "info": "Worker 1 → database: UPDATE stock SET qty = 40 WHERE sku = 'MUG-01'"
+          },
+          {
+            "path": [
+              "db",
+              "w1"
+            ],
+            "label": "UPDATE 1",
+            "kind": "response",
+            "info": "Database → worker 1: one row changed"
+          }
+        ],
+        "artefact": {
+          "title": "StockWriter.java   (version one, simplified)",
+          "text": "void apply(Order order) {\n    int qty = levels.merge(order.sku(), -order.count(), Integer::sum);\n    if (!election.isLeader()) return;      // checked from memory\n    jdbc.update(\"UPDATE stock SET qty = ? WHERE sku = ?\",\n                qty, order.sku());\n}"
+        }
+      },
+      {
+        "title": "12:00:03: a full GC stops every thread",
+        "subtitle": "Including the one that renews the lease",
+        "focus": [
+          "w1"
+        ],
+        "text": "At 12:00:03.1 worker 1 has worked out that MUG-01 is now 39, checked that it leads, and is about to write, when a full garbage collection stops the whole process for 14.2 seconds.\n\nA stop-the-world pause stops every thread: the one that applies orders, and the etcd client's thread that sends keepalives. Nothing in the process runs, so nothing can notice the time passing.\n\nFrom outside, worker 1 is simply silent. It has not crashed; its TCP connections stay open. To etcd it looks exactly like a dead worker.",
+        "facts": [
+          [
+            "Pause starts",
+            "12:00:03.1"
+          ],
+          [
+            "Pause length",
+            "14.2 s"
+          ],
+          [
+            "Threads running",
+            "none, keepalives included"
+          ],
+          [
+            "Write in hand",
+            "MUG-01 qty = 39"
+          ]
+        ],
+        "callouts": {
+          "w1": "frozen, with a write ready to send"
+        },
+        "badges": {
+          "w1": "GC pause · 14.2 s"
+        },
+        "artefact": {
+          "title": "gc.log on 10.0.2.11   (-Xlog:gc)",
+          "text": "[86403.118s][info][gc] GC(9182) Pause Full (G1 Compaction Pause)\n    16101M->15873M(16384M) 14210.533ms"
+        }
+      },
+      {
+        "title": "12:00:12: the lease expires, worker 2 leads",
+        "subtitle": "etcd does exactly what it promised",
+        "focus": [
+          "w1",
+          "w2",
+          "lock",
+          "db"
+        ],
+        "text": "Ten seconds after the last renewal, etcd expires worker 1's lease and deletes its key, and worker 2 becomes leader. Every part is behaving correctly.\n\nWorker 2's watch fires. It reads the stock from the database, `MUG-01 = 40`, and starts applying the orders that are waiting. Five minutes of a sale fit into the next five seconds: six mugs sold, and worker 2 writes 34.\n\nWorker 1 is still frozen and still believes it leads. As far as its own memory says, nothing has happened since 12:00:03.",
+        "facts": [
+          [
+            "Lease expired",
+            "12:00:12.4"
+          ],
+          [
+            "New leader",
+            "worker 2, key rev 1835"
+          ],
+          [
+            "MUG-01 after worker 2",
+            "34"
+          ],
+          [
+            "Worker 1 believes",
+            "it leads, MUG-01 = 39"
+          ]
+        ],
+        "callouts": {
+          "lock": "lease 694d…7e05 expired: key deleted",
+          "w2": "leads: reads 40, sells 6, writes 34"
+        },
+        "badges": {
+          "w1": "paused · thinks it leads",
+          "w2": "leader · 1835",
+          "db": "MUG-01 = 34"
+        },
+        "packets": [
+          {
+            "path": [
+              "lock",
+              "w2"
+            ],
+            "label": "1834 deleted: you lead",
+            "kind": "response",
+            "info": "etcd → worker 2: worker 1's key was deleted with its lease. You lead"
+          },
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "SELECT qty … MUG-01",
+            "kind": "request",
+            "info": "Worker 2 → database: read the current stock"
+          },
+          {
+            "path": [
+              "db",
+              "w2"
+            ],
+            "label": "40",
+            "kind": "response",
+            "info": "Database → worker 2: MUG-01 = 40"
+          },
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "MUG-01 qty = 34",
+            "kind": "request",
+            "info": "Worker 2 → database: six mugs sold, set MUG-01 to 34"
+          }
+        ],
+        "artefact": {
+          "title": "etcdctl lease timetolive 694d8a3f2c1b7e05",
+          "text": "lease 694d8a3f2c1b7e05 already expired"
+        }
+      },
+      {
+        "title": "12:00:17: worker 1 wakes and writes 39",
+        "subtitle": "Two leaders, and the old one writes first",
+        "focus": [
+          "w1",
+          "lock",
+          "db"
+        ],
+        "text": "Worker 1 wakes and carries on from the line it stopped on: it sends `qty = 39`, and the database accepts it. MUG-01 now says 39, where the truth is 34.\n\nOnly after that does its keepalive reach etcd, and the answer says TTL 0: the lease no longer exists. Worker 1 steps down 19 ms after its write. For that moment the shop had **two leaders**, and the stale one did the writing.\n\nNothing failed. The `UPDATE` was valid SQL from a client with the right password. The database had no way to know that the writer's lease was gone.",
+        "facts": [
+          [
+            "Woke at",
+            "12:00:17.3"
+          ],
+          [
+            "Wrote",
+            "MUG-01 = 39, accepted"
+          ],
+          [
+            "Keepalive answer",
+            "TTL 0: lease gone"
+          ],
+          [
+            "Stepped down",
+            "19 ms after the write"
+          ]
+        ],
+        "callouts": {
+          "w1": "still sure it leads",
+          "db": "accepts 39 over 34"
+        },
+        "badges": {
+          "w1": "paused · thinks it leads",
+          "w2": "leader · 1835",
+          "db": "MUG-01 = 39"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "MUG-01 qty = 39",
+            "kind": "request",
+            "info": "Worker 1 → database: the write it had ready before the pause"
+          },
+          {
+            "path": [
+              "db",
+              "w1"
+            ],
+            "label": "UPDATE 1",
+            "kind": "response",
+            "info": "Database → worker 1: one row changed. 34 is overwritten with 39"
+          },
+          {
+            "path": [
+              "w1",
+              "lock"
+            ],
+            "label": "LeaseKeepAlive",
+            "kind": "request",
+            "info": "Worker 1 → etcd: keep my lease alive, 14 seconds late"
+          },
+          {
+            "path": [
+              "lock",
+              "w1"
+            ],
+            "label": "TTL 0",
+            "kind": "error",
+            "info": "etcd → worker 1: no such lease. Worker 1 steps down"
+          }
+        ],
+        "artefact": {
+          "title": "stock-worker.log on 10.0.2.11",
+          "text": "12:00:03.104 INFO  leader, MUG-01 -> 39\n12:00:17.322 INFO  wrote MUG-01 qty=39\n12:00:17.341 WARN  keepalive answered TTL 0: lease 694d8a3f2c1b7e05\n    is gone. Stepping down"
+        }
+      },
+      {
+        "title": "Five mugs that do not exist",
+        "subtitle": "What customers and the team saw",
+        "focus": [
+          "w2",
+          "db"
+        ],
+        "text": "The shop now shows five more mugs than the warehouse holds, and keeps selling them. No log line says error, so the team hears about it from the warehouse.\n\nWorker 2 carries on from what the database says, so the mistake sticks: every later write starts from 39. That evening the warehouse cannot pack five paid orders, and five customers get a cancellation email.\n\nThe investigation takes a day, because each part's log looks normal. The clue is the gap: a 14.2 second pause in `gc.log` on worker 1, ending at the same second as a write.",
+        "facts": [
+          [
+            "Shop showed",
+            "39 mugs"
+          ],
+          [
+            "Warehouse held",
+            "34"
+          ],
+          [
+            "Orders cancelled",
+            "5"
+          ],
+          [
+            "Errors logged",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "db": "stock wrong by 5, and it sticks",
+          "w2": "builds on the wrong number"
+        },
+        "badges": {
+          "db": "MUG-01 = 38, really 33"
+        },
+        "packets": [
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "MUG-01 qty = 38",
+            "kind": "request",
+            "info": "Worker 2 → database: one more mug sold, worked out from 39"
+          },
+          {
+            "path": [
+              "db",
+              "w2"
+            ],
+            "label": "UPDATE 1",
+            "kind": "response",
+            "info": "Database → worker 2: written. The error of five is now built in"
+          }
+        ]
+      },
+      {
+        "title": "Checking the lease first cannot fix it",
+        "subtitle": "The pause can fall between the check and the write",
+        "focus": [
+          "w1"
+        ],
+        "text": "The first idea is to make worker 1 ask \"do I still hold the lease?\" just before every write. It does not help, because the pause can come after the check.\n\nThat is exactly what happened: worker 1 checked at 12:00:03.1 and was right. The pause began a moment later. Martin Kleppmann makes this point in *How to do distributed locking* (2016): a GC can pause a thread at any point, and stop-the-world pauses have been known to last several minutes. A virtual machine frozen by its host, a slow page fault or a `SIGSTOP` does the same, and a packet can be delayed in the network after it leaves.\n\nTuning the collector makes long pauses rarer. It cannot make them impossible.",
+        "facts": [
+          [
+            "Check before write",
+            "can be followed by a pause"
+          ],
+          [
+            "Known GC pauses",
+            "up to several minutes"
+          ],
+          [
+            "Other pauses",
+            "VM freeze, page fault, SIGSTOP"
+          ],
+          [
+            "Network",
+            "can delay a sent write"
+          ]
+        ],
+        "callouts": {
+          "w1": "checked, paused, then wrote"
+        },
+        "artefact": {
+          "title": "StockWriter.java   (a check that does not help)",
+          "text": "if (lease.remaining().compareTo(Duration.ofSeconds(1)) > 0) {\n    // checked at 12:00:03.1: 9.3 s left. Correct, at that moment.\n    // a 14.2 s GC pause can start on this line\n    jdbc.update(\"UPDATE stock SET qty = ? WHERE sku = ?\", 39, sku);\n}"
+        }
+      },
+      {
+        "title": "The fix: the database checks a fencing token",
+        "subtitle": "The same pause, with the token in every write",
+        "text": "The fix moves the check to where the write lands: every write carries the leader key's revision, and PostgreSQL refuses one lower than the highest it has accepted.\n\nRun the same pause again. Worker 2 writes with **1835** and moves `stock_fence` to 1835. Worker 1 wakes and sends its write with **1834**. The fence update matches no row, `UPDATE 0`, and the transaction rolls back. MUG-01 stays at 34. Worker 1 still believes it leads for 19 ms, and that no longer matters.\n\n**The rule:** a lock can only tell a process that it *was* the leader. Only the resource it writes to can refuse a leader that no longer is.",
+        "facts": [
+          [
+            "Worker 2's writes",
+            "token 1835, accepted"
+          ],
+          [
+            "Worker 1's late write",
+            "token 1834, UPDATE 0"
+          ],
+          [
+            "MUG-01",
+            "34, correct"
+          ],
+          [
+            "Cost",
+            "one extra row update per write"
+          ]
+        ],
+        "callouts": {
+          "db": "1834 < 1835: refused",
+          "w1": "late write rolled back"
+        },
+        "badges": {
+          "db": "fence 1835 · MUG-01 = 34",
+          "w2": "leader · 1835"
+        },
+        "packets": [
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "fence 1835 · qty = 34",
+            "kind": "request",
+            "info": "Worker 2 → database: move the fence to 1835 and set MUG-01 to 34"
+          },
+          {
+            "path": [
+              "db",
+              "w2"
+            ],
+            "label": "UPDATE 1 · COMMIT",
+            "kind": "response",
+            "info": "Database → worker 2: written, fence at 1835"
+          },
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "fence 1834 · qty = 39",
+            "kind": "request",
+            "info": "Worker 1 → database: its late write, with token 1834"
+          },
+          {
+            "path": [
+              "db",
+              "w1"
+            ],
+            "label": "UPDATE 0 · ROLLBACK",
+            "kind": "error",
+            "info": "Database → worker 1: 1834 is lower than 1835. Nothing written"
+          }
+        ],
+        "artefact": {
+          "title": "psql shop   (worker 1's late write, replayed)",
+          "text": "shop=> BEGIN;\nBEGIN\nshop=*> UPDATE stock_fence SET token = 1834\nshop-*>  WHERE name = 'stock-sync' AND token <= 1834;\nUPDATE 0\nshop=*> ROLLBACK;\nROLLBACK"
+        }
+      }
+    ]
+  },
+  {
+    "id": "efficiency-or-correctness",
+    "title": "Efficiency lock or correctness lock?",
+    "level": "expert",
+    "kind": "tradeoff",
+    "summary": "One Redis key is enough to stop a reminder email going out twice. It is not enough to protect stock levels. Weigh the two kinds of lock, and the Redlock debate between Martin Kleppmann and Redis.",
+    "overview": {
+      "text": "The shop has two jobs that should run on one machine at a time. Every night at 02:00 a job emails customers who left something in their cart. All day the stock worker writes stock levels. Both run on the same workers, and both need a lock.\n\nMartin Kleppmann's 2016 article asks one question first: is the lock there for **efficiency** (two holders only waste work) or for **correctness** (two holders corrupt data)? This example takes the question job by job, through a single Redis key, Redis's multi-node Redlock algorithm, Kleppmann's objections to it and Redis's documented answer.",
+      "facts": [
+        [
+          "Reminder emails",
+          "two holders: a duplicate email"
+        ],
+        [
+          "Stock levels",
+          "two holders: wrong stock"
+        ],
+        [
+          "Efficiency lock",
+          "one Redis key, SET NX PX"
+        ],
+        [
+          "Correctness lock",
+          "consensus + fencing tokens"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two jobs, two kinds of harm",
+        "subtitle": "What does it cost if two workers hold the lock?",
+        "show": [
+          "w1",
+          "w2",
+          "mail",
+          "db"
+        ],
+        "text": "Before choosing a lock, ask what happens when it fails and two workers both think they hold it. For the two jobs the answers are very different.\n\nIf both workers run the 02:00 cart reminder, some customers get the same email twice. That is untidy, and costs a little sending fee. Kleppmann calls this a lock for **efficiency**: it saves duplicate work.\n\nIf both workers write stock levels, the numbers are wrong and the shop sells mugs it does not have, as the previous example showed. That is a lock for **correctness**. Kleppmann's advice is to be very clear which of the two you are dealing with, because they need different tools.",
+        "facts": [
+          [
+            "Cart reminder, run twice",
+            "a duplicate email"
+          ],
+          [
+            "Stock writer, run twice",
+            "lost updates, oversold stock"
+          ],
+          [
+            "Efficiency lock",
+            "saves work, may fail now and then"
+          ],
+          [
+            "Correctness lock",
+            "must never let two through"
+          ]
+        ],
+        "callouts": {
+          "mail": "two holders: one email too many",
+          "db": "two holders: wrong stock"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "mail"
+            ],
+            "label": "send cart reminder",
+            "kind": "request",
+            "info": "Worker 1 → email service: send customer 318 a cart reminder"
+          },
+          {
+            "path": [
+              "w2",
+              "mail"
+            ],
+            "label": "send cart reminder",
+            "kind": "error",
+            "info": "Worker 2 → email service: the same reminder to the same customer"
+          }
+        ]
+      },
+      {
+        "title": "An efficiency lock: one Redis key",
+        "subtitle": "02:00:00: both workers try to set the same key",
+        "show": [
+          "redis"
+        ],
+        "focus": [
+          "w1",
+          "w2",
+          "redis"
+        ],
+        "text": "For the reminder job a single Redis key is enough: the first worker to set it runs the job, and the key expires by itself after 30 seconds.\n\n`SET ... NX PX 30000` sets the key only if it does not exist (`NX`), with an expiry of 30,000 ms (`PX`). Worker 1 gets `OK`. Worker 2 gets `(nil)` a millisecond later and skips the night's run. The value is a random string unique to this attempt, so that a worker can later delete the key only if it is still its own.\n\nThe job renews nothing. It sends its emails in under 30 seconds, then releases the key with `DELEX ... IFEQ`, available since Redis 8.4, or with a short Lua script on older versions.",
+        "facts": [
+          [
+            "NX",
+            "set only if the key does not exist"
+          ],
+          [
+            "PX 30000",
+            "expires after 30 s"
+          ],
+          [
+            "Value",
+            "random, unique to the attempt"
+          ],
+          [
+            "Release",
+            "delete only if the value is still ours"
+          ]
+        ],
+        "callouts": {
+          "redis": "first SET wins; the key ends by itself",
+          "w2": "(nil): skips tonight's run"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "redis"
+            ],
+            "label": "SET … NX PX 30000",
+            "kind": "request",
+            "info": "Worker 1 → Redis: set lock:cart-reminders if it does not exist, for 30 s"
+          },
+          {
+            "path": [
+              "redis",
+              "w1"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Redis → worker 1: the key was set. Run the job"
+          },
+          {
+            "path": [
+              "w2",
+              "redis"
+            ],
+            "label": "SET … NX PX 30000",
+            "kind": "request",
+            "info": "Worker 2 → Redis: the same SET, a millisecond later"
+          },
+          {
+            "path": [
+              "redis",
+              "w2"
+            ],
+            "label": "(nil)",
+            "kind": "error",
+            "info": "Redis → worker 2: the key exists, nothing set. Skip the job"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.4.31",
+          "text": "10.0.4.31:6379> SET lock:cart-reminders 4f1c9e2a7b NX PX 30000\nOK\n10.0.4.31:6379> SET lock:cart-reminders 9a03d6e1c4 NX PX 30000\n(nil)\n10.0.4.31:6379> PTTL lock:cart-reminders\n(integer) 29412"
+        }
+      },
+      {
+        "title": "When it fails, someone gets two emails",
+        "subtitle": "A failover, or a pause longer than 30 seconds",
+        "focus": [
+          "w1",
+          "w2",
+          "redis",
+          "mail"
+        ],
+        "text": "This lock can let two workers through, and for this job that is acceptable.\n\nRedis's own documentation describes one way. Redis replicates asynchronously, so if the primary crashes after worker 1's `SET` but before the replica has it, the promoted replica has no key and worker 2's `SET` succeeds. A pause longer than 30 seconds in worker 1 does the same. Either way some customers get two reminders.\n\nKleppmann's advice for this case is to keep it simple: one Redis node, a conditional set and a conditional delete, and a note in the code that the lock is approximate. The Redis page says the same of its single-instance pattern: fine where an occasional race is acceptable.",
+        "facts": [
+          [
+            "Failover race",
+            "key lost with the old primary"
+          ],
+          [
+            "Long pause",
+            "key expires mid-job"
+          ],
+          [
+            "Result",
+            "a duplicate reminder"
+          ],
+          [
+            "Advice",
+            "one Redis node; say it is approximate"
+          ]
+        ],
+        "callouts": {
+          "redis": "new primary: the key was never copied",
+          "mail": "the same reminder, twice"
+        },
+        "badges": {
+          "redis": "failed over · no key"
+        },
+        "packets": [
+          {
+            "path": [
+              "w2",
+              "redis"
+            ],
+            "label": "SET … NX PX 30000",
+            "kind": "request",
+            "info": "Worker 2 → Redis: try the lock again on the new primary"
+          },
+          {
+            "path": [
+              "redis",
+              "w2"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Redis → worker 2: set. The key never reached this replica"
+          },
+          {
+            "path": [
+              "w2",
+              "mail"
+            ],
+            "label": "send cart reminder",
+            "kind": "error",
+            "info": "Worker 2 → email service: a reminder worker 1 already sent"
+          }
+        ]
+      },
+      {
+        "title": "Redlock: five Redis masters and a majority",
+        "subtitle": "Redis's algorithm for a lock that survives a node",
+        "focus": [
+          "w1",
+          "redis"
+        ],
+        "text": "Redlock, described on the Redis website, takes the lock on a majority of five independent Redis masters, so that losing one node cannot lose the lock.\n\nThe client notes the time, sends the same `SET NX PX` with the same random value to all five, with a short timeout on each (5 to 50 ms for a 10 second lock), and counts. It holds the lock only if at least 3 said `OK` and the whole round took less than the lock's validity time. What remains of that time is how long it may work. If it fails, it unlocks all five.\n\nThe page is precise about the guarantee: mutual exclusion holds only while the client finishes its work within that validity time, minus a few milliseconds for clock drift between machines.",
+        "facts": [
+          [
+            "Masters",
+            "5, no replication between them"
+          ],
+          [
+            "Lock held if",
+            "3 or more said OK, in time"
+          ],
+          [
+            "Work allowed for",
+            "validity time minus elapsed"
+          ],
+          [
+            "Assumes",
+            "clocks drift only a little"
+          ]
+        ],
+        "callouts": {
+          "redis": "stands for 5 independent masters",
+          "w1": "needs 3 of 5, within the validity time"
+        },
+        "badges": {
+          "redis": "3 of 5 OK"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "redis"
+            ],
+            "label": "SET NX PX on 5 masters",
+            "kind": "request",
+            "info": "Worker 1 → Redis masters: the same SET NX PX to all five at once"
+          },
+          {
+            "path": [
+              "redis",
+              "w1"
+            ],
+            "label": "3 × OK, 2 × (nil)",
+            "kind": "response",
+            "info": "Redis masters → worker 1: three OK, so worker 1 holds a majority"
+          }
+        ],
+        "artefact": {
+          "title": "Redlock, in the steps the Redis docs give",
+          "text": "1  read the current time in ms\n2  SET key value NX PX ttl on all N=5 masters, short timeouts\n3  locked only if >= 3 said OK and elapsed < ttl\n4  validity = ttl - elapsed\n5  failed? unlock all five masters"
+        }
+      },
+      {
+        "title": "Kleppmann: no token, and trust in clocks",
+        "subtitle": "How to do distributed locking, February 2016",
+        "focus": [
+          "w1",
+          "w2",
+          "redis"
+        ],
+        "text": "Kleppmann makes two objections: Redlock gives the holder no fencing token, and its safety depends on timing that real systems do not guarantee.\n\nThe random value tells holders apart but does not grow, so the storage cannot refuse an older holder, and a pause then breaks the lock exactly as in the previous example. Making a number that grows across five independent nodes would probably need consensus itself.\n\nOn timing, he gives a sequence: worker 1 locks masters A, B and C while D and E are unreachable. C's clock jumps forward and its key expires early. Worker 2 then locks C, D and E. Both hold a majority. A long pause after the `SET`s has the same effect. His conclusion: Redlock is too heavy for efficiency locks and not safe enough for correctness locks.",
+        "facts": [
+          [
+            "Objection 1",
+            "no fencing token to check"
+          ],
+          [
+            "Objection 2",
+            "safety rests on clocks and timing"
+          ],
+          [
+            "Example",
+            "C's clock jumps: two majorities"
+          ],
+          [
+            "For correctness",
+            "consensus lock + fencing"
+          ]
+        ],
+        "callouts": {
+          "w1": "holds A, B, C",
+          "w2": "holds C, D, E after C's clock jumps"
+        },
+        "badges": {
+          "w1": "lock: A B C",
+          "w2": "lock: C D E"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "redis"
+            ],
+            "label": "SET NX PX: A, B, C OK",
+            "kind": "request",
+            "info": "Worker 1 → Redis masters: locks A, B and C; D and E unreachable"
+          },
+          {
+            "path": [
+              "w2",
+              "redis"
+            ],
+            "label": "SET NX PX: C, D, E OK",
+            "kind": "request",
+            "info": "Worker 2 → Redis masters: C's key expired early after its clock jumped"
+          }
+        ]
+      },
+      {
+        "title": "What the Redis documentation says",
+        "subtitle": "The Redlock page, and the disclaimer it carries",
+        "focus": [
+          "redis"
+        ],
+        "text": "Redis's documentation states Redlock's assumption openly and, on the point of fencing, now agrees: if correctness matters, implement fencing tokens.\n\nThe page argues that Redlock is safe under its model: clocks may differ, but they run at about the same rate, with drift small compared with the lock's lifetime. It also covers restarts: a crashed master must stay away for longer than the largest TTL, or persist every write with `fsync`, or it may grant a lock that is still held elsewhere.\n\nIts *Disclaimer about consistency* goes further. Implement fencing tokens, it says, and this applies to any distributed lock system. Redis does not use a monotonic clock for key expiry, so a jump in wall-clock time can let two processes hold the lock. The page links Kleppmann's analysis and a reply from Redis's creator, antirez, and asks readers to read both.",
+        "facts": [
+          [
+            "Model",
+            "bounded clock drift"
+          ],
+          [
+            "After a crash",
+            "stay down longer than the max TTL"
+          ],
+          [
+            "Disclaimer",
+            "implement fencing tokens"
+          ],
+          [
+            "Key expiry",
+            "wall clock, not monotonic"
+          ]
+        ],
+        "callouts": {
+          "redis": "safe under its clock assumption, per the docs"
+        },
+        "artefact": {
+          "title": "Release script for Redis before 8.4   (from the Redis docs)",
+          "text": "if redis.call(\"get\",KEYS[1]) == ARGV[1] then\n    return redis.call(\"del\",KEYS[1])\nelse\n    return 0\nend"
+        }
+      },
+      {
+        "title": "Choose by what two holders would break",
+        "subtitle": "The reminder keeps its Redis key. The stock keeps etcd",
+        "show": [
+          "lock"
+        ],
+        "text": "The shop keeps both locks and gives each job the one its failure deserves.\n\nThe **reminder job** keeps its single Redis key. It is cheap, it is already there, and its rare failure is a duplicate email. The **stock worker** keeps the etcd lease and the fencing token checked by PostgreSQL, because its failure is stock that is wrong and stays wrong.\n\nOne more test decides whether a correctness lock is even possible: **can the resource check a token?** PostgreSQL can, in one `UPDATE`. An outside service that accepts any request cannot, and then no lock is enough on its own: the request itself must be safe to repeat (see *Idempotency*).",
+        "facts": [
+          [
+            "Reminder job",
+            "one Redis key, SET NX PX 30000"
+          ],
+          [
+            "Stock worker",
+            "etcd lease + fence in PostgreSQL"
+          ],
+          [
+            "Redlock",
+            "not used here"
+          ],
+          [
+            "Resource cannot check?",
+            "make the request idempotent"
+          ]
+        ],
+        "callouts": {
+          "redis": "efficiency: approximate is fine",
+          "lock": "correctness: lease plus token",
+          "db": "checks the token on every write"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "lock"
+            ],
+            "label": "LeaseKeepAlive",
+            "kind": "request",
+            "info": "Worker 1 → etcd: keep the stock worker's lease alive"
+          },
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "fence 1841 · MUG-01",
+            "kind": "request",
+            "info": "Worker 1 → database: a stock write with its fencing token"
+          },
+          {
+            "path": [
+              "db",
+              "w1"
+            ],
+            "label": "UPDATE 1 · COMMIT",
+            "kind": "response",
+            "info": "Database → worker 1: the token is current. Written"
+          }
+        ],
+        "artefact": {
+          "title": "docs/locks.md   (the shop's own rule)",
+          "text": "Two holders only waste work?    Redis SET NX PX, one node.\nTwo holders corrupt data?       etcd lease + fencing token,\n                                checked by the resource.\nResource cannot check a token?  Make the request idempotent."
+        }
+      }
+    ]
+  }
+]

@@ -1,0 +1,1266 @@
+[
+  {
+    "kind": "storyboard",
+    "title": "One expired key can launch a herd of rebuilds",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "users",
+          "label": "Shoppers",
+          "shape": "user",
+          "at": [
+            119,
+            185
+          ],
+          "small": [
+            91,
+            91
+          ],
+          "detail": "Request the same popular product while its entry is expired."
+        },
+        {
+          "id": "app",
+          "label": "App workers",
+          "shape": "worker",
+          "at": [
+            354,
+            182
+          ],
+          "small": [
+            299,
+            91
+          ],
+          "detail": "Can join an in-flight rebuild instead of starting one for every miss."
+        },
+        {
+          "id": "cache",
+          "label": "Product cache",
+          "shape": "cache",
+          "at": [
+            711,
+            97
+          ],
+          "small": [
+            92,
+            255
+          ],
+          "detail": "Loses the entry when it expires and later stores the rebuilt copy."
+        },
+        {
+          "id": "db",
+          "label": "Database",
+          "shape": "database",
+          "at": [
+            738,
+            278
+          ],
+          "small": [
+            299,
+            255
+          ],
+          "detail": "Performs the expensive work needed to rebuild the product."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "A fresh copy absorbs the traffic",
+        "say": "Product 42 is popular. While its entry is fresh, the cache can answer those reads without waking the database.",
+        "moves": [
+          {
+            "from": "users",
+            "to": "app",
+            "label": "Request product 42"
+          },
+          {
+            "from": "cache",
+            "to": "app",
+            "label": "Return fresh copy",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "Expiry sends the first miss to the database",
+        "say": "The entry expires and the app starts a rebuild. With no contention the example query takes 1.2 seconds.",
+        "moves": [
+          {
+            "from": "cache",
+            "to": "app",
+            "label": "Miss · entry expired",
+            "tone": "slow"
+          },
+          {
+            "from": "app",
+            "to": "db",
+            "label": "Start the first rebuild",
+            "tone": "slow"
+          }
+        ],
+        "states": {
+          "cache": {
+            "text": "Entry missing",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "Other misses trigger the same expensive work",
+        "say": "Without coordination, 500 requests per second for this key can start about 600 copies in the first 1.2 seconds. Contention can keep the entry missing longer.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "db",
+            "label": "More copies of the same query",
+            "tone": "bad"
+          }
+        ],
+        "result": {
+          "label": "Queries in first 1.2 s",
+          "value": "About 600"
+        }
+      },
+      {
+        "title": "Coordinate one rebuild per key",
+        "say": "With shared coordination, one worker loads the missing value. The others wait for it instead of querying independently. A per-process single-flight only coordinates its own workers.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "db",
+            "label": "One worker rebuilds",
+            "tone": "work"
+          },
+          {
+            "from": "db",
+            "to": "app",
+            "label": "Return rebuilt result",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Database rebuilds with a lock",
+          "value": "1"
+        }
+      },
+      {
+        "title": "The rebuilt copy serves the waiting requests",
+        "say": "The app saves the result and the waiting reads can share it. Stale-while-revalidate is an alternative when the product may safely show an older copy during refresh.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "cache",
+            "label": "Store rebuilt product",
+            "tone": "work"
+          },
+          {
+            "from": "app",
+            "to": "users",
+            "label": "Serve waiting shoppers",
+            "tone": "ok"
+          }
+        ],
+        "states": {
+          "cache": {
+            "text": "Fresh again",
+            "tone": "ok"
+          }
+        }
+      }
+    ],
+    "idea": "overview"
+  },
+  {
+    "idea": "the-stampede",
+    "kind": "bars",
+    "title": "The second after product 42 expires",
+    "setup": {
+      "bars": [
+        {
+          "id": "miss",
+          "label": "Misses since expiry",
+          "max": 700
+        },
+        {
+          "id": "flight",
+          "label": "Queries in flight",
+          "max": 700
+        },
+        {
+          "id": "qtime",
+          "label": "Query time",
+          "max": 6,
+          "unit": "s"
+        },
+        {
+          "id": "slow",
+          "label": "Slow or failed pages",
+          "max": 700
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "Product 42's page is in the cache. 500 requests a second read it from Redis, and the database runs the odd query for a rare page.",
+        "values": {
+          "miss": 0,
+          "flight": 2,
+          "qtime": 0.3,
+          "slow": 0
+        },
+        "tones": {
+          "miss": "ok",
+          "flight": "ok",
+          "qtime": "ok",
+          "slow": "ok"
+        },
+        "note": "Fresh: every read of product 42 is a hit"
+      },
+      {
+        "say": "The TTL runs out. The first request misses and sends the heavy query: price, stock and 2,000 reviews, 1.2 s of database work.",
+        "values": {
+          "miss": 1,
+          "flight": 3
+        },
+        "tones": {
+          "miss": "now"
+        },
+        "note": "Expired: one rebuild has started"
+      },
+      {
+        "say": "Nobody knows a rebuild has started, so every request in the next 1.2 s misses too. At 500 a second, that is 600 copies of the same query.",
+        "values": {
+          "miss": 600,
+          "flight": 600
+        },
+        "tones": {
+          "miss": "bad",
+          "flight": "bad"
+        },
+        "note": "500 a second x 1.2 s = 600 identical queries"
+      },
+      {
+        "say": "The database has two cores for these pages. 600 queries share them, so each one takes far longer than 1.2 s.",
+        "values": {
+          "qtime": 4.8
+        },
+        "tones": {
+          "qtime": "slow",
+          "flight": "bad"
+        },
+        "note": "Two cores shared by 600 queries"
+      },
+      {
+        "say": "A slower rebuild means product 42 stays missing longer, so even more requests miss and query. The pile feeds itself.",
+        "values": {
+          "miss": 680,
+          "flight": 680,
+          "qtime": 5.6
+        },
+        "tones": {
+          "qtime": "bad"
+        },
+        "note": "Slower queries, longer gap, more copies"
+      },
+      {
+        "say": "Shoppers wait, then pages time out. If each one retries, the herd grows again. One rebuild would have been enough.",
+        "values": {
+          "slow": 640
+        },
+        "tones": {
+          "slow": "bad"
+        },
+        "note": "The cache worked; the moment it let go did not"
+      }
+    ]
+  },
+  {
+    "idea": "request-coalescing",
+    "kind": "sequence",
+    "title": "Single-flight inside one app server",
+    "setup": {
+      "actors": [
+        {
+          "id": "r1",
+          "label": "Request 1"
+        },
+        {
+          "id": "r2",
+          "label": "Request 2"
+        },
+        {
+          "id": "app",
+          "label": "App 1 map"
+        },
+        {
+          "id": "db",
+          "label": "Database"
+        },
+        {
+          "id": "app2",
+          "label": "App server 2"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "Product 42 has just expired. On app server 1, request 1 misses. It looks in the map of fetches in progress: nothing for product:42.",
+        "msgs": [
+          {
+            "from": "r1",
+            "to": "app",
+            "label": "fetch product:42?"
+          }
+        ],
+        "mark": {
+          "r1": "now"
+        }
+      },
+      {
+        "say": "So request 1 starts the query and stores its promise in the map, under the key. That is the whole trick: a few lines of code.",
+        "msgs": [
+          {
+            "from": "app",
+            "to": "db",
+            "label": "SELECT product 42",
+            "tone": "work"
+          }
+        ],
+        "note": {
+          "at": "app",
+          "text": "inFlight[product:42] = promise"
+        },
+        "mark": {
+          "app": "work",
+          "db": "now"
+        }
+      },
+      {
+        "say": "Request 2 misses a moment later. It finds the promise in the map and awaits it, instead of sending a query of its own.",
+        "msgs": [
+          {
+            "from": "r2",
+            "to": "app",
+            "label": "fetch product:42?"
+          },
+          {
+            "from": "app",
+            "to": "r2",
+            "label": "await the same promise",
+            "tone": "slow"
+          }
+        ],
+        "mark": {
+          "r2": "slow"
+        }
+      },
+      {
+        "say": "After 1.2 s the one query returns. The promise resolves, and both requests get the same page. The key is removed from the map.",
+        "msgs": [
+          {
+            "from": "db",
+            "to": "app",
+            "label": "page for product 42",
+            "tone": "ok"
+          },
+          {
+            "from": "app",
+            "to": "r1",
+            "label": "page",
+            "tone": "ok"
+          },
+          {
+            "from": "app",
+            "to": "r2",
+            "label": "page",
+            "tone": "ok"
+          }
+        ],
+        "mark": {
+          "r1": "ok",
+          "r2": "ok",
+          "app": "ok",
+          "db": "plain"
+        }
+      },
+      {
+        "say": "The map lives in one process. App server 2 has its own map, empty, so its first miss sends its own query. Three servers can still send three.",
+        "msgs": [
+          {
+            "from": "app2",
+            "to": "db",
+            "label": "SELECT product 42",
+            "tone": "slow"
+          }
+        ],
+        "note": {
+          "at": "app2",
+          "text": "its own map: one more query"
+        },
+        "mark": {
+          "app2": "slow"
+        }
+      },
+      {
+        "say": "Still, 600 copies became one per server: three. It needs nothing shared. To get down to one across every server, use a lock in the cache.",
+        "mark": {
+          "app2": "plain"
+        }
+      }
+    ]
+  },
+  {
+    "idea": "lock-or-lease",
+    "kind": "sequence",
+    "title": "A lock in Redis: one rebuild for the shop",
+    "setup": {
+      "actors": [
+        {
+          "id": "a1",
+          "label": "App server 1"
+        },
+        {
+          "id": "a2",
+          "label": "App server 2"
+        },
+        {
+          "id": "redis",
+          "label": "Redis"
+        },
+        {
+          "id": "db",
+          "label": "Database"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "Product 42 has expired. App server 1 misses and tries to take the lock: SET lock:product:42 with NX, set only if it is not there, and PX 5000, gone after 5 s.",
+        "msgs": [
+          {
+            "from": "a1",
+            "to": "redis",
+            "label": "SET lock NX PX 5000"
+          },
+          {
+            "from": "redis",
+            "to": "a1",
+            "label": "OK",
+            "tone": "ok"
+          }
+        ],
+        "mark": {
+          "a1": "now"
+        }
+      },
+      {
+        "say": "App server 2 misses at the same moment and tries the same SET. The lock is already there, so Redis says no.",
+        "msgs": [
+          {
+            "from": "a2",
+            "to": "redis",
+            "label": "SET lock NX PX 5000"
+          },
+          {
+            "from": "redis",
+            "to": "a2",
+            "label": "nil: someone has it",
+            "tone": "slow"
+          }
+        ],
+        "mark": {
+          "a2": "slow"
+        }
+      },
+      {
+        "say": "Only the holder queries the database. App server 2 sends nothing to it: it waits a few milliseconds and reads the key again.",
+        "msgs": [
+          {
+            "from": "a1",
+            "to": "db",
+            "label": "SELECT product 42",
+            "tone": "work"
+          },
+          {
+            "from": "a2",
+            "to": "redis",
+            "label": "GET product:42"
+          },
+          {
+            "from": "redis",
+            "to": "a2",
+            "label": "miss: wait 50 ms",
+            "tone": "slow"
+          }
+        ],
+        "note": {
+          "at": "db",
+          "text": "1 query in flight, not 600"
+        },
+        "mark": {
+          "a1": "work",
+          "db": "now"
+        }
+      },
+      {
+        "say": "After 1.2 s the page comes back. App server 1 writes it into Redis and deletes its lock.",
+        "msgs": [
+          {
+            "from": "db",
+            "to": "a1",
+            "label": "page",
+            "tone": "ok"
+          },
+          {
+            "from": "a1",
+            "to": "redis",
+            "label": "SET product:42",
+            "tone": "ok"
+          },
+          {
+            "from": "a1",
+            "to": "redis",
+            "label": "DEL lock"
+          }
+        ],
+        "mark": {
+          "a1": "ok",
+          "db": "plain"
+        }
+      },
+      {
+        "say": "App server 2's next read is a hit. It waited about 1.2 s, so its shoppers still saw a slow page, but it sent no query.",
+        "msgs": [
+          {
+            "from": "a2",
+            "to": "redis",
+            "label": "GET product:42"
+          },
+          {
+            "from": "redis",
+            "to": "a2",
+            "label": "hit",
+            "tone": "ok"
+          }
+        ],
+        "mark": {
+          "a2": "ok"
+        }
+      },
+      {
+        "say": "If the holder crashes before it writes, the lock is not stuck: PX 5000 removes it after 5 s and the next miss takes it. Facebook's memcache calls this a lease.",
+        "note": {
+          "at": "redis",
+          "text": "lock expires by itself after 5 s"
+        },
+        "mark": {
+          "redis": "ok"
+        }
+      }
+    ]
+  },
+  {
+    "idea": "stale-while-revalidate",
+    "kind": "timeline",
+    "title": "Fresh for 15 s, kept for 75 s",
+    "setup": {
+      "lanes": [
+        {
+          "id": "entry",
+          "label": "product:42"
+        },
+        {
+          "id": "shop",
+          "label": "Shoppers"
+        },
+        {
+          "id": "db",
+          "label": "Database"
+        }
+      ],
+      "from": 0,
+      "to": 34,
+      "unit": "s"
+    },
+    "steps": [
+      {
+        "say": "The page is stored with its freshness inside: fresh until 15 s. But Redis keeps it for 75 s, a full minute longer than it is fresh.",
+        "events": [
+          {
+            "lane": "entry",
+            "at": 0,
+            "to": 15,
+            "label": "fresh",
+            "tone": "ok"
+          },
+          {
+            "lane": "shop",
+            "at": 0,
+            "to": 15,
+            "label": "hits",
+            "tone": "ok"
+          }
+        ],
+        "now": 8
+      },
+      {
+        "say": "At 15 s it is past fresh, but still there. The next read gets the old page at once, and notices it is stale.",
+        "events": [
+          {
+            "lane": "entry",
+            "at": 15,
+            "to": 16.2,
+            "label": "stale, served",
+            "tone": "slow"
+          }
+        ],
+        "now": 15
+      },
+      {
+        "say": "That read takes the lock and starts one rebuild in the background. The database sees a single query.",
+        "events": [
+          {
+            "lane": "db",
+            "at": 15,
+            "to": 16.2,
+            "label": "1 rebuild",
+            "tone": "work"
+          }
+        ],
+        "now": 15.5
+      },
+      {
+        "say": "Meanwhile every other shopper also gets the old page straight away. Nobody waits for the database.",
+        "events": [
+          {
+            "lane": "shop",
+            "at": 15,
+            "to": 16.2,
+            "label": "old page, fast",
+            "tone": "slow"
+          }
+        ],
+        "now": 16
+      },
+      {
+        "say": "At 16.2 s the new page lands with a new fresh-until, and reads are plain hits again.",
+        "events": [
+          {
+            "lane": "entry",
+            "at": 16.2,
+            "to": 31.2,
+            "label": "fresh again",
+            "tone": "ok"
+          },
+          {
+            "lane": "shop",
+            "at": 16.2,
+            "to": 31.2,
+            "label": "hits",
+            "tone": "ok"
+          }
+        ],
+        "now": 20
+      },
+      {
+        "say": "The cost: for about one rebuild, some shoppers saw a price that might have been old. HTTP has the same idea: Cache-Control: stale-while-revalidate.",
+        "now": 31.2
+      }
+    ]
+  },
+  {
+    "idea": "early-expiration-xfetch",
+    "kind": "bars",
+    "title": "Chance that one read refreshes early",
+    "setup": {
+      "bars": [
+        {
+          "id": "t10",
+          "label": "10 s left",
+          "max": 100,
+          "unit": "%"
+        },
+        {
+          "id": "t5",
+          "label": "5 s left",
+          "max": 100,
+          "unit": "%"
+        },
+        {
+          "id": "t2",
+          "label": "2 s left",
+          "max": 100,
+          "unit": "%"
+        },
+        {
+          "id": "t1",
+          "label": "1 s left",
+          "max": 100,
+          "unit": "%"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "Each read of product 42 rolls a die. It refreshes early when now - delta x beta x ln(rand) passes the expiry. delta is the last rebuild time, 1.2 s; beta here is 2.",
+        "note": "delta x beta = 1.2 s x 2 = 2.4 s"
+      },
+      {
+        "say": "With 10 s left, a read refreshes with a chance of about 1.5%. Most reads just serve the cached page.",
+        "values": {
+          "t10": 1.5
+        },
+        "tones": {
+          "t10": "ok"
+        },
+        "note": "Far from expiry: almost never"
+      },
+      {
+        "say": "With 5 s left the chance is about 12%, with 2 s left about 43%, with 1 s left about 66%. It rises steeply near the end.",
+        "values": {
+          "t5": 12,
+          "t2": 43,
+          "t1": 66
+        },
+        "tones": {
+          "t5": "plain",
+          "t2": "slow",
+          "t1": "slow"
+        },
+        "note": "Chance = e^(-time left / 2.4 s)"
+      },
+      {
+        "say": "Product 42 gets 500 reads a second, so some read wins well before the end. It starts one rebuild while the old page is still fresh.",
+        "tones": {
+          "t10": "now"
+        },
+        "note": "One winner, early; the others keep reading the copy"
+      },
+      {
+        "say": "The new page lands before the old one would have run out. The key never expires under load, and no lock was needed.",
+        "tones": {
+          "t10": "ok",
+          "t5": "ok",
+          "t2": "ok",
+          "t1": "ok"
+        },
+        "note": "Refreshed in time: no miss at all"
+      },
+      {
+        "say": "A beta above 1 refreshes earlier still. But XFetch only works on a key that is there: a key that has already gone, or a cold cache, is a plain miss.",
+        "note": "No help for a key that is already missing"
+      }
+    ]
+  },
+  {
+    "idea": "ttl-jitter",
+    "kind": "timeline",
+    "title": "Expiries after a deploy, with and without jitter",
+    "setup": {
+      "lanes": [
+        {
+          "id": "fill",
+          "label": "Deploy"
+        },
+        {
+          "id": "plain",
+          "label": "TTL 15 s"
+        },
+        {
+          "id": "jit",
+          "label": "15 s +- 20%"
+        }
+      ],
+      "from": 0,
+      "to": 36,
+      "unit": "s"
+    },
+    "steps": [
+      {
+        "say": "After a deploy, 40 product pages are filled into the cache in the same second, at 0 s.",
+        "events": [
+          {
+            "lane": "fill",
+            "at": 0,
+            "to": 1,
+            "label": "40 pages filled",
+            "tone": "work"
+          }
+        ],
+        "now": 0
+      },
+      {
+        "say": "With a fixed TTL of 15 s, all 40 expire together at 15 s. Their rebuilds all hit the database in the same second.",
+        "events": [
+          {
+            "lane": "plain",
+            "at": 15,
+            "label": "40 expire",
+            "tone": "bad"
+          }
+        ],
+        "now": 15
+      },
+      {
+        "say": "They are rebuilt together, so they expire together again at 30 s, and every 15 s after. The wave never breaks up.",
+        "events": [
+          {
+            "lane": "plain",
+            "at": 30,
+            "label": "40 again",
+            "tone": "bad"
+          }
+        ],
+        "now": 30
+      },
+      {
+        "say": "Now give each TTL a random spread: 15 s plus or minus 20%, so anywhere from 12 to 18 s. The 40 pages expire across six seconds.",
+        "events": [
+          {
+            "lane": "jit",
+            "at": 12,
+            "label": "7",
+            "tone": "slow"
+          },
+          {
+            "lane": "jit",
+            "at": 14,
+            "label": "6",
+            "tone": "slow"
+          },
+          {
+            "lane": "jit",
+            "at": 16,
+            "label": "8",
+            "tone": "slow"
+          },
+          {
+            "lane": "jit",
+            "at": 18,
+            "label": "6",
+            "tone": "slow"
+          }
+        ],
+        "now": 18
+      },
+      {
+        "say": "Each rebuild gets a fresh random TTL, so by the next round they have drifted further apart: a few rebuilds at a time, never all 40.",
+        "events": [
+          {
+            "lane": "jit",
+            "at": 25,
+            "label": "4",
+            "tone": "ok"
+          },
+          {
+            "lane": "jit",
+            "at": 28,
+            "label": "5",
+            "tone": "ok"
+          },
+          {
+            "lane": "jit",
+            "at": 31,
+            "label": "4",
+            "tone": "ok"
+          },
+          {
+            "lane": "jit",
+            "at": 34,
+            "label": "3",
+            "tone": "ok"
+          }
+        ],
+        "now": 34
+      },
+      {
+        "say": "Jitter does not help one hot key on its own: product 42 still expires. It stops many keys filled together from expiring together.",
+        "now": 36
+      }
+    ]
+  },
+  {
+    "idea": "hot-keys",
+    "kind": "nodes",
+    "title": "Product 42 in a flash sale",
+    "setup": {
+      "nodes": [
+        {
+          "id": "app",
+          "label": "App servers",
+          "tier": 0
+        },
+        {
+          "id": "r1",
+          "label": "Redis 1",
+          "tier": 1
+        },
+        {
+          "id": "r2",
+          "label": "Redis 2",
+          "tier": 1
+        },
+        {
+          "id": "r3",
+          "label": "Redis 3",
+          "tier": 1
+        }
+      ],
+      "layout": "tiers",
+      "links": [
+        [
+          "app",
+          "r1"
+        ],
+        [
+          "app",
+          "r2"
+        ],
+        [
+          "app",
+          "r3"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "say": "Each key lives on one Redis node, picked by a hash of its name. product:42 hashes to Redis 2.",
+        "state": {
+          "r2": "now"
+        },
+        "badge": {
+          "r1": "CPU 30%",
+          "r2": "CPU 40%",
+          "r3": "CPU 30%"
+        },
+        "arrows": [
+          {
+            "from": "app",
+            "to": "r2",
+            "label": "GET product:42"
+          }
+        ]
+      },
+      {
+        "say": "A flash sale starts: traffic doubles and four fifths of it is the kettle. Every one of those reads goes to Redis 2.",
+        "state": {
+          "r2": "bad",
+          "r1": "off",
+          "r3": "off"
+        },
+        "badge": {
+          "r1": "CPU 10%",
+          "r2": "CPU 180%",
+          "r3": "CPU 15%"
+        },
+        "arrows": [
+          {
+            "from": "app",
+            "to": "r2",
+            "label": "80% of all reads",
+            "tone": "bad"
+          }
+        ]
+      },
+      {
+        "say": "Redis 2 runs out of CPU and reads time out, while Redis 1 and 3 sit almost idle. A fourth node would not help: it gets none of the kettle.",
+        "badge": {
+          "app": "errors"
+        },
+        "state": {
+          "app": "bad"
+        }
+      },
+      {
+        "say": "Fix one: store copies under several names, product:42#1 to #3. They hash to different nodes, and each read picks one at random.",
+        "state": {
+          "app": "plain",
+          "r1": "ok",
+          "r2": "ok",
+          "r3": "ok"
+        },
+        "badge": {
+          "app": "",
+          "r1": "CPU 65% #1",
+          "r2": "CPU 70% #2",
+          "r3": "CPU 65% #3"
+        },
+        "arrows": [
+          {
+            "from": "app",
+            "to": "r1",
+            "label": "GET #1",
+            "tone": "ok"
+          },
+          {
+            "from": "app",
+            "to": "r2",
+            "label": "GET #2",
+            "tone": "ok"
+          },
+          {
+            "from": "app",
+            "to": "r3",
+            "label": "GET #3",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "say": "Fix two: keep the hottest keys for 2 s in each app server's own memory, a small local cache. Most kettle reads never reach Redis at all.",
+        "state": {
+          "app": "work"
+        },
+        "badge": {
+          "app": "local copy, 2 s",
+          "r1": "CPU 15%",
+          "r2": "CPU 30%",
+          "r3": "CPU 15%"
+        }
+      },
+      {
+        "say": "Both trade a little freshness for spread load: a copy or a local entry can be up to a couple of seconds behind the one in Redis.",
+        "state": {
+          "app": "ok"
+        }
+      }
+    ]
+  },
+  {
+    "idea": "cold-cache-and-warming",
+    "kind": "slots",
+    "title": "A key version change, cold and warmed",
+    "setup": {
+      "rows": [
+        {
+          "id": "v2",
+          "label": "Cache, v2 keys",
+          "size": 6
+        },
+        {
+          "id": "db",
+          "label": "Database queue",
+          "size": 6
+        },
+        {
+          "id": "v3",
+          "label": "Cache, v3 keys",
+          "size": 6
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "A deploy changes the key prefix from v1 to v2. Every v2 key is new, so the cache is empty for the version the app now reads.",
+        "rows": {
+          "v2": [],
+          "db": [],
+          "v3": []
+        },
+        "event": {
+          "t": "switch to v2",
+          "tone": "now"
+        }
+      },
+      {
+        "say": "Every page misses at once: product 42 and every other product. A lock still allows one query per key, and that is every key in the catalogue.",
+        "rows": {
+          "db": [
+            {
+              "t": "p42",
+              "tone": "bad"
+            },
+            {
+              "t": "p7",
+              "tone": "bad"
+            },
+            {
+              "t": "p13",
+              "tone": "bad"
+            },
+            {
+              "t": "p3",
+              "tone": "bad"
+            },
+            {
+              "t": "p28",
+              "tone": "bad"
+            },
+            {
+              "t": "p9",
+              "tone": "bad"
+            }
+          ]
+        },
+        "event": {
+          "t": "40 pages miss",
+          "tone": "bad"
+        }
+      },
+      {
+        "say": "They queue for the database's two cores. Pages fill in one by one, and shoppers wait meanwhile: a stampede over the whole catalogue.",
+        "rows": {
+          "v2": [
+            {
+              "t": "p42",
+              "tone": "ok"
+            },
+            {
+              "t": "p7",
+              "tone": "ok"
+            }
+          ],
+          "db": [
+            {
+              "t": "p13",
+              "tone": "bad"
+            },
+            {
+              "t": "p3",
+              "tone": "bad"
+            },
+            {
+              "t": "p28",
+              "tone": "bad"
+            },
+            {
+              "t": "p9",
+              "tone": "bad"
+            }
+          ]
+        },
+        "event": {
+          "t": "slow pages",
+          "tone": "slow"
+        }
+      },
+      {
+        "say": "Next deploy, v3, warm first. Reads stay on v2, which is full. In the background the app loads v3, three queries at a time, most popular first.",
+        "rows": {
+          "v2": [
+            {
+              "t": "p42",
+              "tone": "ok"
+            },
+            {
+              "t": "p7",
+              "tone": "ok"
+            },
+            {
+              "t": "p13",
+              "tone": "ok"
+            },
+            {
+              "t": "p3",
+              "tone": "ok"
+            },
+            {
+              "t": "p28",
+              "tone": "ok"
+            },
+            {
+              "t": "p9",
+              "tone": "ok"
+            }
+          ],
+          "db": [
+            {
+              "t": "p42",
+              "tone": "work"
+            },
+            {
+              "t": "p7",
+              "tone": "work"
+            },
+            {
+              "t": "p13",
+              "tone": "work"
+            }
+          ],
+          "v3": []
+        },
+        "event": {
+          "t": "warming v3",
+          "tone": "work"
+        }
+      },
+      {
+        "say": "The v3 row fills while shoppers still read v2. The database only ever sees three warming queries at once.",
+        "rows": {
+          "db": [
+            {
+              "t": "p3",
+              "tone": "work"
+            },
+            {
+              "t": "p28",
+              "tone": "work"
+            },
+            {
+              "t": "p9",
+              "tone": "work"
+            }
+          ],
+          "v3": [
+            {
+              "t": "p42",
+              "tone": "ok"
+            },
+            {
+              "t": "p7",
+              "tone": "ok"
+            },
+            {
+              "t": "p13",
+              "tone": "ok"
+            }
+          ]
+        },
+        "event": {
+          "t": "3 at a time",
+          "tone": "work"
+        }
+      },
+      {
+        "say": "Only when v3 is full do reads switch over. Every read is a hit from the first second, and shoppers see nothing.",
+        "rows": {
+          "db": [],
+          "v3": [
+            {
+              "t": "p42",
+              "tone": "ok"
+            },
+            {
+              "t": "p7",
+              "tone": "ok"
+            },
+            {
+              "t": "p13",
+              "tone": "ok"
+            },
+            {
+              "t": "p3",
+              "tone": "ok"
+            },
+            {
+              "t": "p28",
+              "tone": "ok"
+            },
+            {
+              "t": "p9",
+              "tone": "ok"
+            }
+          ]
+        },
+        "event": {
+          "t": "switch to v3",
+          "tone": "ok"
+        }
+      },
+      {
+        "say": "The same after a restart or a flush: load the most-read keys before taking traffic, or bring the node back from a snapshot or a replica.",
+        "event": "warm, then serve"
+      }
+    ]
+  }
+]

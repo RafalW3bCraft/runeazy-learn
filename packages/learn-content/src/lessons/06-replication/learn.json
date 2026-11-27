@@ -1,0 +1,201 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Every order is kept on three machines",
+        "subtitle": "One machine takes the write, and two copies follow along.",
+        "badges": { "primary": "has order #1001", "r1": "has order #1001", "r2": "has order #1001" },
+        "packets": [
+          { "path": ["client", "app", "primary"], "label": "POST /orders", "kind": "request", "info": "A customer places order #1001. The write goes to the primary." },
+          { "path": ["primary", "app", "client"], "label": "201 Created", "kind": "response", "info": "The primary saves the order and the customer gets a confirmation." },
+          { "path": ["primary", "r1"], "label": "WAL: order #1001", "kind": "internal", "info": "The primary sends the change to replica 1." },
+          { "path": ["primary", "r2"], "label": "WAL: order #1001", "kind": "internal", "info": "And to replica 2. Three machines now hold the order." }
+        ]
+      },
+      {
+        "title": "Reads are spread over the copies",
+        "subtitle": "Most traffic is reads, so the replicas do the heavy lifting.",
+        "badges": { "primary": "writes only" },
+        "packets": [
+          { "path": ["client", "app", "r1"], "label": "GET /products/42", "kind": "request", "info": "A read goes to replica 1." },
+          { "path": ["r1", "app", "client"], "label": "200 OK", "kind": "response", "info": "Replica 1 answers. The primary is not asked." },
+          { "path": ["client", "app", "r2"], "label": "GET /orders/1001", "kind": "request", "info": "The next read goes to replica 2." },
+          { "path": ["r2", "app", "client"], "label": "200 OK", "kind": "response", "info": "Replica 2 answers with the order." }
+        ]
+      },
+      {
+        "title": "A machine dies, the data is still there",
+        "subtitle": "Replica 1 is down, and replica 2 answers the same read.",
+        "down": ["r1"],
+        "callouts": { "r2": "still has every order" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /orders/1001", "kind": "request", "info": "A customer opens the order." },
+          { "path": ["app", "r1"], "label": "SELECT order 1001", "kind": "request", "drop": true, "info": "Replica 1 is down. Connection refused." },
+          { "path": ["app", "r2"], "label": "SELECT order 1001", "kind": "retry", "info": "The app asks replica 2 instead." },
+          { "path": ["r2", "app", "client"], "label": "200 OK", "kind": "response", "info": "The order is there. Nothing was lost with replica 1." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Primary and replicas",
+    "steps": [
+      {
+        "title": "Only the primary accepts a write",
+        "subtitle": "A replica is read-only, so it refuses the same INSERT.",
+        "focus": ["app", "primary", "r1"],
+        "callouts": { "primary": "the only place a write can go", "r1": "read-only: changes come only from the primary" },
+        "packets": [
+          { "path": ["app", "primary"], "label": "INSERT INTO orders", "kind": "request", "info": "The app sends a new order to the primary." },
+          { "path": ["primary", "app"], "label": "INSERT 0 1", "kind": "response", "info": "The primary saves one row." },
+          { "path": ["app", "r1"], "label": "INSERT INTO orders", "kind": "request", "info": "The same INSERT, sent to replica 1 by mistake." },
+          { "path": ["r1", "app"], "label": "ERROR: read-only", "kind": "error", "info": "Replica 1 refuses. Nothing is written." }
+        ]
+      },
+      {
+        "title": "The primary streams each change",
+        "subtitle": "The replicas apply it, then serve reads that include it.",
+        "callouts": { "primary": "streams its log of changes (the WAL)" },
+        "packets": [
+          { "path": ["primary", "r1"], "label": "WAL up to 0/30002D8", "kind": "internal", "info": "The primary streams order #1002 to replica 1." },
+          { "path": ["primary", "r2"], "label": "WAL up to 0/30002D8", "kind": "internal", "info": "And the same change to replica 2." },
+          { "path": ["client", "app", "r1"], "label": "GET /orders/1002", "kind": "request", "info": "A customer reads the order. Reads go to a replica." },
+          { "path": ["r1", "app", "client"], "label": "200 OK", "kind": "response", "info": "Replica 1 has applied the change, so it can answer." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Sync vs async",
+    "steps": [
+      {
+        "title": "Async: answer first, copy afterwards",
+        "subtitle": "Fast, but a crash right now would lose order #1003.",
+        "focus": ["app", "primary", "r1", "r2"],
+        "callouts": { "primary": "said yes before any replica had it" },
+        "packets": [
+          { "path": ["app", "primary"], "label": "INSERT order #1003", "kind": "request", "info": "The app sends order #1003 to the primary." },
+          { "path": ["primary", "app"], "label": "INSERT 0 1", "kind": "response", "info": "The primary answers at once, without waiting for the replicas." },
+          { "path": ["primary", "r1"], "label": "WAL: order #1003", "kind": "internal", "info": "Only afterwards does the change reach replica 1." },
+          { "path": ["primary", "r2"], "label": "WAL: order #1003", "kind": "internal", "info": "And replica 2. Until then the order exists on one machine." }
+        ]
+      },
+      {
+        "title": "Sync: wait for a replica, then answer",
+        "subtitle": "Safer, but every write now waits for that confirmation.",
+        "focus": ["app", "primary", "r1", "r2"],
+        "callouts": { "primary": "waits for one replica before saying yes" },
+        "packets": [
+          { "path": ["app", "primary"], "label": "INSERT INTO orders", "kind": "request", "info": "The app sends an order to the primary." },
+          { "path": ["primary", "r1"], "label": "WAL", "kind": "internal", "info": "The primary sends the change to replica 1 before it answers." },
+          { "path": ["primary", "r2"], "label": "WAL", "kind": "internal", "info": "And to replica 2." },
+          { "path": ["r1", "primary"], "label": "flushed to disk", "kind": "internal", "info": "Replica 1 confirms that it has the change on disk." },
+          { "path": ["primary", "app"], "label": "INSERT 0 1", "kind": "response", "info": "Only now does the primary say yes. The order is on two machines." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Replication lag and read-your-writes",
+    "steps": [
+      {
+        "title": "Saved on the primary, missing on a replica",
+        "subtitle": "Replica 2 is half a second behind, so the reload shows old data.",
+        "callouts": { "r2": "has not received the review yet" },
+        "badges": { "r2": "lag 0.53 s" },
+        "packets": [
+          { "path": ["client", "app", "primary"], "label": "POST /products/42/reviews", "kind": "request", "info": "A customer posts a review. It is saved on the primary." },
+          { "path": ["primary", "app", "client"], "label": "201 Created", "kind": "response", "info": "The write goes perfectly." },
+          { "path": ["client", "app", "r2"], "label": "GET /products/42", "kind": "request", "info": "The page reloads 80 ms later. The read goes to replica 2." },
+          { "path": ["r2", "app", "client"], "label": "200 OK · 3 reviews", "kind": "response", "info": "Three reviews come back. There are four. No error anywhere." },
+          { "path": ["primary", "r2"], "label": "WAL: the new review", "kind": "internal", "info": "The review reaches replica 2 about half a second after it was saved." }
+        ]
+      },
+      {
+        "title": "Fix: after you write, read the primary",
+        "subtitle": "For 2 s after a write, that user's reads skip the replicas.",
+        "focus": ["client", "app", "primary"],
+        "callouts": { "app": "this user just wrote: read from the primary" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /products/42", "kind": "request", "info": "The same customer reloads the page right after posting." },
+          { "path": ["app", "primary"], "label": "SELECT reviews", "kind": "request", "info": "This user just wrote, so the app reads from the primary." },
+          { "path": ["primary", "app"], "label": "4 rows", "kind": "response", "info": "The primary always has its own latest write." },
+          { "path": ["app", "client"], "label": "200 OK · 4 reviews", "kind": "response", "info": "The customer sees the review they just posted." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Failover",
+    "steps": [
+      {
+        "title": "The primary dies and orders fail",
+        "subtitle": "The replicas are read-only, so no machine can take a write.",
+        "down": ["primary"],
+        "callouts": { "primary": "crashed: port 5432 is closed", "r1": "keeps retrying, does not take over" },
+        "packets": [
+          { "path": ["client", "app"], "label": "POST /orders", "kind": "request", "info": "A customer places an order." },
+          { "path": ["app", "primary"], "label": "INSERT INTO orders", "kind": "request", "drop": true, "info": "The primary is down. Connection refused." },
+          { "path": ["app", "client"], "label": "503", "kind": "error", "info": "The customer gets 503 Service Unavailable." }
+        ]
+      },
+      {
+        "title": "A replica is promoted to primary",
+        "subtitle": "Replica 1 is furthest ahead, so it takes the writes from now on.",
+        "show": ["monitor"],
+        "down": ["primary"],
+        "callouts": { "primary": "its newest order existed only here: lost" },
+        "badges": { "r1": "PRIMARY · timeline 2", "r2": "following 10.0.3.11" },
+        "packets": [
+          { "path": ["monitor", "primary"], "label": "pg_isready", "kind": "request", "drop": true, "info": "The failover tool checks the primary. No response." },
+          { "path": ["monitor", "r1"], "label": "SELECT pg_promote()", "kind": "request", "info": "It tells replica 1 to become the primary." },
+          { "path": ["r1", "r2"], "label": "WAL, timeline 2", "kind": "internal", "info": "Replica 2 now follows the new primary." },
+          { "path": ["client", "app", "r1"], "label": "POST /orders", "kind": "request", "info": "The app sends writes to the new primary." },
+          { "path": ["r1", "app", "client"], "label": "201 Created", "kind": "response", "info": "Orders work again." }
+        ]
+      },
+      {
+        "title": "Done badly: two primaries (split brain)",
+        "subtitle": "The old primary was only cut off from the tool, not dead.",
+        "cut": [["monitor", "primary"]],
+        "callouts": { "primary": "still a primary: nobody stopped it", "r1": "promoted, and confirms orders too" },
+        "badges": { "primary": "PRIMARY · timeline 1", "r1": "PRIMARY · timeline 2" },
+        "packets": [
+          { "path": ["monitor", "primary"], "label": "pg_isready", "kind": "request", "drop": true, "info": "A firewall rule blocks the check. The tool declares the primary dead." },
+          { "path": ["client", "app", "primary"], "label": "POST /orders (Ana)", "kind": "request", "info": "Ana's order goes to the old primary, which is alive and well." },
+          { "path": ["primary", "app", "client"], "label": "201 Created", "kind": "response", "info": "The old primary confirms it." },
+          { "path": ["client", "app", "r1"], "label": "POST /orders (Ben)", "kind": "request", "info": "Ben's order goes to the promoted replica." },
+          { "path": ["r1", "app", "client"], "label": "201 Created", "kind": "response", "info": "It confirms too. Two histories now exist, and they cannot be merged." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Multi-leader",
+    "steps": [
+      {
+        "title": "Two leaders, each takes writes nearby",
+        "subtitle": "A write is saved in its own region, so it does not travel far.",
+        "badges": { "primary": "leader · region 1", "r1": "leader · region 2" },
+        "packets": [
+          { "path": ["client", "app", "primary"], "label": "PUT price = 22 (Ana)", "kind": "request", "info": "Ana changes the price of product 42. Her write goes to leader 1." },
+          { "path": ["primary", "app", "client"], "label": "200 OK", "kind": "response", "info": "Leader 1 accepts it." },
+          { "path": ["client", "app", "r1"], "label": "PUT price = 25 (Ben)", "kind": "request", "info": "At the same moment Ben changes the same price on leader 2." },
+          { "path": ["r1", "app", "client"], "label": "200 OK", "kind": "response", "info": "Leader 2 accepts it too. Both users were told yes." }
+        ]
+      },
+      {
+        "title": "Both changed the same row: a conflict",
+        "subtitle": "Each leader sends its change to the other. Only one price can stay.",
+        "focus": ["primary", "r1"],
+        "callouts": { "primary": "has $22, receives $25", "r1": "has $25, receives $22" },
+        "badges": { "primary": "leader · region 1", "r1": "leader · region 2" },
+        "packets": [
+          { "path": ["primary", "r1"], "label": "price = 22", "kind": "internal", "info": "Leader 1 streams its change to leader 2." },
+          { "path": ["r1", "primary"], "label": "price = 25", "kind": "error", "info": "Leader 2 streams a different value for the same row. This is a conflict." }
+        ]
+      }
+    ]
+  }
+]

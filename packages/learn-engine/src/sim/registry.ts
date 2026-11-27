@@ -1,0 +1,317 @@
+import { systemDesignScenario } from './scenarios/systemDesign'
+import { SYSTEM_DESIGN_MODELS, type SystemDesignTopic } from './scenarios/systemDesignModels'
+import { cacheLearningScenario } from './scenarios/cacheLearning'
+import { CACHE_LEARNING_TOPICS } from './scenarios/cacheLearningTopics'
+import { managedCacheScenario } from './scenarios/managedCache'
+import { MANAGED_CACHE_TOPICS } from './scenarios/managedCacheTopics'
+import { cloudBuildingScenario } from './scenarios/cloudBuilding'
+import { CLOUD_BUILD_TOPICS } from './scenarios/cloudBuildingTopics'
+import { postgresScenario } from './scenarios/postgres'
+import { POSTGRES_TOPICS } from './scenarios/postgresTopics'
+import { cacheMechanismScenario } from './scenarios/cacheMechanisms'
+import { serverOperationScenario } from './scenarios/serverOperations'
+import { serverFoundationScenario } from './scenarios/serverFoundations'
+import { frontDoorScenario } from './scenarios/frontDoor'
+import { webDeliveryScenario } from './scenarios/webDelivery'
+import { providerScenario } from './scenarios/providers'
+import { cloudAIScenario } from './scenarios/cloudAI'
+import { computingScenario } from './scenarios/computing'
+import { httpMultiplexing, internetRouting } from './scenarios/networkingAdvanced'
+import type { Scenario } from './types'
+import { clientServer } from './scenarios/clientServer'
+import { dns } from './scenarios/dns'
+import { loadBalancer } from './scenarios/loadBalancer'
+import { caching } from './scenarios/caching'
+import { cdn } from './scenarios/cdn'
+import { replication } from './scenarios/replication'
+import { sharding } from './scenarios/sharding'
+import { cap } from './scenarios/cap'
+import { messageQueue } from './scenarios/messageQueue'
+import { rateLimiting } from './scenarios/rateLimiting'
+import { apiGateway } from './scenarios/apiGateway'
+import { httpHttps } from './scenarios/httpHttps'
+import { apisRest } from './scenarios/apisRest'
+import { scaling } from './scenarios/scaling'
+import { sqlNosql } from './scenarios/sqlNosql'
+import { urlShortener } from './scenarios/urlShortener'
+import { indexes } from './scenarios/indexes'
+import { transactions } from './scenarios/transactions'
+import { timeoutsRetries } from './scenarios/timeoutsRetries'
+import { pubSub } from './scenarios/pubSub'
+import { realtime } from './scenarios/realtime'
+import { healthChecks } from './scenarios/healthChecks'
+import { idempotency } from './scenarios/idempotency'
+import { chatSystem } from './scenarios/chatSystem'
+import { newsFeed } from './scenarios/newsFeed'
+import { circuitBreakers } from './scenarios/circuitBreakers'
+import { loadShedding } from './scenarios/loadShedding'
+import { safeDeploys } from './scenarios/safeDeploys'
+import { isolationLevels } from './scenarios/isolationLevels'
+import { sagas } from './scenarios/sagas'
+import { outboxCdc } from './scenarios/outboxCdc'
+import { searchIndexing } from './scenarios/searchIndexing'
+import { observability } from './scenarios/observability'
+import { slos } from './scenarios/slos'
+import { autoscaling } from './scenarios/autoscaling'
+import { auth } from './scenarios/auth'
+import { paymentSystem } from './scenarios/paymentSystem'
+import { consensus } from './scenarios/consensus'
+import { clocks } from './scenarios/clocks'
+import { leaderElection } from './scenarios/leaderElection'
+import { crdts } from './scenarios/crdts'
+import { storageEngines } from './scenarios/storageEngines'
+import { multiRegion } from './scenarios/multiRegion'
+import { backpressure } from './scenarios/backpressure'
+import { tailLatency } from './scenarios/tailLatency'
+import { streamProcessing } from './scenarios/streamProcessing'
+import { chaosEngineering } from './scenarios/chaosEngineering'
+import { kvStore } from './scenarios/kvStore'
+import { estimation } from './scenarios/estimation'
+import { dataModelling } from './scenarios/dataModelling'
+import { uniqueIds } from './scenarios/uniqueIds'
+import { objectStorage } from './scenarios/objectStorage'
+import { eventSourcing } from './scenarios/eventSourcing'
+import { batchProcessing } from './scenarios/batchProcessing'
+import { cacheInvalidation } from './scenarios/cacheInvalidation'
+import { cacheStampede } from './scenarios/cacheStampede'
+import { distributedCache } from './scenarios/distributedCache'
+import { multiLevelCache } from './scenarios/multiLevelCache'
+import { networkingBasics } from './scenarios/networkingBasics'
+import { pageLoad } from './scenarios/pageLoad'
+import { cookiesSessions } from './scenarios/cookiesSessions'
+import { ddosWaf } from './scenarios/ddosWaf'
+import { anycastGslb } from './scenarios/anycastGslb'
+import { ciCd } from './scenarios/ciCd'
+import { infrastructureAsCode } from './scenarios/infrastructureAsCode'
+import { alertingOnCall } from './scenarios/alertingOnCall'
+import { incidentsPostmortems } from './scenarios/incidentsPostmortems'
+import { disasterRecovery } from './scenarios/disasterRecovery'
+import { serviceMesh } from './scenarios/serviceMesh'
+import { proximity } from './scenarios/proximity'
+
+/** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
+const SCENARIOS: Record<string, Scenario<any>> = {
+  ...Object.fromEntries((Object.keys(SYSTEM_DESIGN_MODELS) as SystemDesignTopic[]).map((id) => [id, systemDesignScenario(id)])),
+  ...Object.fromEntries((Object.keys(CACHE_LEARNING_TOPICS) as (keyof typeof CACHE_LEARNING_TOPICS)[]).map((id) => [id, cacheLearningScenario(id)])),
+  ...Object.fromEntries((Object.keys(MANAGED_CACHE_TOPICS) as (keyof typeof MANAGED_CACHE_TOPICS)[]).map((id) => [id, managedCacheScenario(id)])),
+  ...Object.fromEntries((Object.keys(CLOUD_BUILD_TOPICS) as (keyof typeof CLOUD_BUILD_TOPICS)[]).map((id) => [id, cloudBuildingScenario(id)])),
+  ...Object.fromEntries((Object.keys(POSTGRES_TOPICS) as (keyof typeof POSTGRES_TOPICS)[]).map((id) => [id, postgresScenario(id)])),
+  'client-server': clientServer,
+  dns,
+  'load-balancer': loadBalancer,
+  caching,
+  cdn,
+  replication,
+  sharding,
+  cap,
+  'message-queue': messageQueue,
+  'rate-limiting': rateLimiting,
+  'api-gateway': apiGateway,
+  'http-https': httpHttps,
+  'apis-rest': apisRest,
+  'scaling-up-out': scaling,
+  'sql-nosql': sqlNosql,
+  'design-url-shortener': urlShortener,
+  'indexes-slow-queries': indexes,
+  'transactions-locks': transactions,
+  'timeouts-retries-backoff': timeoutsRetries,
+  'pub-sub': pubSub,
+  'realtime-websockets': realtime,
+  'health-checks-failover': healthChecks,
+  'idempotency': idempotency,
+  'design-chat-system': chatSystem,
+  'design-news-feed': newsFeed,
+  'circuit-breakers-bulkheads': circuitBreakers,
+  'load-shedding': loadShedding,
+  'safe-deploys': safeDeploys,
+  'isolation-levels': isolationLevels,
+  'sagas': sagas,
+  'outbox-cdc': outboxCdc,
+  'search-indexing': searchIndexing,
+  'observability': observability,
+  'slos-error-budgets': slos,
+  'capacity-autoscaling': autoscaling,
+  'authn-authz': auth,
+  'design-payment-system': paymentSystem,
+  'consensus-raft': consensus,
+  'clocks-ordering': clocks,
+  'leader-election-locks': leaderElection,
+  'crdts': crdts,
+  'storage-engines': storageEngines,
+  'multi-region': multiRegion,
+  'backpressure': backpressure,
+  'tail-latency': tailLatency,
+  'stream-processing': streamProcessing,
+  'chaos-engineering': chaosEngineering,
+  'design-kv-store': kvStore,
+  'back-of-envelope': estimation,
+  'data-modelling': dataModelling,
+  'unique-ids': uniqueIds,
+  'object-storage': objectStorage,
+  'event-sourcing-cqrs': eventSourcing,
+  'batch-processing': batchProcessing,
+  'service-discovery-mesh': serviceMesh,
+  'design-proximity-service': proximity,
+  'cache-invalidation': cacheInvalidation,
+  'cache-stampede': cacheStampede,
+  'distributed-cache': distributedCache,
+  'multi-level-cache': multiLevelCache,
+  "what-a-cloud-is": cloudAIScenario("what-a-cloud-is"),
+  "iaas-paas-saas": cloudAIScenario("iaas-paas-saas"),
+  "regions-availability-zones": cloudAIScenario("regions-availability-zones"),
+  "shared-responsibility": cloudAIScenario("shared-responsibility"),
+  "managed-databases": cloudAIScenario("managed-databases"),
+  "serverless-functions": cloudAIScenario("serverless-functions"),
+  "cloud-cost": cloudAIScenario("cloud-cost"),
+  "multi-cloud-lock-in": cloudAIScenario("multi-cloud-lock-in"),
+  "inside-data-centre": cloudAIScenario("inside-data-centre"),
+  "racks-top-of-rack": cloudAIScenario("racks-top-of-rack"),
+  "zone-failure-domains": cloudAIScenario("zone-failure-domains"),
+  "hypervisors": cloudAIScenario("hypervisors"),
+  "microvms": cloudAIScenario("microvms"),
+  "vm-placement": cloudAIScenario("vm-placement"),
+  "software-defined-networking": cloudAIScenario("software-defined-networking"),
+  "network-block-storage": cloudAIScenario("network-block-storage"),
+  "control-data-plane": cloudAIScenario("control-data-plane"),
+  "cell-based-architecture": cloudAIScenario("cell-based-architecture"),
+  "machine-learning": cloudAIScenario("machine-learning"),
+  "training-inference": cloudAIScenario("training-inference"),
+  "neural-networks": cloudAIScenario("neural-networks"),
+  "embeddings": cloudAIScenario("embeddings"),
+  "tokens": cloudAIScenario("tokens"),
+  "transformers-attention": cloudAIScenario("transformers-attention"),
+  "large-language-models": cloudAIScenario("large-language-models"),
+  "fine-tuning": cloudAIScenario("fine-tuning"),
+  "prompting": cloudAIScenario("prompting"),
+  "retrieval-augmented-generation": cloudAIScenario("retrieval-augmented-generation"),
+  "agents-tool-use": cloudAIScenario("agents-tool-use"),
+  "evaluating-ai": cloudAIScenario("evaluating-ai"),
+  "gpu-memory-bandwidth": cloudAIScenario("gpu-memory-bandwidth"),
+  "gpu-cluster-networks": cloudAIScenario("gpu-cluster-networks"),
+  "ai-power-cooling": cloudAIScenario("ai-power-cooling"),
+  "model-parallelism": cloudAIScenario("model-parallelism"),
+  "training-checkpoints": cloudAIScenario("training-checkpoints"),
+  "model-serving": cloudAIScenario("model-serving"),
+  "continuous-batching": cloudAIScenario("continuous-batching"),
+  "kv-cache": cloudAIScenario("kv-cache"),
+  "quantisation": cloudAIScenario("quantisation"),
+  "vector-databases": cloudAIScenario("vector-databases"),
+  "embedding-pipelines": cloudAIScenario("embedding-pipelines"),
+  "ai-cost-capacity": cloudAIScenario("ai-cost-capacity"),
+  "aws-regions-and-availability-zones": providerScenario("aws-regions-and-availability-zones"),
+  "aws-iam": providerScenario("aws-iam"),
+  "aws-vpc": providerScenario("aws-vpc"),
+  "aws-ec2": providerScenario("aws-ec2"),
+  "aws-auto-scaling": providerScenario("aws-auto-scaling"),
+  "aws-lambda": providerScenario("aws-lambda"),
+  "aws-ecs-and-fargate": providerScenario("aws-ecs-and-fargate"),
+  "aws-eks": providerScenario("aws-eks"),
+  "aws-s3": providerScenario("aws-s3"),
+  "aws-ebs": providerScenario("aws-ebs"),
+  "aws-rds-and-aurora": providerScenario("aws-rds-and-aurora"),
+  "aws-dynamodb": providerScenario("aws-dynamodb"),
+  "aws-elasticache": providerScenario("aws-elasticache"),
+  "aws-elastic-load-balancing": providerScenario("aws-elastic-load-balancing"),
+  "aws-route-53": providerScenario("aws-route-53"),
+  "aws-cloudfront": providerScenario("aws-cloudfront"),
+  "aws-api-gateway": providerScenario("aws-api-gateway"),
+  "aws-sqs-and-sns": providerScenario("aws-sqs-and-sns"),
+  "aws-eventbridge-and-kinesis": providerScenario("aws-eventbridge-and-kinesis"),
+  "aws-cloudwatch": providerScenario("aws-cloudwatch"),
+  "aws-cloudformation": providerScenario("aws-cloudformation"),
+  "gcp-projects-folders-and-organisations": providerScenario("gcp-projects-folders-and-organisations"),
+  "gcp-regions-and-zones": providerScenario("gcp-regions-and-zones"),
+  "gcp-cloud-iam": providerScenario("gcp-cloud-iam"),
+  "gcp-vpc-networks": providerScenario("gcp-vpc-networks"),
+  "gcp-compute-engine": providerScenario("gcp-compute-engine"),
+  "gcp-gke": providerScenario("gcp-gke"),
+  "gcp-cloud-run": providerScenario("gcp-cloud-run"),
+  "gcp-cloud-run-functions": providerScenario("gcp-cloud-run-functions"),
+  "gcp-cloud-storage": providerScenario("gcp-cloud-storage"),
+  "gcp-persistent-disk": providerScenario("gcp-persistent-disk"),
+  "gcp-cloud-sql": providerScenario("gcp-cloud-sql"),
+  "gcp-spanner": providerScenario("gcp-spanner"),
+  "gcp-firestore-and-bigtable": providerScenario("gcp-firestore-and-bigtable"),
+  "gcp-memorystore": providerScenario("gcp-memorystore"),
+  "gcp-cloud-load-balancing": providerScenario("gcp-cloud-load-balancing"),
+  "gcp-cloud-dns": providerScenario("gcp-cloud-dns"),
+  "gcp-cloud-cdn": providerScenario("gcp-cloud-cdn"),
+  "gcp-pub-sub": providerScenario("gcp-pub-sub"),
+  "gcp-bigquery": providerScenario("gcp-bigquery"),
+  "gcp-cloud-monitoring-and-logging": providerScenario("gcp-cloud-monitoring-and-logging"),
+  "azure-subscriptions-and-resource-groups": providerScenario("azure-subscriptions-and-resource-groups"),
+  "azure-regions-and-availability-zones": providerScenario("azure-regions-and-availability-zones"),
+  "azure-microsoft-entra-id-and-azure-rbac": providerScenario("azure-microsoft-entra-id-and-azure-rbac"),
+  "azure-virtual-network": providerScenario("azure-virtual-network"),
+  "azure-virtual-machines-and-scale-sets": providerScenario("azure-virtual-machines-and-scale-sets"),
+  "azure-app-service": providerScenario("azure-app-service"),
+  "azure-azure-functions": providerScenario("azure-azure-functions"),
+  "azure-aks": providerScenario("azure-aks"),
+  "azure-container-apps": providerScenario("azure-container-apps"),
+  "azure-blob-storage": providerScenario("azure-blob-storage"),
+  "azure-managed-disks": providerScenario("azure-managed-disks"),
+  "azure-azure-sql-database": providerScenario("azure-azure-sql-database"),
+  "azure-cosmos-db": providerScenario("azure-cosmos-db"),
+  "azure-azure-cache-for-redis": providerScenario("azure-azure-cache-for-redis"),
+  "azure-consistency-models": providerScenario("azure-consistency-models"),
+  "azure-load-balancer-and-application-gateway": providerScenario("azure-load-balancer-and-application-gateway"),
+  "azure-front-door": providerScenario("azure-front-door"),
+  "azure-azure-dns": providerScenario("azure-azure-dns"),
+  "azure-service-bus": providerScenario("azure-service-bus"),
+  "azure-event-hubs-and-event-grid": providerScenario("azure-event-hubs-and-event-grid"),
+  "azure-azure-monitor": providerScenario("azure-azure-monitor"),
+  "azure-bicep-and-arm-templates": providerScenario("azure-bicep-and-arm-templates"),
+  "serialization": webDeliveryScenario("serialization"),
+  "graphql": webDeliveryScenario("graphql"),
+  "grpc-protobuf": webDeliveryScenario("grpc-protobuf"),
+  "webhooks": webDeliveryScenario("webhooks"),
+  "async-apis": webDeliveryScenario("async-apis"),
+  "oauth-oidc": webDeliveryScenario("oauth-oidc"),
+  "edge-compute": webDeliveryScenario("edge-compute"),
+  "video-streaming": webDeliveryScenario("video-streaming"),
+  "reverse-proxy": frontDoorScenario("reverse-proxy"),
+  "sticky-sessions": frontDoorScenario("sticky-sessions"),
+  "api-keys-signing": frontDoorScenario("api-keys-signing"),
+  "graceful-shutdown": frontDoorScenario("graceful-shutdown"),
+  "feature-flags": frontDoorScenario("feature-flags"),
+  "concurrency-models": serverFoundationScenario("concurrency-models"),
+  "stateless-stateful": serverFoundationScenario("stateless-stateful"),
+  "connection-pooling": serverFoundationScenario("connection-pooling"),
+  "monolith-microservices": serverFoundationScenario("monolith-microservices"),
+  "containers-kubernetes": serverFoundationScenario("containers-kubernetes"),
+  "job-scheduling": serverOperationScenario("job-scheduling"),
+  "load-testing": serverOperationScenario("load-testing"),
+  "workflow-engines": serverOperationScenario("workflow-engines"),
+  "profiling-gc": serverOperationScenario("profiling-gc"),
+  "http-caching": cacheMechanismScenario("http-caching"),
+  "bloom-filters": cacheMechanismScenario("bloom-filters"),
+  "eviction-policies": cacheMechanismScenario("eviction-policies"),
+  'quorums': computingScenario('quorums'),
+  'two-phase-commit': computingScenario('two-phase-commit'),
+  'gossip': computingScenario('gossip'),
+  'testing-distributed-systems': computingScenario('testing-distributed-systems'),
+  'threads-processes': computingScenario('threads-processes'),
+  'locks-races': computingScenario('locks-races'),
+  'amdahls-law': computingScenario('amdahls-law'),
+  'simd-gpus': computingScenario('simd-gpus'),
+  'ai-gpus': computingScenario('ai-gpus'),
+  'cluster-scheduling': computingScenario('cluster-scheduling'),
+  'http2-http3': httpMultiplexing,
+  'internet-routing-bgp': internetRouting,
+  'networking-basics': networkingBasics,
+  'page-load': pageLoad,
+  'cookies-sessions': cookiesSessions,
+  'ddos-waf': ddosWaf,
+  'anycast-gslb': anycastGslb,
+  'ci-cd': ciCd,
+  'infrastructure-as-code': infrastructureAsCode,
+  'alerting-on-call': alertingOnCall,
+  'incidents-postmortems': incidentsPostmortems,
+  'disaster-recovery': disasterRecovery,
+}
+
+export function getScenario(kind: string): Scenario<any> {
+  const s = SCENARIOS[kind]
+  if (!s) throw new Error(`Unknown simulation kind "${kind}" — register it in engine/sim/registry.ts`)
+  return s
+}

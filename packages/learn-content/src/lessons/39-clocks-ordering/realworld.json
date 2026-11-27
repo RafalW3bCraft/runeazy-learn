@@ -1,0 +1,219 @@
+{
+  "parts": ["db", "replicas"],
+  "where": "Clocks decide the order of writes in replicated and sharded databases, wherever copies in different places take writes.",
+  "company": "Google",
+  "system": "Spanner's TrueTime",
+  "headline": "Google's Spanner stamps every transaction using TrueTime, a clock that says how wrong it might be, and waits out that error on every commit.",
+  "story": "TrueTime's `TT.now()` returns an interval, **[earliest, latest]**, that contains the true time. Time masters with GPS receivers and atomic clocks in every datacenter keep it a few milliseconds wide. Before a commit becomes visible, Spanner waits until its timestamp has surely passed, so a transaction that starts later always gets a larger timestamp: **external consistency**, across the globe.",
+  "facts": [
+    ["Uncertainty ε", "1 to 7 ms, about 4 ms most of the time"],
+    ["Time references", "GPS receivers and atomic clocks"],
+    ["Daemon poll interval", "30 seconds"],
+    ["Commit wait, measured", "about 4 ms"]
+  ],
+  "takeaway": "Clocks cannot be made exact, but you can measure how wrong they might be and wait that long: a few milliseconds per write buys one global order.",
+  "sources": [
+    { "label": "Corbett et al., Spanner (ACM TOCS 2013, from OSDI 2012)", "url": "https://storage.googleapis.com/gweb-research2023-media/pubtools/1974.pdf" },
+    { "label": "research.google: the Spanner paper", "url": "https://research.google/pubs/spanner-googles-globally-distributed-database-2/" },
+    { "label": "Google Cloud docs: TrueTime and external consistency", "url": "https://docs.cloud.google.com/spanner/docs/true-time-external-consistency" },
+    { "label": "Google Cloud docs: TrueTime in Spanner Omni", "url": "https://docs.cloud.google.com/spanner-omni/true-time-external-consistency" }
+  ],
+  "asOf": "2012",
+  "scene": {
+    "nodes": [
+      {
+        "id": "client",
+        "type": "client",
+        "pos": [-8, 0, 1.5],
+        "label": "CLIENT",
+        "info": "An application that reads and writes a Spanner database, for example Google's advertising backend, F1."
+      },
+      {
+        "id": "leader",
+        "type": "database",
+        "pos": [-2.5, 0, 1.5],
+        "label": "PAXOS LEADER",
+        "tech": "googlecloud",
+        "info": "The spanserver that leads one Paxos group: it takes the writes for its data, picks their commit timestamps and runs commit wait."
+      },
+      {
+        "id": "rep1",
+        "type": "database",
+        "pos": [4, 0, 0.5],
+        "label": "PAXOS REPLICA 1",
+        "tech": "googlecloud",
+        "info": "Another spanserver holding a copy of the same data, often in another datacenter. It logs every write the leader sends through Paxos."
+      },
+      {
+        "id": "rep2",
+        "type": "database",
+        "pos": [3, 0, 5],
+        "label": "PAXOS REPLICA 2",
+        "tech": "googlecloud",
+        "info": "A third copy. Any replica that is up to date can serve a read at a past timestamp, without asking the leader."
+      },
+      {
+        "id": "daemon",
+        "type": "service",
+        "pos": [-3, 0, -3.5],
+        "label": "TIMESLAVE DAEMON",
+        "info": "The TrueTime daemon on every machine. It polls several time masters, rejects any that disagree, and tracks how uncertain the local clock is."
+      },
+      {
+        "id": "gpsm",
+        "type": "cloud",
+        "pos": [2, 0, -3],
+        "label": "GPS TIME MASTER",
+        "info": "A time master with a GPS receiver and its own antenna. Most time masters are of this kind, spread out to avoid sharing radio trouble."
+      },
+      {
+        "id": "armag",
+        "type": "cloud",
+        "pos": [6.5, 0, -4.5],
+        "label": "ARMAGEDDON MASTER",
+        "info": "A time master with an atomic clock, which fails in different ways from GPS. Between checks it advertises a slowly growing uncertainty."
+      }
+    ],
+    "edges": [
+      ["client", "leader"],
+      ["client", "rep2"],
+      ["leader", "rep1"],
+      ["leader", "rep2"],
+      ["leader", "daemon"],
+      ["daemon", "gpsm"],
+      ["daemon", "armag"]
+    ]
+  },
+  "walk": {
+    "id": "real",
+    "title": "How TrueTime makes a commit timestamp safe",
+    "level": "expert",
+    "summary": "Follow one Spanner write from the time masters to commit wait: where the uncertainty interval comes from, how the commit timestamp is chosen, and what waiting it out buys.",
+    "steps": [
+      {
+        "title": "Time masters in every datacenter",
+        "subtitle": "Two kinds of time reference, with different failure modes",
+        "show": ["gpsm", "armag", "daemon"],
+        "focus": ["gpsm", "armag", "daemon"],
+        "text": "TrueTime rests on **time masters**, a set of machines in every datacenter. Most have a GPS receiver with its own antenna. The rest, which the paper calls **Armageddon masters**, have atomic clocks, which cost about as much as a GPS master.\n\nTwo kinds, because they fail differently: GPS can suffer antenna faults, radio interference or an outage of the system itself, and atomic clocks drift slowly. The masters compare their time with each other, and a master whose reference disagrees with its own local clock evicts itself.",
+        "facts": [
+          ["Most masters", "GPS receiver, own antenna"],
+          ["The rest", "Armageddon masters: atomic clocks"],
+          ["Cost of an atomic master", "about that of a GPS master"]
+        ],
+        "callouts": {
+          "gpsm": "GPS: uncertainty close to zero",
+          "armag": "atomic clock: uncertainty grows slowly"
+        },
+        "packets": [
+          { "path": ["daemon", "gpsm"], "label": "poll", "kind": "request", "info": "Timeslave daemon → GPS time master: what time is it?" },
+          { "path": ["gpsm", "daemon"], "label": "time, ≈ 0 uncertainty", "kind": "response", "info": "GPS time master → daemon: the time, with an uncertainty close to zero" }
+        ]
+      },
+      {
+        "title": "Each machine's daemon polls every 30 seconds",
+        "subtitle": "And assumes the worst about its clock in between",
+        "focus": ["daemon", "gpsm", "armag"],
+        "text": "The **timeslave daemon** on every machine polls several masters: GPS masters nearby and further away, and some Armageddon masters. It uses a variant of Marzullo's algorithm to reject any master that disagrees with the rest, and sets the local clock by the others.\n\nBetween polls it assumes the local clock drifts **200 µs per second**, a deliberately pessimistic figure. With a poll every **30 seconds** that adds up to 6 ms, plus about 1 ms of network delay. So the uncertainty ε saws up from about 1 ms to 7 ms and back down at each poll: about **4 ms** most of the time.",
+        "facts": [
+          ["Poll interval", "30 s"],
+          ["Assumed drift", "200 µs per second"],
+          ["ε", "about 1 to 7 ms, 4 ms on average"]
+        ],
+        "callouts": {
+          "daemon": "ε grows 200 µs each second until the next poll"
+        },
+        "packets": [
+          { "path": ["daemon", "armag"], "label": "poll", "kind": "request", "info": "Timeslave daemon → Armageddon master: what time is it?" },
+          { "path": ["armag", "daemon"], "label": "time ± its drift bound", "kind": "response", "info": "Armageddon master → daemon: the time, with an uncertainty that has grown since its last check" }
+        ]
+      },
+      {
+        "title": "TT.now() returns an interval, not a time",
+        "subtitle": "[earliest, latest], guaranteed to contain the true time",
+        "show": ["leader"],
+        "focus": ["leader", "daemon"],
+        "text": "A spanserver never asks \"what time is it?\". It calls `TT.now()` and gets back an interval **[earliest, latest]**, with the guarantee that the true time at the moment of the call lies inside it. Its width is 2ε.\n\nTwo helpers are built on it: `TT.after(t)` is true once t has definitely passed, and `TT.before(t)` is true while t has definitely not arrived. Ordinary clock APIs give a single number and no idea how wrong it is. This one is honest about its error.",
+        "facts": [
+          ["TT.now()", "[earliest, latest]"],
+          ["Width", "2ε"],
+          ["TT.after(t)", "t has definitely passed"]
+        ],
+        "callouts": {
+          "leader": "asks for an interval, not a point"
+        },
+        "packets": [
+          { "path": ["leader", "daemon"], "label": "TT.now()", "kind": "request", "info": "Paxos leader → TrueTime: what is the time, and how sure are you?" },
+          { "path": ["daemon", "leader"], "label": "[earliest, latest]", "kind": "response", "info": "TrueTime → Paxos leader: an interval that contains the true time" }
+        ],
+        "artefact": {
+          "title": "The TrueTime API   (Spanner paper, Table I)",
+          "text": "method         returns\nTT.now()       TTinterval: [earliest, latest]\nTT.after(t)    true if t has definitely passed\nTT.before(t)   true if t has definitely not arrived"
+        }
+      },
+      {
+        "title": "A write takes s = TT.now().latest",
+        "subtitle": "A timestamp no clock can have reached yet",
+        "show": ["client", "rep1", "rep2"],
+        "focus": ["client", "leader", "rep1", "rep2"],
+        "text": "A client commits a transaction. The leader that coordinates it picks a commit timestamp **s no smaller than TT.now().latest**: a time that, by TrueTime's guarantee, has not yet arrived anywhere.\n\nThe leader then writes the commit through Paxos: its replicas, often in other datacenters, log it at timestamp s. A majority must acknowledge before the write is durable.",
+        "facts": [
+          ["Commit timestamp", "s ≥ TT.now().latest"],
+          ["Replicated by", "Paxos, to a majority"],
+          ["Locks", "held until the commit is applied"]
+        ],
+        "callouts": {
+          "leader": "s = TT.now().latest",
+          "rep1": "logs the commit at s"
+        },
+        "packets": [
+          { "path": ["client", "leader"], "label": "COMMIT", "kind": "request", "info": "Client → Paxos leader: commit this transaction" },
+          { "path": ["leader", "rep1"], "label": "Paxos write @ s", "kind": "internal", "info": "Paxos leader → replica 1: log the commit at timestamp s" },
+          { "path": ["leader", "rep2"], "label": "Paxos write @ s", "kind": "internal", "info": "Paxos leader → replica 2: log the commit at timestamp s" },
+          { "path": ["rep1", "leader"], "label": "logged", "kind": "response", "info": "Replica 1 → Paxos leader: logged" }
+        ]
+      },
+      {
+        "title": "Commit wait: hidden until TT.after(s)",
+        "subtitle": "About twice the uncertainty, mostly overlapped with Paxos",
+        "focus": ["leader", "client", "daemon"],
+        "text": "Before anyone may see the commit, the leader waits until **TT.after(s)** is true: until s is certainly in the past on every clock. Because s was the top of the interval, the expected wait is at least **2ε**.\n\nThe wait runs while Paxos is still collecting acknowledgements, so much of it costs nothing extra. In the paper's measurements commit wait was about **4 ms**, against about 10 ms for Paxos. Then the leader tells the client and the other participants, and releases the locks.",
+        "facts": [
+          ["Visible when", "TT.after(s) is true"],
+          ["Expected wait", "at least 2ε"],
+          ["Measured", "about 4 ms; Paxos about 10 ms"]
+        ],
+        "callouts": {
+          "leader": "waits until s has surely passed",
+          "client": "hears 'committed' only after the wait"
+        },
+        "packets": [
+          { "path": ["leader", "daemon"], "label": "TT.after(s)?", "kind": "request", "info": "Paxos leader → TrueTime: has s definitely passed yet?" },
+          { "path": ["daemon", "leader"], "label": "true", "kind": "response", "info": "TrueTime → Paxos leader: yes, s is now certainly in the past" },
+          { "path": ["leader", "client"], "label": "committed @ s", "kind": "response", "info": "Paxos leader → client: committed, at timestamp s" }
+        ],
+        "artefact": {
+          "title": "Commit wait, in outline   (Spanner paper, 4.1.2)",
+          "text": "s = TT.now().latest            # no clock can be past s yet\npaxos_replicate(commit_record(s))\nwhile not TT.after(s):         # commit wait: at least 2 x epsilon\n    sleep_briefly()\nrelease_locks()\nreply_to_client(s)"
+        }
+      },
+      {
+        "title": "What the wait buys: one order for the world",
+        "subtitle": "External consistency, and reads at any timestamp",
+        "text": "Because of commit wait, if transaction T1 commits before T2 starts, T1's timestamp is smaller than T2's, on any machines, in any datacenters, with no message between them. The paper calls this **external consistency**, the same as linearizability.\n\nWith timestamps that mean something, a replica that is up to date can serve a **read at a past timestamp** without locks and without asking the leader. Consistent backups and atomic schema changes across the whole database rest on the same idea.",
+        "facts": [
+          ["Guarantee", "external consistency"],
+          ["Equivalent to", "linearizability"],
+          ["Snapshot reads", "at any up-to-date replica"]
+        ],
+        "callouts": {
+          "rep2": "serves a read at timestamp t, no locks"
+        },
+        "packets": [
+          { "path": ["client", "rep2"], "label": "read at timestamp t", "kind": "request", "info": "Client → replica 2: read the data as it was at timestamp t" },
+          { "path": ["rep2", "client"], "label": "snapshot at t", "kind": "response", "info": "Replica 2 → client: the data at t, consistent with every commit before it" }
+        ]
+      }
+    ]
+  }
+}

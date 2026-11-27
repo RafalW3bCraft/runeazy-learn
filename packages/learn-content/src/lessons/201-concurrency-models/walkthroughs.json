@@ -1,0 +1,998 @@
+[
+  {
+    "id": "one-worker",
+    "title": "One sync worker",
+    "summary": "A single Gunicorn sync worker blocks through each query, so requests queue: 48 ms for four.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "A single Gunicorn sync worker blocks through each query, so requests queue: 48 ms for four. Four GET /orders/:id requests reach a 1-vCPU container at the same moment; each runs CPU work, a PostgreSQL query and more CPU work.",
+      "facts": [
+        [
+          "Model",
+          "Gunicorn, 1 sync"
+        ],
+        [
+          "CPU per step",
+          "2 ms"
+        ],
+        [
+          "Batch completion",
+          "48 ms"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Four requests arrive",
+        "subtitle": "At the same moment.",
+        "show": [
+          "clients",
+          "gunicorn",
+          "node",
+          "pg"
+        ],
+        "focus": [
+          "clients",
+          "gunicorn"
+        ],
+        "text": "Four clients send GET /orders/1041 to 1044 at 0 ms to Gunicorn with 1 sync worker, on a container with one vCPU. Each handler needs 2 ms of CPU to parse and authorise, a 8 ms PostgreSQL query, then 2 ms to render the JSON. 1 worker takes a request; 3 wait in the listen backlog.",
+        "callouts": {
+          "gunicorn": "Waiting at start: 3"
+        },
+        "facts": [
+          [
+            "CPU per step",
+            "2 ms"
+          ],
+          [
+            "Query",
+            "8 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Load test",
+          "text": "hey -n 4 -c 4 \\\n  http://orders:8000/orders/1041"
+        },
+        "packets": [
+          {
+            "path": [
+              "clients",
+              "gunicorn"
+            ],
+            "label": "GET /orders/1041",
+            "kind": "request",
+            "info": "All four requests are sent together."
+          }
+        ]
+      },
+      {
+        "title": "The first CPU steps",
+        "subtitle": "One core, one step at a time.",
+        "show": [],
+        "focus": [
+          "gunicorn"
+        ],
+        "text": "The core runs one handler step at a time. The first four steps are: 1041 parse 0-2, 1041 render 10-12, 1042 parse 12-14, 1042 render 22-24 ms. Each sync worker runs its own request’s steps and nothing else; a worker that is waiting for PostgreSQL cannot help with the backlog.",
+        "callouts": {
+          "gunicorn": "one step at a time"
+        },
+        "facts": [
+          [
+            "Cores",
+            "1"
+          ],
+          [
+            "Steps",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "gunicorn.conf.py",
+          "text": "worker_class = \"sync\"\nworkers = 1"
+        },
+        "packets": [
+          {
+            "path": [
+              "gunicorn",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "internal",
+            "info": "The first query goes out."
+          }
+        ]
+      },
+      {
+        "title": "Waiting for PostgreSQL",
+        "subtitle": "Up to 1 queries at once.",
+        "show": [],
+        "focus": [
+          "gunicorn",
+          "pg"
+        ],
+        "text": "Queries leave at 2, 14, 26, 38 ms and each takes 8 ms. At most **1** are in PostgreSQL at the same moment. While a worker waits on its socket the core could run something else, but only if another worker or callback has work ready.",
+        "callouts": {
+          "pg": "Queries at once: 1"
+        },
+        "facts": [
+          [
+            "Queries at once",
+            "1"
+          ],
+          [
+            "Query time",
+            "8 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "postgresql.log",
+          "text": "LOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1041\nLOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1042\nLOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1043"
+        },
+        "packets": [
+          {
+            "path": [
+              "pg",
+              "gunicorn"
+            ],
+            "label": "rows",
+            "kind": "response",
+            "info": "A result comes back."
+          }
+        ]
+      },
+      {
+        "title": "Responses",
+        "subtitle": "Last at 48 ms.",
+        "show": [],
+        "focus": [
+          "clients",
+          "gunicorn"
+        ],
+        "text": "The render steps run as results arrive, and the responses leave at **12, 24, 36, 48 ms**. The first client got its answer in 12 ms, the minimum: 2 + 8 + 2. Over the whole batch the core was busy 33% of the time.",
+        "callouts": {
+          "clients": "Batch completion: 48 ms"
+        },
+        "facts": [
+          [
+            "Responses at",
+            "12, 24, 36, 48"
+          ],
+          [
+            "CPU busy",
+            "33%"
+          ]
+        ],
+        "artefact": {
+          "title": "Access log",
+          "text": "\"GET /orders/1041 HTTP/1.1\" 200 512 12ms\n\"GET /orders/1042 HTTP/1.1\" 200 512 24ms\n\"GET /orders/1043 HTTP/1.1\" 200 512 36ms\n\"GET /orders/1044 HTTP/1.1\" 200 512 48ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "gunicorn",
+              "clients"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "A response leaves."
+          }
+        ]
+      },
+      {
+        "title": "What limited it",
+        "subtitle": "Waits or CPU.",
+        "show": [],
+        "focus": [
+          "gunicorn"
+        ],
+        "text": "The limit here is concurrency: with one sync worker each request’s query blocks the only worker, so the core sits idle while three requests queue behind it. More workers, threads or an event loop would overlap those waits.",
+        "callouts": {
+          "gunicorn": "CPU busy: 33%"
+        },
+        "facts": [
+          [
+            "Bottleneck",
+            "one worker"
+          ],
+          [
+            "Batch",
+            "48 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "top",
+          "text": "%Cpu(s): 33.0 us   load average: 0.40"
+        },
+        "packets": [
+          {
+            "path": [
+              "clients",
+              "gunicorn"
+            ],
+            "label": "next batch",
+            "kind": "request",
+            "info": "The next requests arrive."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "48 ms for four requests.",
+        "text": "Four requests with 2 ms + 8 ms + 2 ms each, on one core, through Gunicorn with 1 sync worker. The core ran 16 ms of handler code; the rest of the 48 ms was spent waiting. Overlapping waits is what an event loop or extra workers buy; neither creates CPU time. Result: **48 ms**.",
+        "callouts": {
+          "clients": "48 ms",
+          "pg": "peak 1"
+        },
+        "facts": [
+          [
+            "Batch completion",
+            "48 ms"
+          ],
+          [
+            "Model",
+            "1 sync"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "gunicorn",
+              "clients"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "The last response."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "four-workers",
+    "title": "Four sync workers",
+    "summary": "One process per request overlaps the four queries: 18 ms, at the price of four copies of the app.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "One process per request overlaps the four queries: 18 ms, at the price of four copies of the app. Four GET /orders/:id requests reach a 1-vCPU container at the same moment; each runs CPU work, a PostgreSQL query and more CPU work.",
+      "facts": [
+        [
+          "Model",
+          "Gunicorn, 4 sync"
+        ],
+        [
+          "CPU per step",
+          "2 ms"
+        ],
+        [
+          "Batch completion",
+          "18 ms"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Four requests arrive",
+        "subtitle": "At the same moment.",
+        "show": [
+          "clients",
+          "gunicorn",
+          "node",
+          "pg"
+        ],
+        "focus": [
+          "clients",
+          "gunicorn"
+        ],
+        "text": "Four clients send GET /orders/1041 to 1044 at 0 ms to Gunicorn with 4 sync workers, on a container with one vCPU. Each handler needs 2 ms of CPU to parse and authorise, a 8 ms PostgreSQL query, then 2 ms to render the JSON. 4 workers take a request; 0 wait in the listen backlog.",
+        "callouts": {
+          "gunicorn": "Waiting at start: 0"
+        },
+        "facts": [
+          [
+            "CPU per step",
+            "2 ms"
+          ],
+          [
+            "Query",
+            "8 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Load test",
+          "text": "hey -n 4 -c 4 \\\n  http://orders:8000/orders/1041"
+        },
+        "packets": [
+          {
+            "path": [
+              "clients",
+              "gunicorn"
+            ],
+            "label": "GET /orders/1041",
+            "kind": "request",
+            "info": "All four requests are sent together."
+          }
+        ]
+      },
+      {
+        "title": "The first CPU steps",
+        "subtitle": "One core, one step at a time.",
+        "show": [],
+        "focus": [
+          "gunicorn"
+        ],
+        "text": "The core runs one handler step at a time. The first four steps are: 1041 parse 0-2, 1042 parse 2-4, 1043 parse 4-6, 1044 parse 6-8 ms. Each sync worker runs its own request’s steps and nothing else; a worker that is waiting for PostgreSQL cannot help with the backlog.",
+        "callouts": {
+          "gunicorn": "one step at a time"
+        },
+        "facts": [
+          [
+            "Cores",
+            "1"
+          ],
+          [
+            "Steps",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "gunicorn.conf.py",
+          "text": "worker_class = \"sync\"\nworkers = 4"
+        },
+        "packets": [
+          {
+            "path": [
+              "gunicorn",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "internal",
+            "info": "The first query goes out."
+          }
+        ]
+      },
+      {
+        "title": "Waiting for PostgreSQL",
+        "subtitle": "Up to 4 queries at once.",
+        "show": [],
+        "focus": [
+          "gunicorn",
+          "pg"
+        ],
+        "text": "Queries leave at 2, 4, 6, 8 ms and each takes 8 ms. At most **4** are in PostgreSQL at the same moment. While a worker waits on its socket the core could run something else, but only if another worker or callback has work ready.",
+        "callouts": {
+          "pg": "Queries at once: 4"
+        },
+        "facts": [
+          [
+            "Queries at once",
+            "4"
+          ],
+          [
+            "Query time",
+            "8 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "postgresql.log",
+          "text": "LOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1041\nLOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1042\nLOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1043"
+        },
+        "packets": [
+          {
+            "path": [
+              "pg",
+              "gunicorn"
+            ],
+            "label": "rows",
+            "kind": "response",
+            "info": "A result comes back."
+          }
+        ]
+      },
+      {
+        "title": "Responses",
+        "subtitle": "Last at 18 ms.",
+        "show": [],
+        "focus": [
+          "clients",
+          "gunicorn"
+        ],
+        "text": "The render steps run as results arrive, and the responses leave at **12, 14, 16, 18 ms**. The first client got its answer in 12 ms, the minimum: 2 + 8 + 2. Over the whole batch the core was busy 89% of the time.",
+        "callouts": {
+          "clients": "Batch completion: 18 ms"
+        },
+        "facts": [
+          [
+            "Responses at",
+            "12, 14, 16, 18"
+          ],
+          [
+            "CPU busy",
+            "89%"
+          ]
+        ],
+        "artefact": {
+          "title": "Access log",
+          "text": "\"GET /orders/1041 HTTP/1.1\" 200 512 12ms\n\"GET /orders/1042 HTTP/1.1\" 200 512 14ms\n\"GET /orders/1043 HTTP/1.1\" 200 512 16ms\n\"GET /orders/1044 HTTP/1.1\" 200 512 18ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "gunicorn",
+              "clients"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "A response leaves."
+          }
+        ]
+      },
+      {
+        "title": "What limited it",
+        "subtitle": "Waits or CPU.",
+        "show": [],
+        "focus": [
+          "gunicorn"
+        ],
+        "text": "The waits overlap and the core is busy 89% of the time; the 8 ms gap before the first render, with every request waiting on PostgreSQL, is the only idle stretch. Faster handlers or queries would help now, not more concurrency.",
+        "callouts": {
+          "gunicorn": "CPU busy: 89%"
+        },
+        "facts": [
+          [
+            "Bottleneck",
+            "query time"
+          ],
+          [
+            "Batch",
+            "18 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "top",
+          "text": "%Cpu(s): 89.0 us   load average: 0.40"
+        },
+        "packets": [
+          {
+            "path": [
+              "clients",
+              "gunicorn"
+            ],
+            "label": "next batch",
+            "kind": "request",
+            "info": "The next requests arrive."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "18 ms for four requests.",
+        "text": "Four requests with 2 ms + 8 ms + 2 ms each, on one core, through Gunicorn with 4 sync workers. The core ran 16 ms of handler code; the rest of the 18 ms was spent waiting. Overlapping waits is what an event loop or extra workers buy; neither creates CPU time. Result: **18 ms**.",
+        "callouts": {
+          "clients": "18 ms",
+          "pg": "peak 4"
+        },
+        "facts": [
+          [
+            "Batch completion",
+            "18 ms"
+          ],
+          [
+            "Model",
+            "4 sync"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "gunicorn",
+              "clients"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "The last response."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "event-loop",
+    "title": "One Node.js event loop",
+    "summary": "One thread starts every handler and overlaps the queries: 18 ms with no extra processes.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "One thread starts every handler and overlaps the queries: 18 ms with no extra processes. Four GET /orders/:id requests reach a 1-vCPU container at the same moment; each runs CPU work, a PostgreSQL query and more CPU work.",
+      "facts": [
+        [
+          "Model",
+          "Node.js event loop"
+        ],
+        [
+          "CPU per step",
+          "2 ms"
+        ],
+        [
+          "Batch completion",
+          "18 ms"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Four requests arrive",
+        "subtitle": "At the same moment.",
+        "show": [
+          "clients",
+          "gunicorn",
+          "node",
+          "pg"
+        ],
+        "focus": [
+          "clients",
+          "node"
+        ],
+        "text": "Four clients send GET /orders/1041 to 1044 at 0 ms to the Node.js event loop, on a container with one vCPU. Each handler needs 2 ms of CPU to parse and authorise, a 8 ms PostgreSQL query, then 2 ms to render the JSON. The event loop accepts all four connections at once.",
+        "callouts": {
+          "node": "Waiting at start: 0"
+        },
+        "facts": [
+          [
+            "CPU per step",
+            "2 ms"
+          ],
+          [
+            "Query",
+            "8 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Load test",
+          "text": "hey -n 4 -c 4 \\\n  http://orders:8000/orders/1041"
+        },
+        "packets": [
+          {
+            "path": [
+              "clients",
+              "node"
+            ],
+            "label": "GET /orders/1041",
+            "kind": "request",
+            "info": "All four requests are sent together."
+          }
+        ]
+      },
+      {
+        "title": "The first CPU steps",
+        "subtitle": "One core, one step at a time.",
+        "show": [],
+        "focus": [
+          "node"
+        ],
+        "text": "The core runs one handler step at a time. The first four steps are: 1041 parse 0-2, 1042 parse 2-4, 1043 parse 4-6, 1044 parse 6-8 ms. Each handler reaches `await pool.query` and gives the thread back, so the loop starts the next one straight away.",
+        "callouts": {
+          "node": "one step at a time"
+        },
+        "facts": [
+          [
+            "Cores",
+            "1"
+          ],
+          [
+            "Steps",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "server.js",
+          "text": "const { rows } = await pool.query(\n  SQL, [id]) // thread is free here"
+        },
+        "packets": [
+          {
+            "path": [
+              "node",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "internal",
+            "info": "The first query goes out."
+          }
+        ]
+      },
+      {
+        "title": "Waiting for PostgreSQL",
+        "subtitle": "Up to 4 queries at once.",
+        "show": [],
+        "focus": [
+          "node",
+          "pg"
+        ],
+        "text": "Queries leave at 2, 4, 6, 8 ms and each takes 8 ms. At most **4** are in PostgreSQL at the same moment. While they run, the thread is idle in epoll_wait: there is nothing to do until a socket becomes readable.",
+        "callouts": {
+          "pg": "Queries at once: 4"
+        },
+        "facts": [
+          [
+            "Queries at once",
+            "4"
+          ],
+          [
+            "Query time",
+            "8 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "postgresql.log",
+          "text": "LOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1041\nLOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1042\nLOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1043"
+        },
+        "packets": [
+          {
+            "path": [
+              "pg",
+              "node"
+            ],
+            "label": "rows",
+            "kind": "response",
+            "info": "A result comes back."
+          }
+        ]
+      },
+      {
+        "title": "Responses",
+        "subtitle": "Last at 18 ms.",
+        "show": [],
+        "focus": [
+          "clients",
+          "node"
+        ],
+        "text": "The render steps run as results arrive, and the responses leave at **12, 14, 16, 18 ms**. The first client got its answer in 12 ms, the minimum: 2 + 8 + 2. Over the whole batch the core was busy 89% of the time.",
+        "callouts": {
+          "clients": "Batch completion: 18 ms"
+        },
+        "facts": [
+          [
+            "Responses at",
+            "12, 14, 16, 18"
+          ],
+          [
+            "CPU busy",
+            "89%"
+          ]
+        ],
+        "artefact": {
+          "title": "Access log",
+          "text": "GET /orders/1041 200 512 - 12.000 ms\nGET /orders/1042 200 512 - 14.000 ms\nGET /orders/1043 200 512 - 16.000 ms\nGET /orders/1044 200 512 - 18.000 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "node",
+              "clients"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "A response leaves."
+          }
+        ]
+      },
+      {
+        "title": "What limited it",
+        "subtitle": "Waits or CPU.",
+        "show": [],
+        "focus": [
+          "node"
+        ],
+        "text": "The waits overlap and the core is busy 89% of the time; the 8 ms gap before the first render, with every request waiting on PostgreSQL, is the only idle stretch. Faster handlers or queries would help now, not more concurrency.",
+        "callouts": {
+          "node": "CPU busy: 89%"
+        },
+        "facts": [
+          [
+            "Bottleneck",
+            "query time"
+          ],
+          [
+            "Batch",
+            "18 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "top",
+          "text": "%Cpu(s): 89.0 us   load average: 0.40"
+        },
+        "packets": [
+          {
+            "path": [
+              "clients",
+              "node"
+            ],
+            "label": "next batch",
+            "kind": "request",
+            "info": "The next requests arrive."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "18 ms for four requests.",
+        "text": "Four requests with 2 ms + 8 ms + 2 ms each, on one core, through the Node.js event loop. The core ran 16 ms of handler code; the rest of the 18 ms was spent waiting. Overlapping waits is what an event loop or extra workers buy; neither creates CPU time. Result: **18 ms**.",
+        "callouts": {
+          "clients": "18 ms",
+          "pg": "peak 4"
+        },
+        "facts": [
+          [
+            "Batch completion",
+            "18 ms"
+          ],
+          [
+            "Model",
+            "event loop"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "node",
+              "clients"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "The last response."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "blocked-loop",
+    "title": "CPU-heavy handlers on the loop",
+    "summary": "10 ms of CPU per step: nothing overlaps, the first answer waits 50 ms and the batch takes 80 ms.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "10 ms of CPU per step: nothing overlaps, the first answer waits 50 ms and the batch takes 80 ms. Four GET /orders/:id requests reach a 1-vCPU container at the same moment; each runs CPU work, a PostgreSQL query and more CPU work.",
+      "facts": [
+        [
+          "Model",
+          "Node.js event loop"
+        ],
+        [
+          "CPU per step",
+          "10 ms"
+        ],
+        [
+          "Batch completion",
+          "80 ms"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Four requests arrive",
+        "subtitle": "At the same moment.",
+        "show": [
+          "clients",
+          "gunicorn",
+          "node",
+          "pg"
+        ],
+        "focus": [
+          "clients",
+          "node"
+        ],
+        "text": "Four clients send GET /orders/1041 to 1044 at 0 ms to the Node.js event loop, on a container with one vCPU. Each handler needs 10 ms of CPU to parse and authorise, a 8 ms PostgreSQL query, then 10 ms to render the JSON. The event loop accepts all four connections at once.",
+        "callouts": {
+          "node": "Waiting at start: 0"
+        },
+        "facts": [
+          [
+            "CPU per step",
+            "10 ms"
+          ],
+          [
+            "Query",
+            "8 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Load test",
+          "text": "hey -n 4 -c 4 \\\n  http://orders:8000/orders/1041"
+        },
+        "packets": [
+          {
+            "path": [
+              "clients",
+              "node"
+            ],
+            "label": "GET /orders/1041",
+            "kind": "request",
+            "info": "All four requests are sent together."
+          }
+        ]
+      },
+      {
+        "title": "The first CPU steps",
+        "subtitle": "One core, one step at a time.",
+        "show": [],
+        "focus": [
+          "node"
+        ],
+        "text": "The core runs one handler step at a time. The first four steps are: 1041 parse 0-10, 1042 parse 10-20, 1043 parse 20-30, 1044 parse 30-40 ms. Each handler reaches `await pool.query` and gives the thread back, so the loop starts the next one straight away.",
+        "callouts": {
+          "node": "one step at a time"
+        },
+        "facts": [
+          [
+            "Cores",
+            "1"
+          ],
+          [
+            "Steps",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "server.js",
+          "text": "const { rows } = await pool.query(\n  SQL, [id]) // thread is free here"
+        },
+        "packets": [
+          {
+            "path": [
+              "node",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "internal",
+            "info": "The first query goes out."
+          }
+        ]
+      },
+      {
+        "title": "Waiting for PostgreSQL",
+        "subtitle": "Up to 1 queries at once.",
+        "show": [],
+        "focus": [
+          "node",
+          "pg"
+        ],
+        "text": "Queries leave at 10, 20, 30, 40 ms and each takes 8 ms. At most **1** are in PostgreSQL at the same moment. While a worker waits on its socket the core could run something else, but only if another worker or callback has work ready.",
+        "callouts": {
+          "pg": "Queries at once: 1"
+        },
+        "facts": [
+          [
+            "Queries at once",
+            "1"
+          ],
+          [
+            "Query time",
+            "8 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "postgresql.log",
+          "text": "LOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1041\nLOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1042\nLOG:  duration: 8.000 ms  statement: SELECT * FROM orders WHERE id = 1043"
+        },
+        "packets": [
+          {
+            "path": [
+              "pg",
+              "node"
+            ],
+            "label": "rows",
+            "kind": "response",
+            "info": "A result comes back."
+          }
+        ]
+      },
+      {
+        "title": "Responses",
+        "subtitle": "Last at 80 ms.",
+        "show": [],
+        "focus": [
+          "clients",
+          "node"
+        ],
+        "text": "The render steps run as results arrive, and the responses leave at **50, 60, 70, 80 ms**. The first client waited 50 ms for 2 x 10 ms of work plus a 8 ms query. Over the whole batch the core was busy 100% of the time.",
+        "callouts": {
+          "clients": "Batch completion: 80 ms"
+        },
+        "facts": [
+          [
+            "Responses at",
+            "50, 60, 70, 80"
+          ],
+          [
+            "CPU busy",
+            "100%"
+          ]
+        ],
+        "artefact": {
+          "title": "Access log",
+          "text": "GET /orders/1041 200 512 - 50.000 ms\nGET /orders/1042 200 512 - 60.000 ms\nGET /orders/1043 200 512 - 70.000 ms\nGET /orders/1044 200 512 - 80.000 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "node",
+              "clients"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "A response leaves."
+          }
+        ]
+      },
+      {
+        "title": "What limited it",
+        "subtitle": "Waits or CPU.",
+        "show": [],
+        "focus": [
+          "node"
+        ],
+        "text": "The limit here is CPU: eight steps of 10 ms need 80 ms of the one core, and overlapping the waits cannot shorten that. On the event loop a running callback is never pre-empted, so results that arrived sit unread until it finishes.",
+        "callouts": {
+          "node": "CPU busy: 100%"
+        },
+        "facts": [
+          [
+            "Bottleneck",
+            "CPU"
+          ],
+          [
+            "Batch",
+            "80 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "top",
+          "text": "%Cpu(s): 100.0 us   load average: 1.00"
+        },
+        "packets": [
+          {
+            "path": [
+              "clients",
+              "node"
+            ],
+            "label": "next batch",
+            "kind": "request",
+            "info": "The next requests arrive."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "80 ms for four requests.",
+        "text": "Four requests with 10 ms + 8 ms + 10 ms each, on one core, through the Node.js event loop. The core ran 80 ms of handler code; the rest of the 80 ms was spent waiting. Overlapping waits is what an event loop or extra workers buy; neither creates CPU time. Result: **80 ms**.",
+        "callouts": {
+          "clients": "80 ms",
+          "pg": "peak 1"
+        },
+        "facts": [
+          [
+            "Batch completion",
+            "80 ms"
+          ],
+          [
+            "Model",
+            "event loop"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "node",
+              "clients"
+            ],
+            "label": "200",
+            "kind": "response",
+            "info": "The last response."
+          }
+        ]
+      }
+    ]
+  }
+]

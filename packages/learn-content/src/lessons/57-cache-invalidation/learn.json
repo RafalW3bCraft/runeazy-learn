@@ -1,0 +1,237 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "The cache holds a copy of the kettle",
+        "subtitle": "Shoppers read £39.00 from Redis, not from MySQL.",
+        "focus": ["shoppers", "app", "cache"],
+        "callouts": { "cache": "product:42 = £39.00, a copy" },
+        "packets": [
+          { "path": ["shoppers", "app"], "label": "GET /products/42", "kind": "request", "info": "A shopper opens the kettle's page." },
+          { "path": ["app", "cache"], "label": "GET product:42", "kind": "request", "info": "The app asks Redis first." },
+          { "path": ["cache", "app"], "label": "£39.00, hit", "kind": "response", "info": "Redis has a copy of the row." }
+        ]
+      },
+      {
+        "title": "The price changes in MySQL",
+        "subtitle": "Staff save £35.00. The copy in Redis does not know.",
+        "focus": ["admin", "app", "db", "cache"],
+        "callouts": { "db": "price = £35.00, version 8", "cache": "still £39.00: wrong now" },
+        "packets": [
+          { "path": ["admin", "app"], "label": "PUT price 35.00", "kind": "request", "info": "A member of staff changes the kettle's price." },
+          { "path": ["app", "db"], "label": "UPDATE ... COMMIT", "kind": "request", "info": "MySQL now holds £35.00, version 8." }
+        ]
+      },
+      {
+        "title": "Someone has to tell the cache",
+        "subtitle": "This topic is about who does that, and what goes wrong.",
+        "callouts": { "app": "the app, after COMMIT?", "inv": "or the database's change log?" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "DEL product:42", "kind": "internal", "info": "One way: the app deletes the key after its COMMIT." },
+          { "path": ["db", "cdc", "kafka", "inv", "cache"], "label": "change event", "kind": "internal", "info": "Another: the binlog carries the change to an invalidator." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Delete, don't update",
+    "steps": [
+      {
+        "title": "Two updates land out of order",
+        "subtitle": "£35.00, then £34.50, but the first SET arrives last.",
+        "focus": ["admin", "app", "cache"],
+        "badges": { "cache": "£35.00: wrong" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "SET £34.50 (v9)", "kind": "internal", "info": "The second save's update arrives first." },
+          { "path": ["app", "cache"], "label": "SET £35.00 (v8)", "kind": "error", "info": "The first save's update, delayed, overwrites it with an older price." }
+        ]
+      },
+      {
+        "title": "Two deletes in any order are the same",
+        "subtitle": "However they arrive, the key ends up gone.",
+        "focus": ["app", "cache", "db"],
+        "callouts": { "cache": "empty either way" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "DEL product:42", "kind": "internal", "info": "The second save's delete." },
+          { "path": ["app", "cache"], "label": "DEL product:42", "kind": "internal", "info": "The first save's delete, late. Nothing changes." }
+        ]
+      },
+      {
+        "title": "The next read fills the latest row",
+        "subtitle": "A miss reads MySQL, so the copy comes from the source.",
+        "callouts": { "cache": "£34.50, version 9" },
+        "packets": [
+          { "path": ["shoppers", "app", "cache"], "label": "GET: miss", "kind": "request", "info": "The key is gone, so the read misses." },
+          { "path": ["app", "db"], "label": "SELECT id = 42", "kind": "request", "info": "The app reads the row: £34.50, version 9." },
+          { "path": ["app", "cache"], "label": "SET £34.50 (v9)", "kind": "internal", "info": "The cache gets the latest price." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "The stale-set race",
+    "steps": [
+      {
+        "title": "A reader misses and reads £39.00",
+        "subtitle": "Then it pauses before writing the cache.",
+        "focus": ["shoppers", "app", "db"],
+        "callouts": { "app": "paused 4 s (GC)" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "GET: miss", "kind": "request", "info": "The key is not in the cache." },
+          { "path": ["app", "db"], "label": "SELECT id = 42", "kind": "request", "info": "The reader reads £39.00, version 7." }
+        ]
+      },
+      {
+        "title": "Meanwhile the price changes",
+        "subtitle": "£35.00 is saved, and the key is deleted. It was empty anyway.",
+        "focus": ["admin", "app", "db", "cache"],
+        "packets": [
+          { "path": ["admin", "app", "db"], "label": "UPDATE £35.00", "kind": "request", "info": "Staff save £35.00, version 8." },
+          { "path": ["app", "cache"], "label": "DEL product:42", "kind": "internal", "info": "The delete runs on an empty key. It does nothing." }
+        ]
+      },
+      {
+        "title": "The reader wakes and sets £39.00",
+        "subtitle": "No delete is coming, so the old price stays.",
+        "badges": { "cache": "£39.00 for good", "db": "£35.00" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "SET £39.00 (v7)", "kind": "error", "info": "The late fill writes the price it read before the change." },
+          { "path": ["shoppers", "app", "cache"], "label": "£39.00, hit", "kind": "response", "info": "Every shopper now gets the old price." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "TTL as a safety net",
+    "steps": [
+      {
+        "title": "Every key expires after 10 s",
+        "subtitle": "A stale £39.00 lasts at most 10 s.",
+        "focus": ["app", "cache"],
+        "badges": { "cache": "TTL 10 s" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "SET ... EX 10", "kind": "internal", "info": "Each fill sets the value with a 10 s expiry." },
+          { "path": ["shoppers", "app", "cache"], "label": "GET: expired, miss", "kind": "request", "info": "After 10 s the key is gone, right or wrong." }
+        ]
+      },
+      {
+        "title": "The cost: fresh keys expire too",
+        "subtitle": "Popular products go back to MySQL every 10 s.",
+        "callouts": { "db": "reads about double" },
+        "packets": [
+          { "path": ["app", "db"], "label": "SELECT id = 40", "kind": "request", "info": "A best seller that was right is read again anyway." },
+          { "path": ["app", "db"], "label": "SELECT id = 42", "kind": "request", "info": "And so is the kettle, every 10 s." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Versioned keys",
+    "steps": [
+      {
+        "title": "The version is part of the name",
+        "subtitle": "Version 8 lives at product:42:v8, a new key.",
+        "focus": ["app", "cache", "db"],
+        "callouts": { "cache": "product:42:v7 and product:42:v8" },
+        "packets": [
+          { "path": ["app", "db"], "label": "version of 42?", "kind": "request", "info": "The reader learns the current version first: 8." },
+          { "path": ["app", "cache"], "label": "GET product:42:v8", "kind": "request", "info": "It reads the key for that version only." }
+        ]
+      },
+      {
+        "title": "A late old value lands elsewhere",
+        "subtitle": "The paused reader writes v7, which nobody reads any more.",
+        "badges": { "cache": "v7 left to expire" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "SET product:42:v7", "kind": "internal", "info": "The late fill goes to the old key, harmlessly." },
+          { "path": ["shoppers", "app", "cache"], "label": "v8: £35.00", "kind": "response", "info": "Shoppers read v8, the new price." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Invalidation from the change log",
+    "steps": [
+      {
+        "title": "A script writes past the app",
+        "subtitle": "The app never sees the change, so nothing deletes the key.",
+        "show": ["script"],
+        "focus": ["script", "db", "app", "cache"],
+        "callouts": { "cache": "£39.00 stays: no DEL" },
+        "packets": [
+          { "path": ["script", "db"], "label": "UPDATE price 35.00", "kind": "request", "info": "A pricing script changes MySQL directly." },
+          { "path": ["shoppers", "app", "cache"], "label": "£39.00, hit", "kind": "error", "info": "Shoppers still get the old price." }
+        ]
+      },
+      {
+        "title": "The binlog sees every commit",
+        "subtitle": "Debezium reads it, Kafka keeps order, the invalidator deletes.",
+        "focus": ["db", "cdc", "kafka", "inv", "cache"],
+        "badges": { "cdc": "lag 0.5 s" },
+        "packets": [
+          { "path": ["db", "cdc"], "label": "binlog: id 42 v8", "kind": "internal", "info": "The connector reads the committed change like a replica would." },
+          { "path": ["cdc", "kafka"], "label": "shop.products", "kind": "internal", "info": "It publishes the change, keyed by product id." },
+          { "path": ["kafka", "inv", "cache"], "label": "DEL product:42", "kind": "internal", "info": "The invalidator deletes the key, whoever made the change." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Leases",
+    "steps": [
+      {
+        "title": "A miss comes with a token",
+        "subtitle": "The cache remembers it handed out lease 17 for the key.",
+        "focus": ["app", "cache", "db"],
+        "badges": { "cache": "lease 17" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "GET: miss, lease 17", "kind": "response", "info": "The miss returns a token with it." },
+          { "path": ["app", "db"], "label": "SELECT id = 42", "kind": "request", "info": "The reader reads £39.00, then pauses." }
+        ]
+      },
+      {
+        "title": "The delete voids the token",
+        "subtitle": "The price changes while the reader is paused.",
+        "badges": { "cache": "lease 17 void" },
+        "packets": [
+          { "path": ["admin", "app", "db"], "label": "UPDATE £35.00", "kind": "request", "info": "Staff save the new price." },
+          { "path": ["app", "cache"], "label": "DEL product:42", "kind": "internal", "info": "The delete also voids every lease on the key." }
+        ]
+      },
+      {
+        "title": "The late fill is refused",
+        "subtitle": "The next read fills £35.00 with a new token.",
+        "callouts": { "cache": "SET with lease 17: refused" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "SET £39.00, lease 17", "kind": "error", "info": "Refused: the key changed since the miss." },
+          { "path": ["app", "cache"], "label": "SET £35.00, lease 18", "kind": "internal", "info": "A later reader fills the new price." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Measuring staleness",
+    "steps": [
+      {
+        "title": "A checker compares cache and database",
+        "subtitle": "It samples keys, waits a little, then reads both.",
+        "focus": ["app", "cache", "db"],
+        "packets": [
+          { "path": ["app", "cache"], "label": "GET product:42", "kind": "request", "info": "The checker reads the cached copy: version 7." },
+          { "path": ["app", "db"], "label": "SELECT version", "kind": "request", "info": "And the row: version 8. The copy is stale." }
+        ]
+      },
+      {
+        "title": "Count how many, and for how long",
+        "subtitle": "A short lag is normal; minutes mean a race or a lost delete.",
+        "badges": { "cache": "1 key stale 40 s" },
+        "callouts": { "app": "99.9% consistent within 1 min" },
+        "packets": [
+          { "path": ["app", "cache"], "label": "GET product:40", "kind": "request", "info": "Most sampled keys match the database." },
+          { "path": ["app", "db"], "label": "SELECT version", "kind": "request", "info": "The ones that do not are reported with their age." }
+        ]
+      }
+    ]
+  }
+]

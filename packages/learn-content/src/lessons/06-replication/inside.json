@@ -1,0 +1,1826 @@
+[
+  {
+    "id": "lag-aware-reads",
+    "part": "app",
+    "title": "The app server: skip a replica that falls behind",
+    "summary": "The code that sends writes to the primary, shares reads between the replicas, and stops reading from a replica that is too far behind.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "lag",
+        "kind": "table",
+        "label": "lag: how far behind each replica is",
+        "cols": [
+          "name",
+          "behind"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in query"
+      },
+      {
+        "id": "sent",
+        "kind": "list",
+        "label": "Where the last queries went",
+        "ends": [
+          "first",
+          "latest"
+        ]
+      }
+    ],
+    "code": {
+      "title": "db.ts",
+      "lang": "ts",
+      "text": "const writer = pool('10.0.3.10')             // the primary\nconst readers = [\n  { name: 'replica1', db: pool('10.0.3.11') },\n  { name: 'replica2', db: pool('10.0.3.12') },\n]\nlet lag = new Map<string, number>()   // name -> ms behind\nlet next = 0\n\nfunction query(sql, params) {\n  if (!sql.startsWith('SELECT')) {\n    return writer.query(sql, params)  // writes: primary\n  }\n  for (let n = 0; n < readers.length; n++) {\n    const r = readers[next]\n    next = (next + 1) % readers.length  // take turns\n    if ((lag.get(r.name) ?? Infinity) < 1000) {\n      return r.db.query(sql, params)\n    }\n  }\n  return writer.query(sql, params)   // none is close enough\n}\n\nsetInterval(async () => {          // every second\n  const { rows } = await writer.query(\n    `SELECT application_name, replay_lag\n       FROM pg_stat_replication`)\n  lag = new Map(rows.map((r) =>\n    [r.application_name, toMs(r.replay_lag)]))\n}, 1000)"
+    },
+    "steps": [
+      {
+        "title": "A write goes to the primary",
+        "text": "A customer posts a review for product 42. The SQL is an `INSERT`, not a `SELECT`, so `query` sends it to the primary. Only the primary takes writes.",
+        "set": {
+          "lag": [],
+          "vars": [
+            {
+              "id": "v-sql",
+              "text": "sql",
+              "sub": "INSERT INTO reviews ..."
+            }
+          ],
+          "sent": [
+            {
+              "id": "q1",
+              "text": "INSERT",
+              "sub": "primary"
+            }
+          ]
+        },
+        "hi": [
+          "q1"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "Ask the primary how far behind",
+        "text": "Once a second the app reads `replay_lag` from `pg_stat_replication` on the primary: 12 ms and 15 ms. For an idle replica that is caught up the column is NULL, which `toMs` turns into 0.",
+        "set": {
+          "lag": [
+            {
+              "id": "l1",
+              "text": "replica1",
+              "sub": "12 ms"
+            },
+            {
+              "id": "l2",
+              "text": "replica2",
+              "sub": "15 ms"
+            }
+          ]
+        },
+        "hi": [
+          "l1",
+          "l2"
+        ],
+        "line": [
+          23,
+          28
+        ]
+      },
+      {
+        "title": "A read: replica 1's turn",
+        "text": "A product page needs a `SELECT`. `next` is 0, so the loop looks at replica 1. It is 12 ms behind, well under the 1,000 ms limit, so it gets the query.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-sql",
+              "text": "sql",
+              "sub": "SELECT ... FROM reviews"
+            },
+            {
+              "id": "v-r",
+              "text": "r",
+              "sub": "replica1"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "1"
+            }
+          ],
+          "sent": [
+            {
+              "id": "q1",
+              "text": "INSERT",
+              "sub": "primary"
+            },
+            {
+              "id": "q2",
+              "text": "SELECT",
+              "sub": "replica1"
+            }
+          ]
+        },
+        "hi": [
+          "l1",
+          "q2"
+        ],
+        "line": [
+          14,
+          17
+        ]
+      },
+      {
+        "title": "The next read: replica 2",
+        "text": "The next `SELECT` starts where the last one stopped. Replica 2 is 15 ms behind, so it answers. The two replicas take turns.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-sql",
+              "text": "sql",
+              "sub": "SELECT ... FROM products"
+            },
+            {
+              "id": "v-r",
+              "text": "r",
+              "sub": "replica2"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "0"
+            }
+          ],
+          "sent": [
+            {
+              "id": "q1",
+              "text": "INSERT",
+              "sub": "primary"
+            },
+            {
+              "id": "q2",
+              "text": "SELECT",
+              "sub": "replica1"
+            },
+            {
+              "id": "q3",
+              "text": "SELECT",
+              "sub": "replica2"
+            }
+          ]
+        },
+        "hi": [
+          "l2",
+          "q3"
+        ],
+        "line": [
+          14,
+          17
+        ]
+      },
+      {
+        "title": "12:06: replica 2 is 5 minutes behind",
+        "text": "A long report is holding up replay on replica 2. The next refresh reads 335,105 ms for it. Its answers would show the shop as it was at 12:00:40.",
+        "set": {
+          "lag": [
+            {
+              "id": "l1",
+              "text": "replica1",
+              "sub": "9 ms"
+            },
+            {
+              "id": "l2",
+              "text": "replica2",
+              "sub": "335,105 ms"
+            }
+          ]
+        },
+        "bad": [
+          "l2"
+        ],
+        "line": [
+          27,
+          28
+        ]
+      },
+      {
+        "title": "Skip it, try the next one",
+        "text": "Replica 1 took the last read, so it is replica 2's turn. 335,105 is not under 1,000, so the loop moves on. Replica 1 is 9 ms behind and gets this read too.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-sql",
+              "text": "sql",
+              "sub": "SELECT ... FROM orders"
+            },
+            {
+              "id": "v-r",
+              "text": "r",
+              "sub": "replica1"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "1"
+            }
+          ],
+          "sent": [
+            {
+              "id": "q3",
+              "text": "SELECT",
+              "sub": "replica2"
+            },
+            {
+              "id": "q4",
+              "text": "SELECT",
+              "sub": "replica1"
+            },
+            {
+              "id": "q5",
+              "text": "SELECT",
+              "sub": "replica1, 2 skipped"
+            }
+          ]
+        },
+        "hi": [
+          "l1",
+          "q5"
+        ],
+        "bad": [
+          "l2"
+        ],
+        "line": [
+          13,
+          17
+        ]
+      },
+      {
+        "title": "A replica that disappears",
+        "text": "Replica 1 loses its connection. Its row drops out of `pg_stat_replication`, so after the next refresh `lag` has no entry for it. `?? Infinity` makes a missing replica count as too far behind.",
+        "set": {
+          "lag": [
+            {
+              "id": "l2",
+              "text": "replica2",
+              "sub": "337,060 ms"
+            }
+          ]
+        },
+        "bad": [
+          "l2"
+        ],
+        "line": 16
+      },
+      {
+        "title": "No replica is close: read the primary",
+        "text": "Both replicas fail the check, so the loop ends and the read goes to the primary. More work for the primary, but the customer sees current data.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-sql",
+              "text": "sql",
+              "sub": "SELECT ... FROM orders"
+            },
+            {
+              "id": "v-r",
+              "text": "r",
+              "sub": "replica1"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "1"
+            }
+          ],
+          "sent": [
+            {
+              "id": "q4",
+              "text": "SELECT",
+              "sub": "replica1"
+            },
+            {
+              "id": "q5",
+              "text": "SELECT",
+              "sub": "replica1, 2 skipped"
+            },
+            {
+              "id": "q6",
+              "text": "SELECT",
+              "sub": "primary, none close"
+            }
+          ]
+        },
+        "hi": [
+          "q6"
+        ],
+        "line": 20
+      },
+      {
+        "title": "A check once a second",
+        "text": "The numbers are up to a second old, and a replica can fall behind between two checks. This keeps reads away from a badly lagging copy. It does not promise you read your own write.",
+        "hi": [
+          "lag"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-wal-shipping",
+    "part": "r1",
+    "title": "Build it: copy a write-ahead log to a replica",
+    "summary": "The primary appends every change to a numbered log; the replica asks for everything after the last number it has, saves it, then replays it in order.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "pwal",
+        "kind": "list",
+        "label": "Primary: write-ahead log",
+        "ends": [
+          "oldest",
+          "newest"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "rwal",
+        "kind": "list",
+        "label": "Replica 1: its copy of the log",
+        "ends": [
+          "oldest",
+          "newest"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "pos",
+        "kind": "vars",
+        "label": "Replica 1: how far it has got"
+      },
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "Replica 1: orders table",
+        "cols": [
+          "id",
+          "row"
+        ]
+      }
+    ],
+    "code": {
+      "title": "wal.ts",
+      "lang": "ts",
+      "text": "// primary: every change goes into the log first\nconst wal: Entry[] = []          // entry i has lsn i + 1\n\nfunction commit(change: Change) {\n  wal.push({ lsn: wal.length + 1, change })\n  return wal.length              // saved: answer the app\n}\n\nfunction sendSince(lsn: number) { // a replica asks\n  return wal.slice(lsn)          // every entry after lsn\n}\n\n// replica: copy the log, then replay it in order\nlet received = 0                 // last lsn saved here\nlet applied = 0                  // last lsn replayed\n\nasync function follow() {\n  const batch = await primary.sendSince(received)\n  for (const e of batch) {\n    log.append(e)\n    received = e.lsn\n  }\n  while (applied < received) {\n    const e = log.get(applied + 1)\n    table.apply(e.change)        // same change, same order\n    applied = e.lsn\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "Order #1001 goes into the log",
+        "text": "The primary does not change a table first. It appends the change to its log with the next number, its **LSN**, and only then tells the app the order is saved.",
+        "set": {
+          "pwal": [
+            {
+              "id": "w1",
+              "text": "lsn 1",
+              "sub": "INSERT #1001, user 42"
+            }
+          ],
+          "rwal": [],
+          "pos": [
+            {
+              "id": "p-rec",
+              "text": "received",
+              "sub": "0"
+            },
+            {
+              "id": "p-app",
+              "text": "applied",
+              "sub": "0"
+            }
+          ],
+          "rows": []
+        },
+        "hi": [
+          "w1"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "Two more changes, no waiting",
+        "text": "Order #1002 arrives, then #1001 is paid. Each is appended and answered at once. The primary never waits for a replica: this is asynchronous replication.",
+        "set": {
+          "pwal": [
+            {
+              "id": "w1",
+              "text": "lsn 1",
+              "sub": "INSERT #1001, user 42"
+            },
+            {
+              "id": "w2",
+              "text": "lsn 2",
+              "sub": "INSERT #1002, user 17"
+            },
+            {
+              "id": "w3",
+              "text": "lsn 3",
+              "sub": "UPDATE #1001 paid"
+            }
+          ]
+        },
+        "hi": [
+          "w2",
+          "w3"
+        ],
+        "line": 5
+      },
+      {
+        "title": "The replica asks: after 0?",
+        "text": "Replica 1 has nothing yet, so `received` is 0. It calls the primary and asks for every entry after 0. The replica pulls; the primary does not push to a list of copies.",
+        "hi": [
+          "p-rec"
+        ],
+        "line": 18
+      },
+      {
+        "title": "The primary slices its log",
+        "text": "`wal.slice(0)` is the whole log: lsn 1 to 3. Entry i sits at index i - 1, so slicing at a number returns exactly the entries after it.",
+        "hi": [
+          "w1",
+          "w2",
+          "w3"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Save the entries first",
+        "text": "The replica appends the three entries to its own log and moves `received` to 3. Nothing is in its table yet. Saved but not replayed is a real state, and it is called lag.",
+        "set": {
+          "rwal": [
+            {
+              "id": "w1",
+              "text": "lsn 1",
+              "sub": "INSERT #1001, user 42"
+            },
+            {
+              "id": "w2",
+              "text": "lsn 2",
+              "sub": "INSERT #1002, user 17"
+            },
+            {
+              "id": "w3",
+              "text": "lsn 3",
+              "sub": "UPDATE #1001 paid"
+            }
+          ],
+          "pos": [
+            {
+              "id": "p-rec",
+              "text": "received",
+              "sub": "3"
+            },
+            {
+              "id": "p-app",
+              "text": "applied",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "w1",
+          "w2",
+          "w3",
+          "p-rec"
+        ],
+        "line": [
+          19,
+          22
+        ]
+      },
+      {
+        "title": "Replay one entry at a time",
+        "text": "Now the replica applies lsn 1: order #1001 appears in its table. It must go in order. Applying the payment before the order exists would fail.",
+        "set": {
+          "pos": [
+            {
+              "id": "p-rec",
+              "text": "received",
+              "sub": "3"
+            },
+            {
+              "id": "p-app",
+              "text": "applied",
+              "sub": "1"
+            }
+          ],
+          "rows": [
+            {
+              "id": "o1001",
+              "text": "1001",
+              "sub": "user 42, $59.00"
+            }
+          ]
+        },
+        "hi": [
+          "w1",
+          "o1001"
+        ],
+        "line": [
+          23,
+          26
+        ]
+      },
+      {
+        "title": "Caught up at lsn 3",
+        "text": "Entry 2 adds #1002 and entry 3 marks #1001 paid. `applied` reaches `received`, the loop stops, and the table matches the primary's.",
+        "set": {
+          "pos": [
+            {
+              "id": "p-rec",
+              "text": "received",
+              "sub": "3"
+            },
+            {
+              "id": "p-app",
+              "text": "applied",
+              "sub": "3"
+            }
+          ],
+          "rows": [
+            {
+              "id": "o1001",
+              "text": "1001",
+              "sub": "user 42, $59.00, paid"
+            },
+            {
+              "id": "o1002",
+              "text": "1002",
+              "sub": "user 17, $24.50"
+            }
+          ]
+        },
+        "hi": [
+          "o1001",
+          "o1002",
+          "p-app"
+        ],
+        "line": [
+          23,
+          26
+        ]
+      },
+      {
+        "title": "Next round: only what is new",
+        "text": "Order #1003 is logged as lsn 4. The replica asks for everything after 3 and gets one entry. It never asks for anything twice.",
+        "set": {
+          "pwal": [
+            {
+              "id": "w1",
+              "text": "lsn 1",
+              "sub": "INSERT #1001, user 42"
+            },
+            {
+              "id": "w2",
+              "text": "lsn 2",
+              "sub": "INSERT #1002, user 17"
+            },
+            {
+              "id": "w3",
+              "text": "lsn 3",
+              "sub": "UPDATE #1001 paid"
+            },
+            {
+              "id": "w4",
+              "text": "lsn 4",
+              "sub": "INSERT #1003, user 42"
+            }
+          ],
+          "rwal": [
+            {
+              "id": "w1",
+              "text": "lsn 1",
+              "sub": "INSERT #1001, user 42"
+            },
+            {
+              "id": "w2",
+              "text": "lsn 2",
+              "sub": "INSERT #1002, user 17"
+            },
+            {
+              "id": "w3",
+              "text": "lsn 3",
+              "sub": "UPDATE #1001 paid"
+            },
+            {
+              "id": "w4",
+              "text": "lsn 4",
+              "sub": "INSERT #1003, user 42"
+            }
+          ],
+          "pos": [
+            {
+              "id": "p-rec",
+              "text": "received",
+              "sub": "4"
+            },
+            {
+              "id": "p-app",
+              "text": "applied",
+              "sub": "4"
+            }
+          ],
+          "rows": [
+            {
+              "id": "o1001",
+              "text": "1001",
+              "sub": "user 42, $59.00, paid"
+            },
+            {
+              "id": "o1002",
+              "text": "1002",
+              "sub": "user 17, $24.50"
+            },
+            {
+              "id": "o1003",
+              "text": "1003",
+              "sub": "user 42, $18.00"
+            }
+          ]
+        },
+        "hi": [
+          "w4",
+          "o1003"
+        ],
+        "line": [
+          18,
+          26
+        ]
+      },
+      {
+        "title": "Why keep two numbers",
+        "text": "If the replica restarts, `received` says where to resume the copy and `applied` says where to resume the replay. A real replica keeps both on disk, so a restart loses nothing it had saved.",
+        "hi": [
+          "p-rec",
+          "p-app"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-failover",
+    "part": "monitor",
+    "title": "Build it: promote the replica furthest ahead",
+    "summary": "The failover tool counts missed checks, asks each replica how much of the log it has, cuts the old primary off and promotes the replica that lost the least.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "tool",
+        "kind": "table",
+        "label": "What the failover tool knows",
+        "cols": [
+          "name",
+          "value"
+        ]
+      },
+      {
+        "id": "p",
+        "kind": "list",
+        "label": "Primary 10.0.3.10: its log"
+      },
+      {
+        "id": "r1",
+        "kind": "list",
+        "label": "Replica 1, 10.0.3.11: log received"
+      },
+      {
+        "id": "r2",
+        "kind": "list",
+        "label": "Replica 2, 10.0.3.12: log received"
+      }
+    ],
+    "code": {
+      "title": "failover.ts",
+      "lang": "ts",
+      "text": "async function watch() {\n  let misses = 0\n  while (true) {\n    await sleep(5000)                // a check every 5 s\n    if (await canConnect(primary)) { misses = 0; continue }\n    if (++misses < 3) continue       // one miss proves little\n    await failover()\n    misses = 0\n  }\n}\n\nasync function failover() {\n  const alive = []\n  for (const r of replicas) {        // how far did each get?\n    const lsn = await r.query(\n      'SELECT pg_last_wal_receive_lsn()').catch(() => null)\n    if (lsn) alive.push({ r, lsn })\n  }\n  if (alive.length === 0) return page('no replica left')\n  alive.sort((a, b) => compareLsn(b.lsn, a.lsn))\n  const best = alive[0].r            // lost the least\n\n  await fence(primary)               // it must not write again\n  await best.query('SELECT pg_promote()')\n  for (const { r } of alive.slice(1)) {\n    await r.follow(best)             // new primary_conninfo\n  }\n  await pointName('db-primary', best)\n  primary = best\n  replicas = alive.slice(1).map((a) => a.r)\n}"
+    },
+    "steps": [
+      {
+        "title": "Three logs, three lengths",
+        "text": "Replication is asynchronous, so the primary confirms an order before any replica has it. Right now replica 1 has received up to #1002 and replica 2 up to #1001. Order #1003 is on the primary only.",
+        "set": {
+          "tool": [
+            {
+              "id": "t-miss",
+              "text": "misses",
+              "sub": "0"
+            },
+            {
+              "id": "t-p",
+              "text": "10.0.3.10",
+              "sub": "primary"
+            },
+            {
+              "id": "t-r1",
+              "text": "replica1",
+              "sub": "replica"
+            },
+            {
+              "id": "t-r2",
+              "text": "replica2",
+              "sub": "replica"
+            },
+            {
+              "id": "t-name",
+              "text": "db-primary",
+              "sub": "10.0.3.10"
+            }
+          ],
+          "p": [
+            {
+              "id": "o1",
+              "text": "#1001",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "o2",
+              "text": "#1002",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "o3",
+              "text": "#1003",
+              "sub": "0/3000410"
+            }
+          ],
+          "r1": [
+            {
+              "id": "o1",
+              "text": "#1001",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "o2",
+              "text": "#1002",
+              "sub": "0/30002D8"
+            }
+          ],
+          "r2": [
+            {
+              "id": "o1",
+              "text": "#1001",
+              "sub": "0/3000148"
+            }
+          ]
+        },
+        "hi": [
+          "o3"
+        ],
+        "line": 5
+      },
+      {
+        "title": "12:00:07: the primary dies",
+        "text": "The primary's disk fails. The tool's next check cannot connect, so `misses` becomes 1. That is not yet proof: one dropped packet looks exactly the same from here.",
+        "set": {
+          "tool": [
+            {
+              "id": "t-miss",
+              "text": "misses",
+              "sub": "1"
+            },
+            {
+              "id": "t-p",
+              "text": "10.0.3.10",
+              "sub": "no answer"
+            },
+            {
+              "id": "t-r1",
+              "text": "replica1",
+              "sub": "replica"
+            },
+            {
+              "id": "t-r2",
+              "text": "replica2",
+              "sub": "replica"
+            },
+            {
+              "id": "t-name",
+              "text": "db-primary",
+              "sub": "10.0.3.10"
+            }
+          ]
+        },
+        "hi": [
+          "t-miss"
+        ],
+        "bad": [
+          "t-p"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Three misses in a row",
+        "text": "Two more checks fail, 5 seconds apart. At 3 the tool stops waiting. A lower limit would fail over on a hiccup. A higher one would keep the shop from selling for longer.",
+        "set": {
+          "tool": [
+            {
+              "id": "t-miss",
+              "text": "misses",
+              "sub": "3"
+            },
+            {
+              "id": "t-p",
+              "text": "10.0.3.10",
+              "sub": "no answer"
+            },
+            {
+              "id": "t-r1",
+              "text": "replica1",
+              "sub": "replica"
+            },
+            {
+              "id": "t-r2",
+              "text": "replica2",
+              "sub": "replica"
+            },
+            {
+              "id": "t-name",
+              "text": "db-primary",
+              "sub": "10.0.3.10"
+            }
+          ]
+        },
+        "hi": [
+          "t-miss"
+        ],
+        "line": [
+          6,
+          7
+        ]
+      },
+      {
+        "title": "Ask each replica how far it got",
+        "text": "`pg_last_wal_receive_lsn()` returns the last log position a replica has safely on its disk. Replica 1 answers `0/30002D8`, replica 2 `0/3000148`. A replica that does not answer is left out.",
+        "set": {
+          "tool": [
+            {
+              "id": "t-miss",
+              "text": "misses",
+              "sub": "3"
+            },
+            {
+              "id": "t-p",
+              "text": "10.0.3.10",
+              "sub": "no answer"
+            },
+            {
+              "id": "t-r1",
+              "text": "replica1",
+              "sub": "at 0/30002D8"
+            },
+            {
+              "id": "t-r2",
+              "text": "replica2",
+              "sub": "at 0/3000148"
+            },
+            {
+              "id": "t-name",
+              "text": "db-primary",
+              "sub": "10.0.3.10"
+            }
+          ]
+        },
+        "hi": [
+          "t-r1",
+          "t-r2"
+        ],
+        "line": [
+          14,
+          18
+        ]
+      },
+      {
+        "title": "The one that lost the least",
+        "text": "Sorted by position, replica 1 comes first. Promoting replica 2 would throw away order #1002 as well, and would leave replica 1 ahead of its new primary, unable to follow it.",
+        "set": {
+          "tool": [
+            {
+              "id": "t-miss",
+              "text": "misses",
+              "sub": "3"
+            },
+            {
+              "id": "t-p",
+              "text": "10.0.3.10",
+              "sub": "no answer"
+            },
+            {
+              "id": "t-r1",
+              "text": "replica1",
+              "sub": "best: 0/30002D8"
+            },
+            {
+              "id": "t-r2",
+              "text": "replica2",
+              "sub": "at 0/3000148"
+            },
+            {
+              "id": "t-name",
+              "text": "db-primary",
+              "sub": "10.0.3.10"
+            }
+          ]
+        },
+        "hi": [
+          "t-r1",
+          "r1"
+        ],
+        "line": [
+          20,
+          21
+        ]
+      },
+      {
+        "title": "First make sure the old one stays dead",
+        "text": "Before anyone is promoted, the tool cuts the old primary off: its power, or its network port. If it were only unreachable and still running, the shop would end up with two primaries taking different orders.",
+        "set": {
+          "tool": [
+            {
+              "id": "t-miss",
+              "text": "misses",
+              "sub": "3"
+            },
+            {
+              "id": "t-p",
+              "text": "10.0.3.10",
+              "sub": "fenced off"
+            },
+            {
+              "id": "t-r1",
+              "text": "replica1",
+              "sub": "best: 0/30002D8"
+            },
+            {
+              "id": "t-r2",
+              "text": "replica2",
+              "sub": "at 0/3000148"
+            },
+            {
+              "id": "t-name",
+              "text": "db-primary",
+              "sub": "10.0.3.10"
+            }
+          ]
+        },
+        "hi": [
+          "t-p",
+          "p"
+        ],
+        "line": 23
+      },
+      {
+        "title": "Promote replica 1",
+        "text": "`pg_promote()` tells replica 1 to stop following. It replays the log it already has, then starts taking writes. From here on, its log is the history of the shop.",
+        "set": {
+          "tool": [
+            {
+              "id": "t-miss",
+              "text": "misses",
+              "sub": "3"
+            },
+            {
+              "id": "t-p",
+              "text": "10.0.3.10",
+              "sub": "fenced off"
+            },
+            {
+              "id": "t-r1",
+              "text": "replica1",
+              "sub": "primary"
+            },
+            {
+              "id": "t-r2",
+              "text": "replica2",
+              "sub": "at 0/3000148"
+            },
+            {
+              "id": "t-name",
+              "text": "db-primary",
+              "sub": "10.0.3.10"
+            }
+          ]
+        },
+        "hi": [
+          "t-r1",
+          "r1"
+        ],
+        "line": 24
+      },
+      {
+        "title": "Replica 2 follows the new primary",
+        "text": "Replica 2 is pointed at replica 1 and asks for everything after `0/3000148`. Order #1002 arrives. This only works because replica 2 was behind the one that got promoted.",
+        "set": {
+          "tool": [
+            {
+              "id": "t-miss",
+              "text": "misses",
+              "sub": "3"
+            },
+            {
+              "id": "t-p",
+              "text": "10.0.3.10",
+              "sub": "fenced off"
+            },
+            {
+              "id": "t-r1",
+              "text": "replica1",
+              "sub": "primary"
+            },
+            {
+              "id": "t-r2",
+              "text": "replica2",
+              "sub": "follows replica1"
+            },
+            {
+              "id": "t-name",
+              "text": "db-primary",
+              "sub": "10.0.3.10"
+            }
+          ],
+          "r2": [
+            {
+              "id": "o1",
+              "text": "#1001",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "o2",
+              "text": "#1002",
+              "sub": "0/30002D8"
+            }
+          ]
+        },
+        "hi": [
+          "o2"
+        ],
+        "line": [
+          25,
+          27
+        ]
+      },
+      {
+        "title": "Move the name: orders flow again",
+        "text": "The app writes to the name `db-primary`, which now leads to `10.0.3.11`. Order #1004 is saved on the new primary and streams to replica 2. The shop could not sell for about 16 seconds.",
+        "set": {
+          "tool": [
+            {
+              "id": "t-miss",
+              "text": "misses",
+              "sub": "0"
+            },
+            {
+              "id": "t-p",
+              "text": "10.0.3.10",
+              "sub": "fenced off"
+            },
+            {
+              "id": "t-r1",
+              "text": "replica1",
+              "sub": "primary"
+            },
+            {
+              "id": "t-r2",
+              "text": "replica2",
+              "sub": "follows replica1"
+            },
+            {
+              "id": "t-name",
+              "text": "db-primary",
+              "sub": "10.0.3.11"
+            }
+          ],
+          "r1": [
+            {
+              "id": "o1",
+              "text": "#1001",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "o2",
+              "text": "#1002",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "o4",
+              "text": "#1004",
+              "sub": "new primary"
+            }
+          ],
+          "r2": [
+            {
+              "id": "o1",
+              "text": "#1001",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "o2",
+              "text": "#1002",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "o4",
+              "text": "#1004",
+              "sub": "new primary"
+            }
+          ]
+        },
+        "hi": [
+          "t-name",
+          "o4"
+        ],
+        "line": [
+          28,
+          30
+        ]
+      },
+      {
+        "title": "Order #1003 is gone",
+        "text": "The customer got a confirmation, but #1003 never left the old primary, and that log is no longer the history of the shop. This is the price of asynchronous replication. The old machine may only return as a replica, rebuilt from the new primary.",
+        "bad": [
+          "o3"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "pg-four-positions",
+    "part": "r1",
+    "title": "Inside PostgreSQL: four positions per replica",
+    "summary": "How a PostgreSQL replica's walreceiver writes, flushes and reports WAL, and what the four LSN columns of pg_stat_replication on the primary mean.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "stat",
+        "kind": "table",
+        "label": "Primary: pg_stat_replication, replica1",
+        "cols": [
+          "column",
+          "lsn"
+        ]
+      },
+      {
+        "id": "rep",
+        "kind": "vars",
+        "label": "Replica 1: walreceiver positions"
+      },
+      {
+        "id": "wal",
+        "kind": "list",
+        "label": "Replica 1: WAL records",
+        "ends": [
+          "older",
+          "newer"
+        ]
+      }
+    ],
+    "code": {
+      "title": "walreceiver, in short",
+      "lang": "ts",
+      "text": "// on the replica: the walreceiver process\nwhile (streaming) {\n  const msg = await conn.receive()\n  if (msg.type === 'WALData') {\n    writeWal(msg.data)            // pg_pwrite, no fsync yet\n    written = msg.end\n  }\n  if (flushed < written) {\n    fsync(walFile)\n    flushed = written\n    wakeupRecovery()              // startup process replays\n  }\n  sendReply({ write: written,      // standby status update\n    flush: flushed, apply: replayed })\n}\n\n// on the primary, in pg_stat_replication:\n//   sent_lsn    what the walsender has sent\n//   write_lsn   reply.write\n//   flush_lsn   reply.flush\n//   replay_lsn  reply.apply"
+    },
+    "real": {
+      "label": "postgres/src/backend/replication/walreceiver.c",
+      "url": "https://github.com/postgres/postgres/blob/master/src/backend/replication/walreceiver.c",
+      "text": "XLogWalRcvWrite() writes received WAL, XLogWalRcvFlush() fsyncs it and wakes the startup process to replay it, and XLogWalRcvSendReply() sends the write, flush and apply positions back to the primary."
+    },
+    "steps": [
+      {
+        "title": "Caught up at 0/3000148",
+        "text": "Replica 1 has everything up to order #1001. On the primary, all four columns of `pg_stat_replication` for it show the same position.",
+        "set": {
+          "stat": [
+            {
+              "id": "s-sent",
+              "text": "sent_lsn",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "s-write",
+              "text": "write_lsn",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "s-flush",
+              "text": "flush_lsn",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "s-replay",
+              "text": "replay_lsn",
+              "sub": "0/3000148"
+            }
+          ],
+          "rep": [
+            {
+              "id": "v-w",
+              "text": "written",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "v-f",
+              "text": "flushed",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "v-r",
+              "text": "replayed",
+              "sub": "0/3000148"
+            }
+          ],
+          "wal": [
+            {
+              "id": "rec1",
+              "text": "#1001, ends 0/3000148",
+              "sub": "on disk, replayed"
+            }
+          ]
+        },
+        "hi": [
+          "s-sent",
+          "s-write",
+          "s-flush",
+          "s-replay"
+        ],
+        "line": 2
+      },
+      {
+        "title": "The primary sends order #1002",
+        "text": "Order #1002 is committed and its WAL runs to `0/30002D8`. The walsender streams it, and `sent_lsn` moves first. The other three wait for news from the replica.",
+        "set": {
+          "stat": [
+            {
+              "id": "s-sent",
+              "text": "sent_lsn",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "s-write",
+              "text": "write_lsn",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "s-flush",
+              "text": "flush_lsn",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "s-replay",
+              "text": "replay_lsn",
+              "sub": "0/3000148"
+            }
+          ]
+        },
+        "hi": [
+          "s-sent"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Written, not yet safe",
+        "text": "The walreceiver writes the bytes to its WAL file with `pg_pwrite`. They sit in the operating system's memory. A power cut now could still lose them.",
+        "set": {
+          "rep": [
+            {
+              "id": "v-w",
+              "text": "written",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "v-f",
+              "text": "flushed",
+              "sub": "0/3000148"
+            },
+            {
+              "id": "v-r",
+              "text": "replayed",
+              "sub": "0/3000148"
+            }
+          ],
+          "wal": [
+            {
+              "id": "rec1",
+              "text": "#1001, ends 0/3000148",
+              "sub": "on disk, replayed"
+            },
+            {
+              "id": "rec2",
+              "text": "#1002, ends 0/30002D8",
+              "sub": "written, not flushed"
+            }
+          ]
+        },
+        "hi": [
+          "v-w",
+          "rec2"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "Flushed to disk",
+        "text": "`fsync` forces the file onto the disk. Now order #1002 survives a crash of the replica. But no query on the replica can see it yet.",
+        "set": {
+          "rep": [
+            {
+              "id": "v-w",
+              "text": "written",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "v-f",
+              "text": "flushed",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "v-r",
+              "text": "replayed",
+              "sub": "0/3000148"
+            }
+          ],
+          "wal": [
+            {
+              "id": "rec1",
+              "text": "#1001, ends 0/3000148",
+              "sub": "on disk, replayed"
+            },
+            {
+              "id": "rec2",
+              "text": "#1002, ends 0/30002D8",
+              "sub": "on disk, not replayed"
+            }
+          ]
+        },
+        "hi": [
+          "v-f",
+          "rec2"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "Another process replays it",
+        "text": "The walreceiver only copies WAL. It wakes the **startup process**, which applies the record to the data files. Once replayed, order #1002 shows up in a `SELECT` on the replica.",
+        "set": {
+          "rep": [
+            {
+              "id": "v-w",
+              "text": "written",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "v-f",
+              "text": "flushed",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "v-r",
+              "text": "replayed",
+              "sub": "0/30002D8"
+            }
+          ],
+          "wal": [
+            {
+              "id": "rec1",
+              "text": "#1001, ends 0/3000148",
+              "sub": "on disk, replayed"
+            },
+            {
+              "id": "rec2",
+              "text": "#1002, ends 0/30002D8",
+              "sub": "on disk, replayed"
+            }
+          ]
+        },
+        "hi": [
+          "v-r",
+          "rec2"
+        ],
+        "line": 11
+      },
+      {
+        "title": "Report back to the primary",
+        "text": "The replica sends a standby status update holding its write, flush and apply positions. The primary copies them into `write_lsn`, `flush_lsn` and `replay_lsn`.",
+        "set": {
+          "stat": [
+            {
+              "id": "s-sent",
+              "text": "sent_lsn",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "s-write",
+              "text": "write_lsn",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "s-flush",
+              "text": "flush_lsn",
+              "sub": "0/30002D8"
+            },
+            {
+              "id": "s-replay",
+              "text": "replay_lsn",
+              "sub": "0/30002D8"
+            }
+          ]
+        },
+        "hi": [
+          "s-write",
+          "s-flush",
+          "s-replay"
+        ],
+        "line": [
+          13,
+          14
+        ]
+      },
+      {
+        "title": "How often it reports",
+        "text": "A reply goes out when the write or flush position changes, and at least every `wal_receiver_status_interval`, 10 s by default. So the apply position on the primary can trail the truth a little.",
+        "hi": [
+          "s-replay"
+        ],
+        "line": 13
+      },
+      {
+        "title": "Which column a commit waits for",
+        "text": "A synchronous standby makes commits wait. `synchronous_commit = remote_write` waits for the write, `on` for the flush, and `remote_apply` for the replay. Each level is one column further down.",
+        "hi": [
+          "s-write",
+          "s-flush",
+          "s-replay"
+        ],
+        "line": [
+          19,
+          21
+        ]
+      }
+    ]
+  },
+  {
+    "id": "pg-sync-commit",
+    "part": "primary",
+    "title": "Inside PostgreSQL: a commit waits for a replica",
+    "summary": "With synchronous replication a commit sleeps in a queue ordered by log position until a replica reports it has flushed that far, and it sleeps on if none does.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "pos",
+        "kind": "vars",
+        "label": "Primary: what the replicas have flushed"
+      },
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "SyncRepQueue: commits waiting, lowest LSN first",
+        "ends": [
+          "head",
+          "tail"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "done",
+        "kind": "list",
+        "label": "Commits answered to the app"
+      }
+    ],
+    "code": {
+      "title": "syncrep.c, in short",
+      "lang": "ts",
+      "text": "// a backend, after flushing its own commit record\nfunction syncRepWaitForLSN(lsn) {\n  if (!syncStandbysDefined) return     // async: no wait\n  if (lsn <= released) return          // already confirmed\n  me.waitLSN = lsn\n  me.state = WAITING\n  queueInsert(me)                      // kept sorted by LSN\n  while (me.state !== WAIT_COMPLETE) {\n    waitLatch()                        // sleep, no timeout\n  }\n}\n\n// a walsender, each time its standby reports\nfunction syncRepReleaseWaiters() {\n  const flush = nthLatest(flushPositions, numSync) // ANY 1\n  if (released < flush) {\n    released = flush\n    wakeQueue()\n  }\n}\n\nfunction wakeQueue() {\n  for (const proc of queue) {          // from the head\n    if (released < proc.waitLSN) return  // the rest wait on\n    queue.remove(proc)\n    proc.state = WAIT_COMPLETE\n    setLatch(proc)                     // wake it up\n  }\n}"
+    },
+    "real": {
+      "label": "postgres/src/backend/replication/syncrep.c",
+      "url": "https://github.com/postgres/postgres/blob/master/src/backend/replication/syncrep.c",
+      "text": "SyncRepWaitForLSN() puts the committing backend in a queue ordered by LSN and waits with no timeout. SyncRepReleaseWaiters() runs in a walsender when a standby replies; SyncRepWakeQueue() wakes waiters from the head up to the confirmed LSN."
+    },
+    "steps": [
+      {
+        "title": "One replica must confirm each commit",
+        "text": "This primary runs with `synchronous_standby_names = 'ANY 1 (replica1, replica2)'`. A commit is answered only when at least one of the two reports the commit's WAL flushed to its disk. Both are caught up at `0/3000410`.",
+        "set": {
+          "pos": [
+            {
+              "id": "s-r1",
+              "text": "replica1 flush",
+              "sub": "0/3000410"
+            },
+            {
+              "id": "s-r2",
+              "text": "replica2 flush",
+              "sub": "0/3000410"
+            },
+            {
+              "id": "s-rel",
+              "text": "released up to",
+              "sub": "0/3000410"
+            }
+          ],
+          "queue": [],
+          "done": []
+        },
+        "hi": [
+          "s-rel"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Order #1004: saved here, not yet answered",
+        "text": "The backend writes the commit record and flushes it to the primary's own disk, ending at `0/3000548`. Then it calls `SyncRepWaitForLSN`. No replica has confirmed that far, so it joins the queue and sleeps.",
+        "set": {
+          "queue": [
+            {
+              "id": "c4",
+              "text": "#1004",
+              "sub": "waits for 0/3000548"
+            }
+          ]
+        },
+        "hi": [
+          "c4"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "Two more commits queue up behind",
+        "text": "Orders #1005 and #1006 commit on other connections. Each joins the queue in order of its position, lowest at the head. A waiting backend sleeps on a latch, with no timeout.",
+        "set": {
+          "queue": [
+            {
+              "id": "c4",
+              "text": "#1004",
+              "sub": "waits for 0/3000548"
+            },
+            {
+              "id": "c5",
+              "text": "#1005",
+              "sub": "waits for 0/3000680"
+            },
+            {
+              "id": "c6",
+              "text": "#1006",
+              "sub": "waits for 0/30007B8"
+            }
+          ]
+        },
+        "hi": [
+          "c5",
+          "c6"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "Replica 1 reports its flush position",
+        "text": "Replica 1 has flushed up to `0/3000680`. Its walsender on the primary takes the reply. With `ANY 1`, the position that counts is the furthest that any one replica has flushed: `0/3000680`.",
+        "set": {
+          "pos": [
+            {
+              "id": "s-r1",
+              "text": "replica1 flush",
+              "sub": "0/3000680"
+            },
+            {
+              "id": "s-r2",
+              "text": "replica2 flush",
+              "sub": "0/3000410"
+            },
+            {
+              "id": "s-rel",
+              "text": "released up to",
+              "sub": "0/3000680"
+            }
+          ]
+        },
+        "hi": [
+          "s-r1",
+          "s-rel"
+        ],
+        "line": [
+          15,
+          17
+        ]
+      },
+      {
+        "title": "Wake the queue from the head",
+        "text": "`SyncRepWakeQueue` walks from the head. #1004 and #1005 are at or below the released position, so they are removed and woken, and each backend answers its app. #1006 is beyond it, and the walk stops there.",
+        "set": {
+          "queue": [
+            {
+              "id": "c6",
+              "text": "#1006",
+              "sub": "waits for 0/30007B8"
+            }
+          ],
+          "done": [
+            {
+              "id": "c4",
+              "text": "#1004",
+              "sub": "answered"
+            },
+            {
+              "id": "c5",
+              "text": "#1005",
+              "sub": "answered"
+            }
+          ]
+        },
+        "hi": [
+          "c4",
+          "c5"
+        ],
+        "line": [
+          23,
+          27
+        ]
+      },
+      {
+        "title": "Any one replica is enough",
+        "text": "Next it is replica 2 that reports, and it is ahead: `0/30007B8`. One confirmation is all `ANY 1` asks for, so #1006 is released. Because the queue is sorted, a reply never has to look at every waiter.",
+        "set": {
+          "pos": [
+            {
+              "id": "s-r1",
+              "text": "replica1 flush",
+              "sub": "0/3000680"
+            },
+            {
+              "id": "s-r2",
+              "text": "replica2 flush",
+              "sub": "0/30007B8"
+            },
+            {
+              "id": "s-rel",
+              "text": "released up to",
+              "sub": "0/30007B8"
+            }
+          ],
+          "queue": [],
+          "done": [
+            {
+              "id": "c4",
+              "text": "#1004",
+              "sub": "answered"
+            },
+            {
+              "id": "c5",
+              "text": "#1005",
+              "sub": "answered"
+            },
+            {
+              "id": "c6",
+              "text": "#1006",
+              "sub": "answered"
+            }
+          ]
+        },
+        "hi": [
+          "s-r2",
+          "c6"
+        ],
+        "line": [
+          16,
+          18
+        ]
+      },
+      {
+        "title": "Both replicas drop off the network",
+        "text": "A switch fails and neither replica can be reached. Order #1007 commits and is flushed locally at `0/30008F0`. It joins the queue like any other commit. No reply is coming.",
+        "set": {
+          "pos": [
+            {
+              "id": "s-r1",
+              "text": "replica1 flush",
+              "sub": "no connection"
+            },
+            {
+              "id": "s-r2",
+              "text": "replica2 flush",
+              "sub": "no connection"
+            },
+            {
+              "id": "s-rel",
+              "text": "released up to",
+              "sub": "0/30007B8"
+            }
+          ],
+          "queue": [
+            {
+              "id": "c7",
+              "text": "#1007",
+              "sub": "waits for 0/30008F0"
+            }
+          ]
+        },
+        "hi": [
+          "c7"
+        ],
+        "bad": [
+          "s-r1",
+          "s-r2"
+        ],
+        "line": [
+          5,
+          7
+        ]
+      },
+      {
+        "title": "The commit hangs, and it is not undone",
+        "text": "`waitLatch()` has no timeout, so the customer's request hangs until the app gives up. The order is already committed on the primary. Cancel the wait, and PostgreSQL warns that the transaction has committed locally but might not have been replicated.",
+        "bad": [
+          "c7"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "Replica 1 reconnects: the queue drains",
+        "text": "The switch is replaced. Replica 1 reconnects, receives the WAL it missed and reports `0/30008F0`. #1007 is woken, minutes late. Had no replica come back, an admin would have to shorten `synchronous_standby_names` and reload.",
+        "set": {
+          "pos": [
+            {
+              "id": "s-r1",
+              "text": "replica1 flush",
+              "sub": "0/30008F0"
+            },
+            {
+              "id": "s-r2",
+              "text": "replica2 flush",
+              "sub": "no connection"
+            },
+            {
+              "id": "s-rel",
+              "text": "released up to",
+              "sub": "0/30008F0"
+            }
+          ],
+          "queue": [],
+          "done": [
+            {
+              "id": "c4",
+              "text": "#1004",
+              "sub": "answered"
+            },
+            {
+              "id": "c5",
+              "text": "#1005",
+              "sub": "answered"
+            },
+            {
+              "id": "c6",
+              "text": "#1006",
+              "sub": "answered"
+            },
+            {
+              "id": "c7",
+              "text": "#1007",
+              "sub": "answered late"
+            }
+          ]
+        },
+        "hi": [
+          "s-r1",
+          "c7"
+        ],
+        "line": [
+          16,
+          18
+        ]
+      },
+      {
+        "title": "What the wait buys",
+        "text": "Every answered order is on two disks, so losing the primary loses none of them. The cost: each commit waits for a trip to a replica and a flush there, and with no replica in reach, writes stop.",
+        "hi": [
+          "done"
+        ]
+      }
+    ]
+  }
+]

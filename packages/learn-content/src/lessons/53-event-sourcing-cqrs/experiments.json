@@ -1,0 +1,211 @@
+[
+ {
+  "do": [
+   "Watch it run for a few seconds: nothing to change yet."
+  ],
+  "watch": [
+   "Events appended / s",
+   "Events read per load",
+   "Projection lag",
+   "Stale reads"
+  ],
+  "see": [
+   "Each checkout goes from **SHOPPERS** to the **COMMAND HANDLER**, which reads the product's stream from the **EVENT STORE** and appends one pink `StockReserved` event.",
+   "A green `201` goes back, and the page then reads the product through the **QUERY API**. The answer comes from the **STOCK VIEW**, never from the event store.",
+   "Blue batches carry each new event through the **PROJECTORS** into the **STOCK VIEW** and the **SEARCH VIEW**. **Projection lag** on both is about 1 s.",
+   "**Events appended / s** on the **EVENT STORE** is about 3, and **Events read per load** on the **COMMAND HANDLER** stays under 100.",
+   "**Stale reads** on the **QUERY API** stays at 0%."
+  ],
+  "why": "Nothing stores the stock as a number. A product's stock is what its events add up to, and the two views are copies built from those events. The page reads its own checkout about 2 s after the append, and by then the projector has already applied it.",
+  "idea": "Overview",
+  "wait": 15,
+  "expect": [
+   {
+    "stat": "Events appended / s",
+    "goes": "above",
+    "value": 1.5
+   },
+   {
+    "stat": "Events read per load",
+    "goes": "below",
+    "value": 110
+   },
+   {
+    "stat": "Projection lag",
+    "node": "pg",
+    "goes": "above",
+    "value": 0.6
+   },
+   {
+    "stat": "Projection lag",
+    "node": "pg",
+    "goes": "below",
+    "value": 1.6
+   },
+   {
+    "stat": "Stale reads",
+    "goes": "zero"
+   },
+   {
+    "stat": "Oversold",
+    "goes": "zero"
+   }
+  ]
+ },
+ {
+  "do": [
+   "Set **Snapshot every** to Never."
+  ],
+  "watch": [
+   "Events read per load",
+   "Replay time"
+  ],
+  "see": [
+   "Each load on the **COMMAND HANDLER** now replays the whole stream from event 0: **Events read per load** jumps from about 50 to about 800. Most checkouts are for the kettle, whose stream has more than 1,100 events.",
+   "**Replay time** climbs from about 1.5 ms to about 16 ms, and creeps up as the streams grow.",
+   "Nothing else changes: the same events are appended, and the views are the same."
+  ],
+  "why": "Without a snapshot, the only way to know the stock is to replay every event the product ever had. A snapshot is the state at one version, saved so a load can start there and read only the events after it. It is a cache: delete it and the next load simply replays more.",
+  "then": "Set it back to 100 events. The next load of each long stream writes a blue snapshot, and **Events read per load** drops back under 100.",
+  "idea": "Replay and snapshots",
+  "wait": 15,
+  "expect": [
+   {
+    "stat": "Events read per load",
+    "goes": "up"
+   },
+   {
+    "stat": "Events read per load",
+    "goes": "above",
+    "value": 300
+   },
+   {
+    "stat": "Replay time",
+    "goes": "up"
+   },
+   {
+    "stat": "Replay time",
+    "goes": "above",
+    "value": 8
+   }
+  ]
+ },
+ {
+  "do": [
+   "Set **Concurrent writers** to Any handler, no version check.",
+   "Drag **Checkouts per second** to 6."
+  ],
+  "watch": [
+   "Version conflicts / s",
+   "Oversold",
+   "Events appended / s"
+  ],
+  "see": [
+   "With the check, **Version conflicts / s** on the **COMMAND HANDLER** showed a conflict every second or two: an orange append, refused, then a reload. Now it falls to 0.",
+   "**Oversold** climbs every few seconds: two handlers both saw the last kettle, both appended `StockReserved`, and the stream went below 0.",
+   "**Events appended / s** on the **EVENT STORE** rises to about 6."
+  ],
+  "why": "The expected version is optimistic concurrency. An append says which version of the stream it was decided on, and the store refuses it if the stream has moved on since. Without the check, two decisions made on the same old state are both saved, and a rule such as never sell what is not in stock is broken.",
+  "then": "Set it back to Any handler, expected version, and **Oversold** stops. Or try One writer per product: each product's commands go to one owner that keeps the stream's state in memory, so **Version conflicts / s** and **Events read per load** both fall to 0.",
+  "idea": "Expected version",
+  "wait": 25,
+  "expect": [
+   {
+    "stat": "Oversold",
+    "goes": "up"
+   },
+   {
+    "stat": "Version conflicts / s",
+    "goes": "zero"
+   },
+   {
+    "stat": "Events appended / s",
+    "goes": "up"
+   }
+  ]
+ },
+ {
+  "do": [
+   "Drag **Projector speed** to 2 events/s."
+  ],
+  "watch": [
+   "Behind by",
+   "Projection lag",
+   "Stale reads",
+   "Events appended / s"
+  ],
+  "see": [
+   "Events arrive at about 3 a second, and each projection applies only 2: **Behind by** on the **STOCK VIEW** and the **SEARCH VIEW** climbs by about 1 a second.",
+   "**Projection lag** climbs past 5 s, and keeps climbing.",
+   "**Stale reads** on the **QUERY API** goes to 100%: the page reads its product before the projector has applied the event it just wrote, and shows the old stock.",
+   "Checkouts still succeed: **Events appended / s** stays at about 3 a second. The write side never waits for the read side."
+  ],
+  "why": "The views are updated after the append, not in the same transaction, so they are eventually consistent. Normally the gap is about a second and nobody notices. When the projector falls behind, every view is only as new as its checkpoint.",
+  "then": "Drag it back to 20 events/s: the projector reads on from its checkpoint, nothing was lost, and **Behind by** is back near 3 within a few seconds.",
+  "idea": "Projection lag",
+  "wait": 20,
+  "expect": [
+   {
+    "stat": "Behind by",
+    "node": "pg",
+    "goes": "up"
+   },
+   {
+    "stat": "Behind by",
+    "node": "pg",
+    "goes": "above",
+    "value": 15
+   },
+   {
+    "stat": "Projection lag",
+    "node": "pg",
+    "goes": "above",
+    "value": 5
+   },
+   {
+    "stat": "Stale reads",
+    "goes": "above",
+    "value": 50
+   },
+   {
+    "stat": "Events appended / s",
+    "goes": "above",
+    "value": 1.5
+   }
+  ]
+ },
+ {
+  "do": [
+   "Turn on **Rebuild search view**."
+  ],
+  "watch": [
+   "Rebuild progress",
+   "Replayed / s",
+   "Failed queries / s"
+  ],
+  "see": [
+   "A second projection starts at position 0 of `$all` and replays all 34,000 events into a new index, `products_v2`, in batches of 500: **Replayed / s** on the **PROJECTORS** shows about 2,000.",
+   "**Rebuild progress** on the **SEARCH VIEW** climbs to 100% in about 17 seconds.",
+   "Searches are answered from `products_v1` all the while: **Failed queries / s** on the **QUERY API** stays at 0. Once `products_v2` has caught up, the alias moves to it."
+  ],
+  "why": "The events are the source of truth and the views are derived from them, so a view can be thrown away and built again from history, in a new shape or with a bug fixed. A brand-new projection is built the same way. Building it beside the old one and then moving an alias keeps search working the whole time.",
+  "then": "Run the aliases command in the terminal to see which index `products` points at. Turn the toggle off and on to rebuild again.",
+  "idea": "Rebuilding a projection",
+  "wait": 25,
+  "expect": [
+   {
+    "stat": "Rebuild progress",
+    "goes": "up"
+   },
+   {
+    "stat": "Rebuild progress",
+    "goes": "above",
+    "value": 99
+   },
+   {
+    "stat": "Failed queries / s",
+    "goes": "zero"
+   }
+  ]
+ }
+]

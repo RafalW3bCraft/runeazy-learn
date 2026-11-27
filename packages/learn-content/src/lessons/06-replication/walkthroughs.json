@@ -1,0 +1,2708 @@
+[
+  {
+    "id": "one-writes-many-read",
+    "title": "One database takes writes, copies serve reads",
+    "summary": "Follow an order into the primary, watch the change stream to two replicas, and see reads served from the copies.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "**Replication** means keeping the same database on several machines. One machine, the **primary**, takes every write. The others, the **replicas**, receive a copy of each change and answer reads.\n\nIn this example you follow one order into PostgreSQL, watch the change travel to two replicas, and see why a replica refuses to be written to.",
+      "facts": [
+        [
+          "Database",
+          "PostgreSQL, streaming replication"
+        ],
+        [
+          "Primary",
+          "10.0.3.10 (takes every write)"
+        ],
+        [
+          "Replicas",
+          "10.0.3.11 and 10.0.3.12 (read-only)"
+        ],
+        [
+          "Mode",
+          "asynchronous (the default)"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A change goes to the main database (the primary)",
+        "subtitle": "One machine owns every change",
+        "show": [
+          "client",
+          "app",
+          "primary"
+        ],
+        "text": "A customer on **shop.example.com** places an order. The app server turns that into an `INSERT` and sends it to one PostgreSQL machine: the **primary**.\n\nBefore the primary answers, it writes the change to a file called the **write-ahead log** (WAL): a running diary of every change, in order. Only when that entry is safely on disk does it tell the app the order is saved.\n\nEach position in the diary has an address, the **LSN** (log sequence number). After this order the primary is at `0/3000148`. Remember the WAL: replication is nothing more than sending this diary to other machines.",
+        "facts": [
+          [
+            "Order",
+            "#1001, user 42, 59.00"
+          ],
+          [
+            "Written to",
+            "primary, 10.0.3.10"
+          ],
+          [
+            "WAL position (LSN)",
+            "0/3000148"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → app: POST /orders (place an order)"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → primary: INSERT the new order"
+          },
+          {
+            "path": [
+              "primary",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Primary → app: INSERT 0 1 (one row saved)"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "App → customer: 201 Created"
+          }
+        ],
+        "artefact": {
+          "title": "psql -h 10.0.3.10 shop   (the primary)",
+          "text": "shop=> INSERT INTO orders (user_id, total_cents) VALUES (42, 5900);\nINSERT 0 1\nshop=> SELECT pg_current_wal_lsn();\n pg_current_wal_lsn\n--------------------\n 0/3000148\n(1 row)"
+        },
+        "callouts": {
+          "primary": "writes the change to its WAL, then answers"
+        }
+      },
+      {
+        "title": "Two copies (replicas) connect to the primary",
+        "subtitle": "Each one asks for the primary's log of changes",
+        "show": [
+          "r1",
+          "r2"
+        ],
+        "focus": [
+          "primary",
+          "r1",
+          "r2"
+        ],
+        "text": "Now add two more PostgreSQL machines. Each starts as a full copy of the primary (taken with `pg_basebackup`) and runs in a special mode: it is a **replica**, also called a standby.\n\nTwo things make a machine a replica. An empty file named `standby.signal` in its data directory tells PostgreSQL to keep following another server instead of accepting writes. And one setting, `primary_conninfo`, says where that server is.\n\nNotice the direction: **the replica calls the primary**, not the other way round. It connects, says how far it has got, and asks for everything after that.",
+        "facts": [
+          [
+            "replica1",
+            "10.0.3.11"
+          ],
+          [
+            "replica2",
+            "10.0.3.12"
+          ],
+          [
+            "Marker file",
+            "standby.signal"
+          ],
+          [
+            "Setting",
+            "primary_conninfo"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "r1",
+              "primary"
+            ],
+            "label": "START_REPLICATION",
+            "kind": "internal",
+            "info": "Replica 1 → primary: connect and ask for the WAL stream"
+          },
+          {
+            "path": [
+              "r2",
+              "primary"
+            ],
+            "label": "START_REPLICATION",
+            "kind": "internal",
+            "info": "Replica 2 → primary: connect and ask for the WAL stream"
+          }
+        ],
+        "artefact": {
+          "title": "replica1: postgresql.conf",
+          "text": "# An empty file named standby.signal sits in the data directory.\n# It makes this server start as a replica.\n\nprimary_conninfo = 'host=10.0.3.10 user=replicator application_name=replica1'\nhot_standby = on        # answer read-only queries (the default)"
+        },
+        "callouts": {
+          "r1": "calls the primary and asks for its WAL"
+        }
+      },
+      {
+        "title": "The primary streams every change",
+        "subtitle": "Answer the app first, copy afterwards",
+        "text": "A second order arrives. Watch the order of the messages.\n\nThe primary saves the order, writes it to its WAL and **answers the app straight away**. Only then does the new piece of WAL travel to the replicas, which replay it and end up with the same row.\n\nThis is **asynchronous replication**, PostgreSQL's default: the primary does not wait for the copies. Writes stay fast, and a slow replica cannot hold up a customer. The price is a short moment in which the primary knows something the replicas do not. The other two examples are about that moment.",
+        "facts": [
+          [
+            "Order",
+            "#1002"
+          ],
+          [
+            "Primary answered after",
+            "3 ms"
+          ],
+          [
+            "Replicas had it after",
+            "about 15 ms"
+          ],
+          [
+            "sync_state",
+            "async"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → app: POST /orders"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → primary: INSERT order #1002"
+          },
+          {
+            "path": [
+              "primary",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Primary → app: saved (the replicas do not have it yet)"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "App → customer: 201 Created"
+          },
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL up to 0/30002D8",
+            "kind": "internal",
+            "info": "Primary → replica 1: the new WAL (order #1002)"
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL up to 0/30002D8",
+            "kind": "internal",
+            "info": "Primary → replica 2: the new WAL (order #1002)"
+          }
+        ],
+        "artefact": {
+          "title": "psql on the primary",
+          "text": "shop=# SELECT application_name, state, sync_state, replay_lag\nshop-#   FROM pg_stat_replication;\n application_name |   state   | sync_state |   replay_lag\n------------------+-----------+------------+-----------------\n replica1         | streaming | async      | 00:00:00.012034\n replica2         | streaming | async      | 00:00:00.015120\n(2 rows)"
+        },
+        "callouts": {
+          "primary": "answers first, then streams the WAL"
+        }
+      },
+      {
+        "title": "Reads go to the replicas",
+        "subtitle": "The copies do the heavy lifting",
+        "focus": [
+          "client",
+          "app",
+          "r1",
+          "r2"
+        ],
+        "text": "Most of what a shop does is reading: product pages, search, order history. Here 95 of every 100 queries are reads.\n\nA replica can answer any `SELECT`, so the app keeps two lists: one address for writes, and a pool of replicas for reads. It sends each read to the next replica in turn.\n\nPostgreSQL does not do this routing for you. **The app decides** which machine gets which query. The primary is now left with the 5% that only it can do.",
+        "facts": [
+          [
+            "Traffic",
+            "95% reads, 5% writes"
+          ],
+          [
+            "Reads go to",
+            "replica1, replica2 in turn"
+          ],
+          [
+            "Primary handles",
+            "writes only"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "r1"
+            ],
+            "label": "SELECT product 42",
+            "kind": "request",
+            "info": "App → replica 1: SELECT the product (a read)"
+          },
+          {
+            "path": [
+              "r1",
+              "app"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Replica 1 → app: 1 row"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App → customer: 200 OK"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "r2"
+            ],
+            "label": "GET /orders/1001",
+            "kind": "request",
+            "info": "Next read → replica 2: the order history"
+          },
+          {
+            "path": [
+              "r2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Replica 2 → app → customer: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "app/db.js",
+          "text": "const { Pool } = require('pg')\n\n// every INSERT, UPDATE and DELETE\nconst writer = new Pool({ host: '10.0.3.10', database: 'shop' })\n\n// every SELECT, taking turns\nconst readers = [\n  new Pool({ host: '10.0.3.11', database: 'shop' }),   // replica1\n  new Pool({ host: '10.0.3.12', database: 'shop' }),   // replica2\n]"
+        },
+        "callouts": {
+          "app": "writes to the primary, reads to a replica"
+        }
+      },
+      {
+        "title": "A replica refuses writes",
+        "subtitle": "Read-only means read-only",
+        "focus": [
+          "app",
+          "r1"
+        ],
+        "text": "What if a bug sends an `INSERT` to a replica? PostgreSQL refuses it.\n\nA replica is in **recovery mode**: its only source of changes is the primary's WAL. If it accepted writes of its own, the copies would drift apart and nobody could say which one is right. So it answers with an error and changes nothing.\n\nYou can ask any PostgreSQL server which role it has: `SELECT pg_is_in_recovery();` returns `t` (true) on a replica and `f` (false) on the primary.",
+        "facts": [
+          [
+            "Sent to",
+            "replica1, by mistake"
+          ],
+          [
+            "Result",
+            "ERROR, nothing written"
+          ],
+          [
+            "pg_is_in_recovery()",
+            "t on a replica, f on the primary"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "r1"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → replica 1: an INSERT sent to the wrong machine"
+          },
+          {
+            "path": [
+              "r1",
+              "app"
+            ],
+            "label": "ERROR: read-only",
+            "kind": "error",
+            "info": "Replica 1 → app: cannot execute INSERT in a read-only transaction"
+          }
+        ],
+        "artefact": {
+          "title": "psql -h 10.0.3.11 shop   (replica1)",
+          "text": "shop=> SELECT pg_is_in_recovery();\n pg_is_in_recovery\n-------------------\n t\n(1 row)\n\nshop=> INSERT INTO orders (user_id, total_cents) VALUES (42, 5900);\nERROR:  cannot execute INSERT in a read-only transaction"
+        },
+        "callouts": {
+          "r1": "read-only: changes come only from the WAL"
+        }
+      },
+      {
+        "title": "What replication gains, and what it costs",
+        "subtitle": "More reads and spare copies, not more writes",
+        "text": "With two replicas the shop can serve about **three times the reads**, and there are **three copies** of the data on three machines. Lose a disk and the orders still exist elsewhere.\n\nWhat you did not get is more room for writes. Every replica has to replay every write, so the write limit is still one machine. (Splitting writes is the next topic, sharding.)\n\nTwo costs are left, and each has its own example. If the primary dies, nothing takes over by itself: see *When the main database dies*. And replicas run a moment behind, so a read can miss a write that has just happened: see *I saved it, where did it go?*",
+        "facts": [
+          [
+            "Reads",
+            "spread over 3 machines"
+          ],
+          [
+            "Writes",
+            "still one machine"
+          ],
+          [
+            "Copies of the data",
+            "3"
+          ],
+          [
+            "Next example",
+            "When the main database dies"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "r1"
+            ],
+            "label": "GET /products/7",
+            "kind": "request",
+            "info": "A read → replica 1"
+          },
+          {
+            "path": [
+              "r1",
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Replica 1 → app → customer: 200 OK"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "primary"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "A write → primary, the only place it can go"
+          },
+          {
+            "path": [
+              "primary",
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Primary → app → customer: 201 Created"
+          },
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 1: the new WAL"
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 2: the new WAL"
+          }
+        ],
+        "callouts": {
+          "primary": "the only place a write can go"
+        }
+      }
+    ]
+  },
+  {
+    "id": "primary-dies",
+    "title": "When the main database dies",
+    "summary": "The primary crashes in the middle of a sale. See what breaks, how a replica is promoted by hand, and which order is lost.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "Every write goes through the primary, so when it dies the shop can no longer take orders. The replicas are alive and hold almost all the data, but **PostgreSQL does not promote one by itself**. A person, or a tool such as Patroni, has to do it.\n\nIn this example the primary crashes right after confirming an order. You see what customers notice, how an operator picks a replica and promotes it, and what asynchronous replication costs at that moment.",
+      "facts": [
+        [
+          "What fails",
+          "the primary, 10.0.3.10"
+        ],
+        [
+          "Replication",
+          "asynchronous"
+        ],
+        [
+          "Who promotes",
+          "an operator, or a tool like Patroni"
+        ],
+        [
+          "Command",
+          "SELECT pg_promote();"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Three orders, three confirmations",
+        "subtitle": "The replicas are a little behind",
+        "show": [
+          "client",
+          "app",
+          "primary",
+          "r1",
+          "r2"
+        ],
+        "text": "It is a busy minute. Orders #1001, #1002 and #1003 arrive one after another, and the primary confirms each one. Follow #1003: the customer gets `201 Created` and sees a thank-you page.\n\nReplication is asynchronous, so the primary confirmed without waiting for the replicas. Replica 1 has replayed up to #1002. Replica 2 is busy with a heavy report and has only got as far as #1001.\n\nPositions in the WAL (LSNs) make this exact: the primary is at `0/3000410`, replica 1 at `0/30002D8`, replica 2 at `0/3000148`. Order #1003 exists **only on the primary**.",
+        "facts": [
+          [
+            "Primary",
+            "0/3000410: has #1001 to #1003"
+          ],
+          [
+            "replica1",
+            "0/30002D8: has #1001 and #1002"
+          ],
+          [
+            "replica2",
+            "0/3000148: has #1001"
+          ]
+        ],
+        "badges": {
+          "primary": "at 0/3000410",
+          "r1": "at 0/30002D8",
+          "r2": "at 0/3000148"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → app: POST /orders (order #1003)"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT order #1003",
+            "kind": "request",
+            "info": "App → primary: INSERT order #1003"
+          },
+          {
+            "path": [
+              "primary",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Primary → app: saved, without waiting for the replicas"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "App → customer: 201 Created, order #1003 confirmed"
+          }
+        ],
+        "artefact": {
+          "title": "psql on the primary, 12:00:07",
+          "text": "shop=# SELECT application_name, sync_state, replay_lsn, replay_lag\nshop-#   FROM pg_stat_replication;\n application_name | sync_state | replay_lsn |   replay_lag\n------------------+------------+------------+-----------------\n replica1         | async      | 0/30002D8  | 00:00:00.048112\n replica2         | async      | 0/3000148  | 00:00:01.402871\n(2 rows)"
+        },
+        "callouts": {
+          "primary": "order #1003 exists only here"
+        }
+      },
+      {
+        "title": "The primary crashes",
+        "subtitle": "40 ms after saying yes to order #1003",
+        "down": [
+          "primary"
+        ],
+        "focus": [
+          "primary",
+          "r1",
+          "r2"
+        ],
+        "text": "The primary's disk fails and its PostgreSQL process dies. The piece of WAL that holds order #1003 never left the machine.\n\nThe replicas notice at once that their stream has stopped, and write it to their logs. Then they do the only thing a replica knows how to do: **try to reconnect, every 5 seconds, forever**.\n\nNeither replica takes over. From where it stands, a replica cannot tell a dead primary from a broken network cable. If it promoted itself on a guess while the primary was in fact alive, the shop would have two primaries accepting different orders. That mess is called **split brain**, and avoiding it is why PostgreSQL waits to be told.",
+        "facts": [
+          [
+            "primary",
+            "down"
+          ],
+          [
+            "Replicas",
+            "alive, read-only, retrying"
+          ],
+          [
+            "Automatic failover",
+            "none in PostgreSQL itself"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "r1",
+              "primary"
+            ],
+            "label": "reconnect",
+            "kind": "internal",
+            "info": "Replica 1 → primary: reconnect, connection refused",
+            "drop": true
+          },
+          {
+            "path": [
+              "r2",
+              "primary"
+            ],
+            "label": "reconnect",
+            "kind": "internal",
+            "info": "Replica 2 → primary: reconnect, connection refused",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "replica1: postgresql.log",
+          "text": "2026-11-13 12:00:07.412 UTC [118] FATAL:  could not receive data from WAL\n    stream: server closed the connection unexpectedly\n2026-11-13 12:00:12.418 UTC [131] FATAL:  could not connect to the primary\n    server: connection to server at \"10.0.3.10\", port 5432 failed:\n    Connection refused"
+        },
+        "callouts": {
+          "primary": "crashed: port 5432 is closed",
+          "r1": "keeps retrying, does not take over"
+        }
+      },
+      {
+        "title": "Orders fail, browsing still works",
+        "subtitle": "Half a shop",
+        "down": [
+          "primary"
+        ],
+        "text": "A customer presses **Buy**. The app sends the `INSERT` to `10.0.3.10` as always, nothing is listening there, and the customer gets an error page.\n\nAnother customer opens a product page. That is a read, it goes to a replica, and it works exactly as before.\n\nSo the shop is half alive: people can look but not buy. Replication gave you **copies that survive**, which is a lot. It did not give you a shop that repairs itself. Until someone acts, every order fails.",
+        "facts": [
+          [
+            "Writes",
+            "fail: 503 for every order"
+          ],
+          [
+            "Reads",
+            "still served by the replicas"
+          ],
+          [
+            "Outage so far",
+            "14 seconds, and counting"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → app: POST /orders"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → primary: connection refused",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "App → customer: 503 Service Unavailable"
+          },
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Another customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "r1"
+            ],
+            "label": "SELECT product 42",
+            "kind": "request",
+            "info": "App → replica 1: a read, works as before"
+          },
+          {
+            "path": [
+              "r1",
+              "app"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Replica 1 → app: 1 row"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App → customer: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "app server log",
+          "text": "12:00:21.031 ERROR POST /orders -> 503 (4 ms)\n    Error: connect ECONNREFUSED 10.0.3.10:5432\n12:00:21.212 INFO  GET /products/42 -> 200 (6 ms) db=10.0.3.11"
+        },
+        "callouts": {
+          "app": "writes fail, reads carry on"
+        }
+      },
+      {
+        "title": "Pick the replica that is furthest ahead",
+        "subtitle": "Compare how much of the change log (WAL) each has applied",
+        "down": [
+          "primary"
+        ],
+        "focus": [
+          "r1",
+          "r2"
+        ],
+        "text": "The on-call engineer is paged and decides to **fail over**: turn one replica into the new primary. Which one?\n\nAsk each replica how far it got. `pg_last_wal_replay_lsn()` returns the last WAL position it has applied. Replica 1 is at `0/30002D8`, replica 2 at `0/3000148`. The higher number holds more of the data, so replica 1 it is.\n\nChoosing replica 2 would throw away order #1002 as well. It would also leave replica 1 *ahead* of its new primary, and then it could not simply follow it.",
+        "facts": [
+          [
+            "replica1 replayed to",
+            "0/30002D8 (chosen)"
+          ],
+          [
+            "replica2 replayed to",
+            "0/3000148"
+          ],
+          [
+            "Old primary was at",
+            "0/3000410 (unreachable)"
+          ]
+        ],
+        "badges": {
+          "r1": "replayed 0/30002D8",
+          "r2": "replayed 0/3000148"
+        },
+        "artefact": {
+          "title": "the operator's terminal",
+          "text": "$ psql -h 10.0.3.11 -Atc \"SELECT pg_last_wal_replay_lsn()\"\n0/30002D8\n$ psql -h 10.0.3.12 -Atc \"SELECT pg_last_wal_replay_lsn()\"\n0/3000148"
+        },
+        "callouts": {
+          "r1": "furthest ahead: promote this one"
+        }
+      },
+      {
+        "title": "Make replica 1 the new primary",
+        "subtitle": "One command promotes it",
+        "down": [
+          "primary"
+        ],
+        "focus": [
+          "client",
+          "app",
+          "r1"
+        ],
+        "text": "The engineer connects to replica 1 and runs `SELECT pg_promote();`. Replica 1 stops following, finishes replaying what it has, and starts a new **timeline** (number 2): PostgreSQL's way of marking that history took a new branch here. A moment later it accepts writes.\n\nThe app still points at the dead address, so its writer address is changed to `10.0.3.11`. (In practice the app uses a name or a floating IP that is moved, so no redeploy is needed.)\n\nOrders work again. The shop could not sell from 12:00:07 to 12:02:04: about **two minutes**, nearly all of it a human being paged and deciding.",
+        "facts": [
+          [
+            "New primary",
+            "replica1, 10.0.3.11"
+          ],
+          [
+            "Timeline",
+            "2"
+          ],
+          [
+            "Writes were down for",
+            "about 2 minutes"
+          ]
+        ],
+        "badges": {
+          "r1": "PRIMARY · timeline 2"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → app: POST /orders"
+          },
+          {
+            "path": [
+              "app",
+              "r1"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → replica 1 (the new primary): INSERT"
+          },
+          {
+            "path": [
+              "r1",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "New primary → app: INSERT 0 1"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "App → customer: 201 Created"
+          }
+        ],
+        "artefact": {
+          "title": "replica1: psql, then postgresql.log",
+          "text": "postgres=# SELECT pg_promote();\n pg_promote\n------------\n t\n(1 row)\n\n2026-11-13 12:02:04.203 UTC [97] LOG:  received promote request\n2026-11-13 12:02:04.215 UTC [97] LOG:  selected new timeline ID: 2\n2026-11-13 12:02:04.301 UTC [95] LOG:  database system is ready to accept\n    connections"
+        },
+        "callouts": {
+          "r1": "promoted: now accepts writes",
+          "app": "writer address is now 10.0.3.11"
+        }
+      },
+      {
+        "title": "Replica 2 follows the new primary",
+        "subtitle": "It was still calling the dead one",
+        "down": [
+          "primary"
+        ],
+        "focus": [
+          "r1",
+          "r2"
+        ],
+        "text": "Replica 2 is still trying to reconnect to `10.0.3.10`. Nobody told it there is a new primary.\n\nThe engineer changes its `primary_conninfo` to point at replica 1 and reloads the configuration. Replica 2 connects, switches to timeline 2, and receives the WAL it was missing, including order #1002.\n\nThis works because replica 2 was *behind* the one that got promoted. That is the second reason to promote the replica that is furthest ahead.",
+        "facts": [
+          [
+            "replica2 now follows",
+            "10.0.3.11"
+          ],
+          [
+            "It catches up on",
+            "order #1002 and everything after"
+          ],
+          [
+            "Copies of the data",
+            "2 (there were 3)"
+          ]
+        ],
+        "badges": {
+          "r1": "PRIMARY · timeline 2",
+          "r2": "following 10.0.3.11"
+        },
+        "packets": [
+          {
+            "path": [
+              "r2",
+              "r1"
+            ],
+            "label": "START_REPLICATION",
+            "kind": "internal",
+            "info": "Replica 2 → new primary: connect and ask for the WAL stream"
+          },
+          {
+            "path": [
+              "r1",
+              "r2"
+            ],
+            "label": "WAL, timeline 2",
+            "kind": "internal",
+            "info": "New primary → replica 2: the missing WAL, including order #1002"
+          }
+        ],
+        "artefact": {
+          "title": "psql -h 10.0.3.12   (replica2)",
+          "text": "postgres=# ALTER SYSTEM SET primary_conninfo =\npostgres-#   'host=10.0.3.11 user=replicator application_name=replica2';\nALTER SYSTEM\npostgres=# SELECT pg_reload_conf();\n pg_reload_conf\n----------------\n t\n(1 row)"
+        },
+        "callouts": {
+          "r2": "now takes its WAL from replica 1"
+        }
+      },
+      {
+        "title": "What was lost, and what to do with the old primary",
+        "subtitle": "Switching over (failover) is not free",
+        "down": [
+          "primary"
+        ],
+        "text": "The customer who placed order #1003 opens their order page. **The order is gone.** They got a confirmation and the primary had saved it, but it never reached a replica, and the old primary's history is no longer the shop's history.\n\nThat is the cost of asynchronous replication at failover: the last few confirmed writes can vanish. The third example shows the setting that prevents it, and what that costs.\n\nOne more rule. The old primary must **not** simply be switched back on. It still believes it is the primary and still holds #1003. It has to be fenced off, rewound with `pg_rewind` and restarted as a replica. Tools like Patroni and managed databases run these same steps in seconds, but they are the same steps.",
+        "facts": [
+          [
+            "Confirmed orders lost",
+            "1 (#1003)"
+          ],
+          [
+            "Writes were down for",
+            "about 2 minutes"
+          ],
+          [
+            "Old primary",
+            "fenced, then pg_rewind"
+          ],
+          [
+            "Automates these steps",
+            "Patroni, managed databases"
+          ]
+        ],
+        "badges": {
+          "r1": "PRIMARY · timeline 2",
+          "r2": "following 10.0.3.11",
+          "primary": "fenced: do not start"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /orders/1003",
+            "kind": "request",
+            "info": "Customer → app: GET /orders/1003"
+          },
+          {
+            "path": [
+              "app",
+              "r2"
+            ],
+            "label": "SELECT order 1003",
+            "kind": "request",
+            "info": "App → replica 2: SELECT order #1003"
+          },
+          {
+            "path": [
+              "r2",
+              "app"
+            ],
+            "label": "0 rows",
+            "kind": "response",
+            "info": "Replica 2 → app: 0 rows, that order does not exist"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "404 Not Found",
+            "kind": "error",
+            "info": "App → customer: 404 Not Found"
+          }
+        ],
+        "artefact": {
+          "title": "psql -h 10.0.3.11 shop   (the new primary)",
+          "text": "shop=> SELECT id, user_id, total_cents FROM orders\nshop->   WHERE id IN (1001, 1002, 1003);\n  id  | user_id | total_cents\n------+---------+-------------\n 1001 |      42 |        5900\n 1002 |      17 |        2450\n(2 rows)"
+        },
+        "callouts": {
+          "primary": "still holds #1003: must not rejoin as it is",
+          "client": "has a confirmation for an order that is gone"
+        }
+      }
+    ]
+  },
+  {
+    "id": "stale-read",
+    "title": "I saved it, where did it go?",
+    "summary": "A customer posts a review and cannot see it a moment later. Meet replication lag and the ways to deal with it.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Replicas apply changes a moment after the primary. That moment is called **replication lag**. Most of the time nobody notices. The exception is the person who has just changed something and looks straight away.\n\nIn this example a customer posts a review, the page reloads from a replica that is half a second behind, and the review is not there. Then you see the usual fix, and what synchronous replication does and does not solve.",
+      "facts": [
+        [
+          "Replication lag",
+          "about 0.5 s"
+        ],
+        [
+          "Symptom",
+          "a saved change seems to vanish"
+        ],
+        [
+          "Errors logged",
+          "none: every query succeeds"
+        ],
+        [
+          "Fix",
+          "read your own writes from the primary"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A review is saved on the primary",
+        "subtitle": "The write itself goes perfectly",
+        "show": [
+          "client",
+          "app",
+          "primary"
+        ],
+        "text": "A customer writes a review for product 42 and presses **Post**. It is a write, so the app sends the `INSERT` to the primary. The primary saves it and answers in 18 ms. The app tells the browser `201 Created`.\n\nSo far everything is right: the review exists, safely, on the primary at `12:00:04.100`.\n\nThe browser now does what browsers do after a form is posted: it **reloads the product page** to show the new review. That reload is a read.",
+        "facts": [
+          [
+            "Write",
+            "INSERT a review for product 42"
+          ],
+          [
+            "Saved on",
+            "the primary, at 12:00:04.100"
+          ],
+          [
+            "Next request",
+            "GET /products/42 (a read)"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /products/42/reviews",
+            "kind": "request",
+            "info": "Customer → app: POST /products/42/reviews"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO reviews",
+            "kind": "request",
+            "info": "App → primary: INSERT the review"
+          },
+          {
+            "path": [
+              "primary",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Primary → app: INSERT 0 1 (18 ms)"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "App → customer: 201 Created"
+          }
+        ],
+        "callouts": {
+          "primary": "review saved at 12:00:04.100"
+        }
+      },
+      {
+        "title": "The page reloads without the review",
+        "subtitle": "80 ms later, from a replica",
+        "show": [
+          "r1",
+          "r2"
+        ],
+        "focus": [
+          "client",
+          "app",
+          "r2"
+        ],
+        "text": "The reload reaches the app 80 ms after the write. Reads go to replicas, and it happens to be replica 2's turn.\n\nReplica 2 runs the query and returns the reviews it has: three of them. The new one is not among them. The page renders with status `200 OK` and the customer's review missing.\n\nNothing failed. No error was logged and every machine did its job. But from where the customer sits, the shop **lost what they just typed**. Many will type it again, and end up with two.",
+        "facts": [
+          [
+            "Read at",
+            "12:00:04.180"
+          ],
+          [
+            "Served by",
+            "replica2"
+          ],
+          [
+            "Reviews returned",
+            "3 (there are 4)"
+          ],
+          [
+            "Errors",
+            "none"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42 (the reload)"
+          },
+          {
+            "path": [
+              "app",
+              "r2"
+            ],
+            "label": "SELECT reviews",
+            "kind": "request",
+            "info": "App → replica 2: SELECT the reviews of product 42"
+          },
+          {
+            "path": [
+              "r2",
+              "app"
+            ],
+            "label": "3 rows",
+            "kind": "response",
+            "info": "Replica 2 → app: 3 rows, the new review is not there"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 reviews",
+            "kind": "response",
+            "info": "App → customer: 200 OK, a page without the new review"
+          }
+        ],
+        "artefact": {
+          "title": "app server log (one JSON line per request, wrapped)",
+          "text": "{\"t\":\"12:00:04.100\",\"req\":\"POST /products/42/reviews\",\"status\":201,\n    \"db\":\"10.0.3.10\",\"ms\":18}\n{\"t\":\"12:00:04.180\",\"req\":\"GET /products/42\",\"status\":200,\n    \"db\":\"10.0.3.12\",\"reviews\":3}"
+        },
+        "callouts": {
+          "r2": "has not received the review yet"
+        }
+      },
+      {
+        "title": "The replicas were half a second behind",
+        "subtitle": "This delay is replication lag",
+        "focus": [
+          "primary",
+          "r1",
+          "r2"
+        ],
+        "text": "Here is what happened. Replication is asynchronous: the primary answered the app first and sent the WAL afterwards. On this busy afternoon the replicas apply it about **half a second** late.\n\nThe review was saved at `.100`. The replicas have it at about `.600`. Any read that lands on a replica inside that window sees the world as it was before. That is a **stale read**.\n\nPress **Step** to let the WAL arrive. The column `replay_lag` in `pg_stat_replication` is how you measure the delay. It is usually a few milliseconds, and it can grow to seconds or minutes when a replica is overloaded.",
+        "facts": [
+          [
+            "Saved on the primary",
+            "12:00:04.100"
+          ],
+          [
+            "Visible on the replicas",
+            "about 12:00:04.600"
+          ],
+          [
+            "Stale window",
+            "0.5 s"
+          ]
+        ],
+        "badges": {
+          "r1": "lag 0.51 s",
+          "r2": "lag 0.53 s"
+        },
+        "packets": [
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL: the new review",
+            "kind": "internal",
+            "info": "Primary → replica 1: the WAL with the review, 0.5 s late"
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL: the new review",
+            "kind": "internal",
+            "info": "Primary → replica 2: the WAL with the review, 0.5 s late"
+          }
+        ],
+        "artefact": {
+          "title": "psql on the primary",
+          "text": "shop=# SELECT application_name, state, sync_state, replay_lag\nshop-#   FROM pg_stat_replication;\n application_name |   state   | sync_state |   replay_lag\n------------------+-----------+------------+-----------------\n replica1         | streaming | async      | 00:00:00.512034\n replica2         | streaming | async      | 00:00:00.530911\n(2 rows)"
+        },
+        "callouts": {
+          "primary": "answered at .100, its WAL lands at .600"
+        }
+      },
+      {
+        "title": "Reload again and it is there",
+        "subtitle": "Which makes the bug hard to catch",
+        "text": "The puzzled customer presses reload a second later. This read goes to replica 1, which has caught up, and the review appears.\n\nThis is why stale reads are so slippery. They do not show up in error logs, they fix themselves, and a developer testing on a quiet system with 2 ms of lag never sees one.\n\nIt gets worse when two replicas lag by different amounts: one reload shows the review and the next one hides it again.",
+        "facts": [
+          [
+            "Second read at",
+            "12:00:05.300"
+          ],
+          [
+            "Served by",
+            "replica1, now caught up"
+          ],
+          [
+            "Reviews returned",
+            "4"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42 (second reload)"
+          },
+          {
+            "path": [
+              "app",
+              "r1"
+            ],
+            "label": "SELECT reviews",
+            "kind": "request",
+            "info": "App → replica 1: SELECT the reviews of product 42"
+          },
+          {
+            "path": [
+              "r1",
+              "app"
+            ],
+            "label": "4 rows",
+            "kind": "response",
+            "info": "Replica 1 → app: 4 rows, including the new review"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 4 reviews",
+            "kind": "response",
+            "info": "App → customer: 200 OK, the review is there"
+          }
+        ],
+        "callouts": {
+          "r1": "caught up: has all 4 reviews"
+        }
+      },
+      {
+        "title": "The fix: after saving, read from the primary",
+        "subtitle": "Known as reading your own writes",
+        "focus": [
+          "client",
+          "app",
+          "primary"
+        ],
+        "text": "The usual fix is a routing rule in the app, called **read your own writes**: for a short time after a user changes something, send *that user's* reads to the primary. The primary always has its own writes.\n\nHere the app notes the time of each user's last write in their session. For the next 2 seconds their reads go to the primary. After that they go to the replicas again.\n\nEveryone else still reads from the replicas. They never knew the review existed, so seeing it half a second late costs them nothing. The primary only takes a little extra read traffic.",
+        "facts": [
+          [
+            "Rule",
+            "for 2 s after a write, read the primary"
+          ],
+          [
+            "Applies to",
+            "the user who wrote, nobody else"
+          ],
+          [
+            "Extra load on the primary",
+            "small"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /products/7/reviews",
+            "kind": "request",
+            "info": "Customer → app: POST a review for product 7"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO reviews",
+            "kind": "request",
+            "info": "App → primary: INSERT the review"
+          },
+          {
+            "path": [
+              "primary",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Primary → app: INSERT 0 1"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "App → customer: 201 Created"
+          },
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/7",
+            "kind": "request",
+            "info": "Customer → app: GET /products/7 (the reload)"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "SELECT reviews",
+            "kind": "request",
+            "info": "App → primary: this user just wrote, so read here"
+          },
+          {
+            "path": [
+              "primary",
+              "app"
+            ],
+            "label": "2 rows",
+            "kind": "response",
+            "info": "Primary → app: 2 rows, including the new review"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 2 reviews",
+            "kind": "response",
+            "info": "App → customer: 200 OK, the review is there"
+          }
+        ],
+        "artefact": {
+          "title": "app/db.js",
+          "text": "// after any write by this user\nsession.lastWriteAt = Date.now()\n\n// before any read by this user\nfunction dbForRead(session) {\n  const justWrote = Date.now() - (session.lastWriteAt ?? 0) < 2000\n  return justWrote ? writer : nextReplica()\n}"
+        },
+        "callouts": {
+          "app": "this user just wrote: read from the primary"
+        }
+      },
+      {
+        "title": "Would waiting for the copies fix it?",
+        "subtitle": "That is synchronous replication, and it fixes a different problem",
+        "focus": [
+          "app",
+          "primary",
+          "r1",
+          "r2"
+        ],
+        "text": "PostgreSQL can make the primary wait. With `synchronous_standby_names = 'ANY 1 (replica1, replica2)'` a write is only confirmed once **one replica reports that it has the change on disk**.\n\nThat closes the hole from *When the main database dies*: a confirmed order now exists on two machines, so a crash cannot lose it.\n\nIt does not close this one. \"On disk\" is not yet \"visible to queries\", and the *other* replica may still be behind. A reload can still miss the review, so keep the routing rule. (`synchronous_commit = remote_apply` waits until the replica has applied the change too, at more cost.)",
+        "facts": [
+          [
+            "Primary waits for",
+            "1 of 2 replicas to store the WAL"
+          ],
+          [
+            "Protects against",
+            "losing confirmed writes"
+          ],
+          [
+            "Does not stop",
+            "stale reads from a lagging replica"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → primary: INSERT an order"
+          },
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 1: the new WAL"
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 2: the new WAL"
+          },
+          {
+            "path": [
+              "r1",
+              "primary"
+            ],
+            "label": "flushed to disk",
+            "kind": "internal",
+            "info": "Replica 1 → primary: I have it on disk"
+          },
+          {
+            "path": [
+              "primary",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Primary → app: confirmed, now that one replica has it"
+          }
+        ],
+        "artefact": {
+          "title": "primary: postgresql.conf",
+          "text": "synchronous_standby_names = 'ANY 1 (replica1, replica2)'\nsynchronous_commit = on         # wait until 1 replica has it on disk\n\n# pg_stat_replication now shows sync_state = quorum for both replicas"
+        },
+        "callouts": {
+          "primary": "waits for one replica before saying yes"
+        }
+      },
+      {
+        "title": "What waiting for the copies costs",
+        "subtitle": "Safer writes, slower writes, and a new way to hang",
+        "down": [
+          "r1",
+          "r2"
+        ],
+        "text": "Synchronous replication is not free. Every write now includes a trip to a replica and a disk write there: about 3 ms extra when the machines sit side by side, and far more if the replica is in another region.\n\nThere is also a new failure. If **no** replica is reachable, the primary cannot get its confirmation. Writes do not fail, they **hang** until a replica returns. Press **Step** to watch it: both replicas are unreachable, and the customer waits until the app gives up.\n\nA sensible split: asynchronous replication plus *read your own writes* for reviews, carts and profiles. Pay for synchronous replication where a lost write is not acceptable: orders and payments.",
+        "facts": [
+          [
+            "Asynchronous",
+            "fast, can lose the last writes"
+          ],
+          [
+            "Synchronous",
+            "no loss, slower, hangs with no replica"
+          ],
+          [
+            "Stale reads",
+            "fixed in the app, not by this setting"
+          ]
+        ],
+        "badges": {
+          "r1": "unreachable",
+          "r2": "unreachable",
+          "primary": "waiting for a replica"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → app: POST /orders"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → primary: INSERT an order"
+          },
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 1: unreachable",
+            "drop": true
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 2: unreachable",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "504 after 30 s",
+            "kind": "error",
+            "info": "App → customer: gave up waiting for the primary"
+          }
+        ],
+        "callouts": {
+          "primary": "no replica confirms, so it cannot say yes"
+        }
+      }
+    ]
+  },
+  {
+    "id": "report-stalls-replica",
+    "title": "A long report leaves a replica minutes behind",
+    "summary": "A 12-minute report runs on a replica that also serves customers. The replica stops applying changes, and half the shop's reads show old data.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "A replica has two jobs that can collide. It must **replay** every change from the primary, and it must **answer queries**. When a change would remove rows that a running query still needs, PostgreSQL has to pick a loser: cancel the query, or make the replay wait.\n\nIn this example a 12-minute report runs on a replica that also serves customers. In the morning the report is cancelled. The quick fix is to tell the replica never to cancel. Now the replay waits instead, and customers read a shop that is minutes old. You see the setting behind both failures, and why reports need a replica of their own.",
+      "facts": [
+        [
+          "Report",
+          "one query, about 12 minutes"
+        ],
+        [
+          "Runs on",
+          "replica2, which also serves customers"
+        ],
+        [
+          "Setting",
+          "max_standby_streaming_delay"
+        ],
+        [
+          "Symptom",
+          "reads up to 12 minutes old"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two replicas share the reads",
+        "subtitle": "A normal morning: both are milliseconds behind",
+        "show": [
+          "client",
+          "app",
+          "primary",
+          "r1",
+          "r2"
+        ],
+        "badges": {
+          "r1": "lag 12 ms",
+          "r2": "lag 15 ms"
+        },
+        "text": "The shop sends every write to the primary and spreads its reads over two replicas, one after the other. Both replicas replay the primary's change log (the WAL) within about 15 ms, so a read from either one is as good as current.\n\nEach replica has a single **replay process**. It applies the WAL strictly in order, one record after the next. That detail matters later: if it has to wait at one record, everything behind that record waits too.\n\nOnce a month a script builds the sales report: one large `SELECT` over a year of orders. To keep that load off the primary, it runs on replica 2.",
+        "facts": [
+          [
+            "Reads",
+            "replica1 and replica2 in turn"
+          ],
+          [
+            "Replay lag",
+            "12 ms and 15 ms"
+          ],
+          [
+            "Replay",
+            "one process, strictly in order"
+          ],
+          [
+            "Monthly report",
+            "runs on replica2"
+          ]
+        ],
+        "callouts": {
+          "r2": "serves customers, and the monthly report"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → app: POST /orders"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → primary: INSERT the order"
+          },
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 1: the new WAL, replayed 12 ms later"
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 2: the new WAL, replayed 15 ms later"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "r2"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "A read → replica 2: the customer's order history"
+          },
+          {
+            "path": [
+              "r2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Replica 2 → app → customer: 200 OK, with the new order"
+          }
+        ],
+        "artefact": {
+          "title": "psql on the primary",
+          "text": "shop=# SELECT application_name, state, replay_lsn, replay_lag\nshop-#   FROM pg_stat_replication;\n application_name |   state   | replay_lsn |   replay_lag\n------------------+-----------+------------+-----------------\n replica1         | streaming | 3/7A01E2A0 | 00:00:00.012034\n replica2         | streaming | 3/7A01E2A0 | 00:00:00.015120\n(2 rows)"
+        }
+      },
+      {
+        "title": "09:00: the report is cancelled after 30 seconds",
+        "subtitle": "And the quick fix that follows",
+        "show": [
+          "report"
+        ],
+        "focus": [
+          "report",
+          "r2"
+        ],
+        "text": "At 09:00 the report job starts its query on replica 2. Half a minute later PostgreSQL kills it with the error below: `canceling statement due to conflict with recovery`. *Recovery* is PostgreSQL's word for replaying the WAL.\n\nHere is the conflict. On the primary, a clean-up pass (**vacuum**) removed old row versions from `orders` that no query on the primary needed any more. The report on the replica started earlier and might still need them. The replica cannot apply the clean-up and also keep the report's view of the data intact.\n\nBy default the replay process waits up to 30 seconds for such a query (`max_standby_streaming_delay = 30s`) and then cancels it. At 09:30 an engineer makes the error go away. The setting becomes `-1` on both replicas, which means *wait for ever, never cancel*.",
+        "facts": [
+          [
+            "09:00:00",
+            "report starts on replica2"
+          ],
+          [
+            "09:00:31",
+            "cancelled: conflict with recovery"
+          ],
+          [
+            "Default",
+            "replay waits 30 s, then cancels"
+          ],
+          [
+            "09:30, the quick fix",
+            "max_standby_streaming_delay = -1"
+          ]
+        ],
+        "callouts": {
+          "r2": "replay waited 30 s, then cancelled it",
+          "report": "its query was killed"
+        },
+        "packets": [
+          {
+            "path": [
+              "report",
+              "r2"
+            ],
+            "label": "SELECT … FROM orders",
+            "kind": "request",
+            "info": "Report job → replica 2: one SELECT over a year of orders"
+          },
+          {
+            "path": [
+              "r2",
+              "report"
+            ],
+            "label": "ERROR: canceling statement",
+            "kind": "error",
+            "info": "Replica 2 → report job: canceling statement due to conflict with recovery"
+          }
+        ],
+        "artefact": {
+          "title": "replica2: postgresql.log",
+          "text": "2026-11-13 09:00:31.870 UTC [4212] ERROR:  canceling statement due to\n    conflict with recovery\n2026-11-13 09:00:31.870 UTC [4212] DETAIL:  User query might have needed\n    to see row versions that must be removed.\n2026-11-13 09:00:31.870 UTC [4212] STATEMENT:  SELECT date_trunc('day',\n    created_at), sum(total_cents) FROM orders GROUP BY 1"
+        }
+      },
+      {
+        "title": "12:00: the report runs again, and replay stops",
+        "subtitle": "This time nothing cancels it, so replica 2 waits",
+        "focus": [
+          "primary",
+          "r1",
+          "r2",
+          "report"
+        ],
+        "badges": {
+          "r1": "lag 12 ms",
+          "r2": "replay paused 12:00:40",
+          "report": "query running"
+        },
+        "text": "At 12:00:00 the job is started again. At 12:00:40 vacuum on the primary cleans `orders` once more, and the clean-up record travels to both replicas in the WAL.\n\nReplica 1 applies it at once. On replica 2 it conflicts with the report, exactly as it did in the morning. The new setting says never cancel, so the **replay process stops and waits** for the report to finish. That will take 12 minutes.\n\nReplay is one process working in order, so it is not only `orders` that stops. Every later change waits behind that one record: new orders, price changes, stock, every table. Replica 2 still *receives* the WAL and saves it to disk, so nothing is lost. It just does not apply it.",
+        "facts": [
+          [
+            "12:00:00",
+            "report starts on replica2"
+          ],
+          [
+            "12:00:40",
+            "vacuum clean-up reaches the replicas"
+          ],
+          [
+            "replica1",
+            "applies it, lag 12 ms"
+          ],
+          [
+            "replica2",
+            "replay waits for the report"
+          ]
+        ],
+        "callouts": {
+          "r2": "receives the WAL, applies none of it",
+          "r1": "no long query here: replay carries on"
+        },
+        "packets": [
+          {
+            "path": [
+              "report",
+              "r2"
+            ],
+            "label": "SELECT … FROM orders",
+            "kind": "request",
+            "info": "Report job → replica 2: the same query, started at 12:00:00"
+          },
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL: vacuum clean-up",
+            "kind": "internal",
+            "info": "Primary → replica 1: the clean-up record, applied at once"
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL: vacuum clean-up",
+            "kind": "internal",
+            "info": "Primary → replica 2: the clean-up record, replay stops here"
+          },
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL: new orders",
+            "kind": "internal",
+            "info": "Primary → replica 1: later changes, applied at once"
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL: new orders",
+            "kind": "internal",
+            "info": "Primary → replica 2: later changes, stored on disk but not applied"
+          }
+        ],
+        "artefact": {
+          "title": "replica2: postgresql.log   (log_recovery_conflict_waits = on)",
+          "text": "2026-11-13 12:00:41.004 UTC [97] LOG:  recovery still waiting after\n    1000.212 ms: recovery conflict on snapshot\n2026-11-13 12:00:41.004 UTC [97] DETAIL:  Conflicting process: 4388."
+        }
+      },
+      {
+        "title": "Half the reads show the shop as it was at 12:00",
+        "subtitle": "12:06, and no error anywhere",
+        "badges": {
+          "r1": "lag 12 ms",
+          "r2": "5 min 35 s behind",
+          "report": "query running"
+        },
+        "text": "At 12:06:05 a customer places an order. The write goes to the primary and is confirmed. Ten seconds later she opens *My orders*. It is replica 2's turn to answer, and on replica 2 the time is still 12:00:40. **Her order is not there.**\n\nShe reloads, replica 1 answers and the order appears. She reloads again and it is gone. The rule from *I saved it, where did it go?* does not save her: it sends a user's reads to the primary for 2 seconds after a write, and this replica is minutes behind.\n\nNothing is logged as an error. Replica 2 is connected, its state is `streaming`, and it answers every query quickly. The only sign is one column on the primary: `replay_lag`, which has been growing by one second every second since 12:00:40.",
+        "facts": [
+          [
+            "Order saved on the primary",
+            "12:06:05"
+          ],
+          [
+            "Read at 12:06:15",
+            "replica2: 0 rows"
+          ],
+          [
+            "replica2 is showing",
+            "the shop at 12:00:40"
+          ],
+          [
+            "The sign",
+            "replay_lag keeps growing"
+          ]
+        ],
+        "callouts": {
+          "r2": "answers fast, with data from 12:00:40",
+          "client": "her order comes and goes on reload"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → app: POST /orders"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → primary: INSERT the order"
+          },
+          {
+            "path": [
+              "primary",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Primary → app: INSERT 0 1, saved at 12:06:05"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "App → customer: 201 Created"
+          },
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "Customer → app: GET /orders, ten seconds later"
+          },
+          {
+            "path": [
+              "app",
+              "r2"
+            ],
+            "label": "SELECT orders",
+            "kind": "request",
+            "info": "App → replica 2: SELECT this customer's orders"
+          },
+          {
+            "path": [
+              "r2",
+              "app"
+            ],
+            "label": "0 rows",
+            "kind": "response",
+            "info": "Replica 2 → app: 0 rows, it has applied nothing since 12:00:40"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · no orders",
+            "kind": "response",
+            "info": "App → customer: 200 OK, an empty order list"
+          }
+        ],
+        "artefact": {
+          "title": "psql on the primary, 12:06:15",
+          "text": "shop=# SELECT application_name, state, flush_lsn, replay_lsn, replay_lag\nshop-#   FROM pg_stat_replication;\n application_name |   state   | flush_lsn  | replay_lsn |   replay_lag\n------------------+-----------+------------+------------+-----------------\n replica1         | streaming | 3/8A51C2F0 | 3/8A51C2F0 | 00:00:00.012871\n replica2         | streaming | 3/8A51C2F0 | 3/7F0210A8 | 00:05:35.104512\n(2 rows)"
+        }
+      },
+      {
+        "title": "The fix: reports get a replica of their own",
+        "subtitle": "One setting cannot serve customers and long queries",
+        "focus": [
+          "client",
+          "app",
+          "r1",
+          "r2",
+          "report"
+        ],
+        "text": "`max_standby_streaming_delay` is a dial with two bad ends on a shared replica. At 30 seconds, long reports die. At `-1`, customers read old data. No value in between is right for both.\n\nSo stop sharing. **Replica 2 leaves the app's read pool** and serves only reports, with `-1`. Its queries always win, and it may fall minutes behind because no customer reads it. **Replica 1 keeps the default.** On a replica that serves customers, a query that blocks replay for 30 seconds is the problem, and cancelling it is right.\n\nThere is a third setting, `hot_standby_feedback = on`. The replica then tells the primary which rows its queries still need, and vacuum keeps them. No conflict and no lag. The cost moves to the primary: dead rows pile up in its tables for as long as the report runs.",
+        "facts": [
+          [
+            "replica1",
+            "customers, delay 30 s"
+          ],
+          [
+            "replica2",
+            "reports only, delay -1"
+          ],
+          [
+            "hot_standby_feedback",
+            "no conflicts, bloat on the primary"
+          ],
+          [
+            "App read pool",
+            "replica1 only"
+          ]
+        ],
+        "callouts": {
+          "r2": "reports only: may lag, nobody else reads",
+          "r1": "customers only: replay always wins"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "r1"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "A customer read → replica 1, the only replica in the pool now"
+          },
+          {
+            "path": [
+              "r1",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 1 order",
+            "kind": "response",
+            "info": "Replica 1 → app → customer: 200 OK, with the new order"
+          }
+        ],
+        "artefact": {
+          "title": "postgresql.conf on replica1 and on replica2",
+          "text": "# replica1: serves customers. Replay wins after 30 s (the default).\nmax_standby_streaming_delay = 30s\nhot_standby_feedback = off\n\n# replica2: reports only, taken out of the app's read pool.\n# Queries always win. This replica may fall minutes behind.\nmax_standby_streaming_delay = -1\nhot_standby_feedback = off"
+        }
+      },
+      {
+        "title": "The same report, and no customer notices",
+        "subtitle": "Replica 2 falls 12 minutes behind, on purpose",
+        "badges": {
+          "r1": "lag 12 ms",
+          "r2": "11 min behind · reports",
+          "report": "query running"
+        },
+        "text": "The report runs again at 12:00. Vacuum cleans up on the primary, replay on replica 2 stops and waits, and replica 2 drifts up to 12 minutes behind. Every customer read goes to replica 1, which is 12 ms behind. Nobody sees anything.\n\nWhen the report ends, replica 2 replays the WAL it has stored and is current again within a minute.\n\n**What it cost:** customer reads now rest on one replica, so add a third if you need the capacity or the spare. And a replica that is minutes behind is a poor choice to promote if the primary dies.\n\n**Watch the lag.** Alert when `replay_lag` on a customer-facing replica passes a few seconds. The app can also ask a replica how far behind it is, with the query below, and skip one that is too old.",
+        "facts": [
+          [
+            "Customer reads",
+            "replica1, lag 12 ms"
+          ],
+          [
+            "replica2 during the report",
+            "up to 12 minutes behind"
+          ],
+          [
+            "After the report",
+            "catches up from stored WAL"
+          ],
+          [
+            "Alert on",
+            "replay_lag above a few seconds"
+          ]
+        ],
+        "callouts": {
+          "r2": "behind on purpose, with one reader",
+          "app": "reads only from replica 1 now"
+        },
+        "packets": [
+          {
+            "path": [
+              "report",
+              "r2"
+            ],
+            "label": "SELECT … FROM orders",
+            "kind": "request",
+            "info": "Report job → replica 2: the 12-minute query"
+          },
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 1: applied at once"
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 2: stored, applied when the report ends"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "r1"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "A customer read → replica 1"
+          },
+          {
+            "path": [
+              "r1",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 1 order",
+            "kind": "response",
+            "info": "Replica 1 → app → customer: 200 OK, up to date"
+          },
+          {
+            "path": [
+              "r2",
+              "report"
+            ],
+            "label": "365 rows · 12 min",
+            "kind": "response",
+            "info": "Replica 2 → report job: the report, after 12 minutes"
+          }
+        ],
+        "artefact": {
+          "title": "How far behind is each replica?   (12:11, mid-report)",
+          "text": "$ Q=\"SELECT now() - pg_last_xact_replay_timestamp() AS behind\"\n$ psql -h 10.0.3.11 shop -Atc \"$Q\"      # replica1\n00:00:00.013902\n$ psql -h 10.0.3.12 shop -Atc \"$Q\"      # replica2\n00:10:22.480133"
+        }
+      }
+    ]
+  },
+  {
+    "id": "split-brain",
+    "title": "Two primaries take orders at the same time",
+    "summary": "A failover script loses sight of a healthy primary and promotes a replica. Both take orders for nine minutes, and the two histories cannot be merged.",
+    "level": "expert",
+    "kind": "failure",
+    "overview": {
+      "text": "Automatic failover has to answer one question: *is the primary dead?* From another machine that question cannot be answered. A primary that does not reply may be dead, or it may be alive behind a broken network path. Guess wrong and you have two primaries. This is **split brain**.\n\nIn this example the shop's own failover script loses contact with a healthy primary and promotes a replica. Both servers confirm orders for nine minutes. You see why nothing merges afterwards, and the rule that prevents it: a server may act as primary only while it can prove it still holds that role. Making sure the old primary has stopped is called **fencing**.",
+      "facts": [
+        [
+          "Failover",
+          "automatic, by a homemade script"
+        ],
+        [
+          "Trigger",
+          "the script cannot reach the primary"
+        ],
+        [
+          "Two primaries for",
+          "9 minutes"
+        ],
+        [
+          "Orders on the losing side",
+          "212"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Failover is automatic now",
+        "subtitle": "A script watches the primary and promotes replica 1",
+        "show": [
+          "client",
+          "app",
+          "primary",
+          "r1",
+          "r2",
+          "monitor"
+        ],
+        "text": "After the outage in *When the main database dies*, the team automated the two minutes a human needed. A small script runs on a third machine. Every 5 seconds it asks the primary whether it accepts connections. After three failures in a row it promotes replica 1, points replica 2 at it, and moves the name the app writes to, `db-primary.shop.internal`.\n\nIt was tested by switching the primary off. Failover took 16 seconds.\n\nThe script rests on one assumption: *if I cannot reach the primary, the primary is dead.* The test never questioned it, because a machine that is switched off is both.",
+        "facts": [
+          [
+            "Check",
+            "pg_isready, every 5 s"
+          ],
+          [
+            "Promote after",
+            "3 failures (15 s)"
+          ],
+          [
+            "Then",
+            "pg_promote() on replica1"
+          ],
+          [
+            "Assumes",
+            "unreachable means dead"
+          ]
+        ],
+        "callouts": {
+          "monitor": "decides alone who the primary is",
+          "primary": "healthy: accepting connections"
+        },
+        "packets": [
+          {
+            "path": [
+              "monitor",
+              "primary"
+            ],
+            "label": "pg_isready",
+            "kind": "request",
+            "info": "Failover script → primary: are you accepting connections?"
+          },
+          {
+            "path": [
+              "primary",
+              "monitor"
+            ],
+            "label": "accepting connections",
+            "kind": "response",
+            "info": "Primary → failover script: accepting connections"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "primary"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "A write → primary: an order"
+          },
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 1: the new WAL"
+          },
+          {
+            "path": [
+              "primary",
+              "r2"
+            ],
+            "label": "WAL",
+            "kind": "internal",
+            "info": "Primary → replica 2: the new WAL"
+          }
+        ],
+        "artefact": {
+          "title": "/opt/failover/watch.sh   (on a third machine)",
+          "text": "fails=0\nwhile sleep 5; do\n  pg_isready -q -h 10.0.3.10 -t 2 && fails=0 || fails=$((fails + 1))\n  [ \"$fails\" -lt 3 ] && continue\n  psql -h 10.0.3.11 -c \"SELECT pg_promote()\"    # replica1 takes over\n  repoint_replica 10.0.3.12 10.0.3.11           # replica2 follows it\n  set_dns db-primary.shop.internal 10.0.3.11    # where the app writes\n  break\ndone"
+        }
+      },
+      {
+        "title": "The script loses sight of a healthy primary",
+        "subtitle": "14:00:00, one firewall rule",
+        "focus": [
+          "client",
+          "app",
+          "primary",
+          "monitor"
+        ],
+        "cut": [
+          [
+            "monitor",
+            "primary"
+          ]
+        ],
+        "text": "At 14:00:00 a firewall change on the primary's host goes wrong. It blocks the network the failover script lives on, and nothing else. The app still reaches the primary. The replicas still stream from it. Orders are being saved.\n\nFrom where the script sits, the primary has vanished. Three checks in a row get no response. At 14:00:15 the script reaches its verdict: the primary is dead.\n\nNo second opinion is asked for. The replicas could have said that they received WAL from the primary a moment ago. The script never asks them.",
+        "facts": [
+          [
+            "Blocked",
+            "failover script to primary, only"
+          ],
+          [
+            "App to primary",
+            "still working"
+          ],
+          [
+            "Primary to replicas",
+            "still streaming"
+          ],
+          [
+            "Script's verdict at 14:00:15",
+            "the primary is dead"
+          ]
+        ],
+        "callouts": {
+          "monitor": "3 checks unanswered: declares it dead",
+          "primary": "alive, and still taking orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "monitor",
+              "primary"
+            ],
+            "label": "pg_isready",
+            "kind": "request",
+            "info": "Failover script → primary: blocked by the firewall, no response",
+            "drop": true
+          },
+          {
+            "path": [
+              "monitor",
+              "primary"
+            ],
+            "label": "pg_isready",
+            "kind": "retry",
+            "info": "Failover script → primary: third check, still no response",
+            "drop": true
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "primary"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "A write → primary: an order, at 14:00:12"
+          },
+          {
+            "path": [
+              "primary",
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Primary → app → customer: 201 Created, the primary is fine"
+          }
+        ],
+        "artefact": {
+          "title": "pg_isready at 14:00:10, from two machines",
+          "text": "$ pg_isready -h 10.0.3.10 -t 2      # on the failover script's machine\n10.0.3.10:5432 - no response\n\n$ pg_isready -h 10.0.3.10 -t 2      # on the app server\n10.0.3.10:5432 - accepting connections"
+        }
+      },
+      {
+        "title": "Replica 1 is promoted. Nobody tells the old primary",
+        "subtitle": "14:00:16, two servers now accept writes",
+        "focus": [
+          "monitor",
+          "primary",
+          "r1",
+          "r2"
+        ],
+        "cut": [
+          [
+            "monitor",
+            "primary"
+          ]
+        ],
+        "badges": {
+          "primary": "PRIMARY · timeline 1",
+          "r1": "PRIMARY · timeline 2",
+          "r2": "following 10.0.3.11"
+        },
+        "text": "The script runs `pg_promote()` on replica 1. It stops following, starts timeline 2 and accepts writes. Replica 2 is pointed at it and follows.\n\nThe old primary knows none of this. Its replicas have disconnected, which it notes in its log and nothing more. Replication is asynchronous, so the primary never needed a replica's consent to confirm a write, and it does not need it now. It carries on as the primary of a cluster of one.\n\nAsk both servers `SELECT pg_is_in_recovery()` and both answer `f`: *I am a primary.* Each is right about itself. PostgreSQL has no built-in way for one server to learn that another has taken its role.",
+        "facts": [
+          [
+            "10.0.3.10",
+            "primary, timeline 1"
+          ],
+          [
+            "10.0.3.11",
+            "primary, timeline 2"
+          ],
+          [
+            "replica2",
+            "follows 10.0.3.11"
+          ],
+          [
+            "History forked at",
+            "WAL position 0/5A0003F8"
+          ]
+        ],
+        "callouts": {
+          "primary": "still a primary: nobody stopped it",
+          "r1": "promoted at 14:00:16"
+        },
+        "packets": [
+          {
+            "path": [
+              "monitor",
+              "r1"
+            ],
+            "label": "SELECT pg_promote()",
+            "kind": "request",
+            "info": "Failover script → replica 1: become the primary"
+          },
+          {
+            "path": [
+              "r1",
+              "monitor"
+            ],
+            "label": "t",
+            "kind": "response",
+            "info": "Replica 1 → failover script: t, promoted"
+          },
+          {
+            "path": [
+              "r2",
+              "r1"
+            ],
+            "label": "START_REPLICATION",
+            "kind": "internal",
+            "info": "Replica 2 → new primary: connect and ask for the WAL stream"
+          },
+          {
+            "path": [
+              "r1",
+              "r2"
+            ],
+            "label": "WAL, timeline 2",
+            "kind": "internal",
+            "info": "New primary → replica 2: WAL on timeline 2"
+          }
+        ],
+        "artefact": {
+          "title": "the same question to both servers",
+          "text": "$ psql -h 10.0.3.10 -Atc \"SELECT pg_is_in_recovery()\"\nf\n$ psql -h 10.0.3.11 -Atc \"SELECT pg_is_in_recovery()\"\nf"
+        }
+      },
+      {
+        "title": "Both primaries say yes to orders",
+        "subtitle": "14:00:16 to 14:09, with the same order numbers on both",
+        "cut": [
+          [
+            "monitor",
+            "primary"
+          ]
+        ],
+        "badges": {
+          "primary": "212 orders · timeline 1",
+          "r1": "148 orders · timeline 2",
+          "r2": "following 10.0.3.11"
+        },
+        "text": "The script has moved the name `db-primary` to replica 1, so new database connections go there. But the app keeps a **pool** of open connections, and an open connection does not follow a name change. On a busy afternoon the pooled connections are never idle long enough to be closed. They still lead to the old primary.\n\nSo orders split. Ana's goes down an old connection to 10.0.3.10. Ben's goes down a new one to 10.0.3.11. Both get `201 Created`. Both servers number orders from the same sequence. The promoted replica skips a few numbers ahead, but the old primary reaches them within a minute. From #5013 on, every order number exists twice, for two different customers.\n\nReads go to replica 2, which follows the new primary. Ana's order is on a server that no replica follows, so her order page is empty. It looks like replication lag, except that it never catches up.",
+        "facts": [
+          [
+            "Old connections",
+            "write to 10.0.3.10"
+          ],
+          [
+            "New connections",
+            "write to 10.0.3.11"
+          ],
+          [
+            "Order #5013",
+            "two different orders"
+          ],
+          [
+            "Confirmed in 9 minutes",
+            "212 old side, 148 new side"
+          ]
+        ],
+        "callouts": {
+          "app": "old pooled connections, new name",
+          "primary": "confirms orders nobody will see",
+          "r1": "confirms orders too"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders (Ana)",
+            "kind": "request",
+            "info": "Ana → app: POST /orders"
+          },
+          {
+            "path": [
+              "app",
+              "primary"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → old primary: INSERT, over a connection opened before 14:00"
+          },
+          {
+            "path": [
+              "primary",
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Old primary → app → Ana: 201 Created"
+          },
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders (Ben)",
+            "kind": "request",
+            "info": "Ben → app: POST /orders"
+          },
+          {
+            "path": [
+              "app",
+              "r1"
+            ],
+            "label": "INSERT INTO orders",
+            "kind": "request",
+            "info": "App → new primary: INSERT, over a new connection"
+          },
+          {
+            "path": [
+              "r1",
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "New primary → app → Ben: 201 Created"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "r2"
+            ],
+            "label": "GET /orders (Ana)",
+            "kind": "request",
+            "info": "Ana → replica 2: her order history"
+          },
+          {
+            "path": [
+              "r2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · no orders",
+            "kind": "response",
+            "info": "Replica 2 → app → Ana: 200 OK, her order is not on this side"
+          }
+        ],
+        "artefact": {
+          "title": "order #5013 on both primaries",
+          "text": "$ Q=\"SELECT id, user_id, total_cents FROM orders WHERE id = 5013\"\n$ psql -h 10.0.3.10 shop -Atc \"$Q\"      # the old primary\n5013|42|5900\n$ psql -h 10.0.3.11 shop -Atc \"$Q\"      # the new primary\n5013|77|2450"
+        }
+      },
+      {
+        "title": "The network heals: two histories, one shop",
+        "subtitle": "14:09, the firewall rule is reverted",
+        "focus": [
+          "primary",
+          "r1"
+        ],
+        "badges": {
+          "primary": "212 orders · timeline 1",
+          "r1": "PRIMARY · timeline 2"
+        },
+        "text": "At 14:09 someone reverts the firewall rule and the script can see the old primary again. Nothing merges, because replication is not a merge. It is a one-way copy of one history, and there are now two.\n\nThe old primary cannot become a replica of the new one as it is. Its WAL runs past the point where replica 1 branched off, so the new primary refuses to stream to it, with the error below.\n\nThe tool for this is `pg_rewind`. It makes the old primary a copy of the new one by **discarding everything it wrote after the fork**: 212 confirmed, paid orders. Before that, a person has to export them, give most of them new numbers, and work out which stock was sold twice. The script was written to save two minutes of downtime.",
+        "facts": [
+          [
+            "Old side after the fork",
+            "212 orders, most numbers taken"
+          ],
+          [
+            "New side",
+            "148 orders, and all later ones"
+          ],
+          [
+            "pg_rewind",
+            "discards the old side's changes"
+          ],
+          [
+            "Merging",
+            "by hand, order by order"
+          ]
+        ],
+        "callouts": {
+          "primary": "212 orders that exist nowhere else",
+          "r1": "refuses: your history is not mine"
+        },
+        "packets": [
+          {
+            "path": [
+              "primary",
+              "r1"
+            ],
+            "label": "START_REPLICATION",
+            "kind": "internal",
+            "info": "Old primary → new primary: let me follow you from 0/5C000000, timeline 1"
+          },
+          {
+            "path": [
+              "r1",
+              "primary"
+            ],
+            "label": "ERROR: not in my history",
+            "kind": "error",
+            "info": "New primary → old primary: that point is not in this server's history"
+          }
+        ],
+        "artefact": {
+          "title": "old primary: postgresql.log   (started as a replica of 10.0.3.11)",
+          "text": "2026-11-13 14:12:40.118 UTC [9021] LOG:  entering standby mode\n2026-11-13 14:12:40.301 UTC [9021] LOG:  new timeline 2 forked off current\n    database system timeline 1 before current recovery point 0/5C0000A0\n2026-11-13 14:12:40.337 UTC [9025] FATAL:  could not start WAL streaming:\n    ERROR:  requested starting point 0/5C000000 on timeline 1 is not in\n    this server's history\n    DETAIL:  This server's history forked from timeline 1 at 0/5A0003F8."
+        }
+      },
+      {
+        "title": "The fix: hold a lease, or stop being primary",
+        "subtitle": "Fencing with Patroni and a lease store",
+        "focus": [
+          "monitor",
+          "primary",
+          "r1"
+        ],
+        "badges": {
+          "monitor": "leader: 10.0.3.10"
+        },
+        "text": "The script's mistake was to decide from outside that the primary was dead. **Fencing** turns the question around: before anyone is promoted, the old primary must be certain to have stopped. The dependable way is to make the primary responsible for stopping itself.\n\nPatroni, the tool named in the earlier example, works like this. An agent runs beside each PostgreSQL server. The primary's agent holds a **leader key** in a small store built for agreement (etcd) and must renew it every 10 seconds. The key expires 30 seconds after the last renewal. A primary that cannot renew it **demotes itself** to read-only before the key runs out. A replica may promote itself only after it has taken the key.\n\nOn stage the failover tool is now that store. It no longer decides anything. It keeps one key, for one holder at a time, so two primaries cannot both hold it. Nobody has to tell the old primary that it lost. Silence is enough.",
+        "facts": [
+          [
+            "Leader key (ttl)",
+            "expires 30 s after a renewal"
+          ],
+          [
+            "Primary's agent (loop_wait)",
+            "renews every 10 s"
+          ],
+          [
+            "Cannot renew",
+            "demote to read-only"
+          ],
+          [
+            "Promotion",
+            "only by the holder of the key"
+          ]
+        ],
+        "callouts": {
+          "monitor": "one leader key, one holder at a time",
+          "primary": "primary only while it holds the key"
+        },
+        "packets": [
+          {
+            "path": [
+              "primary",
+              "monitor"
+            ],
+            "label": "renew leader key",
+            "kind": "internal",
+            "info": "Primary's agent → store: renew the leader key"
+          },
+          {
+            "path": [
+              "monitor",
+              "primary"
+            ],
+            "label": "OK · valid for 30 s",
+            "kind": "response",
+            "info": "Store → primary: renewed, valid for another 30 s"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/patroni/patroni.yml   (on every database machine)",
+          "text": "scope: shop                  # the cluster this node belongs to\nname: pg-10-0-3-10\netcd3:\n  hosts: 10.0.4.1:2379,10.0.4.2:2379,10.0.4.3:2379\nbootstrap:\n  dcs:\n    ttl: 30                  # the leader key lives 30 s past a renewal\n    loop_wait: 10            # each node checks and renews every 10 s\n    retry_timeout: 10        # shorter store hiccups are ridden out\n    synchronous_mode: on     # confirm a write only once a replica has it"
+        }
+      },
+      {
+        "title": "The same firewall fault: one history, 15 s of errors",
+        "subtitle": "The old primary stops itself before anyone is promoted",
+        "cut": [
+          [
+            "monitor",
+            "primary"
+          ]
+        ],
+        "badges": {
+          "primary": "demoted · read-only",
+          "r1": "PRIMARY · timeline 2",
+          "monitor": "leader: 10.0.3.11"
+        },
+        "text": "Replay 14:00:00 with Patroni in place. The primary's agent cannot reach the store to renew its key. It retries for 10 seconds, then demotes PostgreSQL at 14:00:15 and logs the line below (DCS is Patroni's name for the store). An order that reaches the old primary now fails with an error instead of being accepted.\n\nThe key runs out at 14:00:25. Replica 1's agent takes it and promotes. The app's old connections were cut by the demotion, and its new ones go to the new primary. There was never a moment with two primaries. With synchronous mode on, every confirmed order was already on a replica, so none is left behind.\n\n**What it cost:** a healthy primary took itself offline because it could not prove it was the leader, and orders failed for about 15 seconds. That is the price of one history. The store must survive faults too, which is why it runs on three machines.",
+        "facts": [
+          [
+            "Renewal fails from",
+            "14:00:05"
+          ],
+          [
+            "Old primary demotes itself",
+            "14:00:15"
+          ],
+          [
+            "Key expires, replica1 promoted",
+            "14:00:25"
+          ],
+          [
+            "Orders refused for",
+            "about 15 s, none forked"
+          ]
+        ],
+        "callouts": {
+          "primary": "cannot renew: steps down by itself",
+          "r1": "takes the key, then promotes",
+          "monitor": "gives the key to replica 1"
+        },
+        "packets": [
+          {
+            "path": [
+              "primary",
+              "monitor"
+            ],
+            "label": "renew leader key",
+            "kind": "internal",
+            "info": "Old primary's agent → store: blocked by the firewall",
+            "drop": true
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "primary"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "A write → old primary: refused, it is read-only since 14:00:15",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "App → customer: 503 Service Unavailable"
+          },
+          {
+            "path": [
+              "r1",
+              "monitor"
+            ],
+            "label": "take leader key",
+            "kind": "internal",
+            "info": "Replica 1's agent → store: the key has expired, take it"
+          },
+          {
+            "path": [
+              "monitor",
+              "r1"
+            ],
+            "label": "OK · you are the leader",
+            "kind": "response",
+            "info": "Store → replica 1: the key is yours, you may promote"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "r1"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "A write → new primary: an order, at 14:00:30"
+          },
+          {
+            "path": [
+              "r1",
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "New primary → app → customer: 201 Created"
+          }
+        ],
+        "artefact": {
+          "title": "old primary: Patroni log, then psql",
+          "text": "2026-11-13 14:00:15,412 INFO: demoting self because DCS is not accessible\n    and I was a leader\n\n$ psql -h 10.0.3.10 -Atc \"SELECT pg_is_in_recovery()\"\nt"
+        }
+      }
+    ]
+  }
+]

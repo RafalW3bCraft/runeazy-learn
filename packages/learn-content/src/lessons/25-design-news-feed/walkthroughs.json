@@ -1,0 +1,1542 @@
+[
+ {
+  "id": "one-post-to-one-feed",
+  "title": "One post, from Ana to Ben's feed",
+  "level": "associate",
+  "kind": "normal",
+  "summary": "Follow one post from the request that stores it, through the queue and a worker, into a follower's ready-made feed, and see what opening that feed then costs.",
+  "overview": {
+   "text": "**social.example** is a small social app. Ana posts, and Ben, who follows her, should see the post at the top of his feed a moment later.\n\nYou design it in the order that Design a URL shortener taught: requirements, rough numbers, API and data, the hot path, and what fails. The design used here is **fan-out on write**: each post is copied into the feed of every follower when it is written, so that reading a feed is one lookup.",
+   "facts": [
+    [
+     "Daily users",
+     "10 million"
+    ],
+    [
+     "Feed opens",
+     "about 1,160 a second"
+    ],
+    [
+     "Posts",
+     "about 230 a second"
+    ],
+    [
+     "Followers per account",
+     "200 on average"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Start with what it must do, and how much",
+    "subtitle": "Requirements and rough numbers, before any drawing",
+    "show": [
+     "ana",
+     "ben"
+    ],
+    "text": "**What must the feed do?** A user posts. Followers see the post in their feed, newest first, within a few seconds. Opening the feed is fast. Not yet: ranking by interest, ads, search.\n\n**How much?** Assume 10 million daily users. Each opens the feed 10 times a day: 100 million opens, about 1,160 a second. Each posts twice a day: 20 million posts, about 230 a second. That is 5 reads for every write.\n\nOne more number decides this design. An account has 200 followers on average, so each post belongs in 200 feeds: 230 x 200 is about **46,000 feed entries a second**. A post is written once and wanted in many places. That is what makes a feed harder than a link shortener.",
+    "facts": [
+     [
+      "Feed opens",
+      "100 million a day, about 1,160 a second"
+     ],
+     [
+      "Posts",
+      "20 million a day, about 230 a second"
+     ],
+     [
+      "Reads to writes",
+      "5 to 1"
+     ],
+     [
+      "Feed entries",
+      "200 per post, about 46,000 a second"
+     ]
+    ],
+    "callouts": {
+     "ana": "posts twice a day",
+     "ben": "opens his feed 10 times a day"
+    },
+    "artefact": {
+     "title": "design-notes.txt",
+     "text": "MUST    a user posts; followers see it in their feed, newest first\nMUST    a post reaches the feeds within a few seconds\nMUST    opening the feed is fast\nLATER   ranking by interest, ads, search\n\nfeed opens   100,000,000 a day    about 1,160 a second\nposts         20,000,000 a day    about 230 a second\nfan-out      200 followers each   about 46,000 feed entries a second"
+    }
+   },
+   {
+    "title": "Two calls and two tables",
+    "subtitle": "12:00:07, Ana posts",
+    "show": [
+     "app",
+     "posts"
+    ],
+    "focus": [
+     "ana",
+     "app",
+     "posts"
+    ],
+    "text": "Ana writes \"Fresh bread at 7 tomorrow\" and taps Post. Her phone sends `POST /api/posts` to the **feed service**, which stores one row in the **post store**. That row is the post: everything else in this design can be rebuilt from it.\n\nThe API has two calls. `POST /api/posts` creates a post and answers `201 Created`. `GET /api/feed` returns the reader's feed.\n\nThe data is two tables in PostgreSQL. `posts` has `id`, `author_id`, `body` and `created_at`. `follows` has `follower_id` and `followee_id`: one row for each \"Ben follows Ana\". Post ids come from a counter, so a newer post always has a bigger id. Sorting by id is sorting by time.",
+    "facts": [
+     [
+      "Call 1: create a post",
+      "POST /api/posts"
+     ],
+     [
+      "Call 2: read the feed",
+      "GET /api/feed"
+     ],
+     [
+      "Ana",
+      "user 1042, 200 followers"
+     ],
+     [
+      "Her post",
+      "id 41288214"
+     ]
+    ],
+    "callouts": {
+     "app": "stores the post first",
+     "posts": "one row: the post itself"
+    },
+    "packets": [
+     {
+      "path": [
+       "ana",
+       "app"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Ana's phone → feed service: POST /api/posts, body \"Fresh bread at 7 tomorrow\""
+     },
+     {
+      "path": [
+       "app",
+       "posts"
+      ],
+      "label": "INSERT INTO posts",
+      "kind": "request",
+      "info": "Feed service → post store: INSERT INTO posts (author_id, body) VALUES (1042, …)"
+     },
+     {
+      "path": [
+       "posts",
+       "app"
+      ],
+      "label": "id 41288214",
+      "kind": "response",
+      "info": "Post store → feed service: one row stored, its id is 41288214"
+     }
+    ],
+    "artefact": {
+     "title": "psql social   (what the feed service ran)",
+     "text": "social=> INSERT INTO posts (author_id, body)\nsocial->   VALUES (1042, 'Fresh bread at 7 tomorrow')\nsocial->   RETURNING id, created_at;\n    id    |         created_at\n----------+----------------------------\n 41288214 | 2026-11-13 12:00:07.031+00\n(1 row)\n\nINSERT 0 1"
+    }
+   },
+   {
+    "title": "Posting answers at once: the fan-out is a job",
+    "subtitle": "Ana should not wait for 200 feeds to be updated",
+    "show": [
+     "queue"
+    ],
+    "focus": [
+     "ana",
+     "app",
+     "queue"
+    ],
+    "text": "The post is stored, but it is in nobody's feed yet. The feed service does not do that work itself. It puts one small **job** on a queue, \"fan out post 41288214\", and answers Ana with `201 Created`. She waited 12 ms.\n\nCopying a post to every follower is called **fan-out**. For Ana it means 200 feeds. If the feed service did it before answering, Ana would wait for all of them, and a crash halfway would leave the post in some feeds and not in others.\n\nA queue keeps the job until a worker acknowledges it. Ack only when the job is done, and a crash means the job runs again rather than being forgotten (see Message Queues).",
+    "facts": [
+     [
+      "Answer to Ana",
+      "201 Created, after 12 ms"
+     ],
+     [
+      "On the queue",
+      "1 job: fan out post 41288214"
+     ],
+     [
+      "Feed writes still to do",
+      "200"
+     ]
+    ],
+    "callouts": {
+     "ana": "has her answer already",
+     "queue": "the job waits here for a worker"
+    },
+    "badges": {
+     "queue": "1 job"
+    },
+    "packets": [
+     {
+      "path": [
+       "app",
+       "queue"
+      ],
+      "label": "fan_out(41288214)",
+      "kind": "internal",
+      "info": "Feed service → fan-out queue: one job, fan out post 41288214 by user 1042"
+     },
+     {
+      "path": [
+       "app",
+       "ana"
+      ],
+      "label": "201 Created · 41288214",
+      "kind": "response",
+      "info": "Feed service → Ana's phone: 201 Created, the post has id 41288214"
+     }
+    ],
+    "artefact": {
+     "title": "api/posts.py   (Flask: the whole handler)",
+     "text": "@app.post(\"/api/posts\")\ndef create_post():\n    post = store.insert_post(g.user_id, request.json[\"body\"])  # 1 row\n    fan_out.delay(post.id, g.user_id)       # a job on the queue\n    return {\"id\": post.id}, 201             # answer at once"
+    }
+   },
+   {
+    "title": "A worker adds the post to each follower's feed",
+    "subtitle": "12:00:07.4: two Redis commands per follower",
+    "show": [
+     "worker",
+     "feeds"
+    ],
+    "focus": [
+     "queue",
+     "worker",
+     "feeds",
+     "posts"
+    ],
+    "text": "A **worker** takes the job, asks the post store who follows Ana, and adds the id `41288214` to the feed of each of those 200 users. Ben is one of them.\n\nA feed is a Redis **list** named `feed:` and the user's id. `LPUSH feed:2077 41288214` puts the id at the head of Ben's list, so the list is always newest first. `LTRIM feed:2077 0 799` then keeps the first 800 entries and drops the rest, so a feed never grows without limit.\n\nBen's feed is up to date 0.4 seconds after Ana tapped Post. That gap is the price of the queue, and it is what the requirement \"within a few seconds\" allows.",
+    "facts": [
+     [
+      "Followers of Ana",
+      "200"
+     ],
+     [
+      "Per follower",
+      "LPUSH, then LTRIM"
+     ],
+     [
+      "A feed holds",
+      "post ids only, at most 800"
+     ],
+     [
+      "Ben's feed updated",
+      "0.4 s after the post"
+     ]
+    ],
+    "callouts": {
+     "worker": "200 followers, 2 commands each",
+     "feeds": "feed:2077 is Ben's list"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "fan_out(41288214)",
+      "kind": "internal",
+      "info": "Fan-out queue → worker: the job for post 41288214 by user 1042"
+     },
+     {
+      "path": [
+       "worker",
+       "posts"
+      ],
+      "label": "followers of 1042?",
+      "kind": "request",
+      "info": "Worker → post store: who follows user 1042 and has used the app in the last 30 days?"
+     },
+     {
+      "path": [
+       "posts",
+       "worker"
+      ],
+      "label": "200 rows",
+      "kind": "response",
+      "info": "Post store → worker: 200 followers, user 2077 (Ben) among them"
+     },
+     {
+      "path": [
+       "worker",
+       "feeds"
+      ],
+      "label": "LPUSH feed:2077 41288214",
+      "kind": "request",
+      "info": "Worker → Redis: put post 41288214 at the head of Ben's feed"
+     },
+     {
+      "path": [
+       "worker",
+       "feeds"
+      ],
+      "label": "LTRIM feed:2077 0 799",
+      "kind": "request",
+      "info": "Worker → Redis: keep the newest 800 entries of Ben's feed"
+     }
+    ],
+    "artefact": {
+     "title": "redis-cli MONITOR   (what the worker sent to Redis)",
+     "text": "OK\n1794571207.412310 [0 10.0.2.21:51844] \"LPUSH\" \"feed:2077\" \"41288214\"\n1794571207.412355 [0 10.0.2.21:51844] \"LTRIM\" \"feed:2077\" \"0\" \"799\"\n1794571207.412398 [0 10.0.2.21:51844] \"LPUSH\" \"feed:2078\" \"41288214\"\n1794571207.412441 [0 10.0.2.21:51844] \"LTRIM\" \"feed:2078\" \"0\" \"799\""
+    }
+   },
+   {
+    "title": "Ben opens his feed: one list read",
+    "subtitle": "12:00:09, the path that runs 1,160 times a second",
+    "focus": [
+     "ben",
+     "app",
+     "feeds"
+    ],
+    "text": "Ben opens the app. The feed service reads the first 20 ids of his list with one command, `LRANGE feed:2077 0 19`, and Ana's post is at the top. No query looked at the 200 accounts Ben follows: that work was done when the posts were written.\n\nThe list holds ids, not posts. So the service fetches the 20 posts by id with one `MGET`. Recent posts are kept in Redis as `post:` and the id, the way any cache is filled (see Caching): a post that is missing there is read from the post store and put back.\n\nThe whole feed open took 4 ms and did not touch the database. This is the path the rough numbers said to make fast.",
+    "facts": [
+     [
+      "Read the feed",
+      "LRANGE feed:2077 0 19"
+     ],
+     [
+      "Fetch the posts",
+      "MGET, 20 keys"
+     ],
+     [
+      "Database reads",
+      "0"
+     ],
+     [
+      "Time",
+      "4 ms"
+     ]
+    ],
+    "callouts": {
+     "feeds": "the feed was ready before Ben asked",
+     "ben": "sees Ana's post first"
+    },
+    "badges": {
+     "posts": "not asked"
+    },
+    "packets": [
+     {
+      "path": [
+       "ben",
+       "app"
+      ],
+      "label": "GET /api/feed",
+      "kind": "request",
+      "info": "Ben's phone → feed service: GET /api/feed"
+     },
+     {
+      "path": [
+       "app",
+       "feeds"
+      ],
+      "label": "LRANGE feed:2077 0 19",
+      "kind": "request",
+      "info": "Feed service → Redis: the first 20 ids of Ben's feed"
+     },
+     {
+      "path": [
+       "feeds",
+       "app"
+      ],
+      "label": "20 ids, 41288214 first",
+      "kind": "response",
+      "info": "Redis → feed service: 20 post ids, newest first, starting with 41288214"
+     },
+     {
+      "path": [
+       "app",
+       "feeds"
+      ],
+      "label": "MGET post:41288214 …",
+      "kind": "request",
+      "info": "Feed service → Redis: the 20 posts with those ids"
+     },
+     {
+      "path": [
+       "feeds",
+       "app"
+      ],
+      "label": "20 posts",
+      "kind": "response",
+      "info": "Redis → feed service: all 20 posts, from memory"
+     },
+     {
+      "path": [
+       "app",
+       "ben"
+      ],
+      "label": "200 OK · 20 posts",
+      "kind": "response",
+      "info": "Feed service → Ben's phone: 200 OK, 20 posts, Ana's first"
+     }
+    ],
+    "artefact": {
+     "title": "redis-cli -h 10.0.3.5   (the first 3 ids, then 2 of the posts)",
+     "text": "10.0.3.5:6379> LRANGE feed:2077 0 2\n1) \"41288214\"\n2) \"41236950\"\n3) \"41180422\"\n10.0.3.5:6379> MGET post:41288214 post:41236950\n1) \"{\\\"author\\\":\\\"ana\\\",\\\"body\\\":\\\"Fresh bread at 7 tomorrow\\\"}\"\n2) \"{\\\"author\\\":\\\"dev\\\",\\\"body\\\":\\\"Rain again. Bus it is\\\"}\""
+    }
+   },
+   {
+    "title": "No ready-made feed for users who are away",
+    "subtitle": "Dana comes back after two months",
+    "focus": [
+     "app",
+     "feeds",
+     "posts"
+    ],
+    "text": "Ready-made feeds are kept only for users who have opened the app in the last 30 days. Everyone else has no list in Redis, and the worker leaves them out. Dana was away for two months, so when she opens the app her feed is built on the spot.\n\nThe feed service finds no list for her. It asks the post store for the newest posts of everyone she follows, stores those ids as her list, and answers. This is the slow way to build a feed, a query across 200 accounts, but it runs once per returning user, not on every feed open.\n\nThe same query is the safety net of the whole design. If Redis loses every feed, each one is rebuilt this way the next time its owner opens the app.",
+    "facts": [
+     [
+      "Feed kept for",
+      "users seen in the last 30 days"
+     ],
+     [
+      "800 ids of 8 bytes",
+      "6.4 KB a user, 64 GB for 10 million"
+     ],
+     [
+      "800 whole posts of 1 KB",
+      "800 KB a user"
+     ],
+     [
+      "A missing feed",
+      "is rebuilt from the post store"
+     ]
+    ],
+    "callouts": {
+     "feeds": "no list for Dana: she was away",
+     "posts": "every feed can be rebuilt from here"
+    },
+    "packets": [
+     {
+      "path": [
+       "app",
+       "feeds"
+      ],
+      "label": "EXISTS feed:3051",
+      "kind": "request",
+      "info": "Feed service → Redis: is there a feed for user 3051 (Dana)?"
+     },
+     {
+      "path": [
+       "feeds",
+       "app"
+      ],
+      "label": "(integer) 0",
+      "kind": "response",
+      "info": "Redis → feed service: 0, no such key"
+     },
+     {
+      "path": [
+       "app",
+       "posts"
+      ],
+      "label": "SELECT … LIMIT 800",
+      "kind": "request",
+      "info": "Feed service → post store: the 800 newest post ids of everyone Dana follows"
+     },
+     {
+      "path": [
+       "posts",
+       "app"
+      ],
+      "label": "800 ids",
+      "kind": "response",
+      "info": "Post store → feed service: 800 post ids, newest first"
+     },
+     {
+      "path": [
+       "app",
+       "feeds"
+      ],
+      "label": "RPUSH feed:3051 …",
+      "kind": "internal",
+      "info": "Feed service → Redis: store the ids as Dana's feed, newest at the head"
+     }
+    ],
+    "artefact": {
+     "title": "psql social   (building one feed by pulling)",
+     "text": "social=> SELECT p.id\nsocial->   FROM posts p\nsocial->   JOIN follows f ON f.followee_id = p.author_id\nsocial->  WHERE f.follower_id = 3051\nsocial->  ORDER BY p.id DESC\nsocial->  LIMIT 800;"
+    }
+   },
+   {
+    "title": "The whole design, and what fails",
+    "subtitle": "Cheap to read, because the work was done at write time",
+    "text": "That is fan-out on write: a post is stored once, a queued job copies its id into 200 lists, and a feed open is one list read. The reader's path is short because the writer's path did the work.\n\nNow ask what fails. **The worker stops:** posts are still stored and feeds still open, but they show nothing new. The jobs wait in the queue, so nothing is lost. **Redis loses the feeds:** each one is rebuilt from the post store, slowly, as its owner returns. **The post store is down:** nobody can post, but ready-made feeds still open.\n\nOne case this design handles badly: an account with millions of followers. That is the next example.",
+    "facts": [
+     [
+      "To post",
+      "1 row, then 200 feed writes in the background"
+     ],
+     [
+      "To open a feed",
+      "1 list read"
+     ],
+     [
+      "Worker down",
+      "feeds are stale, nothing is lost"
+     ],
+     [
+      "Feed cache lost",
+      "rebuilt from the post store"
+     ]
+    ],
+    "callouts": {
+     "queue": "holds the work if the worker stops",
+     "feeds": "can be rebuilt",
+     "posts": "the only copy that must not be lost"
+    },
+    "packets": [
+     {
+      "path": [
+       "ana",
+       "app",
+       "posts"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Ana's phone → feed service → post store: a new post is stored"
+     },
+     {
+      "path": [
+       "app",
+       "queue",
+       "worker"
+      ],
+      "label": "fan_out(41305561)",
+      "kind": "internal",
+      "info": "Feed service → queue → worker: the fan-out job for the new post"
+     },
+     {
+      "path": [
+       "worker",
+       "feeds"
+      ],
+      "label": "LPUSH ×200",
+      "kind": "request",
+      "info": "Worker → Redis: the post's id goes into 200 feeds"
+     },
+     {
+      "path": [
+       "ben",
+       "app",
+       "feeds"
+      ],
+      "label": "GET /api/feed",
+      "kind": "request",
+      "info": "Ben's phone → feed service → Redis: read Ben's feed"
+     },
+     {
+      "path": [
+       "feeds",
+       "app",
+       "ben"
+      ],
+      "label": "200 OK · 20 posts",
+      "kind": "response",
+      "info": "Redis → feed service → Ben's phone: 20 posts, the new one first"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": "celebrity-post",
+  "title": "A celebrity posts, and every feed is late",
+  "level": "associate",
+  "kind": "failure",
+  "summary": "One account with two million followers posts, the fan-out queue fills with ten thousand jobs, and for more than two minutes everybody's posts reach their followers late. See why, and the hybrid that fixes it.",
+  "overview": {
+   "text": "social.example copies every post into the feed of every follower: fan-out on write. For an account with 200 followers that is 200 small writes, done within a second.\n\nMia is a singer with **two million** followers. At 12:00:07 she announces a tour. Storing her post is as cheap as anyone's. Fanning it out is two million writes, on the same queue and the same workers as everyone else's posts. No request fails and no error is logged, and yet the product breaks its promise.",
+   "facts": [
+    [
+     "Mia's followers",
+     "2 million"
+    ],
+    [
+     "Feed writes for an ordinary post",
+     "200"
+    ],
+    [
+     "Feed writes for Mia's post",
+     "2,000,000"
+    ],
+    [
+     "The workers can do",
+     "60,000 feed writes a second"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "A normal minute: the queue is nearly empty",
+    "subtitle": "11:59, fan-out keeps up with room to spare",
+    "show": [
+     "ana",
+     "ben",
+     "app",
+     "queue",
+     "worker",
+     "feeds",
+     "posts"
+    ],
+    "text": "On a normal day the workers are faster than the posts arrive, so the fan-out queue stays close to empty and a post reaches its followers in under a second.\n\nThe fan-out is cut into **jobs** of up to 200 followers each. An ordinary post is one job. About 230 posts a second arrive, so about 230 jobs. The 24 worker processes finish 300 jobs a second between them: 60,000 feed writes. That leaves room for about 70 extra jobs a second.\n\nRemember that last number. Spare capacity is the only thing that can ever empty a queue.",
+    "facts": [
+     [
+      "New jobs",
+      "about 230 a second"
+     ],
+     [
+      "Workers finish",
+      "300 jobs a second (60,000 feed writes)"
+     ],
+     [
+      "Spare",
+      "about 70 jobs a second"
+     ],
+     [
+      "Post to feed",
+      "under 1 second"
+     ]
+    ],
+    "callouts": {
+     "queue": "nearly empty",
+     "worker": "stands for 24 worker processes"
+    },
+    "packets": [
+     {
+      "path": [
+       "ana",
+       "app",
+       "posts"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Ana's phone → feed service → post store: an ordinary post is stored"
+     },
+     {
+      "path": [
+       "app",
+       "queue"
+      ],
+      "label": "fan_out(41281852)",
+      "kind": "internal",
+      "info": "Feed service → fan-out queue: one job for the post's 200 followers"
+     },
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "fan_out(41281852)",
+      "kind": "internal",
+      "info": "Fan-out queue → worker: the job is taken at once"
+     },
+     {
+      "path": [
+       "worker",
+       "feeds"
+      ],
+      "label": "LPUSH ×200",
+      "kind": "request",
+      "info": "Worker → Redis: the post's id goes into 200 feeds"
+     }
+    ],
+    "artefact": {
+     "title": "On the queue server, 11:59:30",
+     "text": "$ rabbitmqctl list_queues name messages consumers\nTimeout: 60.0 seconds ...\nListing queues for vhost / ...\nname    messages        consumers\nfanout  3       24"
+    }
+   },
+   {
+    "title": "12:00:07: Mia posts to two million followers",
+    "subtitle": "Storing the post is cheap. Fanning it out is not",
+    "show": [
+     "star"
+    ],
+    "focus": [
+     "star",
+     "app",
+     "queue"
+    ],
+    "text": "Mia's post is stored like any other: one row, and `201 Created` after 12 ms. Then the fan-out for her two million followers is put on the queue: **10,000 jobs** of 200 followers each, all at once.\n\nThat is as much fan-out as all the other users together create in 43 seconds. It lands in the same queue as their jobs, in front of everything that arrives after it.\n\nNothing has gone wrong from Mia's point of view. She sees her own post at once, because the app shows an author their own post without waiting for any feed.",
+    "facts": [
+     [
+      "Mia's post",
+      "1 row, answered in 12 ms"
+     ],
+     [
+      "Her fan-out",
+      "2,000,000 feed writes"
+     ],
+     [
+      "As jobs of 200 followers",
+      "10,000 jobs"
+     ],
+     [
+      "Everyone else creates that in",
+      "43 seconds"
+     ]
+    ],
+    "callouts": {
+     "star": "her post is stored: she is done",
+     "queue": "10,000 jobs arrive at once"
+    },
+    "badges": {
+     "queue": "10,000 jobs"
+    },
+    "packets": [
+     {
+      "path": [
+       "star",
+       "app"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Mia's phone → feed service: POST /api/posts, the tour announcement"
+     },
+     {
+      "path": [
+       "app",
+       "star"
+      ],
+      "label": "201 Created · 41290417",
+      "kind": "response",
+      "info": "Feed service → Mia's phone: 201 Created after 12 ms, post 41290417"
+     },
+     {
+      "path": [
+       "app",
+       "queue"
+      ],
+      "label": "10,000 fan-out jobs",
+      "kind": "internal",
+      "info": "Feed service → fan-out queue: post 41290417 for 2,000,000 followers, as 10,000 jobs"
+     }
+    ]
+   },
+   {
+    "title": "12:00:10: Ana posts, and her job waits in line",
+    "subtitle": "A queue is first in, first out",
+    "focus": [
+     "ana",
+     "app",
+     "queue",
+     "worker"
+    ],
+    "text": "Three seconds later Ana posts. Her post is stored and answered in 12 ms, as always. But her one fan-out job joins the queue behind 9,794 others, nearly all of them for Mia's post, and the workers take jobs in the order they arrived.\n\nAt 300 jobs a second, 9,794 jobs take about 33 seconds. So Ana's 200 followers will get her post at about 12:00:43, not at 12:00:11.\n\nAna did nothing unusual and has 200 followers. Her post is late because it shares a queue and a pool of workers with an account ten thousand times her size.",
+    "facts": [
+     [
+      "Jobs ahead of Ana's",
+      "9,794"
+     ],
+     [
+      "Workers finish",
+      "300 jobs a second"
+     ],
+     [
+      "Ana's job waits",
+      "9,794 / 300: about 33 seconds"
+     ],
+     [
+      "On a normal day",
+      "under 1 second"
+     ]
+    ],
+    "callouts": {
+     "ana": "her post is stored and safe",
+     "queue": "Ana's job: number 9,795 in line",
+     "worker": "busy with Mia's followers"
+    },
+    "badges": {
+     "queue": "9,795 jobs"
+    },
+    "packets": [
+     {
+      "path": [
+       "ana",
+       "app",
+       "posts"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Ana's phone → feed service → post store: Ana's post is stored as 41291111"
+     },
+     {
+      "path": [
+       "app",
+       "ana"
+      ],
+      "label": "201 Created · 41291111",
+      "kind": "response",
+      "info": "Feed service → Ana's phone: 201 Created after 12 ms"
+     },
+     {
+      "path": [
+       "app",
+       "queue"
+      ],
+      "label": "fan_out(41291111)",
+      "kind": "internal",
+      "info": "Feed service → fan-out queue: Ana's job joins the end of the line"
+     },
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "post 41290417, 200 feeds",
+      "kind": "internal",
+      "info": "Fan-out queue → worker: one more job for Mia's post, not Ana's"
+     }
+    ],
+    "artefact": {
+     "title": "On the queue server, 12:00:10",
+     "text": "$ rabbitmqctl list_queues name messages consumers\nTimeout: 60.0 seconds ...\nListing queues for vhost / ...\nname    messages        consumers\nfanout  9795    24"
+    }
+   },
+   {
+    "title": "Ben opens his feed: fast, and out of date",
+    "subtitle": "12:00:20. Status 200, 4 ms, and nothing new",
+    "focus": [
+     "ben",
+     "app",
+     "feeds"
+    ],
+    "text": "Ana tells Ben she has just posted. He opens the app and her post is not there. The feed open itself is perfect: `200 OK` in 4 ms. It returns a list that nobody has updated yet.\n\nMia's post is missing too: Ben follows her, and the job that covers him is still somewhere in the queue.\n\nThis is what makes the failure hard to see. No request fails, nothing is slow, no error is logged. The error rate and the response time on the team's dashboard are flat. Only two numbers show it: the length of the fan-out queue, and the age of the oldest job in it.",
+    "facts": [
+     [
+      "Feed open",
+      "200 OK in 4 ms"
+     ],
+     [
+      "Ana's post 41291111",
+      "not in Ben's list yet"
+     ],
+     [
+      "Errors logged",
+      "none"
+     ],
+     [
+      "Where it shows",
+      "queue length, age of the oldest job"
+     ]
+    ],
+    "callouts": {
+     "ben": "refreshes, and sees nothing new",
+     "feeds": "Ben's list has not been written to"
+    },
+    "packets": [
+     {
+      "path": [
+       "ben",
+       "app"
+      ],
+      "label": "GET /api/feed",
+      "kind": "request",
+      "info": "Ben's phone → feed service: GET /api/feed"
+     },
+     {
+      "path": [
+       "app",
+       "feeds"
+      ],
+      "label": "LRANGE feed:2077 0 19",
+      "kind": "request",
+      "info": "Feed service → Redis: the first 20 ids of Ben's feed"
+     },
+     {
+      "path": [
+       "feeds",
+       "app"
+      ],
+      "label": "20 ids, none of them new",
+      "kind": "response",
+      "info": "Redis → feed service: 20 ids, the newest is 41270388, from before 12:00:07"
+     },
+     {
+      "path": [
+       "app",
+       "ben"
+      ],
+      "label": "200 OK · 20 older posts",
+      "kind": "error",
+      "info": "Feed service → Ben's phone: 200 OK, but Ana's and Mia's posts are missing"
+     }
+    ],
+    "artefact": {
+     "title": "redis-cli -h 10.0.3.5   (Ben's feed at 12:00:20)",
+     "text": "10.0.3.5:6379> LRANGE feed:2077 0 2\n1) \"41270388\"\n2) \"41210102\"\n3) \"41159764\"\n10.0.3.5:6379> LPOS feed:2077 41291111\n(nil)"
+    }
+   },
+   {
+    "title": "Why the queue needs minutes to recover",
+    "subtitle": "New posts keep arriving while the old ones are worked off",
+    "focus": [
+     "queue",
+     "worker",
+     "feeds"
+    ],
+    "text": "A queue shrinks only by the spare capacity of its workers. Here that is about 70 jobs a second, so 10,000 extra jobs take **2 minutes 26 seconds** to disappear.\n\nThe workers could write Mia's two million entries in 33 seconds if nothing else arrived. But about 230 new jobs still arrive every second, and they must be done too. Until 12:02:33 every post on social.example reaches its followers late: by 33 seconds at first, then by less and less.\n\nAnd this was one celebrity. If a second big account posts inside those two minutes, its jobs are added on top. On the evening of a final or an election, when many big accounts post at once, feeds run minutes behind.",
+    "facts": [
+     [
+      "Extra jobs",
+      "10,000"
+     ],
+     [
+      "Queue shrinks by",
+      "300 - 231.5: about 68.5 jobs a second"
+     ],
+     [
+      "Back to normal after",
+      "10,000 / 68.5: 146 s"
+     ],
+     [
+      "Posts that were late",
+      "about 34,000"
+     ]
+    ],
+    "callouts": {
+     "queue": "shrinks by only 70 jobs a second",
+     "worker": "at full speed, and still behind"
+    },
+    "badges": {
+     "queue": "5,890 jobs at 12:01:07"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "post 41290417, 200 feeds",
+      "kind": "internal",
+      "info": "Fan-out queue → worker: the next job for Mia's post"
+     },
+     {
+      "path": [
+       "worker",
+       "feeds"
+      ],
+      "label": "LPUSH ×200",
+      "kind": "request",
+      "info": "Worker → Redis: Mia's post goes into 200 more feeds"
+     },
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "fan_out(41291111)",
+      "kind": "internal",
+      "info": "Fan-out queue → worker, 12:00:43: Ana's job at last"
+     },
+     {
+      "path": [
+       "worker",
+       "feeds"
+      ],
+      "label": "LPUSH feed:2077 41291111",
+      "kind": "request",
+      "info": "Worker → Redis: Ana's post reaches Ben's feed, 33 seconds late"
+     }
+    ],
+    "artefact": {
+     "title": "incident-notes.txt   (queue length through the incident)",
+     "text": "12:00:07   Mia posts      10,000 jobs\n12:00:10   Ana posts       9,795 jobs    a new post waits 33 s\n12:01:07                   5,890 jobs    a new post waits 20 s\n12:02:07                   1,780 jobs    a new post waits  6 s\n12:02:33                       0 jobs    back to normal\n\nerrors: 0     slow requests: 0     late posts: about 34,000"
+    }
+   },
+   {
+    "title": "The fix: do not push the biggest accounts",
+    "subtitle": "A hybrid: Mia's posts are fetched when a feed is read",
+    "focus": [
+     "star",
+     "ben",
+     "app",
+     "feeds",
+     "posts"
+    ],
+    "text": "The fix is a **hybrid**. Accounts above a limit, here 100,000 followers, are marked as big. A post by a big account is stored and nothing more: no fan-out jobs at all. Everyone else is pushed as before.\n\nThe work moves to the reader. When Ben opens his feed, the feed service reads his ready-made list and also asks for the newest posts of the big accounts he follows: one small query for Mia. It merges the two by id, newest first, and returns the top 20.\n\nMia's post now costs one row in place of two million writes, and her followers see it the moment it is stored. Each feed open costs a little more, but only for the handful of big accounts a reader follows.",
+    "facts": [
+     [
+      "Big account",
+      "more than 100,000 followers"
+     ],
+     [
+      "Mia's post",
+      "1 row, 0 feed writes"
+     ],
+     [
+      "Ben's feed open",
+      "1 list read + 1 query per big account"
+     ],
+     [
+      "Her followers see it",
+      "at once"
+     ]
+    ],
+    "callouts": {
+     "star": "no fan-out for her posts",
+     "app": "merges two sources by id",
+     "posts": "asked for Mia's newest posts"
+    },
+    "badges": {
+     "queue": "no jobs for Mia"
+    },
+    "packets": [
+     {
+      "path": [
+       "star",
+       "app",
+       "posts"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Mia's phone → feed service → post store: her next post is stored, and that is all"
+     },
+     {
+      "path": [
+       "ben",
+       "app"
+      ],
+      "label": "GET /api/feed",
+      "kind": "request",
+      "info": "Ben's phone → feed service: GET /api/feed"
+     },
+     {
+      "path": [
+       "app",
+       "feeds"
+      ],
+      "label": "LRANGE feed:2077 0 19",
+      "kind": "request",
+      "info": "Feed service → Redis: Ben's ready-made list, from the ordinary accounts"
+     },
+     {
+      "path": [
+       "app",
+       "posts"
+      ],
+      "label": "SELECT … author_id = 501",
+      "kind": "request",
+      "info": "Feed service → post store: the 20 newest post ids of user 501 (Mia)"
+     },
+     {
+      "path": [
+       "posts",
+       "app"
+      ],
+      "label": "Mia's 20 newest ids",
+      "kind": "response",
+      "info": "Post store → feed service: Mia's newest post ids"
+     },
+     {
+      "path": [
+       "app",
+       "ben"
+      ],
+      "label": "200 OK · merged feed",
+      "kind": "response",
+      "info": "Feed service → Ben's phone: 200 OK, both sources merged, newest first"
+     }
+    ],
+    "artefact": {
+     "title": "feeds/read.py   (the hybrid read path)",
+     "text": "def read_feed(user_id, n=20):\n    ids = r.lrange(f\"feed:{user_id}\", 0, n - 1)    # pushed earlier\n    for author in big_accounts_followed(user_id):  # a handful\n        ids += newest_post_ids(author, n)          # pulled now\n    newest = sorted({int(i) for i in ids}, reverse=True)[:n]\n    return load_posts(newest)                      # MGET, as before"
+    }
+   },
+   {
+    "title": "Late is not lost, but it must be measured",
+    "subtitle": "Push for most accounts, pull for a few, and one alarm",
+    "text": "Nothing was lost in this incident: every job stayed in the queue and was done in the end. But \"within a few seconds\" was broken for two and a half minutes, and nobody was told. A promise about lateness needs its own measurement.\n\nSo the team does two things. It ships the hybrid: push for ordinary accounts, pull for the big ones, merged at read time. And it puts an alarm on the **age of the oldest job** in the fan-out queue, at 5 seconds. Error rates would never have caught this.\n\nThe hybrid has its own weak spot. Mia's newest post is now read by up to two million feed opens, so its cached copy is the hottest key in Redis. If that copy is ever missing, thousands of readers ask the post store for it in the same instant (see Caching).",
+    "facts": [
+     [
+      "Ordinary accounts",
+      "push: fan-out on write"
+     ],
+     [
+      "Big accounts",
+      "pull: fetched when a feed is read"
+     ],
+     [
+      "Alarm on",
+      "age of the oldest job over 5 s"
+     ],
+     [
+      "New weak spot",
+      "a hot post missing from the cache"
+     ]
+    ],
+    "callouts": {
+     "queue": "watched: age of the oldest job",
+     "feeds": "ordinary posts arrive here",
+     "posts": "big accounts are read from here"
+    },
+    "packets": [
+     {
+      "path": [
+       "ana",
+       "app",
+       "posts"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Ana's phone → feed service → post store: an ordinary post"
+     },
+     {
+      "path": [
+       "app",
+       "queue",
+       "worker",
+       "feeds"
+      ],
+      "label": "fan_out → LPUSH ×200",
+      "kind": "internal",
+      "info": "Feed service → queue → worker → Redis: pushed into 200 feeds within a second"
+     },
+     {
+      "path": [
+       "star",
+       "app",
+       "posts"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Mia's phone → feed service → post store: a big account's post, stored only"
+     },
+     {
+      "path": [
+       "ben",
+       "app",
+       "feeds"
+      ],
+      "label": "GET /api/feed",
+      "kind": "request",
+      "info": "Ben's phone → feed service → Redis: his list, then Mia's posts are merged in"
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "id": "push-pull-or-hybrid",
+  "title": "Push, pull or hybrid: what each costs",
+  "level": "associate",
+  "kind": "tradeoff",
+  "summary": "The same feed can be built when it is read, when a post is written, or with a mix of both. Put the rough numbers on each and see who pays: the reader, the writer, or the team.",
+  "overview": {
+   "text": "There are three ways to build Ben's feed, and none of them is free. **Pull** does the work when a feed is read. **Push** does it when a post is written. The **hybrid** pushes for most accounts and pulls for a few.\n\nThe choice is not a matter of taste. Take the rough numbers of social.example and count what each design does every second, on the path where a person is waiting and on the path where nobody is.",
+   "facts": [
+    [
+     "Feed opens",
+     "about 1,160 a second"
+    ],
+    [
+     "Posts",
+     "about 230 a second"
+    ],
+    [
+     "Accounts followed",
+     "200 on average"
+    ],
+    [
+     "Largest account",
+     "2 million followers"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "One feed, three ways to build it",
+    "subtitle": "The question is when to do the work",
+    "show": [
+     "ana",
+     "ben",
+     "app",
+     "posts"
+    ],
+    "text": "Ben follows 200 accounts and wants their newest posts. Somewhere, the posts of those 200 accounts must be brought together into one list. The only question is **when**.\n\nIt can be done each time Ben opens his feed. It can be done each time one of the 200 posts something. Or it can be split: ahead of time for most accounts, at the last moment for a few.\n\nThe rough numbers say which moment is cheaper. Feeds are opened 1,160 times a second and posts are written 230 times a second. A reader is waiting during a feed open. Nobody is waiting during a fan-out.",
+    "facts": [
+     [
+      "Feed opens",
+      "about 1,160 a second, someone waiting"
+     ],
+     [
+      "Posts",
+      "about 230 a second"
+     ],
+     [
+      "Reads to writes",
+      "5 to 1"
+     ]
+    ],
+    "callouts": {
+     "ana": "one of 200 accounts Ben follows",
+     "ben": "wants one list, newest first"
+    }
+   },
+   {
+    "title": "Pull: one write to post, 200 lookups to read",
+    "subtitle": "Fan-out on read: nothing is prepared",
+    "focus": [
+     "ben",
+     "app",
+     "posts"
+    ],
+    "text": "With **pull**, a post is one row and nothing else. The feed is built when Ben asks: the database finds the newest posts of each of the 200 accounts he follows and merges them. Here that takes 120 ms.\n\nAcross the system that is 1,160 feed opens x 200 accounts: about **231,000 lookups a second**, every one of them while a reader waits. Each needs an index on `posts (author_id, id)` to be quick at all (see Indexes and slow queries). And the cost grows with how many accounts a reader follows.\n\nPull has real strengths. A post is visible the instant it is stored. There is no second copy of anything, so an unfollow or a deleted post needs no clean-up. And an account with two million followers costs no more than any other.",
+    "facts": [
+     [
+      "To post",
+      "1 row"
+     ],
+     [
+      "To open a feed",
+      "200 lookups, merged"
+     ],
+     [
+      "Across the system",
+      "about 231,000 lookups a second"
+     ],
+     [
+      "A new post is visible",
+      "at once"
+     ]
+    ],
+    "callouts": {
+     "posts": "reads 200 accounts for one feed",
+     "ben": "waits 120 ms"
+    },
+    "packets": [
+     {
+      "path": [
+       "ben",
+       "app"
+      ],
+      "label": "GET /api/feed",
+      "kind": "request",
+      "info": "Ben's phone → feed service: GET /api/feed"
+     },
+     {
+      "path": [
+       "app",
+       "posts"
+      ],
+      "label": "SELECT … 200 accounts",
+      "kind": "request",
+      "info": "Feed service → post store: the 20 newest posts of the 200 accounts Ben follows"
+     },
+     {
+      "path": [
+       "posts",
+       "app"
+      ],
+      "label": "20 rows",
+      "kind": "response",
+      "info": "Post store → feed service: 20 posts, after reading from 200 accounts"
+     },
+     {
+      "path": [
+       "app",
+       "ben"
+      ],
+      "label": "200 OK · 20 posts",
+      "kind": "response",
+      "info": "Feed service → Ben's phone: 200 OK after 120 ms"
+     }
+    ],
+    "artefact": {
+     "title": "psql social   (the whole read path, as one query)",
+     "text": "social=> SELECT p.id, p.author_id, p.body\nsocial->   FROM posts p\nsocial->   JOIN follows f ON f.followee_id = p.author_id\nsocial->  WHERE f.follower_id = 2077\nsocial->  ORDER BY p.id DESC\nsocial->  LIMIT 20;"
+    }
+   },
+   {
+    "title": "Push: one read to open, 200 writes to post",
+    "subtitle": "Fan-out on write: the feed is ready before it is asked for",
+    "show": [
+     "queue",
+     "worker",
+     "feeds"
+    ],
+    "focus": [
+     "app",
+     "queue",
+     "worker",
+     "feeds"
+    ],
+    "text": "With **push**, each post is copied into the Redis list of every follower by a background job. Opening a feed is then one list read: 4 ms here, and the same however many accounts Ben follows.\n\nAcross the system that is 230 posts x 200 followers: about **46,000 feed writes a second**. That is five times less work than pull's 231,000 lookups, and none of it is on a path where a person waits.\n\nThe costs are elsewhere. Every user needs a stored list: 800 ids each, 64 GB of ids alone for 10 million users, spread over several Redis machines (see Sharding). A post reaches its followers a moment after it is stored, not at once. And an unfollow or a deleted post leaves ids behind that must be filtered out when the feed is read.",
+    "facts": [
+     [
+      "To post",
+      "1 row + 200 feed writes, in the background"
+     ],
+     [
+      "To open a feed",
+      "1 list read"
+     ],
+     [
+      "Across the system",
+      "about 46,000 feed writes a second"
+     ],
+     [
+      "Stored feeds",
+      "800 ids a user, about 64 GB in all"
+     ]
+    ],
+    "callouts": {
+     "worker": "does the work when nobody waits",
+     "feeds": "one list per user, 800 ids"
+    },
+    "packets": [
+     {
+      "path": [
+       "app",
+       "queue"
+      ],
+      "label": "fan_out(41291111)",
+      "kind": "internal",
+      "info": "Feed service → fan-out queue: the job for Ana's new post"
+     },
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "fan_out(41291111)",
+      "kind": "internal",
+      "info": "Fan-out queue → worker: the job is taken"
+     },
+     {
+      "path": [
+       "worker",
+       "feeds"
+      ],
+      "label": "LPUSH ×200",
+      "kind": "request",
+      "info": "Worker → Redis: the post's id goes into 200 feeds, Ben's among them"
+     },
+     {
+      "path": [
+       "app",
+       "feeds"
+      ],
+      "label": "LRANGE feed:2077 0 19",
+      "kind": "request",
+      "info": "Feed service → Redis: later, Ben opens his feed: one list read"
+     },
+     {
+      "path": [
+       "feeds",
+       "app"
+      ],
+      "label": "20 ids",
+      "kind": "response",
+      "info": "Redis → feed service: 20 ids from memory, newest first"
+     }
+    ],
+    "artefact": {
+     "title": "redis-cli -h 10.0.3.5   (Ben's ready-made feed)",
+     "text": "10.0.3.5:6379> TYPE feed:2077\nlist\n10.0.3.5:6379> LLEN feed:2077\n(integer) 800\n10.0.3.5:6379> LRANGE feed:2077 0 2\n1) \"41291111\"\n2) \"41270388\"\n3) \"41210102\""
+    }
+   },
+   {
+    "title": "Push fails for the biggest accounts",
+    "subtitle": "An average of 200 followers hides the account with 2 million",
+    "show": [
+     "star"
+    ],
+    "focus": [
+     "star",
+     "app",
+     "queue"
+    ],
+    "text": "One post by Mia, with two million followers, is two million feed writes: as many as 10,000 ordinary posts, arriving in one instant.\n\nThe number 46,000 came from an **average** of 200 followers, and averages hide the accounts that break a design. Mia's one post is 43 seconds of everybody else's fan-out. The queue fills, and every post behind hers is late: the previous example shows it minute by minute.\n\nMuch of that work is also wasted. Many of those two million lists belong to people who will not open the app before Mia posts again. Push pays for every follower, whether they look or not.",
+    "facts": [
+     [
+      "One post by Mia",
+      "2,000,000 feed writes"
+     ],
+     [
+      "The same as",
+      "10,000 ordinary posts"
+     ],
+     [
+      "Or",
+      "43 seconds of everyone else's fan-out"
+     ]
+    ],
+    "callouts": {
+     "star": "2 million followers",
+     "queue": "full after one post"
+    },
+    "badges": {
+     "queue": "10,000 jobs"
+    },
+    "packets": [
+     {
+      "path": [
+       "star",
+       "app"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Mia's phone → feed service: POST /api/posts"
+     },
+     {
+      "path": [
+       "app",
+       "queue"
+      ],
+      "label": "10,000 fan-out jobs",
+      "kind": "internal",
+      "info": "Feed service → fan-out queue: 2,000,000 feed writes, as 10,000 jobs"
+     }
+    ]
+   },
+   {
+    "title": "Hybrid: push for most, pull for a few",
+    "subtitle": "Each account gets the design that suits its size",
+    "focus": [
+     "ben",
+     "app",
+     "feeds",
+     "posts"
+    ],
+    "text": "The **hybrid** pushes the posts of ordinary accounts and pulls the posts of big ones. Ben's feed open is one list read, plus one small query for each big account he follows, merged by id.\n\nThe numbers stay close to push. Nearly all of the 46,000 feed writes a second remain, because nearly all accounts are ordinary. The 2-million-write spikes are gone. Each feed open does a few more reads, and those reads ask for the same few posts for millions of readers, so they are served from a cache.\n\nThe price is paid by the team. There are now two read paths and a merge, a limit to choose, and an account that grows past the limit must change sides. A reader who follows 500 big accounts gets a slow feed again. More code, more cases, more to test.",
+    "facts": [
+     [
+      "To post, ordinary account",
+      "1 row + 200 feed writes"
+     ],
+     [
+      "To post, big account",
+      "1 row"
+     ],
+     [
+      "To open a feed",
+      "1 list read + a few small reads"
+     ],
+     [
+      "The price",
+      "two code paths and a limit to tune"
+     ]
+    ],
+    "callouts": {
+     "app": "merges the list with the big accounts",
+     "feeds": "ordinary accounts: pushed",
+     "posts": "big accounts: pulled"
+    },
+    "packets": [
+     {
+      "path": [
+       "ben",
+       "app"
+      ],
+      "label": "GET /api/feed",
+      "kind": "request",
+      "info": "Ben's phone → feed service: GET /api/feed"
+     },
+     {
+      "path": [
+       "app",
+       "feeds"
+      ],
+      "label": "LRANGE feed:2077 0 19",
+      "kind": "request",
+      "info": "Feed service → Redis: Ben's ready-made list"
+     },
+     {
+      "path": [
+       "app",
+       "posts"
+      ],
+      "label": "SELECT … author_id = 501",
+      "kind": "request",
+      "info": "Feed service → post store: the newest posts of user 501 (Mia)"
+     },
+     {
+      "path": [
+       "app",
+       "ben"
+      ],
+      "label": "200 OK · merged feed",
+      "kind": "response",
+      "info": "Feed service → Ben's phone: 200 OK, both sources merged, newest first"
+     }
+    ],
+    "artefact": {
+     "title": "settings.py   (the numbers this design asks you to choose)",
+     "text": "FEED_MAX_ITEMS = 800              # ids kept in each feed\nFEED_PAGE_SIZE = 20               # posts returned per feed open\nFEED_KEEP_DAYS = 30               # no ready-made feed after this\nFANOUT_BATCH = 200                # followers per fan-out job\nBIG_ACCOUNT_FOLLOWERS = 100_000   # above this: pull, do not push"
+    }
+   },
+   {
+    "title": "Which one, and when",
+    "subtitle": "Count the reads and the writes, then look at the largest account",
+    "text": "Choose by counting: how often feeds are read, how often posts are written, and how large the largest account is.\n\n**Pull** fits when feeds are read rarely compared with how often posts are written, or when the feed is ranked afresh on every open. **Push** fits when reads outnumber writes and follower counts are modest. A **hybrid** fits when most accounts are small and a few are enormous, which is what a public social network looks like. For social.example the numbers point to push, and Mia points to the hybrid.\n\nWhichever you choose, keep pull working. It is how a feed is built for a user who was away, and how every feed comes back if the feed cache is lost.",
+    "facts": [
+     [
+      "Pull",
+      "cheap to post, 200 lookups to read"
+     ],
+     [
+      "Push",
+      "cheap to read, 200 writes to post"
+     ],
+     [
+      "Hybrid",
+      "both, and more code to own"
+     ],
+     [
+      "Always keep",
+      "pull, to rebuild a missing feed"
+     ]
+    ],
+    "callouts": {
+     "feeds": "push: ready-made lists",
+     "posts": "pull: read on demand",
+     "queue": "push needs it, pull does not"
+    },
+    "packets": [
+     {
+      "path": [
+       "ana",
+       "app",
+       "posts"
+      ],
+      "label": "POST /api/posts",
+      "kind": "request",
+      "info": "Ana's phone → feed service → post store: every design stores the post once"
+     },
+     {
+      "path": [
+       "app",
+       "queue",
+       "worker",
+       "feeds"
+      ],
+      "label": "fan_out → LPUSH ×200",
+      "kind": "internal",
+      "info": "Feed service → queue → worker → Redis: push copies it into 200 feeds"
+     },
+     {
+      "path": [
+       "ben",
+       "app",
+       "feeds"
+      ],
+      "label": "GET /api/feed",
+      "kind": "request",
+      "info": "Ben's phone → feed service → Redis: push and hybrid read the ready-made list"
+     },
+     {
+      "path": [
+       "app",
+       "posts"
+      ],
+      "label": "SELECT … author_id = 501",
+      "kind": "request",
+      "info": "Feed service → post store: the hybrid also pulls the big accounts"
+     }
+    ],
+    "artefact": {
+     "title": "design-notes.txt   (1,160 feed opens and 230 posts a second)",
+     "text": "          to post             to open a feed      weak spot\npull      1 row               200 lookups         every feed open\npush      1 row + 200 writes  1 list read         big accounts\nhybrid    1 row (+ 200)       1 read + a few      two code paths\n\npull      231,000 lookups a second, while readers wait\npush       46,000 feed writes a second, in the background"
+    }
+   }
+  ]
+ }
+]

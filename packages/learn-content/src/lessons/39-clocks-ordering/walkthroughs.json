@@ -1,0 +1,1459 @@
+[
+  {
+    "id": "two-writes-three-clocks",
+    "title": "Two writes, three clocks: which came first?",
+    "level": "expert",
+    "kind": "normal",
+    "summary": "Follow order 6117's two status writes, 'paid' and 'packed', through three replicas that each stamp with their own clock, and see what a wall clock, a Lamport clock, a vector clock and a hybrid clock can each promise.",
+    "overview": {
+      "text": "Order 6117 is paid at 12:00:03.412. Thirty milliseconds later the warehouse step marks it packed. The order service sends the two status writes to two different replicas of the orders table, and each replica stamps the write it takes with its own clock. Every replica keeps the value with the highest stamp.\n\nYou follow that pair from the quartz crystal in each replica, through a correct last-write-wins, to the three logical clocks that order events without trusting the time of day: Lamport, vector and hybrid.",
+      "facts": [
+        [
+          "Writes",
+          "'paid' at 12:00:03.412, 'packed' 30 ms later"
+        ],
+        [
+          "Replicas",
+          "3, any of them takes a write"
+        ],
+        [
+          "Rule",
+          "the highest timestamp wins"
+        ],
+        [
+          "Clock skew today",
+          "under 1 ms, kept there by NTP"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Every replica keeps its own time",
+        "subtitle": "A quartz crystal, corrected by an NTP daemon",
+        "show": [
+          "app",
+          "replica-a",
+          "replica-b",
+          "replica-c",
+          "ntp"
+        ],
+        "focus": [
+          "replica-a",
+          "replica-b",
+          "replica-c",
+          "ntp"
+        ],
+        "text": "Each replica tells the time with a quartz crystal, and no two crystals tick at quite the same rate. A typical one is off by a few to tens of **parts per million**: 20 ppm is 1.7 seconds a day.\n\nSo every replica runs **chronyd**, a time daemon. It asks the shop's NTP server for the time every minute or so, works out how far its own clock is off, and corrects it. On this network the three clocks stay within about half a millisecond of the server, and of each other.\n\nThat gap between two clocks is the **skew**. It is never zero, and nothing in the database can see it. Keep it in mind: everything that follows depends on how it compares with the time between two writes.",
+        "facts": [
+          [
+            "Quartz drift",
+            "a few to tens of ppm"
+          ],
+          [
+            "20 ppm",
+            "1.7 s a day, uncorrected"
+          ],
+          [
+            "Time server",
+            "time.example.com, 10.0.0.53"
+          ],
+          [
+            "Skew between replicas",
+            "under 1 ms"
+          ]
+        ],
+        "callouts": {
+          "ntp": "the reference all three follow",
+          "replica-a": "chronyd: 0.2 ms fast, slewing"
+        },
+        "badges": {
+          "replica-a": "+0.2 ms",
+          "replica-b": "-0.3 ms",
+          "replica-c": "+0.1 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "replica-a",
+              "ntp"
+            ],
+            "label": "NTP request",
+            "kind": "internal",
+            "info": "Replica A → NTP server: what time is it?"
+          },
+          {
+            "path": [
+              "ntp",
+              "replica-a"
+            ],
+            "label": "server time",
+            "kind": "response",
+            "info": "NTP server → replica A: the server's time, with send and receive times to measure the delay"
+          }
+        ],
+        "artefact": {
+          "title": "chronyc tracking   (on replica A, 10.0.2.11)",
+          "text": "Reference ID    : 0A000035 (time.example.com)\nStratum         : 3\nSystem time     : 0.000214332 seconds fast of NTP time\nLast offset     : +0.000187211 seconds\nFrequency       : 11.204 ppm slow\nUpdate interval : 64.5 seconds\nLeap status     : Normal"
+        }
+      },
+      {
+        "title": "Correcting a clock: slew, or step back in time",
+        "subtitle": "Why a timestamp can be smaller than the one before it",
+        "focus": [
+          "replica-b",
+          "ntp"
+        ],
+        "text": "A daemon fixes a small offset by **slewing**: it runs the clock a little fast or slow until the gap is gone. Time never goes backwards, it just runs at a slightly different rate for a while.\n\nA large offset is **stepped**: the clock jumps. ntpd steps above 128 ms. chrony steps only when told to, and the common line `makestep 1.0 3` allows it in the first three updates after start, and only above one second. A step back means the time of day a program reads can be **smaller** than the one it read a moment earlier.\n\nSo never measure a duration with the time of day. Use a monotonic clock: `CLOCK_MONOTONIC` on Linux, `time.monotonic()` in Python. It never jumps. But it cannot be compared between machines, so it is no help for ordering writes.",
+        "facts": [
+          [
+            "ntpd step threshold",
+            "128 ms"
+          ],
+          [
+            "ntpd slew",
+            "at most 0.5 ms per second"
+          ],
+          [
+            "chrony",
+            "steps only where makestep allows"
+          ],
+          [
+            "For durations",
+            "CLOCK_MONOTONIC"
+          ]
+        ],
+        "callouts": {
+          "replica-b": "0.3 ms slow: slewed, not stepped"
+        },
+        "packets": [
+          {
+            "path": [
+              "replica-b",
+              "ntp"
+            ],
+            "label": "NTP request",
+            "kind": "internal",
+            "info": "Replica B → NTP server: what time is it?"
+          },
+          {
+            "path": [
+              "ntp",
+              "replica-b"
+            ],
+            "label": "offset -0.3 ms: slew",
+            "kind": "response",
+            "info": "NTP server → replica B: the answer shows B is 0.3 ms slow, so chronyd speeds the clock up slightly"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/chrony.conf   (on every replica)",
+          "text": "server time.example.com iburst\n\n# Step the clock only in the first 3 updates after chronyd starts,\n# and only if it is more than 1 second off. Otherwise slew it.\nmakestep 1.0 3\n\ndriftfile /var/lib/chrony/drift"
+        }
+      },
+      {
+        "title": "'paid' is stamped with replica A's clock",
+        "subtitle": "12:00:03.412: the first write, and its copies",
+        "focus": [
+          "app",
+          "replica-a",
+          "replica-b",
+          "replica-c"
+        ],
+        "text": "The payment succeeds, and the order service writes `status = 'paid'` for order 6117. The write goes to replica A. A has only one way to say when it happened: read its own clock. The stamp is **12:00:03.412000**, in microseconds since 1970.\n\nA stores the value with its stamp and copies both to B and C. Each replica keeps, for every column, the value with the **highest stamp**. This rule is **last write wins**, and Cassandra, for one, works this way: it keeps a write timestamp with every cell.\n\nThe rule needs no coordination at all. Any replica can take any write, and they all end up agreeing. Whether they agree on the right value depends on the clocks.",
+        "facts": [
+          [
+            "Write",
+            "status = 'paid', order 6117"
+          ],
+          [
+            "Taken by",
+            "replica A, 10.0.2.11"
+          ],
+          [
+            "Stamp",
+            "1794571203412000 µs: 12:00:03.412"
+          ],
+          [
+            "Rule",
+            "highest stamp wins, per column"
+          ]
+        ],
+        "callouts": {
+          "replica-a": "stamps with its own clock: .412",
+          "replica-c": "keeps the higher stamp"
+        },
+        "badges": {
+          "replica-a": "paid @ 03.412000"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "replica-a"
+            ],
+            "label": "status = 'paid'",
+            "kind": "request",
+            "info": "Order service → replica A: UPDATE orders SET status = 'paid' WHERE id = 6117"
+          },
+          {
+            "path": [
+              "replica-a",
+              "app"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Replica A → order service: written, stamped 12:00:03.412000"
+          },
+          {
+            "path": [
+              "replica-a",
+              "replica-b"
+            ],
+            "label": "'paid' @ 03.412000",
+            "kind": "internal",
+            "info": "Replica A → replica B: the copy, with its stamp"
+          },
+          {
+            "path": [
+              "replica-a",
+              "replica-c"
+            ],
+            "label": "'paid' @ 03.412000",
+            "kind": "internal",
+            "info": "Replica A → replica C: the copy, with its stamp"
+          }
+        ],
+        "artefact": {
+          "title": "cqlsh 10.0.2.11   (Cassandra shows the stamp)",
+          "text": "cqlsh:shop> SELECT status, WRITETIME(status) FROM orders WHERE id = 6117;\n\n status | writetime(status)\n--------+-------------------\n   paid |  1794571203412000\n\n(1 rows)"
+        }
+      },
+      {
+        "title": "'packed' 30 ms later on B: right, this time",
+        "subtitle": "A wall clock orders writes further apart than the skew",
+        "focus": [
+          "app",
+          "replica-b"
+        ],
+        "text": "At 12:00:03.442 the order service writes `status = 'packed'`, and this write goes to replica B. B's clock reads 12:00:03.442 too, give or take its 0.3 ms. The stamp is higher than `paid`'s, so every replica keeps `packed`. Correct.\n\nLook at why it worked. The two writes were **30 ms** apart, and the clocks that stamped them disagreed by **0.5 ms**. The gap was sixty times the skew.\n\nThat is the whole rule for wall-clock timestamps: they order two events correctly only when the events are further apart than the skew between the clocks that stamped them. Closer than that, the order is a coin toss, and the next example makes the skew 80 ms.",
+        "facts": [
+          [
+            "'paid'",
+            "12:00:03.412000, replica A"
+          ],
+          [
+            "'packed'",
+            "12:00:03.442000, replica B"
+          ],
+          [
+            "Gap between the writes",
+            "30 ms"
+          ],
+          [
+            "Skew between A and B",
+            "0.5 ms"
+          ]
+        ],
+        "callouts": {
+          "replica-b": "03.442 > 03.412: 'packed' wins",
+          "app": "writes 30 ms apart"
+        },
+        "badges": {
+          "replica-a": "paid @ 03.412000",
+          "replica-b": "packed @ 03.442000"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "replica-b"
+            ],
+            "label": "status = 'packed'",
+            "kind": "request",
+            "info": "Order service → replica B: UPDATE orders SET status = 'packed' WHERE id = 6117"
+          },
+          {
+            "path": [
+              "replica-b",
+              "app"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Replica B → order service: written, stamped 12:00:03.442000"
+          },
+          {
+            "path": [
+              "replica-b",
+              "replica-a"
+            ],
+            "label": "'packed' @ 03.442000",
+            "kind": "internal",
+            "info": "Replica B → replica A: the copy. Its stamp is higher, so A replaces 'paid'"
+          },
+          {
+            "path": [
+              "replica-b",
+              "replica-c"
+            ],
+            "label": "'packed' @ 03.442000",
+            "kind": "internal",
+            "info": "Replica B → replica C: the copy. C replaces 'paid' too"
+          }
+        ]
+      },
+      {
+        "title": "A Lamport clock counts events, not seconds",
+        "subtitle": "Order by cause and effect, whatever the clocks say",
+        "focus": [
+          "app",
+          "replica-a",
+          "replica-b"
+        ],
+        "text": "Leslie Lamport (1978) asked what order we actually need. Event a **happened before** b if a came first on the same machine, or a sent a message that b received, or a chain of such steps joins them.\n\nA **Lamport clock** follows that order with a plain counter. Add 1 at every event. Send the counter with every message. On receipt, set it to **max(own, received) + 1**. Then if a happened before b, L(a) < L(b), with no clock involved.\n\nHere A stamps `paid` with L = 41 and returns 41 with its OK. The order service passes 41 along with the `packed` write. B's own counter is only 17, but it takes max(17, 41) + 1 = **42**. `packed` beats `paid` even if B's clock is wrong, because the service waited for `paid` before it sent `packed`.",
+        "facts": [
+          [
+            "Local event",
+            "L = L + 1"
+          ],
+          [
+            "Send",
+            "attach L"
+          ],
+          [
+            "Receive m",
+            "L = max(L, m.L) + 1"
+          ],
+          [
+            "Promise",
+            "a before b means L(a) < L(b)"
+          ]
+        ],
+        "callouts": {
+          "app": "passes on the stamp it got back",
+          "replica-b": "max(17, 41) + 1 = 42"
+        },
+        "badges": {
+          "replica-a": "paid · L 41",
+          "replica-b": "packed · L 42"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "replica-a"
+            ],
+            "label": "'paid'",
+            "kind": "request",
+            "info": "Order service → replica A: write 'paid'"
+          },
+          {
+            "path": [
+              "replica-a",
+              "app"
+            ],
+            "label": "OK · L 41",
+            "kind": "response",
+            "info": "Replica A → order service: written with Lamport stamp 41"
+          },
+          {
+            "path": [
+              "app",
+              "replica-b"
+            ],
+            "label": "'packed', after L 41",
+            "kind": "request",
+            "info": "Order service → replica B: write 'packed', and it must come after stamp 41"
+          },
+          {
+            "path": [
+              "replica-b",
+              "app"
+            ],
+            "label": "OK · L 42",
+            "kind": "response",
+            "info": "Replica B → order service: written with Lamport stamp 42"
+          }
+        ],
+        "artefact": {
+          "title": "lamport.py   (the whole algorithm)",
+          "text": "class LamportClock:\n    def __init__(self):\n        self.time = 0\n\n    def tick(self):                  # a local event, or a send\n        self.time += 1\n        return self.time\n\n    def receive(self, remote):       # a message stamped `remote`\n        self.time = max(self.time, remote) + 1\n        return self.time"
+        }
+      },
+      {
+        "title": "Concurrent writes: Lamport orders, vectors don't",
+        "subtitle": "The warehouse cancels the order at the same moment",
+        "show": [
+          "warehouse"
+        ],
+        "focus": [
+          "warehouse",
+          "replica-c",
+          "replica-b"
+        ],
+        "text": "At the same moment the warehouse service, which has not seen `packed`, cancels order 6117 through replica C: the last mug was broken. C's counter gives `cancelled` L = 43, so a Lamport store keeps it over `packed` (42).\n\nBut neither write caused the other. They are **concurrent**, and 43 > 42 is an accident of counting. A Lamport clock promises one direction only: before means smaller. Smaller does not mean before.\n\nA **vector clock** keeps one counter per replica. `packed` is [A:1, B:1, C:0] and `cancelled` is [A:1, B:0, C:1]. Neither is larger in every entry, so the store knows they are concurrent. It keeps both, as Dynamo-style stores do, and lets the application decide. The cost: an entry for every writer, in every value.",
+        "facts": [
+          [
+            "'packed'",
+            "L 42, vector [A:1, B:1, C:0]"
+          ],
+          [
+            "'cancelled'",
+            "L 43, vector [A:1, B:0, C:1]"
+          ],
+          [
+            "Lamport says",
+            "cancelled came later: a guess"
+          ],
+          [
+            "Vector says",
+            "concurrent: keep both"
+          ]
+        ],
+        "callouts": {
+          "warehouse": "has not seen 'packed'",
+          "replica-c": "L 43, but not after 'packed'"
+        },
+        "badges": {
+          "replica-b": "packed · [1,1,0]",
+          "replica-c": "cancelled · [1,0,1]"
+        },
+        "packets": [
+          {
+            "path": [
+              "warehouse",
+              "replica-c"
+            ],
+            "label": "status = 'cancelled'",
+            "kind": "request",
+            "info": "Warehouse service → replica C: cancel order 6117, sent without knowing about 'packed'"
+          },
+          {
+            "path": [
+              "replica-c",
+              "replica-b"
+            ],
+            "label": "'cancelled' · [1,0,1]",
+            "kind": "internal",
+            "info": "Replica C → replica B: the copy, with its vector. B finds it concurrent with 'packed'"
+          }
+        ],
+        "artefact": {
+          "title": "Comparing two vector clocks",
+          "text": "packed     A:1  B:1  C:0\ncancelled  A:1  B:0  C:1\n\nB: 1 > 0, C: 0 < 1   ->  neither is >= the other in every entry\n                      ->  concurrent: keep both, ask the application"
+        }
+      },
+      {
+        "title": "Hybrid logical clocks: the time, plus a counter",
+        "subtitle": "Lamport's promise, in a stamp that still reads as a time",
+        "text": "Lamport stamps have a second weakness: 42 says nothing about **when**. You cannot ask for the orders as of 12:00:05, or expire a session after an hour.\n\nA **hybrid logical clock** (Kulkarni and others, 2014) is a pair: wall time and a counter. The wall-time part is the largest of the replica's own clock and every stamp it has received. The counter breaks ties when that part does not move. So it keeps Lamport's promise for events linked by messages, and it never strays from real time by more than the skew.\n\nCockroachDB stamps every transaction this way. `cluster_logical_timestamp()` shows one: nanoseconds of wall time, then a 10-digit logical counter. What a hybrid clock still cannot do is order two writes **no message links**, when they are closer than the skew. The third example is about that gap.",
+        "facts": [
+          [
+            "Stamp",
+            "(wall time, logical counter)"
+          ],
+          [
+            "Wall part",
+            "max(own clock, every stamp seen)"
+          ],
+          [
+            "Distance from real time",
+            "at most the skew"
+          ],
+          [
+            "Used by",
+            "CockroachDB, for every transaction"
+          ]
+        ],
+        "callouts": {
+          "replica-b": "time of day, plus a tie-breaker",
+          "app": "can still ask for 'as of 12:00:05'"
+        },
+        "badges": {
+          "replica-a": "paid @ (03.412, 0)",
+          "replica-b": "packed @ (03.442, 0)"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "replica-b"
+            ],
+            "label": "SELECT as of 12:00:05",
+            "kind": "request",
+            "info": "Order service → replica B: read order 6117 as it was at 12:00:05"
+          },
+          {
+            "path": [
+              "replica-b",
+              "app"
+            ],
+            "label": "'packed' @ (03.442, 0)",
+            "kind": "response",
+            "info": "Replica B → order service: 'packed', stamped 12:00:03.442 with logical counter 0"
+          }
+        ],
+        "artefact": {
+          "title": "cockroach sql   (a hybrid logical clock reading)",
+          "text": "> SELECT cluster_logical_timestamp();\n    cluster_logical_timestamp\n----------------------------------\n  1794571203442000000.0000000000\n(1 row)"
+        }
+      }
+    ]
+  },
+  {
+    "id": "clock-behind-drops-write",
+    "title": "A clock 80 ms behind throws away 'packed'",
+    "level": "expert",
+    "kind": "failure",
+    "summary": "Replica B loses its time server and drifts 80 ms behind. Last write wins then keeps an order's older status, acknowledges the newer one and drops it, and logs nothing. See how it is found and fixed.",
+    "overview": {
+      "text": "The orders table now lives in a three-node Cassandra cluster, and the order service lets each node stamp the writes it coordinates. A firewall change stops replica B from reaching the time server, and over a few hours its clock falls 80 ms behind.\n\nFrom then on, whenever `packed` follows `paid` within 80 ms and goes through B, it is stamped earlier than `paid` and loses. The driver gets success every time. You follow one order, see what the customer and the team notice, and the two fixes it needs.",
+      "facts": [
+        [
+          "Replica B's clock",
+          "80 ms behind"
+        ],
+        [
+          "Writes that lose",
+          "'packed' within 80 ms of 'paid', via B"
+        ],
+        [
+          "Errors logged",
+          "none"
+        ],
+        [
+          "Fixes",
+          "working NTP and alerts, and carried stamps"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A firewall change cuts replica B off from NTP",
+        "subtitle": "13 Nov, 09:40: a tighter outbound rule on 10.0.2.12",
+        "show": [
+          "app",
+          "replica-a",
+          "replica-b",
+          "replica-c",
+          "ntp"
+        ],
+        "focus": [
+          "replica-b",
+          "ntp"
+        ],
+        "cut": [
+          [
+            "ntp",
+            "replica-b"
+          ]
+        ],
+        "text": "At 09:40 a change to the outbound firewall rules on replica B blocks UDP port 123, the NTP port. chronyd keeps running, but its requests never get an answer, so nothing corrects its clock any more.\n\nB's crystal runs about 10 ppm slow. That is 0.6 ms a minute, and 80 ms in a little over two hours. By noon B's clock is **80 ms behind** A and C.\n\nNothing notices. The database has no idea what time it is, only what its clock says. There is no alert on time synchronisation, and the nodes still answer every request in a few milliseconds.",
+        "facts": [
+          [
+            "Blocked",
+            "UDP port 123, outbound"
+          ],
+          [
+            "B's drift",
+            "about 10 ppm slow"
+          ],
+          [
+            "Behind at noon",
+            "80 ms"
+          ],
+          [
+            "Alerts on clock sync",
+            "none set up"
+          ]
+        ],
+        "callouts": {
+          "replica-b": "no NTP answers since 09:40",
+          "ntp": "B's requests never arrive"
+        },
+        "badges": {
+          "replica-b": "-80 ms at 12:00",
+          "replica-a": "+0.2 ms",
+          "replica-c": "+0.1 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "replica-b",
+              "ntp"
+            ],
+            "label": "NTP request",
+            "kind": "internal",
+            "info": "Replica B → NTP server: dropped by the new firewall rule",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "The change, as applied on replica B at 09:40",
+          "text": "# egress policy: only replies and the database ports may leave\niptables -A OUTPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT\niptables -A OUTPUT -p tcp --dport 7000 -j ACCEPT\niptables -A OUTPUT -p tcp --dport 9042 -j ACCEPT\niptables -A OUTPUT -j DROP          # NTP, UDP 123, is now blocked"
+        }
+      },
+      {
+        "title": "'paid' at 12:00:03.412, through replica A",
+        "cut": [
+          [
+            "ntp",
+            "replica-b"
+          ]
+        ],
+        "subtitle": "The node that coordinates the write stamps it",
+        "focus": [
+          "app",
+          "replica-a"
+        ],
+        "text": "Order 6117 is paid. The order service sends `UPDATE orders SET status = 'paid'` and the driver picks replica A to coordinate it. The service sends no timestamp of its own: it turned client timestamps off, so the coordinating node stamps each write.\n\nA's clock is right, so the stamp is right: **1794571203412000**, 12:00:03.412. A writes the cell and sends it to B and C, which keep it as the latest value.\n\nThis is the setup the team chose on purpose. They did not want the order service's many containers, each with its own clock, deciding the order of writes. They trusted three well-run database nodes instead.",
+        "facts": [
+          [
+            "Coordinator",
+            "replica A, 10.0.2.11"
+          ],
+          [
+            "Stamp",
+            "1794571203412000: 12:00:03.412"
+          ],
+          [
+            "Who stamps",
+            "the coordinating node"
+          ],
+          [
+            "Replicas holding 'paid'",
+            "A, B and C"
+          ]
+        ],
+        "callouts": {
+          "replica-a": "stamps 'paid' with a correct clock"
+        },
+        "badges": {
+          "replica-a": "paid @ 03.412000"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "replica-a"
+            ],
+            "label": "status = 'paid'",
+            "kind": "request",
+            "info": "Order service → replica A: UPDATE orders SET status = 'paid' WHERE id = 6117"
+          },
+          {
+            "path": [
+              "replica-a",
+              "app"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Replica A → order service: written, stamped 12:00:03.412000"
+          },
+          {
+            "path": [
+              "replica-a",
+              "replica-b"
+            ],
+            "label": "'paid' @ 03.412000",
+            "kind": "internal",
+            "info": "Replica A → replica B: the copy"
+          }
+        ],
+        "artefact": {
+          "title": "orders.py   (the order service, Python driver)",
+          "text": "cluster = Cluster([\"10.0.2.11\", \"10.0.2.12\", \"10.0.2.13\"])\nsession = cluster.connect(\"shop\")\nsession.use_client_timestamp = False   # the node stamps each write\n\nsession.execute(\"UPDATE orders SET status = %s WHERE id = %s\",\n                (\"paid\", 6117))"
+        }
+      },
+      {
+        "title": "'packed' 30 ms later, stamped 50 ms in the past",
+        "cut": [
+          [
+            "ntp",
+            "replica-b"
+          ]
+        ],
+        "subtitle": "12:00:03.442 in the world, 12:00:03.362 on B's clock",
+        "focus": [
+          "app",
+          "replica-b"
+        ],
+        "text": "Thirty milliseconds later the warehouse step finishes and the service writes `status = 'packed'`. This time the driver picks replica B.\n\nThe true time is 12:00:03.442. B's clock says **12:00:03.362**, 80 ms behind. So `packed` is stamped 1794571203362000: **50 ms before `paid`**, though it was written 30 ms after it and only because `paid` had succeeded.\n\nB stores the write and answers OK. As far as Cassandra is concerned nothing went wrong: a write arrived, was stamped and was stored. The service logs success and moves on.",
+        "facts": [
+          [
+            "True time",
+            "12:00:03.442"
+          ],
+          [
+            "B's clock",
+            "12:00:03.362"
+          ],
+          [
+            "'packed' stamp vs 'paid'",
+            "50 ms earlier"
+          ],
+          [
+            "Driver result",
+            "success"
+          ]
+        ],
+        "callouts": {
+          "replica-b": "stamps 'packed' with .362: too early",
+          "app": "gets OK, logs success"
+        },
+        "badges": {
+          "replica-a": "paid @ 03.412000",
+          "replica-b": "packed @ 03.362000"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "replica-b"
+            ],
+            "label": "status = 'packed'",
+            "kind": "request",
+            "info": "Order service → replica B: UPDATE orders SET status = 'packed' WHERE id = 6117"
+          },
+          {
+            "path": [
+              "replica-b",
+              "app"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Replica B → order service: written, stamped 12:00:03.362000 by B's slow clock"
+          }
+        ]
+      },
+      {
+        "title": "Every replica keeps 'paid'",
+        "cut": [
+          [
+            "ntp",
+            "replica-b"
+          ]
+        ],
+        "subtitle": "Nothing is rejected. The lower stamp just never wins",
+        "focus": [
+          "replica-a",
+          "replica-b",
+          "replica-c"
+        ],
+        "text": "B copies `packed` to A and C. Each compares it with the `paid` it already holds and keeps the cell with the higher stamp: `paid`, at .412. On B itself, `paid` arrived from A a few milliseconds earlier with the same result.\n\nNo replica refuses anything, so there is nothing to log. Depending on where it lands, `packed` is dropped at once or stays on disk until a compaction merges it away. A read at any consistency level, from any node, returns `paid`.\n\nThis is what makes clock skew expensive: the data does not look damaged. It looks like a write that never happened.",
+        "facts": [
+          [
+            "Kept on every replica",
+            "'paid', stamp 03.412000"
+          ],
+          [
+            "'packed'",
+            "stored, never returned"
+          ],
+          [
+            "Errors",
+            "none, on any node"
+          ],
+          [
+            "Read at QUORUM or ALL",
+            "'paid'"
+          ]
+        ],
+        "callouts": {
+          "replica-a": ".412 > .362: keeps 'paid'",
+          "replica-c": ".412 > .362: keeps 'paid'"
+        },
+        "badges": {
+          "replica-a": "paid",
+          "replica-b": "paid",
+          "replica-c": "paid"
+        },
+        "packets": [
+          {
+            "path": [
+              "replica-b",
+              "replica-a"
+            ],
+            "label": "'packed' @ 03.362000",
+            "kind": "internal",
+            "info": "Replica B → replica A: the copy. Its stamp is lower than 'paid', so A keeps 'paid'",
+            "drop": true
+          },
+          {
+            "path": [
+              "replica-b",
+              "replica-c"
+            ],
+            "label": "'packed' @ 03.362000",
+            "kind": "internal",
+            "info": "Replica B → replica C: the copy. C keeps 'paid' too",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "cqlsh 10.0.2.13",
+          "text": "cqlsh:shop> CONSISTENCY ALL;\nConsistency level set to ALL.\ncqlsh:shop> SELECT status, WRITETIME(status) FROM orders WHERE id = 6117;\n\n status | writetime(status)\n--------+-------------------\n   paid |  1794571203412000\n\n(1 rows)"
+        }
+      },
+      {
+        "title": "What the customer and the team see",
+        "cut": [
+          [
+            "ntp",
+            "replica-b"
+          ]
+        ],
+        "subtitle": "Orders stuck at 'paid' that the warehouse already shipped",
+        "show": [
+          "shoppers"
+        ],
+        "focus": [
+          "shoppers",
+          "app"
+        ],
+        "text": "The customer's order page says **Paid** all afternoon, and no shipping email comes, though the parcel left at 12:05. They write to support.\n\nSupport finds 37 orders like it since 09:40. The service's own log shows both writes for each one, a few tens of milliseconds apart, both successful. The pattern is in the node column: in every stuck order, `packed` went through **10.0.2.12**.\n\nOne node, writes that vanish only when they follow another write closely: that points at the clock. An engineer compares the time on B with the time server, and it is 80 ms out.",
+        "facts": [
+          [
+            "Orders stuck at 'paid'",
+            "37 since 09:40"
+          ],
+          [
+            "'packed' in each went through",
+            "10.0.2.12, replica B"
+          ],
+          [
+            "Gap between the two writes",
+            "8 to 70 ms"
+          ],
+          [
+            "First noticed by",
+            "a customer, after 4 hours"
+          ]
+        ],
+        "callouts": {
+          "shoppers": "order still says Paid: no shipping email",
+          "app": "logged success for both writes"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app"
+            ],
+            "label": "GET /orders/6117",
+            "kind": "request",
+            "info": "Customer → order service: what is the status of order 6117?"
+          },
+          {
+            "path": [
+              "app",
+              "shoppers"
+            ],
+            "label": "status: paid",
+            "kind": "response",
+            "info": "Order service → customer: paid, though the parcel left at 12:05"
+          }
+        ],
+        "artefact": {
+          "title": "orders.log   (the service's own clock)",
+          "text": "2026-11-13T12:00:03.412Z order=6117 status=paid coordinator=10.0.2.11 ok\n2026-11-13T12:00:03.442Z order=6117 status=packed coordinator=10.0.2.12 ok\n2026-11-13T12:00:04.977Z order=6123 status=paid coordinator=10.0.2.13 ok\n2026-11-13T12:00:05.031Z order=6123 status=packed coordinator=10.0.2.12 ok"
+        }
+      },
+      {
+        "title": "Fix the clock, and watch it from now on",
+        "subtitle": "Open UDP 123, let chrony slew, and alert on sync",
+        "focus": [
+          "replica-b",
+          "ntp"
+        ],
+        "text": "The rule is changed to let UDP 123 out. chronyd hears from the server again and finds its clock **80 ms slow**. That is less than the one second `makestep` allows a step for, so chrony slews: it runs the clock fast until it catches up, and time never goes backwards on B.\n\nThen the team adds what was missing: an alert. node_exporter, already on every node, reports `node_timex_sync_status`, which is 0 when the kernel clock is not synchronised. Ten minutes at 0 now pages someone.\n\nThe stuck orders are repaired by hand: their status is written again, with a fresh stamp, from the warehouse's record.",
+        "facts": [
+          [
+            "Offset found",
+            "80 ms slow"
+          ],
+          [
+            "Correction",
+            "slewed: no step backwards"
+          ],
+          [
+            "New alert",
+            "node_timex_sync_status == 0 for 10 min"
+          ],
+          [
+            "Repaired",
+            "37 orders, by hand"
+          ]
+        ],
+        "callouts": {
+          "replica-b": "80 ms slow: catching up by slewing",
+          "ntp": "reachable again"
+        },
+        "badges": {
+          "replica-b": "-80 ms, slewing"
+        },
+        "packets": [
+          {
+            "path": [
+              "replica-b",
+              "ntp"
+            ],
+            "label": "NTP request",
+            "kind": "internal",
+            "info": "Replica B → NTP server: what time is it? The request gets through again"
+          },
+          {
+            "path": [
+              "ntp",
+              "replica-b"
+            ],
+            "label": "offset -80 ms: slew",
+            "kind": "response",
+            "info": "NTP server → replica B: B is 80 ms slow. chronyd starts slewing"
+          }
+        ],
+        "artefact": {
+          "title": "chronyc tracking   (on replica B, a minute after the fix)",
+          "text": "Reference ID    : 0A000035 (time.example.com)\nStratum         : 3\nSystem time     : 0.080214332 seconds slow of NTP time\nLast offset     : -0.080391002 seconds\nLeap status     : Normal"
+        }
+      },
+      {
+        "title": "A dependent write must carry the stamp it follows",
+        "subtitle": "A good clock narrows the window. Only causality closes it",
+        "text": "A working NTP keeps the skew to a millisecond or so. That makes the window small, not empty: two writes a fraction of a millisecond apart can still flip. And the next broken time daemon will open it again.\n\nSo `packed`, which only exists because `paid` succeeded, should not leave its order to a clock. The service reads the stamp it is following and writes **above it**, with `USING TIMESTAMP`: the larger of its own clock and the stamp of `paid` + 1. That is the Lamport rule, applied by hand, and it is what a hybrid clock does for you.\n\n**The rule:** two writes closer than the skew are ordered by chance. If one write depends on another, make it carry the other's stamp. The next example shows databases that do this themselves.",
+        "facts": [
+          [
+            "NTP alone",
+            "shrinks the window, never closes it"
+          ],
+          [
+            "Dependent write",
+            "stamp > the stamp it follows"
+          ],
+          [
+            "In CQL",
+            "USING TIMESTAMP"
+          ],
+          [
+            "Done for you by",
+            "hybrid logical clocks"
+          ]
+        ],
+        "callouts": {
+          "app": "writes 'packed' above the stamp of 'paid'",
+          "replica-b": "a slow clock no longer matters here"
+        },
+        "badges": {
+          "replica-a": "packed",
+          "replica-b": "packed",
+          "replica-c": "packed"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "replica-b"
+            ],
+            "label": "'packed' USING TIMESTAMP",
+            "kind": "request",
+            "info": "Order service → replica B: write 'packed' with a stamp it chose, above the stamp of 'paid'"
+          },
+          {
+            "path": [
+              "replica-b",
+              "app"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Replica B → order service: written, stamped 1794571203442000: the service's clock, above 'paid'"
+          },
+          {
+            "path": [
+              "replica-b",
+              "replica-a"
+            ],
+            "label": "'packed' @ 03.442000",
+            "kind": "internal",
+            "info": "Replica B → replica A: the copy. Its stamp is higher, so it wins"
+          }
+        ],
+        "artefact": {
+          "title": "cqlsh 10.0.2.12   (what the service now runs)",
+          "text": "cqlsh:shop> SELECT WRITETIME(status) FROM orders WHERE id = 6117;\n\n writetime(status)\n-------------------\n  1794571203412000\n\n(1 rows)\ncqlsh:shop> UPDATE orders USING TIMESTAMP 1794571203442000\n        ... SET status = 'packed' WHERE id = 6117;\n-- max(service clock 1794571203442000, 1794571203412000 + 1)"
+        }
+      }
+    ]
+  },
+  {
+    "id": "max-offset-or-commit-wait",
+    "title": "Hybrid clocks with a max offset, or commit wait",
+    "level": "expert",
+    "kind": "tradeoff",
+    "summary": "Two writes that no message links can still be stamped out of order by the skew. CockroachDB bounds the skew, restarts reads that fall inside it and shuts down nodes that break it. Spanner measures it and waits it out on every commit.",
+    "overview": {
+      "text": "The shop moves the orders table to a database with hybrid logical clocks. Writes that carry a stamp are now always in order. One gap is left: a customer cancels an order, and a moment later a support agent, on another node, reads it. No message links the two, so the read's stamp comes from a clock that may be behind.\n\nThere are two ways to close the gap. CockroachDB assumes a maximum clock offset, treats anything inside it as uncertain, and kills a node whose clock leaves it. Spanner measures how wrong its clock might be, with GPS and atomic clocks, and waits that long before each commit. You see what each one costs.",
+      "facts": [
+        [
+          "CockroachDB --max-offset",
+          "500 ms by default"
+        ],
+        [
+          "A node shuts down at",
+          "80% of it, 400 ms"
+        ],
+        [
+          "Spanner's uncertainty ε",
+          "1 to 7 ms, 4 ms on average (2012)"
+        ],
+        [
+          "Spanner's commit wait",
+          "about 2ε on every write"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two transactions with no message between them",
+        "subtitle": "A cancel through node A, then a read through node B",
+        "show": [
+          "app",
+          "replica-a",
+          "replica-b",
+          "replica-c",
+          "ntp"
+        ],
+        "focus": [
+          "app",
+          "replica-a",
+          "replica-b"
+        ],
+        "text": "At 12:00:05.000 a customer cancels order 6117, and the transaction runs through node A. A's clock is right, so the cancel commits at **05.000**. Twenty milliseconds later a support agent opens the order, and that read runs through node B, whose clock is **60 ms behind**.\n\nB stamps the read with its own clock: **04.960**. A database that reads \"everything stamped before my timestamp\" would now return the order as it was before the cancel, though the cancel had finished before the read began.\n\nA hybrid clock cannot help: the agent's read carries no stamp from the cancel. Nothing links the two, except real time.",
+        "facts": [
+          [
+            "Cancel committed",
+            "05.000, node A"
+          ],
+          [
+            "Read started",
+            "05.020 in real time, node B"
+          ],
+          [
+            "B's clock",
+            "60 ms behind"
+          ],
+          [
+            "Read timestamp",
+            "04.960: before the cancel"
+          ]
+        ],
+        "callouts": {
+          "replica-a": "cancel commits at 05.000",
+          "replica-b": "reads at 04.960: too early"
+        },
+        "badges": {
+          "replica-a": "+0 ms",
+          "replica-b": "-60 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "replica-a"
+            ],
+            "label": "UPDATE … 'cancelled'",
+            "kind": "request",
+            "info": "Order service → node A: cancel order 6117"
+          },
+          {
+            "path": [
+              "replica-a",
+              "app"
+            ],
+            "label": "COMMIT @ 05.000",
+            "kind": "response",
+            "info": "Node A → order service: committed at 12:00:05.000"
+          },
+          {
+            "path": [
+              "app",
+              "replica-b"
+            ],
+            "label": "SELECT order 6117",
+            "kind": "request",
+            "info": "Order service → node B: the agent's read, stamped 12:00:04.960 by B's clock"
+          }
+        ]
+      },
+      {
+        "title": "CockroachDB: a read restarts in its uncertainty window",
+        "subtitle": "Anything up to max offset above the read might be in its past",
+        "focus": [
+          "app",
+          "replica-b"
+        ],
+        "text": "CockroachDB gives every read an **uncertainty interval**: from its timestamp up to its timestamp plus the maximum clock offset, 500 ms by default. A value stamped inside that window may have been written before the read started, on a clock that was ahead.\n\nThe read at 04.960 finds the cancel at 05.000, inside [04.960, 05.460]. It cannot tell, so it moves its timestamp above 05.000 and reads again. Now it sees **cancelled**. The window's top stays where it was, so a read restarts at most a bounded number of times.\n\nMostly the database does this by itself. When it finds out too late to do that, in the middle of a longer transaction, the client gets a retry error, SQLSTATE 40001, and runs the transaction again.",
+        "facts": [
+          [
+            "Window",
+            "[read ts, read ts + 500 ms]"
+          ],
+          [
+            "Value found at",
+            "05.000: inside it"
+          ],
+          [
+            "Effect",
+            "read timestamp pushed above 05.000"
+          ],
+          [
+            "Seen by the client",
+            "a delay, or a 40001 retry error"
+          ]
+        ],
+        "callouts": {
+          "replica-b": "05.000 is inside my window: restart"
+        },
+        "badges": {
+          "replica-b": "read @ 04.960 → 05.001"
+        },
+        "packets": [
+          {
+            "path": [
+              "replica-b",
+              "app"
+            ],
+            "label": "restart: uncertain value",
+            "kind": "error",
+            "info": "Node B → order service: the read met a value inside its uncertainty window"
+          },
+          {
+            "path": [
+              "app",
+              "replica-b"
+            ],
+            "label": "SELECT, retried",
+            "kind": "retry",
+            "info": "Order service → node B: the same read, with its timestamp pushed above 05.000"
+          },
+          {
+            "path": [
+              "replica-b",
+              "app"
+            ],
+            "label": "status: cancelled",
+            "kind": "response",
+            "info": "Node B → order service: cancelled"
+          }
+        ],
+        "artefact": {
+          "title": "The error, when it reaches the client",
+          "text": "TransactionRetryWithProtoRefreshError: ReadWithinUncertaintyIntervalError:\n    read at time 1794571204.960000000,0 encountered previous write\n    with future timestamp 1794571205.000000000,0 within uncertainty\n    interval `t <= 1794571205.460000000,0`"
+        }
+      },
+      {
+        "title": "The bound must hold, so a node past it stops",
+        "subtitle": "B's time daemon dies, and its clock drifts to 420 ms",
+        "focus": [
+          "replica-b",
+          "ntp"
+        ],
+        "cut": [
+          [
+            "ntp",
+            "replica-b"
+          ]
+        ],
+        "text": "The window only works if no clock is really further off than the maximum offset. So each node keeps measuring its offset from the others. When a node finds its clock out of sync with **at least half of the other nodes** by more than **80% of the maximum offset**, 400 ms by default, it shuts itself down.\n\nLater, B's time daemon stops for good, and over days its clock drifts. At 420 ms behind A and C, B exits. A node gone is a failure the cluster survives: A and C still hold a majority of every range and take over B's leases. A node with a wild clock serving reads would be silent data corruption.\n\nThe message names the configured maximum, 500 ms, though the check fires at 80% of it.",
+        "facts": [
+          [
+            "--max-offset",
+            "500ms by default"
+          ],
+          [
+            "Shuts down at",
+            "80%: 400 ms from half the others"
+          ],
+          [
+            "B's offset",
+            "420 ms behind"
+          ],
+          [
+            "Multi-region advice",
+            "250ms, if the clocks allow"
+          ]
+        ],
+        "callouts": {
+          "replica-b": "420 ms off: shuts itself down",
+          "ntp": "B's daemon has stopped"
+        },
+        "badges": {
+          "replica-b": "-420 ms · shut down"
+        },
+        "down": [
+          "replica-b"
+        ],
+        "packets": [
+          {
+            "path": [
+              "replica-a",
+              "replica-b"
+            ],
+            "label": "clock offset probe",
+            "kind": "internal",
+            "info": "Node A → node B: a heartbeat that also measures B's clock offset. B is gone",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "cockroach start, and the last line node 2 writes",
+          "text": "$ cockroach start --max-offset=500ms --certs-dir=certs \\\n    --join=10.0.2.11,10.0.2.12,10.0.2.13\n...\nclock synchronization error: this node is more than 500ms away from\n    at least half of the known nodes"
+        }
+      },
+      {
+        "title": "Spanner: ask the clock how wrong it might be",
+        "subtitle": "TrueTime returns an interval, not a point",
+        "show": [
+          "gps"
+        ],
+        "focus": [
+          "gps",
+          "ntp",
+          "replica-a"
+        ],
+        "text": "Google's Spanner turns the question around. Its clock API, **TrueTime**, does not return a time. `TT.now()` returns an interval **[earliest, latest]** that is guaranteed to contain the true time.\n\nThe interval is kept small by hardware. Every datacenter has **time masters**: most with GPS receivers, some with atomic clocks. A daemon on every machine polls several masters every 30 seconds. Between polls it assumes the local clock may drift 200 µs per second, so the uncertainty ε grows from about 1 to 7 ms and resets. The paper gives 4 ms as the usual average. On the stage, the NTP server stands in for the time masters.\n\nA machine whose clock drifts faster than that bound is evicted, the same idea as CockroachDB's shutdown.",
+        "facts": [
+          [
+            "TT.now()",
+            "[earliest, latest]"
+          ],
+          [
+            "Time references",
+            "GPS receivers and atomic clocks"
+          ],
+          [
+            "Poll interval",
+            "30 s"
+          ],
+          [
+            "ε",
+            "1 to 7 ms, about 4 ms usually (2012)"
+          ]
+        ],
+        "callouts": {
+          "gps": "true time to within microseconds",
+          "replica-a": "now = [05.000 - ε, 05.000 + ε]"
+        },
+        "badges": {
+          "replica-a": "ε = 4 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "ntp",
+              "gps"
+            ],
+            "label": "reference time?",
+            "kind": "internal",
+            "info": "Time master → its GPS receiver: the reference time"
+          },
+          {
+            "path": [
+              "replica-a",
+              "ntp"
+            ],
+            "label": "poll time masters",
+            "kind": "internal",
+            "info": "Machine's daemon → time masters: poll, every 30 seconds"
+          },
+          {
+            "path": [
+              "ntp",
+              "replica-a"
+            ],
+            "label": "time ± uncertainty",
+            "kind": "response",
+            "info": "Time masters → machine: the time and its uncertainty"
+          }
+        ],
+        "artefact": {
+          "title": "The TrueTime API   (Spanner paper, Table I)",
+          "text": "method         returns\nTT.now()       TTinterval: [earliest, latest]\nTT.after(t)    true if t has definitely passed\nTT.before(t)   true if t has definitely not arrived"
+        }
+      },
+      {
+        "title": "Commit wait: hold the answer until s has passed",
+        "subtitle": "Every write pays about twice the uncertainty",
+        "focus": [
+          "app",
+          "replica-a",
+          "replica-b",
+          "replica-c"
+        ],
+        "text": "Spanner's leader for a write picks the commit timestamp **s = TT.now().latest**: no clock anywhere can be past it yet. Then comes **commit wait**: no one may see the commit until `TT.after(s)` is true.\n\nThe wait is about **2ε**, around 8 ms with ε at 4 ms. Spanner runs it while Paxos copies the write to the replicas, so much of it is hidden. In the paper's tests commit wait was about 4 ms and Paxos about 10 ms.\n\nThe pay-off: if one transaction commits before another starts, the second gets a larger timestamp, on any machine. Spanner calls this **external consistency**, and it holds with no message between the two. The agent's read would simply get a stamp above 05.000.",
+        "facts": [
+          [
+            "Commit timestamp",
+            "s = TT.now().latest"
+          ],
+          [
+            "Visible when",
+            "TT.after(s) is true"
+          ],
+          [
+            "Expected wait",
+            "at least 2ε"
+          ],
+          [
+            "Measured (2012)",
+            "commit wait about 4 ms"
+          ]
+        ],
+        "callouts": {
+          "replica-a": "waits until TT.after(s)",
+          "app": "the answer comes after the wait"
+        },
+        "badges": {
+          "replica-a": "commit wait ≈ 2ε"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "replica-a"
+            ],
+            "label": "COMMIT",
+            "kind": "request",
+            "info": "Order service → Paxos leader: commit the cancel"
+          },
+          {
+            "path": [
+              "replica-a",
+              "replica-b"
+            ],
+            "label": "Paxos: commit @ s",
+            "kind": "internal",
+            "info": "Leader → replica: log the commit at timestamp s"
+          },
+          {
+            "path": [
+              "replica-a",
+              "replica-c"
+            ],
+            "label": "Paxos: commit @ s",
+            "kind": "internal",
+            "info": "Leader → replica: log the commit at timestamp s"
+          },
+          {
+            "path": [
+              "replica-c",
+              "replica-a"
+            ],
+            "label": "logged",
+            "kind": "response",
+            "info": "Replica → leader: logged. Meanwhile the leader waits until TT.after(s)"
+          },
+          {
+            "path": [
+              "replica-a",
+              "app"
+            ],
+            "label": "committed @ s",
+            "kind": "response",
+            "info": "Paxos leader → order service: committed, now that s has surely passed"
+          }
+        ],
+        "artefact": {
+          "title": "Commit wait, in outline   (Spanner paper, 4.1.2)",
+          "text": "s = TT.now().latest            # no clock can be past s yet\npaxos_replicate(commit_record(s))\nwhile not TT.after(s):         # commit wait: about 2 x epsilon\n    sleep_briefly()\nrelease_locks()\nreply_to_client(s)"
+        }
+      },
+      {
+        "title": "Two prices for the same guarantee",
+        "subtitle": "Retry some reads, or wait on every write",
+        "focus": [
+          "replica-a",
+          "replica-b",
+          "replica-c"
+        ],
+        "text": "Both designs admit that clocks are wrong and put a number on how wrong.\n\n**CockroachDB** runs on ordinary machines with NTP. Writes never wait for the clock. Reads sometimes restart, more often the larger the maximum offset. Its promise is serializable transactions, and single-key linearizability only while every clock stays inside the bound. A node that leaves the bound shuts down.\n\n**Spanner** needs GPS and atomic clocks in every datacenter, and every write waits about 2ε. In exchange it gives external consistency, linearizability, whatever path the information took. With ε at a few milliseconds the wait is cheap; it grows the moment the time masters do.",
+        "facts": [
+          [
+            "CockroachDB pays",
+            "read restarts, and NTP discipline"
+          ],
+          [
+            "Spanner pays",
+            "time hardware, a wait per write"
+          ],
+          [
+            "CockroachDB promises",
+            "serializable; linearizable per key"
+          ],
+          [
+            "Spanner promises",
+            "external consistency"
+          ]
+        ],
+        "callouts": {
+          "replica-a": "CockroachDB: never waits on a write",
+          "replica-c": "Spanner: waits about 2ε per write"
+        },
+        "artefact": {
+          "title": "Side by side",
+          "text": "                   CockroachDB (HLC)          Spanner (TrueTime)\nclock bound        --max-offset, 500ms        epsilon, 1 to 7 ms\ntime source        NTP on every node          GPS and atomic clocks\nevery write        no clock wait              commit wait, about 2 eps\nclock uncertain    the read restarts          the commit waits longer\nbound broken       node shuts itself down     machine is evicted\nguarantee          serializable               external consistency"
+        }
+      },
+      {
+        "title": "What teams running either one do",
+        "subtitle": "Measure the clocks, and size the bound to them",
+        "text": "Whichever database it is, the clock is now part of correctness, and teams treat it so.\n\nThey run exactly one time daemon per machine, all pointed at the same source: the cloud provider's own service where there is one, such as the Amazon Time Sync Service. They alert on the offset well before the bound: Cockroach Labs suggests alerting as `clock_offset_meannanos` approaches 80% of the maximum offset. They lower `--max-offset` only when the clocks have earned it, because a node past the new bound shuts down.\n\n**The takeaway:** no clock is exact, so every ordering by time has an error bar. Either carry causality in the stamps, or bound the error and pay for the bound: in retries, in waiting, or in nodes that stop.",
+        "facts": [
+          [
+            "Time daemons per machine",
+            "exactly one"
+          ],
+          [
+            "Time source",
+            "the same for every node"
+          ],
+          [
+            "Alert",
+            "clock_offset_meannanos near 80%"
+          ],
+          [
+            "Lower the bound",
+            "only with clocks that hold it"
+          ]
+        ],
+        "callouts": {
+          "ntp": "one source for every node",
+          "replica-b": "back, with a working daemon"
+        },
+        "badges": {
+          "replica-a": "+0.2 ms",
+          "replica-b": "+0.4 ms",
+          "replica-c": "-0.1 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "replica-b",
+              "ntp"
+            ],
+            "label": "NTP request",
+            "kind": "internal",
+            "info": "Node B → NTP server: what time is it? B is back with a working daemon"
+          },
+          {
+            "path": [
+              "ntp",
+              "replica-b"
+            ],
+            "label": "offset +0.4 ms",
+            "kind": "response",
+            "info": "NTP server → node B: B is 0.4 ms fast"
+          }
+        ]
+      }
+    ]
+  }
+]

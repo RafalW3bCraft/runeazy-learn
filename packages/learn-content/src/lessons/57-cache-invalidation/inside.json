@@ -1,0 +1,338 @@
+[
+  {
+    "id": "delete-after-commit",
+    "part": "app",
+    "title": "Inside the app: save, commit, then delete",
+    "summary": "Follow one price change through the app's code: the UPDATE, the commit, the delete, and the miss that refills the cache with the new row.",
+    "level": "associate",
+    "boxes": [
+      { "id": "db", "kind": "table", "label": "MySQL: products", "cols": ["id", "price, version"] },
+      { "id": "cache", "kind": "table", "label": "Redis: keys", "cols": ["key", "value"] },
+      { "id": "vars", "kind": "vars", "label": "The request's variables" }
+    ],
+    "code": {
+      "title": "app/products.js",
+      "lang": "javascript",
+      "text": "async function savePrice(id, price) {\n  await db.query(\n    'UPDATE products SET price = ?,' +\n    ' version = version + 1 WHERE id = ?',\n    [price, id])                 // autocommit\n  await redis.del(`product:${id}`)  // after COMMIT\n}\n\nasync function getProduct(id) {\n  const hit = await redis.get(`product:${id}`)\n  if (hit) return JSON.parse(hit)\n  const [row] = await db.query(\n    'SELECT * FROM products WHERE id = ?', [id])\n  await redis.set(`product:${id}`, JSON.stringify(row),\n    'EX', 3600)\n  return row\n}"
+    },
+    "steps": [
+      {
+        "title": "Before the change",
+        "text": "MySQL holds the kettle at £39.00, version 7, and Redis holds a copy of that row. Reads are hits.",
+        "set": {
+          "db": [{ "id": "row", "text": "42", "sub": "£39.00, v7" }],
+          "cache": [{ "id": "copy", "text": "product:42", "sub": "£39.00, v7" }]
+        },
+        "hi": ["row", "copy"],
+        "line": [10, 11]
+      },
+      {
+        "title": "UPDATE and commit",
+        "text": "savePrice runs one UPDATE that sets the price and raises the version together. With autocommit it is committed when the query returns. The copy in Redis is now wrong.",
+        "set": {
+          "db": [{ "id": "row", "text": "42", "sub": "£35.00, v8" }],
+          "vars": [{ "id": "price", "text": "price", "sub": "35.00" }]
+        },
+        "hi": ["row"],
+        "bad": ["copy"],
+        "line": [2, 5]
+      },
+      {
+        "title": "Then DEL the key",
+        "text": "Only after the commit does the app delete product:42. Deleting first would leave a gap in which a read could fill the old row again.",
+        "set": { "cache": [] },
+        "hi": ["copy"],
+        "line": 6,
+        "flow": [{ "from": "vars", "to": "cache", "label": "DEL product:42", "kind": "ask" }]
+      },
+      {
+        "title": "The next read misses",
+        "text": "getProduct finds nothing in Redis and reads the row from MySQL: £35.00, version 8. This read paid for the change, about 5 ms.",
+        "set": { "vars": [{ "id": "hit", "text": "hit", "sub": "null" }, { "id": "rowv", "text": "row", "sub": "£35.00, v8" }] },
+        "hi": ["hit", "row"],
+        "line": [12, 13],
+        "flow": [{ "from": "db", "to": "vars", "label": "SELECT", "kind": "answer" }]
+      },
+      {
+        "title": "Fill with the new row",
+        "text": "The app writes the row into Redis with a one hour TTL. Every read after this is a hit with the right price, until the next change deletes it again.",
+        "set": { "cache": [{ "id": "copy2", "text": "product:42", "sub": "£35.00, v8, EX 3600" }] },
+        "hi": ["copy2"],
+        "line": [14, 15],
+        "flow": [{ "from": "vars", "to": "cache", "label": "SET ... EX 3600", "kind": "ask" }]
+      }
+    ]
+  },
+  {
+    "id": "build-lease",
+    "part": "cache",
+    "title": "Build it: a cache with leases",
+    "summary": "A small cache that hands out a lease with every miss, voids it on delete, and refuses a fill whose lease is void: the stale-set race, closed.",
+    "level": "professional",
+    "boxes": [
+      { "id": "data", "kind": "table", "label": "values: key to value", "cols": ["key", "value"] },
+      { "id": "leases", "kind": "table", "label": "leases: key to current token", "cols": ["key", "token"] },
+      { "id": "reader", "kind": "vars", "label": "Slow reader's variables" }
+    ],
+    "code": {
+      "title": "lease-cache.js",
+      "lang": "javascript",
+      "text": "class LeaseCache {\n  values = new Map()\n  leases = new Map()\n  next = 1\n\n  get(key) {\n    if (this.values.has(key))\n      return { value: this.values.get(key) }\n    const token = this.next++\n    this.leases.set(key, token)\n    return { miss: true, token }\n  }\n\n  delete(key) {\n    this.values.delete(key)\n    this.leases.delete(key)   // voids any lease\n  }\n\n  fill(key, value, token) {\n    if (this.leases.get(key) !== token) return false\n    this.leases.delete(key)\n    this.values.set(key, value)\n    return true\n  }\n}"
+    },
+    "real": {
+      "label": "Redis docs: transactions with WATCH (optimistic locking)",
+      "url": "https://redis.io/docs/latest/develop/interactions/transactions/",
+      "text": "Redis has no leases built in, but WATCH gives the same check-and-set: a transaction that writes a watched key fails if the key changed since WATCH."
+    },
+    "steps": [
+      {
+        "title": "A miss returns a token",
+        "text": "The kettle is not cached. get records token 17 for product:42 and hands it back with the miss. The reader keeps the token.",
+        "set": {
+          "leases": [{ "id": "l17", "text": "product:42", "sub": "17" }],
+          "reader": [{ "id": "tok", "text": "token", "sub": "17" }]
+        },
+        "hi": ["l17", "tok"],
+        "line": [9, 11]
+      },
+      {
+        "title": "The reader reads £39.00 and pauses",
+        "text": "It reads the row from MySQL, £39.00, version 7, and then its server pauses for 4 s. It still holds token 17.",
+        "set": { "reader": [{ "id": "tok", "text": "token", "sub": "17" }, { "id": "val", "text": "value", "sub": "£39.00, v7" }] },
+        "hi": ["val"]
+      },
+      {
+        "title": "A change deletes the key",
+        "text": "The price changes to £35.00 and the writer calls delete. That removes any value, and the lease too: token 17 is no longer the key's token.",
+        "set": { "leases": [] },
+        "bad": ["l17"],
+        "line": [14, 17]
+      },
+      {
+        "title": "The late fill is refused",
+        "text": "The reader wakes and calls fill with token 17. The key's lease is gone, so the check fails and the old price is not written.",
+        "hi": ["tok"],
+        "bad": ["val"],
+        "line": 20,
+        "flow": [{ "from": "reader", "to": "data", "label": "fill, token 17", "kind": "ask" }]
+      },
+      {
+        "title": "The next miss gets token 18",
+        "text": "Another read misses, gets token 18, and reads £35.00, version 8 from MySQL.",
+        "set": {
+          "leases": [{ "id": "l18", "text": "product:42", "sub": "18" }],
+          "reader": [{ "id": "tok2", "text": "token", "sub": "18" }, { "id": "val2", "text": "value", "sub": "£35.00, v8" }]
+        },
+        "hi": ["l18", "tok2"],
+        "line": [9, 11]
+      },
+      {
+        "title": "Its fill is accepted",
+        "text": "Token 18 is still the key's token, so the fill goes in and the lease is used up. The cache holds the new price.",
+        "set": { "data": [{ "id": "v8", "text": "product:42", "sub": "£35.00, v8" }], "leases": [] },
+        "hi": ["v8"],
+        "line": [21, 23]
+      }
+    ]
+  },
+  {
+    "id": "version-guard",
+    "part": "cache",
+    "title": "A version check on SET, and its blind spot",
+    "summary": "A Lua script that refuses to overwrite a newer version fixes updates landing out of order, but not a late fill after a delete.",
+    "level": "professional",
+    "boxes": [
+      { "id": "cache", "kind": "table", "label": "Redis: product:42", "cols": ["field", "value"] },
+      { "id": "calls", "kind": "list", "label": "SETs arriving, in order", "ends": ["first", "last"], "arrows": true }
+    ],
+    "code": {
+      "title": "set-if-newer.lua",
+      "lang": "lua",
+      "text": "-- KEYS[1] = product:42\n-- ARGV[1] = version, ARGV[2] = price\nlocal cur = redis.call('HGET', KEYS[1], 'version')\nif cur and tonumber(cur) >= tonumber(ARGV[1]) then\n  return 0   -- the cache already has newer data\nend\nredis.call('HSET', KEYS[1], 'version', ARGV[1],\n           'price', ARGV[2])\nredis.call('EXPIRE', KEYS[1], 3600)\nreturn 1"
+    },
+    "real": {
+      "label": "Redis docs: scripting with Lua",
+      "url": "https://redis.io/docs/latest/develop/interactions/programmability/eval-intro/",
+      "text": "Redis runs a Lua script atomically: no other command runs between the HGET that reads the version and the HSET that writes, so the check cannot race."
+    },
+    "steps": [
+      {
+        "title": "Two updates, out of order",
+        "text": "Two saves of the kettle send their updates: version 9 (£34.50) arrives first, version 8 (£35.00) after it.",
+        "set": { "calls": [{ "id": "s9", "text": "v9 £34.50" }, { "id": "s8", "text": "v8 £35.00" }] },
+        "hi": ["s9", "s8"]
+      },
+      {
+        "title": "Version 9 is written",
+        "text": "The key holds nothing newer, so the script writes version 9 and its price.",
+        "set": { "cache": [{ "id": "ver", "text": "version", "sub": "9" }, { "id": "pr", "text": "price", "sub": "£34.50" }] },
+        "hi": ["s9", "ver"],
+        "line": [7, 9]
+      },
+      {
+        "title": "Version 8 is refused",
+        "text": "The late update carries version 8. The cache already has 9, which is newer, so the script returns 0 and writes nothing. Out of order no longer means wrong.",
+        "hi": ["ver"],
+        "bad": ["s8"],
+        "line": [3, 5]
+      },
+      {
+        "title": "The blind spot: a delete",
+        "text": "Now the key is deleted after a change to version 10. With the key gone, the version it held is gone too.",
+        "set": { "cache": [], "calls": [{ "id": "d", "text": "DEL product:42" }] },
+        "hi": ["d"]
+      },
+      {
+        "title": "A late fill of version 9 gets in",
+        "text": "A paused reader that read version 9 before the change now SETs it. HGET finds no version, so nothing is newer, and version 9 is written over a database at 10. Meta's post names this same hole.",
+        "set": { "cache": [{ "id": "ver9", "text": "version", "sub": "9 (database: 10)" }], "calls": [{ "id": "d", "text": "DEL product:42" }, { "id": "late", "text": "late fill v9" }] },
+        "bad": ["late", "ver9"],
+        "line": 3
+      },
+      {
+        "title": "What closes it",
+        "text": "Keep a tombstone instead of deleting: set the key to version 10 with no price, so older fills are refused. Or pair the check with a lease. Either remembers the change the delete forgot.",
+        "set": { "cache": [{ "id": "tomb", "text": "version", "sub": "10, no value (tombstone)" }] },
+        "hi": ["tomb"]
+      }
+    ]
+  },
+  {
+    "id": "binlog-to-delete",
+    "part": "cdc",
+    "title": "From binlog event to DEL, with offsets",
+    "summary": "How Debezium turns a committed row change into a Kafka event, and how the invalidator deletes the key and survives restarts without losing a change.",
+    "level": "professional",
+    "boxes": [
+      { "id": "binlog", "kind": "list", "label": "MySQL binlog, binlog.000213", "ends": ["older", "newer"], "arrows": true },
+      { "id": "topic", "kind": "list", "label": "Kafka topic shop.products", "ends": ["oldest", "newest"], "arrows": true },
+      { "id": "pos", "kind": "vars", "label": "Saved positions" },
+      { "id": "redis", "kind": "table", "label": "Redis keys", "cols": ["key", "value"] }
+    ],
+    "code": {
+      "title": "invalidator.js",
+      "lang": "javascript",
+      "text": "// Debezium publishes one event per changed row:\n// { before: {...}, after: { id: 42, price: 35.00,\n//   version: 8 }, op: 'u', source: { pos: 4471 } }\n\nconst consumer = kafka.consumer({\n  groupId: 'cache-invalidator' })\nawait consumer.subscribe({ topic: 'shop.products' })\n\nawait consumer.run({\n  autoCommit: false,\n  eachMessage: async ({ message, partition }) => {\n    const ev = JSON.parse(message.value)\n    const id = (ev.after ?? ev.before).id\n    await redis.del(`product:${id}`)\n    await consumer.commitOffsets([{ topic: 'shop.products',\n      partition, offset: String(+message.offset + 1) }])\n  },\n})"
+    },
+    "real": {
+      "label": "Debezium documentation: MySQL connector",
+      "url": "https://debezium.io/documentation/reference/stable/connectors/mysql.html",
+      "text": "The connector reads the binlog as a replica would, emits one change event per row with before and after images, and records its binlog position as an offset so it can resume."
+    },
+    "steps": [
+      {
+        "title": "The commit lands in the binlog",
+        "text": "The script's UPDATE of product 42 is committed. MySQL appends a row event to the binlog at position 4471, with the row before and after.",
+        "set": {
+          "binlog": [{ "id": "e1", "text": "4310 id 40 v12" }, { "id": "e2", "text": "4471 id 42 v8" }],
+          "redis": [{ "id": "k42", "text": "product:42", "sub": "£39.00, v7" }],
+          "pos": [{ "id": "dpos", "text": "debezium", "sub": "4310" }, { "id": "off", "text": "invalidator", "sub": "offset 880" }]
+        },
+        "hi": ["e2"]
+      },
+      {
+        "title": "Debezium publishes it",
+        "text": "Debezium reads the event and publishes it to shop.products with the product id as the key, so every change to product 42 goes to one partition, in order. Then it saves position 4471.",
+        "set": {
+          "topic": [{ "id": "m880", "text": "880 id 40 v12" }, { "id": "m881", "text": "881 id 42 v8" }],
+          "pos": [{ "id": "dpos", "text": "debezium", "sub": "4471" }, { "id": "off", "text": "invalidator", "sub": "offset 880" }]
+        },
+        "hi": ["m881", "dpos"],
+        "line": [1, 3],
+        "flow": [{ "from": "binlog", "to": "topic", "label": "row event", "kind": "ask" }]
+      },
+      {
+        "title": "The invalidator reads it",
+        "text": "The consumer receives offset 881 and takes the product id from the after image, or from before for a deleted row.",
+        "hi": ["m881"],
+        "line": [12, 13]
+      },
+      {
+        "title": "DEL, then commit the offset",
+        "text": "It deletes product:42 and only then commits offset 882. If it crashed between the two, it would read 881 again and delete again, which is harmless.",
+        "set": { "redis": [], "pos": [{ "id": "dpos", "text": "debezium", "sub": "4471" }, { "id": "off", "text": "invalidator", "sub": "offset 882" }] },
+        "hi": ["off"],
+        "bad": ["k42"],
+        "line": [14, 16],
+        "flow": [{ "from": "topic", "to": "redis", "label": "DEL product:42", "kind": "ask" }]
+      },
+      {
+        "title": "The connector stops",
+        "text": "Kafka Connect restarts and Debezium is down for three minutes. Commits go on: positions 4502 and 4590 are written to the binlog, and no events are published.",
+        "set": { "binlog": [{ "id": "e2", "text": "4471 id 42 v8" }, { "id": "e3", "text": "4502 id 51 v3" }, { "id": "e4", "text": "4590 id 42 v9" }] },
+        "bad": ["e3", "e4"]
+      },
+      {
+        "title": "It resumes from its position",
+        "text": "Back up, Debezium starts from its saved position 4471 and publishes everything after it, in order. The deletes arrive late, but none is lost.",
+        "set": { "topic": [{ "id": "m881", "text": "881 id 42 v8" }, { "id": "m882", "text": "882 id 51 v3" }, { "id": "m883", "text": "883 id 42 v9" }], "pos": [{ "id": "dpos", "text": "debezium", "sub": "4590" }, { "id": "off", "text": "invalidator", "sub": "offset 882" }] },
+        "hi": ["m882", "m883", "dpos"],
+        "flow": [{ "from": "binlog", "to": "topic", "label": "catch up", "kind": "ask" }]
+      }
+    ]
+  },
+  {
+    "id": "staleness-checker",
+    "part": "app",
+    "title": "A staleness checker, and the drop that did nothing",
+    "summary": "A checker samples changes, rechecks after a minute and reports nines; then a real bug from Meta's post, where a version-guarded drop left stale data.",
+    "level": "expert",
+    "boxes": [
+      { "id": "queue", "kind": "list", "label": "Changes to check", "ends": ["oldest", "newest"] },
+      { "id": "results", "kind": "table", "label": "Results after 1 minute", "cols": ["key", "result"] },
+      { "id": "score", "kind": "meter", "label": "Consistent within 1 min", "max": 100, "unit": "%" }
+    ],
+    "code": {
+      "title": "bin/staleness-check.js",
+      "lang": "javascript",
+      "text": "// fed by the same change events as the invalidator\nasync function check(change) {\n  await sleep(60_000)               // allow normal lag\n  const hit = await redis.get(`product:${change.id}`)\n  if (!hit) return 'ok'             // missing: a miss refills\n  const cached = JSON.parse(hit).version\n  const row = await db.version(change.id)\n  if (cached >= row) return 'ok'\n  return `stale: cache v${cached}, db v${row}`\n}\n\nfunction report(results) {\n  const ok = results.filter((r) => r === 'ok').length\n  return (100 * ok / results.length).toFixed(4) + '%'\n}"
+    },
+    "real": {
+      "label": "Engineering at Meta: Cache made consistent (2022)",
+      "url": "https://engineering.fb.com/2022/06/08/core-infra/cache-made-consistent/",
+      "text": "Polaris receives invalidation events, queries the cache replicas as a client, and reports inconsistency at timescales such as one, five or ten minutes."
+    },
+    "steps": [
+      {
+        "title": "Changes come in",
+        "text": "The checker receives the same change events as the invalidator: four products changed in the last minute.",
+        "set": { "queue": [{ "id": "c40", "text": "40 v12" }, { "id": "c41", "text": "41 v5" }, { "id": "c42", "text": "42 v8" }, { "id": "c43", "text": "43 v3" }] },
+        "hi": ["c40", "c41", "c42", "c43"],
+        "line": [1, 2]
+      },
+      {
+        "title": "Wait, then compare",
+        "text": "Each change is checked a minute later, so normal lag from replication or the binlog is not counted. Three keys match the database.",
+        "set": { "results": [{ "id": "r40", "text": "product:40", "sub": "ok" }, { "id": "r41", "text": "product:41", "sub": "ok" }, { "id": "r43", "text": "product:43", "sub": "ok" }] },
+        "hi": ["r40", "r41", "r43"],
+        "line": [3, 8]
+      },
+      {
+        "title": "One is still stale",
+        "text": "product:42 still has version 7 while MySQL has 8. A minute is far longer than any normal lag, so this is a race or a lost delete.",
+        "set": { "results": [{ "id": "r40", "text": "product:40", "sub": "ok" }, { "id": "r41", "text": "product:41", "sub": "ok" }, { "id": "r42", "text": "product:42", "sub": "stale: v7, db v8" }, { "id": "r43", "text": "product:43", "sub": "ok" }] },
+        "bad": ["r42"],
+        "line": 9
+      },
+      {
+        "title": "Report the share",
+        "text": "Three of four are consistent within one minute: 75% in this tiny sample. Over millions of changes the same sum gives a number of nines to track and alert on.",
+        "set": { "score": 75 },
+        "hi": ["score"],
+        "line": [12, 14]
+      },
+      {
+        "title": "Meta's bug: same version, wrong data",
+        "text": "Polaris found TAO holding metadata=0 @version 4 while the database had metadata=1 @version 4. A fill had read old data in the same moment a transaction changed it.",
+        "set": { "results": [{ "id": "m", "text": "metadata (TAO)", "sub": "cache 0 @v4, db 1 @v4" }] },
+        "bad": ["m"]
+      },
+      {
+        "title": "The drop that dropped nothing",
+        "text": "The invalidation hit a transient error, and the handler called drop_cache(key, version), which drops only items with a lower version. The item already had version 4, so it stayed. Tracing found it in under 30 minutes.",
+        "hi": ["m"],
+        "bad": ["m"]
+      }
+    ]
+  }
+]

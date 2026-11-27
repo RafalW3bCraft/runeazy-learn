@@ -1,0 +1,231 @@
+{
+  "parts": ["queue", "workers"],
+  "where": "A stream job sits behind the queue: it reads events from a log such as Kafka, keeps running counts, and writes results for others to read.",
+  "company": "Uber",
+  "system": "Ad event processing for Uber Eats, on Flink and Kafka",
+  "headline": "Uber counts Uber Eats ad clicks and impressions per minute with Flink, and uses Kafka transactions so that no event is counted twice.",
+  "story": "When Uber launched ads on Uber Eats, it needed counts of ad clicks and impressions that were fast, complete and never too high. A Flink job cleans the events, drops duplicates and counts them per ad in **one-minute tumbling windows**. It writes the counts to Kafka in transactions that commit at each checkpoint, every 2 minutes, and every reader reads committed records only.",
+  "facts": [
+    ["Ad events", "hundreds of millions a week (2021)"],
+    ["Windows", "one minute, tumbling"],
+    ["Checkpoint interval", "2 minutes"],
+    ["Kafka retention", "3 days"]
+  ],
+  "takeaway": "Uber names the checkpoint interval as the main limit on how fast its counts arrive: exactly once is paid for in latency.",
+  "sources": [
+    {
+      "label": "uber.com: Real-Time Exactly-Once Ad Event Processing (2021)",
+      "url": "https://www.uber.com/us/en/blog/real-time-exactly-once-ad-event-processing/"
+    },
+    {
+      "label": "Apache Flink docs: Kafka sink delivery guarantees",
+      "url": "https://nightlies.apache.org/flink/flink-docs-stable/docs/connectors/datastream/kafka/"
+    }
+  ],
+  "asOf": "2021",
+  "scene": {
+    "nodes": [
+      {
+        "id": "app",
+        "type": "client",
+        "pos": [-8, 0, 0],
+        "label": "UBER EATS APP",
+        "tech": "uber",
+        "info": "The Uber Eats app on eaters' phones. It reports every ad impression and every ad click as an event."
+      },
+      {
+        "id": "events",
+        "type": "queue",
+        "pos": [-4.5, 0, -3],
+        "label": "MOBILE AD EVENTS",
+        "tech": "kafka",
+        "info": "The Mobile Ad Events Kafka topic: the raw clicks and impressions, kept for 3 days so they can be read again."
+      },
+      {
+        "id": "agg",
+        "type": "worker",
+        "pos": [-1, 0, 0],
+        "label": "AGGREGATION JOB",
+        "tech": "flink",
+        "info": "The first Flink job. It filters and deduplicates the events, then counts them per ad in one-minute tumbling windows."
+      },
+      {
+        "id": "docstore",
+        "type": "database",
+        "pos": [-1.5, 0, 4.5],
+        "label": "DOCSTORE",
+        "info": "A Docstore table, built on Schemaless, where the cleaned events are kept for as long as the attribution window lasts."
+      },
+      {
+        "id": "results",
+        "type": "queue",
+        "pos": [2.5, 0, -3.5],
+        "label": "AGGREGATION OUTPUT",
+        "tech": "kafka",
+        "info": "The Kafka topic the Aggregation job writes its counts to, inside transactions that commit at each checkpoint."
+      },
+      {
+        "id": "budget",
+        "type": "service",
+        "pos": [6.5, 0, -5],
+        "label": "AD BUDGET SERVICE",
+        "info": "Reads the committed counts to keep ad budgets and pacing up to date. It uses each record's UUID as an idempotency key."
+      },
+      {
+        "id": "union",
+        "type": "worker",
+        "pos": [4.5, 0, 1],
+        "label": "UNION & LOAD JOB",
+        "tech": "flink",
+        "info": "A Flink job that merges the counts from both regions and writes them to an output topic that feeds Pinot and Hive."
+      },
+      {
+        "id": "pinot",
+        "type": "database",
+        "pos": [8.5, 0, -1],
+        "label": "PINOT",
+        "info": "Apache Pinot, a real-time analytics database. It upserts on the record UUID, so a record that arrives twice is stored once."
+      },
+      {
+        "id": "hive",
+        "type": "database",
+        "pos": [8, 0, 4],
+        "label": "HIVE",
+        "info": "Apache Hive, Uber's data warehouse for SQL analysis. It uses the record UUID to remove duplicates."
+      }
+    ],
+    "edges": [
+      ["app", "events"],
+      ["events", "agg"],
+      ["agg", "docstore"],
+      ["agg", "results"],
+      ["results", "budget"],
+      ["results", "union"],
+      ["union", "pinot"],
+      ["union", "hive"]
+    ]
+  },
+  "walk": {
+    "id": "real",
+    "title": "How Uber counts ad events exactly once",
+    "level": "expert",
+    "summary": "Follow Uber Eats ad clicks and impressions through a Flink aggregation job, Kafka transactions and an upserting store, as Uber described it in 2021.",
+    "steps": [
+      {
+        "title": "Clicks and impressions arrive in Kafka",
+        "subtitle": "Ads on Uber Eats, reported by the app",
+        "show": ["app", "events"],
+        "focus": ["app", "events"],
+        "text": "Uber Eats shows ads, and the app reports two kinds of event for them: an **impression** when an ad is shown, and a **click**. Both go into one Kafka topic, **Mobile Ad Events**.\n\nUber set three requirements. Counts must be fast, because budgets and pacing depend on them. No event may be lost, because a lost event is lost revenue. And no event may be counted twice: in Uber's words, it cannot afford to overcount.",
+        "facts": [
+          ["Events", "ad impressions and ad clicks"],
+          ["Topic", "Mobile Ad Events"],
+          ["Volume", "hundreds of millions a week (2021)"]
+        ],
+        "callouts": {
+          "events": "raw clicks and impressions"
+        },
+        "packets": [
+          { "path": ["app", "events"], "label": "impression", "kind": "request", "info": "Uber Eats app → Mobile Ad Events: an ad was shown" },
+          { "path": ["app", "events"], "label": "click", "kind": "request", "info": "Uber Eats app → Mobile Ad Events: an ad was tapped" }
+        ]
+      },
+      {
+        "title": "Clean the events, and drop duplicates",
+        "subtitle": "Filter, key, and remember what has been seen",
+        "show": ["agg", "docstore"],
+        "focus": ["events", "agg", "docstore"],
+        "text": "The **Aggregation job**, a Flink job, reads the topic. A filter drops events that are invalid, for example with missing fields or too old. A deduplication step uses Flink's **keyed state** to remember the events it has already seen and drop repeats.\n\nThe clean events are also written to a **Docstore** table, kept only as long as the attribution window. A second job, Attribution, looks there later to match orders to the ads that led to them.",
+        "facts": [
+          ["Filter", "missing fields, event age"],
+          ["Deduplication", "Flink keyed state"],
+          ["Docstore TTL", "the attribution window"]
+        ],
+        "callouts": {
+          "agg": "drops invalid and repeated events",
+          "docstore": "clean events, for attribution"
+        },
+        "packets": [
+          { "path": ["events", "agg"], "label": "ad event", "kind": "request", "info": "Mobile Ad Events → Aggregation job: one click or impression" },
+          { "path": ["agg", "docstore"], "label": "clean event", "kind": "internal", "info": "Aggregation job → Docstore: the cleaned event, kept for attribution" }
+        ]
+      },
+      {
+        "title": "Count each ad per one-minute window",
+        "subtitle": "Key: the ad and the minute the event belongs to",
+        "focus": ["agg"],
+        "text": "The job keys each event by the **ad** and the **minute** it belongs to, and counts it in a **one-minute tumbling window**. Uber keys by the minute so that an event always lands in the right time range, however late it arrives. Minutes can later be rolled up into longer periods, such as an hour.\n\nEvery count the job produces gets a **record UUID**: a unique id that the stores downstream use to recognise a record they have already stored.",
+        "facts": [
+          ["Window", "one minute, tumbling"],
+          ["Key", "ad id + minute bucket"],
+          ["Each count gets", "a record UUID"]
+        ],
+        "callouts": {
+          "agg": "one count per ad per minute"
+        },
+        "badges": {
+          "agg": "1-minute windows"
+        },
+        "packets": [
+          { "path": ["events", "agg"], "label": "impression · ad A", "kind": "request", "info": "Mobile Ad Events → Aggregation job: one more impression for one ad's current minute" }
+        ]
+      },
+      {
+        "title": "Counts stay uncommitted until the checkpoint",
+        "subtitle": "Kafka transactions, committed every 2 minutes",
+        "show": ["results", "budget"],
+        "focus": ["agg", "results", "budget"],
+        "text": "The job writes its counts to Kafka **inside a transaction**. They stay uncommitted until the next Flink checkpoint, and then a **two-phase commit** marks them committed. Uber checkpoints every **2 minutes**.\n\nEvery reader, such as the **Ad Budget Service**, is set to read committed messages only. If the job fails, the counts it wrote since the last checkpoint are never committed, readers never see them, and the job produces them again after it recovers. The budget service also treats the record UUID as an idempotency key.",
+        "facts": [
+          ["Checkpoint interval", "2 minutes"],
+          ["Commit", "two-phase, at each checkpoint"],
+          ["Readers", "committed messages only"]
+        ],
+        "callouts": {
+          "results": "uncommitted until the checkpoint",
+          "budget": "reads committed counts only"
+        },
+        "packets": [
+          { "path": ["agg", "results"], "label": "count (uncommitted)", "kind": "request", "info": "Aggregation job → Kafka: a one-minute count, inside an open transaction" },
+          { "path": ["agg", "results"], "label": "commit", "kind": "internal", "info": "Aggregation job → Kafka: the checkpoint is complete, commit the transaction" },
+          { "path": ["results", "budget"], "label": "committed count", "kind": "response", "info": "Kafka → Ad Budget Service: the count, now committed and readable" }
+        ]
+      },
+      {
+        "title": "Union and Load fills Pinot and Hive",
+        "subtitle": "Two regions merged, duplicates stored once",
+        "show": ["union", "pinot", "hive"],
+        "focus": ["results", "union", "pinot", "hive"],
+        "text": "The system runs in **two regions**, so a regional failure does not stop it. The **Union and Load job** merges the counts from both regions and writes them to an output topic that feeds **Pinot**, for fast queries, and **Hive**, the data warehouse.\n\nPinot does not copy data between regions itself, so this job keeps both regions' Pinot tables the same. Pinot **upserts** on the record UUID, so a record that arrives twice is stored once. Hive uses the same id to remove duplicates.",
+        "facts": [
+          ["Regions", "2, called A and B"],
+          ["Pinot", "upsert on the record UUID"],
+          ["Hive", "dedup on the record UUID"]
+        ],
+        "callouts": {
+          "union": "merges both regions' counts",
+          "pinot": "same UUID: stored once"
+        },
+        "packets": [
+          { "path": ["results", "union"], "label": "committed counts", "kind": "request", "info": "Kafka → Union and Load job: the committed counts of this region" },
+          { "path": ["union", "pinot"], "label": "upsert by UUID", "kind": "request", "info": "Union and Load → Pinot: the counts, upserted on the record UUID" },
+          { "path": ["union", "hive"], "label": "counts", "kind": "request", "info": "Union and Load → Hive: the same counts, for SQL analysis" }
+        ]
+      },
+      {
+        "title": "What exactly once costs Uber",
+        "subtitle": "Correct counts, a few minutes late",
+        "text": "Uber is clear about the price. The **checkpoint interval is the main bottleneck for time**: a count is readable only after the checkpoint that commits it. The result is not quite real time, which Uber judged good enough for its internal systems and for advertisers' reports.\n\nThe hardest part was keeping the Aggregation job up. While it is down, pacing is not updated and ads can **overspend**. Kafka keeps its topics for 3 days, so events can always be read again after a disaster.",
+        "facts": [
+          ["Main limit on speed", "the checkpoint interval"],
+          ["Biggest reliability risk", "Aggregation job downtime"],
+          ["Kafka retention", "3 days"]
+        ],
+        "callouts": {
+          "agg": "down means pacing stops updating",
+          "results": "visible only after each checkpoint"
+        }
+      }
+    ]
+  }
+}

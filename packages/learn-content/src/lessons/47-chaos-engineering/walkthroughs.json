@@ -1,0 +1,1417 @@
+[
+  {
+    "id": "latency-experiment",
+    "title": "One experiment, from hypothesis to clean-up",
+    "level": "expert",
+    "kind": "normal",
+    "summary": "Follow one 30-minute experiment that adds 200 ms to recommendations for 1% of real customers, and one tagged checkout through it.",
+    "overview": {
+      "text": "At 14:00 on a weekday the shop takes about 6,000 orders a minute. The checkout team believes that if recommendations gets slower, checkout just waits a little longer and nothing else changes. Nobody has checked.\n\nYou follow the experiment that checks it: the hypothesis, written as a business number; two groups of real customers; one tagged checkout and the 200 ms injected into its call; the comparison of the groups; and the clean-up.",
+      "facts": [
+        [
+          "Steady state",
+          "orders a minute, about 6,000 at 14:00"
+        ],
+        [
+          "Groups",
+          "1% experiment, 1% control"
+        ],
+        [
+          "Fault",
+          "+200 ms on calls to recommendations"
+        ],
+        [
+          "Abort",
+          "experiment 30% below control, 2 min"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Write the hypothesis as a business number",
+        "subtitle": "13:40: what must not change, in the customers' terms",
+        "show": [
+          "users",
+          "gateway",
+          "checkout",
+          "recs"
+        ],
+        "text": "A chaos experiment starts with a prediction about something customers do. Here: **orders per minute in the experiment group stay within 5% of the control group's** while recommendations is 200 ms slower.\n\nNot \"CPU stays under 70%\", and not \"no errors in the log\". Those can move while customers are fine, and stay flat while customers are not. Orders per minute is what the shop exists for, and it is steady: about 6,000 a minute at 14:00 on a weekday, rising and falling smoothly over the day.\n\nThe Principles of Chaos Engineering call this the **steady state**: a measurable output of the whole system that shows it is working normally.",
+        "facts": [
+          [
+            "Metric",
+            "checkout_orders_total, per minute"
+          ],
+          [
+            "At 14:00",
+            "about 6,000 orders a minute"
+          ],
+          [
+            "Hypothesis",
+            "experiment within 5% of control"
+          ],
+          [
+            "Not the metric",
+            "CPU, error logs, one service's latency"
+          ]
+        ],
+        "callouts": {
+          "checkout": "about 100 orders a second",
+          "recs": "the dependency under test"
+        },
+        "packets": [
+          {
+            "path": [
+              "users",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /v1/checkout",
+            "kind": "request",
+            "info": "Customer → gateway → checkout: place an order"
+          },
+          {
+            "path": [
+              "checkout",
+              "recs"
+            ],
+            "label": "GET /v1/recs",
+            "kind": "internal",
+            "info": "Checkout → recommendations: suggestions for the order summary"
+          },
+          {
+            "path": [
+              "recs",
+              "checkout"
+            ],
+            "label": "200 · 6 items",
+            "kind": "response",
+            "info": "Recommendations → checkout: six suggestions, in 30 ms"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "users"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout → gateway → customer: the order is placed"
+          }
+        ],
+        "artefact": {
+          "title": "chaos/experiments/recs-latency.yaml",
+          "text": "name: recs-latency-200ms\nhypothesis: >\n  orders/min of the experiment group stay\n  within 5% of the control group\nsteady_state: checkout_orders_total\ngroups: { experiment: 1%, control: 1% }\nfault: { target: recommendations, delay: 200ms }\nabort: experiment < 0.70 * control over 2m\nduration: 30m"
+        }
+      },
+      {
+        "title": "Two groups of real customers, chosen by user id",
+        "subtitle": "14:00:00: the controller tells the gateway who is in",
+        "show": [
+          "control",
+          "exp",
+          "controller"
+        ],
+        "focus": [
+          "controller",
+          "gateway",
+          "control",
+          "exp"
+        ],
+        "text": "At 14:00 the **chaos controller** starts the experiment. It gives the gateway one rule: hash each user id into 10,000 buckets; buckets 0 to 99 are the **experiment group**, 100 to 199 the **control group**. Each is 1% of customers, about 60 orders a minute.\n\nHashing the user id, not each request, keeps a customer in one group for the whole run. Random assignment makes the groups alike in everything else: devices, countries, basket sizes.\n\nThe control group gets nothing injected. It is there so the experiment group can be compared with customers in the same minute, under the same sale, the same deploys and the same time of day.",
+        "facts": [
+          [
+            "Experiment group",
+            "buckets 0-99: 1%"
+          ],
+          [
+            "Control group",
+            "buckets 100-199: 1%"
+          ],
+          [
+            "Everyone else",
+            "98%, untouched"
+          ],
+          [
+            "Each group",
+            "about 60 orders a minute"
+          ]
+        ],
+        "callouts": {
+          "controller": "start: 1% + 1%, 30 minutes",
+          "gateway": "same user, same group, every time"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "gateway"
+            ],
+            "label": "start recs-latency-200ms",
+            "kind": "internal",
+            "info": "Chaos controller → gateway: tag buckets 0-99 as experiment, 100-199 as control"
+          },
+          {
+            "path": [
+              "control",
+              "gateway"
+            ],
+            "label": "POST /v1/checkout",
+            "kind": "request",
+            "info": "Control-group customer → gateway: an order, nothing added"
+          },
+          {
+            "path": [
+              "exp",
+              "gateway"
+            ],
+            "label": "POST /v1/checkout",
+            "kind": "request",
+            "info": "Experiment-group customer → gateway: an order, to be tagged"
+          }
+        ],
+        "artefact": {
+          "title": "chaos-controller.log",
+          "text": "2026-11-13T14:00:00Z experiment=recs-latency-200ms state=started\n    groups: experiment=buckets[0,100) control=buckets[100,200)\n    fault: recommendations delay=200ms match=x-chaos-group\n    abort: experiment < 0.70*control over 2m, checked every 10s\n    ends: 2026-11-13T14:30:00Z"
+        }
+      },
+      {
+        "title": "The gateway tags one checkout",
+        "subtitle": "14:06:12: user 88213 hashes to bucket 42",
+        "focus": [
+          "exp",
+          "gateway",
+          "checkout"
+        ],
+        "text": "A customer whose user id hashes to bucket 42 taps **Place order**. The gateway finds the bucket in the experiment range and adds one header: `x-chaos-group: experiment`. Nothing else about the request changes.\n\nThe header is all the fault needs. No server is changed and no other customer is touched: the fault fires only where a request carries this header.\n\nThat puts a duty on every service in the path: it must **copy the header onto the calls it makes**, as it does with a request id. Checkout does. A service that drops it silently ends the experiment for everything behind it, and the result then looks like a success.",
+        "facts": [
+          [
+            "User",
+            "88213, bucket 42"
+          ],
+          [
+            "Group",
+            "experiment"
+          ],
+          [
+            "Header added",
+            "x-chaos-group: experiment"
+          ],
+          [
+            "Checkout must",
+            "pass the header on"
+          ]
+        ],
+        "callouts": {
+          "gateway": "bucket 42: experiment, add the header",
+          "checkout": "copies the header to its own calls"
+        },
+        "badges": {
+          "exp": "bucket 42"
+        },
+        "packets": [
+          {
+            "path": [
+              "exp",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /v1/checkout + header",
+            "kind": "request",
+            "info": "Customer 88213 → gateway → checkout: the order, now with x-chaos-group: experiment"
+          }
+        ],
+        "artefact": {
+          "title": "The request, as checkout receives it",
+          "text": "POST /v1/checkout HTTP/1.1\nHost: shop.example.com\nX-Request-Id: 6f1d2c9a-5b7e-4e21-9c3d-1a2b3c4d5e6f\nX-Chaos-Group: experiment\nContent-Type: application/json\n\n{\"cart_id\": \"c-55102\", \"user_id\": 88213}"
+        }
+      },
+      {
+        "title": "The sidecar adds 200 ms to the tagged call",
+        "subtitle": "Istio matches the header and waits before forwarding",
+        "focus": [
+          "checkout",
+          "recs"
+        ],
+        "text": "Checkout asks recommendations for the \"you may also like\" row and passes the header on. The call leaves through checkout's **Istio sidecar**, an Envoy proxy that carries all of checkout's network traffic.\n\nThe sidecar has a rule for calls to recommendations: if `x-chaos-group` is `experiment`, wait 200 ms, then forward. Recommendations answers in its usual 30 ms, and checkout sees a call of 230 ms.\n\nThe fault is injected at the caller, as Netflix's FIT does in its RPC clients. Recommendations itself is never touched, so no one outside the experiment group can feel it.",
+        "facts": [
+          [
+            "Rule",
+            "wait 200 ms if the header matches"
+          ],
+          [
+            "Recommendations",
+            "its usual 30 ms"
+          ],
+          [
+            "Checkout sees",
+            "230 ms"
+          ],
+          [
+            "Applied by",
+            "checkout's sidecar"
+          ]
+        ],
+        "callouts": {
+          "checkout": "sidecar: header matches, wait 200 ms",
+          "recs": "untouched: answers in 30 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "recs"
+            ],
+            "label": "GET /v1/recs (+200 ms)",
+            "kind": "internal",
+            "info": "Checkout → recommendations: held 200 ms by the sidecar, then sent"
+          },
+          {
+            "path": [
+              "recs",
+              "checkout"
+            ],
+            "label": "200 · 6 items",
+            "kind": "response",
+            "info": "Recommendations → checkout: six suggestions, 230 ms after the call began"
+          }
+        ],
+        "artefact": {
+          "title": "istio/recs-chaos.yaml   (the rule the controller applied)",
+          "text": "apiVersion: networking.istio.io/v1\nkind: VirtualService\nmetadata: { name: recommendations }\nspec:\n  hosts: [recommendations]\n  http:\n  - match: [{ headers: { x-chaos-group: { exact: experiment } } }]\n    fault: { delay: { fixedDelay: 200ms, percentage: { value: 100 } } }\n    route: [{ destination: { host: recommendations } }]\n  - route: [{ destination: { host: recommendations } }]"
+        }
+      },
+      {
+        "title": "The order goes through, 200 ms slower",
+        "subtitle": "One checkout: tagged, delayed, and still a sale",
+        "focus": [
+          "exp",
+          "gateway",
+          "checkout"
+        ],
+        "text": "Checkout fills the row, charges the card and answers `201 Created`. The customer waited 200 ms longer than usual and noticed nothing.\n\nThe sidecar's access log marks the call with Envoy's response flag `DI`, *delay injected*, so anyone reading it later can tell the 200 ms from a real slowdown.\n\nOne checkout proves little. The hypothesis is about thousands of them, so the next step is to count.",
+        "facts": [
+          [
+            "Answer",
+            "201 Created"
+          ],
+          [
+            "Checkout took",
+            "about 480 ms, 200 ms more than usual"
+          ],
+          [
+            "Envoy flag",
+            "DI: delay injected"
+          ],
+          [
+            "The customer saw",
+            "a normal order"
+          ]
+        ],
+        "callouts": {
+          "exp": "order placed, 200 ms slower"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "exp"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout → gateway → customer 88213: the order is placed"
+          }
+        ],
+        "artefact": {
+          "title": "checkout sidecar access log   (trimmed)",
+          "text": "[2026-11-13T14:06:12.418Z] \"GET /v1/recs?user=88213 HTTP/1.1\" 200 DI\n    via_upstream - \"-\" 0 1840 231 30 \"-\" \"node\"\n    \"6f1d2c9a-5b7e-4e21-9c3d-1a2b3c4d5e6f\" \"recommendations:8080\"\n    \"10.0.3.17:8080\" outbound|8080||recommendations.shop.svc.cluster.local"
+        }
+      },
+      {
+        "title": "Compare the two groups, not the graph",
+        "subtitle": "14:30: thirty minutes, two counts, one question",
+        "show": [
+          "metrics"
+        ],
+        "focus": [
+          "controller",
+          "metrics",
+          "gateway"
+        ],
+        "text": "Every order is counted in **Prometheus** with the customer's group as a label. Every 10 seconds the controller checks the abort rule: is the experiment group more than 30% below control over 2 minutes? It never is.\n\nAt 14:30 the controller compares the whole run: 1,812 orders in the experiment group, 1,797 in control. The gap, +0.8%, is far inside the 5% allowed, and inside the noise too: two counts of about 1,800 often differ by 3% by chance alone.\n\nThe hypothesis survived. That is a result, not \"nothing happened\": evidence that a 200 ms slowdown of recommendations does not cost orders.",
+        "facts": [
+          [
+            "Experiment group",
+            "1,812 orders in 30 min"
+          ],
+          [
+            "Control group",
+            "1,797 orders in 30 min"
+          ],
+          [
+            "Difference",
+            "+0.8%, 5% allowed"
+          ],
+          [
+            "Abort rule",
+            "checked 180 times, never met"
+          ]
+        ],
+        "callouts": {
+          "controller": "abort rule: checked every 10 s",
+          "metrics": "orders, labelled by chaos group"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "metrics"
+            ],
+            "label": "orders by group, 30 min",
+            "kind": "internal",
+            "info": "Chaos controller → Prometheus: orders a minute for each group"
+          },
+          {
+            "path": [
+              "metrics",
+              "controller"
+            ],
+            "label": "60.4 vs 59.9 a minute",
+            "kind": "response",
+            "info": "Prometheus → chaos controller: experiment 60.4, control 59.9 orders a minute"
+          }
+        ],
+        "artefact": {
+          "title": "Prometheus, 14:30   (orders a minute, last 30 minutes)",
+          "text": "sum by (chaos_group) (\n  rate(checkout_orders_total{chaos_group!=\"\"}[30m])\n) * 60\n\n{chaos_group=\"experiment\"}   60.4\n{chaos_group=\"control\"}      59.9"
+        }
+      },
+      {
+        "title": "Stop, clean up, and keep the finding",
+        "subtitle": "The rule comes off, and the result is written down",
+        "text": "The controller removes the Istio rule and tells the gateway to stop adding the header. From then on no request carries it, and the sidecar has nothing to match.\n\nThe finding goes into the experiment log: recommendations can be 200 ms slower without losing orders. It is true today. Checkout's code, recommendations' speed and the traffic all change, so the same experiment is scheduled to run again every week. A result that is never rerun goes stale.\n\nThe next example runs a harsher experiment on the same service, and the hypothesis does not survive it.",
+        "facts": [
+          [
+            "Ran",
+            "14:00 to 14:30, a weekday"
+          ],
+          [
+            "Orders under the fault",
+            "1,812"
+          ],
+          [
+            "Orders lost",
+            "none measurable"
+          ],
+          [
+            "Next run",
+            "weekly, automatically"
+          ]
+        ],
+        "callouts": {
+          "controller": "rule removed, tagging off",
+          "gateway": "no more headers"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "gateway"
+            ],
+            "label": "stop recs-latency-200ms",
+            "kind": "internal",
+            "info": "Chaos controller → gateway: stop tagging"
+          },
+          {
+            "path": [
+              "exp",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /v1/checkout",
+            "kind": "request",
+            "info": "Customer in bucket 42 → gateway → checkout: an ordinary order again"
+          }
+        ],
+        "artefact": {
+          "title": "chaos-controller.log",
+          "text": "2026-11-13T14:30:00Z experiment=recs-latency-200ms state=finished\n    experiment: 1812 orders  control: 1797 orders  diff: +0.8%\n    hypothesis (|diff| <= 5%): held\n    cleanup: virtualservice recommendations restored, tagging off\n    next run: 2026-11-20T14:00:00Z"
+        }
+      }
+    ]
+  },
+  {
+    "id": "optional-dependency",
+    "title": "The optional service checkout could not lose",
+    "level": "expert",
+    "kind": "failure",
+    "summary": "Recommendations was thought optional. An experiment that made it fail for 1% of customers showed checkout failing with it, and found the missing fallback before a real outage did.",
+    "overview": {
+      "text": "The checkout team's design says recommendations is optional: if it fails, the order summary shows no suggestions. The failure path had never run in production, and no test ever made recommendations fail.\n\nIn this example a 10-minute experiment makes recommendations return `503` for 1% of customers. You watch what the experiment group sees, what the operators see, how fast the abort rule ends it, what the bug was and how it was fixed.",
+      "facts": [
+        [
+          "Fault",
+          "503 from recommendations, 1% of users"
+        ],
+        [
+          "Hypothesis",
+          "orders within 5% of control"
+        ],
+        [
+          "Result",
+          "experiment-group orders fell to 0"
+        ],
+        [
+          "Stopped",
+          "30 s in, by the abort rule"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Everyone agrees recommendations is optional",
+        "subtitle": "The design says so. The code was never tested that way",
+        "show": [
+          "users",
+          "gateway",
+          "checkout",
+          "recs"
+        ],
+        "focus": [
+          "checkout",
+          "recs"
+        ],
+        "text": "Checkout builds the order summary, then charges the card. The summary has a row of suggestions from recommendations. The design document says: if recommendations fails, show the summary without it.\n\nThe code says something else. It calls recommendations, throws if the status is not 200, and has no `try` around the call. Recommendations has never been down long enough in production for anyone to see the difference.\n\nA fallback that has never run is a hypothesis, not a feature. The team decides to test this one.",
+        "facts": [
+          [
+            "Design",
+            "recommendations is optional"
+          ],
+          [
+            "Code",
+            "throws on any non-200"
+          ],
+          [
+            "Fallback",
+            "none"
+          ],
+          [
+            "Ever exercised",
+            "no"
+          ]
+        ],
+        "callouts": {
+          "checkout": "no try, no fallback",
+          "recs": "\"optional\""
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "recs"
+            ],
+            "label": "GET /v1/recs",
+            "kind": "internal",
+            "info": "Checkout → recommendations: suggestions for the order summary"
+          },
+          {
+            "path": [
+              "recs",
+              "checkout"
+            ],
+            "label": "200 · 6 items",
+            "kind": "response",
+            "info": "Recommendations → checkout: six suggestions. It always answers, so far"
+          }
+        ],
+        "artefact": {
+          "title": "checkout/src/summary.js   (before the experiment)",
+          "text": "async function getRecs(userId, req) {\n  const res = await fetch(`${RECS_URL}/v1/recs?user=${userId}`, {\n    headers: { 'x-chaos-group': req.get('x-chaos-group') ?? '' },\n    signal: AbortSignal.timeout(5000),\n  })\n  if (!res.ok) throw new Error(`recommendations ${res.status}`)\n  return res.json()\n}\n// summary.recs = await getRecs(user.id, req)   <- no try, no fallback"
+        }
+      },
+      {
+        "title": "The experiment: a 503 for 1% of customers",
+        "subtitle": "14:00:00 on a weekday, ten minutes, abort rule on",
+        "show": [
+          "control",
+          "exp",
+          "controller"
+        ],
+        "focus": [
+          "controller",
+          "gateway",
+          "control",
+          "exp"
+        ],
+        "text": "The hypothesis: orders per minute in the experiment group stay within 5% of the control group's while recommendations returns `503` to them. Each group is 1% of customers, about 60 orders a minute. The run lasts 10 minutes on a weekday afternoon, with the owners of checkout and recommendations watching.\n\nThe abort rule is coarse on purpose: stop if the experiment group is more than 30% below control, checked every 10 seconds once the control group has 30 orders. With groups this small a one-minute count wobbles by 10 to 20% by chance, so a tight rule would stop healthy experiments. A broken one misses by far more than 30%.",
+        "facts": [
+          [
+            "Fault",
+            "abort with 503, 100% of tagged calls"
+          ],
+          [
+            "Groups",
+            "1% + 1%, about 60 orders a minute each"
+          ],
+          [
+            "Length",
+            "10 minutes"
+          ],
+          [
+            "Abort",
+            "experiment < 70% of control"
+          ]
+        ],
+        "callouts": {
+          "controller": "abort if experiment < 70% of control"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "gateway"
+            ],
+            "label": "start recs-fail-503",
+            "kind": "internal",
+            "info": "Chaos controller → gateway: tag the experiment group"
+          },
+          {
+            "path": [
+              "control",
+              "gateway"
+            ],
+            "label": "POST /v1/checkout",
+            "kind": "request",
+            "info": "Control-group customer → gateway: an order, nothing added"
+          },
+          {
+            "path": [
+              "exp",
+              "gateway"
+            ],
+            "label": "POST /v1/checkout",
+            "kind": "request",
+            "info": "Experiment-group customer → gateway: an order, to be tagged"
+          }
+        ],
+        "artefact": {
+          "title": "istio/recs-chaos.yaml   (the rule for this experiment)",
+          "text": "apiVersion: networking.istio.io/v1\nkind: VirtualService\nmetadata: { name: recommendations }\nspec:\n  hosts: [recommendations]\n  http:\n  - match: [{ headers: { x-chaos-group: { exact: experiment } } }]\n    fault: { abort: { httpStatus: 503, percentage: { value: 100 } } }\n    route: [{ destination: { host: recommendations } }]\n  - route: [{ destination: { host: recommendations } }]"
+        }
+      },
+      {
+        "title": "A tagged checkout meets the injected 503",
+        "subtitle": "14:00:04: the sidecar answers for recommendations",
+        "focus": [
+          "exp",
+          "gateway",
+          "checkout",
+          "recs"
+        ],
+        "text": "A customer in the experiment group places an order. The gateway adds the header, checkout passes it on, and the sidecar matches it: instead of calling recommendations it answers `503` at once, with the body `fault filter abort`.\n\nTo checkout this looks exactly like a real outage of recommendations. That is the point: the experiment does not need recommendations to break, only for checkout to believe it has.\n\nThe sidecar logs the call with the response flag `FI`, *fault injected*, so nobody later mistakes it for a real failure.",
+        "facts": [
+          [
+            "Answer",
+            "503, body: fault filter abort"
+          ],
+          [
+            "Envoy flag",
+            "FI: fault injected"
+          ],
+          [
+            "Took",
+            "under 1 ms"
+          ],
+          [
+            "Recommendations",
+            "never called"
+          ]
+        ],
+        "callouts": {
+          "recs": "never called: the sidecar answered",
+          "checkout": "gets a 503 in under 1 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "exp",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /v1/checkout + header",
+            "kind": "request",
+            "info": "Customer → gateway → checkout: the order, tagged x-chaos-group: experiment"
+          },
+          {
+            "path": [
+              "checkout",
+              "recs"
+            ],
+            "label": "GET /v1/recs",
+            "kind": "internal",
+            "info": "Checkout → recommendations: stopped by the sidecar, which answers 503 itself",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "checkout sidecar access log   (trimmed)",
+          "text": "[2026-11-13T14:00:04.902Z] \"GET /v1/recs?user=40977 HTTP/1.1\" 503 FI\n    fault_filter_abort - \"-\" 0 18 0 - \"-\" \"node\"\n    \"0b9e44f2-73a1-4c8e-a0d5-2f6e8b1c9d07\" \"recommendations:8080\" \"-\"\n    outbound|8080||recommendations.shop.svc.cluster.local"
+        }
+      },
+      {
+        "title": "Checkout throws, and the gateway retries twice",
+        "subtitle": "Three 500s, then an error page",
+        "focus": [
+          "exp",
+          "gateway",
+          "checkout"
+        ],
+        "text": "`getRecs` throws, nothing catches it, and checkout answers `500`. The card was never charged: the summary is built before the payment.\n\nThe gateway retries any 5xx, up to twice. Each retry carries the same header, meets the same injected 503 and ends in the same 500. After three tries the gateway gives up, and the customer sees **Something went wrong** where the order confirmation should be.\n\nThe retries tripled checkout's work and changed nothing. In a real outage of recommendations they would triple the calls to a service that is already down: the start of a retry storm.",
+        "facts": [
+          [
+            "Checkout answers",
+            "500 Internal Server Error"
+          ],
+          [
+            "Gateway",
+            "retry_on 5xx, num_retries 2"
+          ],
+          [
+            "Tries per order",
+            "3, all failed"
+          ],
+          [
+            "Card charged",
+            "no"
+          ]
+        ],
+        "callouts": {
+          "gateway": "5xx: retry, retry, give up",
+          "exp": "Something went wrong"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "gateway"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "Checkout → gateway: 500, getRecs threw"
+          },
+          {
+            "path": [
+              "gateway",
+              "checkout"
+            ],
+            "label": "retry 1",
+            "kind": "retry",
+            "info": "Gateway → checkout: the same order again, same header"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "Checkout → gateway: 500 again"
+          },
+          {
+            "path": [
+              "gateway",
+              "checkout"
+            ],
+            "label": "retry 2",
+            "kind": "retry",
+            "info": "Gateway → checkout: the last try"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "Checkout → gateway: 500 a third time"
+          },
+          {
+            "path": [
+              "gateway",
+              "exp"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "Gateway → customer: 500, the order failed"
+          }
+        ],
+        "artefact": {
+          "title": "checkout log   (one order, three tries)",
+          "text": "2026-11-13T14:00:04.903Z ERROR POST /v1/checkout 500 3ms\n    Error: recommendations 503\n        at getRecs (/app/src/summary.js:6:22)\n2026-11-13T14:00:04.911Z ERROR POST /v1/checkout 500 2ms\n    Error: recommendations 503\n2026-11-13T14:00:04.919Z ERROR POST /v1/checkout 500 2ms\n    Error: recommendations 503"
+        }
+      },
+      {
+        "title": "Orders in the experiment group fall to zero",
+        "subtitle": "14:00:30: two counts that should match do not",
+        "show": [
+          "metrics"
+        ],
+        "focus": [
+          "controller",
+          "metrics",
+          "gateway"
+        ],
+        "text": "Thirty seconds in, the controller's check shows the two groups apart: about 30 orders in the control group, none in the experiment group. Every experiment-group checkout has failed.\n\nThe rest of the shop shows nothing. The 98% outside the groups ordered normally, the overall orders graph dipped by 1%, inside its usual wobble, and no alert fired. Without a control group this result would be invisible.\n\nThe hypothesis is disproved, and not narrowly: the experiment group is not 5% below control, it is 100% below.",
+        "facts": [
+          [
+            "Control group",
+            "about 30 orders in 30 s"
+          ],
+          [
+            "Experiment group",
+            "0 orders, 30 failed checkouts"
+          ],
+          [
+            "Whole shop",
+            "-1%, inside normal noise"
+          ],
+          [
+            "Alerts fired",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "metrics": "experiment 0, control about 30",
+          "controller": "100% below control: abort"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "metrics"
+            ],
+            "label": "orders by group, 30 s",
+            "kind": "internal",
+            "info": "Chaos controller → Prometheus: orders for each group so far"
+          },
+          {
+            "path": [
+              "metrics",
+              "controller"
+            ],
+            "label": "0 vs 30.2",
+            "kind": "response",
+            "info": "Prometheus → chaos controller: experiment 0, control 30.2"
+          }
+        ],
+        "artefact": {
+          "title": "Prometheus, 14:00:30",
+          "text": "# checkout creates both series at 0 when an experiment starts\nsum by (chaos_group) (\n  increase(checkout_orders_total{chaos_group!=\"\"}[30s])\n)\n\n{chaos_group=\"experiment\"}    0\n{chaos_group=\"control\"}      30.2"
+        }
+      },
+      {
+        "title": "The abort rule ends it 30 seconds in",
+        "subtitle": "14:00:30: header off, customers back to normal",
+        "focus": [
+          "controller",
+          "gateway",
+          "exp",
+          "checkout"
+        ],
+        "text": "The rule is met, and the controller stops the experiment without asking anyone. It tells the gateway to stop adding the header and removes the Istio rule. The next experiment-group checkout carries no header and goes through.\n\nThe cost: 31 customers saw an error page, out of about 3,000 who ordered in those 30 seconds, and no card was charged. Those errors came out of checkout's error budget (see SLOs and error budgets), a cost the team had agreed to spend on finding out.\n\nThe alternative was to find it during the next real outage of recommendations: every customer, for as long as the outage lasted.",
+        "facts": [
+          [
+            "Stopped",
+            "14:00:30, automatically"
+          ],
+          [
+            "Customers who saw an error",
+            "31"
+          ],
+          [
+            "Orders at the shop meanwhile",
+            "about 3,000"
+          ],
+          [
+            "The same bug in a real outage",
+            "every checkout fails"
+          ]
+        ],
+        "callouts": {
+          "controller": "abort: header off, rule removed",
+          "exp": "the next checkout goes through"
+        },
+        "badges": {
+          "exp": "31 saw an error"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "gateway"
+            ],
+            "label": "abort recs-fail-503",
+            "kind": "internal",
+            "info": "Chaos controller → gateway: stop tagging, now"
+          },
+          {
+            "path": [
+              "exp",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /v1/checkout",
+            "kind": "request",
+            "info": "Customer → gateway → checkout: an order with no header"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "exp"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout → gateway → customer: the order is placed"
+          }
+        ],
+        "artefact": {
+          "title": "chaos-controller.log",
+          "text": "2026-11-13T14:00:30Z experiment=recs-fail-503 state=aborted\n    rule: experiment < 0.70*control\n    experiment: 0 orders / 30 checkouts   control: 30 orders\n    cleanup: virtualservice recommendations restored, tagging off\n    customers who saw an error: 31"
+        }
+      },
+      {
+        "title": "The fix: a fallback, then the same experiment again",
+        "subtitle": "The next day the hypothesis holds",
+        "text": "The fix catches every failure of the call, logs it, and shows the bestsellers that checkout keeps in memory. The timeout drops from 5 s to 300 ms too, since a row of suggestions is not worth a longer wait. A circuit breaker (see Circuit breakers and bulkheads) could stop calling a failing recommendations service, but it would still need this fallback to return.\n\nThe next day the same experiment runs for 30 minutes: 1,806 orders in the experiment group, 1,794 in control. The hypothesis holds, and the experiment joins the weekly schedule so the fallback stays tested.\n\nThe bug was one unhandled error. Only an experiment in production, on real code and real traffic, showed it.",
+        "facts": [
+          [
+            "Fix",
+            "catch, log, show bestsellers"
+          ],
+          [
+            "Timeout",
+            "5 s → 300 ms"
+          ],
+          [
+            "Rerun, 30 min",
+            "1,806 vs 1,794 orders"
+          ],
+          [
+            "Schedule",
+            "weekly"
+          ]
+        ],
+        "callouts": {
+          "checkout": "on failure: bestsellers",
+          "recs": "still failing for the experiment group"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "recs"
+            ],
+            "label": "GET /v1/recs",
+            "kind": "internal",
+            "info": "Checkout → recommendations: the injected 503 again",
+            "drop": true
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "exp"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout → gateway → customer: placed, with bestsellers in place of suggestions"
+          }
+        ],
+        "artefact": {
+          "title": "checkout/src/summary.js   (after)",
+          "text": "async function getRecs(userId, req) {\n  const res = await fetch(`${RECS_URL}/v1/recs?user=${userId}`, {\n    headers: { 'x-chaos-group': req.get('x-chaos-group') ?? '' },\n    signal: AbortSignal.timeout(300),\n  }).catch((err) => ({ ok: false, status: err.name }))\n  if (res.ok) return res.json().catch(() => BESTSELLERS)\n  log.warn(`recommendations ${res.status}, using bestsellers`)\n  return BESTSELLERS\n}"
+        }
+      }
+    ]
+  },
+  {
+    "id": "how-much-production",
+    "title": "How much of production to put at risk",
+    "level": "expert",
+    "kind": "tradeoff",
+    "summary": "Production is the only realistic place to experiment, and a real risk. Size the blast radius, set abort rules that can see, and meet a 4 s fault that turns retries into a storm.",
+    "overview": {
+      "text": "An experiment in staging hurts no one and proves little. One in production on every customer proves everything and may be the outage. Between the two is a set of choices, each with a price: how many customers, for how long, when, and when to stop.\n\nThis example works through those choices for the shop, with the arithmetic behind them. Then it runs the harshest experiment yet, 4 s of latency on recommendations, which finds two problems at once and shows why the groups must not share too much.",
+      "facts": [
+        [
+          "Groups",
+          "1% each, about 60 orders a minute"
+        ],
+        [
+          "Fault",
+          "+4 s on recommendations"
+        ],
+        [
+          "Gateway",
+          "3 s per try, 2 retries"
+        ],
+        [
+          "Checkout",
+          "waits up to 5 s for recommendations"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Why not test this in staging?",
+        "subtitle": "The realism a staging copy cannot give",
+        "show": [
+          "users",
+          "gateway",
+          "checkout",
+          "recs"
+        ],
+        "text": "Staging is a copy of the shop with test traffic. It is safe to break, but it differs in the ways that matter. Its recommendations service answers in 20 ms from a small catalogue. Its checkout runs 2 instances, not 40. Its config is close to production's, but not the same file, and nobody sends it 6,000 orders a minute.\n\nThe Principles of Chaos Engineering prefer experiments on production traffic for this reason: only production has production's timeouts, load, data and users.\n\nThe price is plain: an experiment in production can hurt real customers. Chaos engineering does not avoid that risk. It makes it **small, bounded and chosen**.",
+        "facts": [
+          [
+            "Staging recommendations",
+            "20 ms, small catalogue"
+          ],
+          [
+            "Staging checkout",
+            "2 instances, scripted traffic"
+          ],
+          [
+            "Production checkout",
+            "40 instances, 480 workers"
+          ],
+          [
+            "Production load",
+            "about 6,000 orders a minute"
+          ]
+        ],
+        "callouts": {
+          "checkout": "40 instances here, 2 in staging",
+          "recs": "real catalogue, real p99"
+        },
+        "packets": [
+          {
+            "path": [
+              "users",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /v1/checkout",
+            "kind": "request",
+            "info": "Customer → gateway → checkout: a real order"
+          },
+          {
+            "path": [
+              "checkout",
+              "recs"
+            ],
+            "label": "GET /v1/recs",
+            "kind": "internal",
+            "info": "Checkout → recommendations: suggestions from the full catalogue"
+          },
+          {
+            "path": [
+              "recs",
+              "checkout"
+            ],
+            "label": "200 · 30 ms",
+            "kind": "response",
+            "info": "Recommendations → checkout: answered in 30 ms"
+          }
+        ],
+        "artefact": {
+          "title": "staging vs production   (the differences that matter)",
+          "text": "                         staging          production\ncheckout instances       2                40 (480 workers)\nrecs answer time         20 ms            30 ms, p99 180 ms\norders per minute        about 20         about 6,000\ngateway per-try timeout  3s               3s\ncheckout recs timeout    1s (old file)    5s"
+        }
+      },
+      {
+        "title": "Draw the blast radius",
+        "subtitle": "Who, how many, how long, and when",
+        "show": [
+          "control",
+          "exp",
+          "controller"
+        ],
+        "focus": [
+          "controller",
+          "gateway",
+          "control",
+          "exp"
+        ],
+        "text": "The **blast radius** is the most harm an experiment can do. Each limit shrinks it.\n\n**How many:** 1% of customers in the experiment group. **How long:** 30 minutes, cut short by the abort rule. **When:** weekdays 10:00 to 16:00, while the owners are at work; Netflix's ChAP runs only on weekdays, 9 to 5. **All together:** running experiments may touch at most 5% of traffic, the cap ChAP sets per region. **Not now:** an open incident, a failover or a sale pauses every experiment.\n\nThe limits live in the controller, not on a wiki page: an experiment that breaks one is refused.",
+        "facts": [
+          [
+            "Share",
+            "1% per group"
+          ],
+          [
+            "Length",
+            "30 min, abort earlier"
+          ],
+          [
+            "Hours",
+            "weekdays 10:00-16:00"
+          ],
+          [
+            "All experiments together",
+            "at most 5% of traffic"
+          ]
+        ],
+        "callouts": {
+          "controller": "refuses anything over the limits"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "gateway"
+            ],
+            "label": "start: 1% + 1%",
+            "kind": "internal",
+            "info": "Chaos controller → gateway: tag 1% as experiment, 1% as control"
+          },
+          {
+            "path": [
+              "exp",
+              "gateway"
+            ],
+            "label": "POST /v1/checkout",
+            "kind": "request",
+            "info": "Experiment-group customer → gateway: an order, to be tagged"
+          }
+        ],
+        "artefact": {
+          "title": "chaos/limits.yaml",
+          "text": "max_share_per_group: 1%\nmax_share_all_experiments: 5%\nmax_duration: 30m\nallowed_hours: { days: mon-fri, from: \"10:00\", to: \"16:00\" }\npause_when:\n  - incident_open\n  - region_failover\n  - sale_event"
+        }
+      },
+      {
+        "title": "Small groups need long experiments",
+        "subtitle": "The statistics behind the blast radius",
+        "show": [
+          "metrics"
+        ],
+        "focus": [
+          "controller",
+          "metrics"
+        ],
+        "text": "A smaller group hurts fewer people, and tells you less. Orders arrive at random, so a count of N orders varies by about √N by chance alone. Between two groups, a gap of about **2 × √(2/N)** can open with nothing wrong.\n\nAt 1%, each group places about 60 orders a minute. Over 1 minute, chance alone can open a gap of 37%. Over 30 minutes, 1,800 orders each, about 7%. To see a 2% loss you need about 20,000 orders per group: 5.5 hours at 1%, or 67 minutes at 5%.\n\nSo it is a trade: a small group for a long time, or a larger group for less. Big failures show quickly at any size. Small ones need patience, or more risk.",
+        "facts": [
+          [
+            "1 min at 1%",
+            "60 orders: chance gap up to 37%"
+          ],
+          [
+            "30 min at 1%",
+            "1,800 orders: about 7%"
+          ],
+          [
+            "To see a 2% loss",
+            "about 20,000 orders per group"
+          ],
+          [
+            "That takes",
+            "5.5 h at 1%, 67 min at 5%"
+          ]
+        ],
+        "callouts": {
+          "metrics": "60 orders a minute per group",
+          "controller": "small groups, wide noise"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "metrics"
+            ],
+            "label": "orders by group, 1 min",
+            "kind": "internal",
+            "info": "Chaos controller → Prometheus: last minute's orders for each group"
+          },
+          {
+            "path": [
+              "metrics",
+              "controller"
+            ],
+            "label": "52 vs 61",
+            "kind": "response",
+            "info": "Prometheus → chaos controller: experiment 52, control 61. Within chance"
+          }
+        ],
+        "artefact": {
+          "title": "the gap chance alone can open   (2 x sqrt(2/N))",
+          "text": "orders per group (N)   chance gap   time at 1% (60 a minute)\n           60              37%         1 minute\n          600              12%         10 minutes\n        1,800               7%         30 minutes\n       20,000               2%         5.5 hours"
+        }
+      },
+      {
+        "title": "An abort rule that can see",
+        "subtitle": "Fast and coarse while running, careful at the end",
+        "focus": [
+          "controller",
+          "metrics",
+          "gateway"
+        ],
+        "text": "The noise sets the abort rule. \"Stop if the experiment group is 5% below control\" would trip by chance every few minutes. The shop's rule is coarse: **30% below control over 2 minutes**, checked every 10 seconds. It catches a disaster within a minute or two and ignores noise. The careful verdict comes after the run, over all 30 minutes.\n\nA comparison has a blind spot: if both groups suffer, the gap stays small. So a second rule compares with nobody: if the whole shop's orders per minute fall 10% below the same minute last week, every experiment stops.\n\nNetflix gets its fast signal from Mantis, a stream processor that counts stream starts per group every second, because its metrics store, Atlas, is typically 5 minutes behind.",
+        "facts": [
+          [
+            "Abort rule",
+            "experiment < 70% of control, 2 min"
+          ],
+          [
+            "Checked",
+            "every 10 s"
+          ],
+          [
+            "Second rule",
+            "whole shop < 90% of last week"
+          ],
+          [
+            "Verdict",
+            "after the run, over 30 min"
+          ]
+        ],
+        "callouts": {
+          "controller": "two rules: relative and absolute",
+          "gateway": "stop means stop tagging"
+        },
+        "packets": [
+          {
+            "path": [
+              "controller",
+              "metrics"
+            ],
+            "label": "check abort rules",
+            "kind": "internal",
+            "info": "Chaos controller → Prometheus: both groups, and the whole shop"
+          },
+          {
+            "path": [
+              "metrics",
+              "controller"
+            ],
+            "label": "within limits",
+            "kind": "response",
+            "info": "Prometheus → chaos controller: no rule is met"
+          }
+        ],
+        "artefact": {
+          "title": "chaos/abort-rules.yaml",
+          "text": "abort:\n  - name: experiment-vs-control\n    when: orders_per_min{group=experiment} < 0.70 * {group=control}\n    over: 2m\n  - name: whole-shop-floor\n    when: orders_per_min{all} < 0.90 * orders_per_min{all} offset 1w\n    over: 2m\ncheck_every: 10s\non_abort: [stop_tagging, remove_fault_rule, page_owner]"
+        }
+      },
+      {
+        "title": "4 seconds of latency meets a 3 second timeout",
+        "subtitle": "The gateway gives up while checkout keeps waiting",
+        "focus": [
+          "exp",
+          "gateway",
+          "checkout",
+          "recs"
+        ],
+        "text": "The next experiment adds **4 s** to recommendations for the experiment group. The team expects no harm: checkout waits up to 5 s for recommendations, so the order should just be slow.\n\nBut checkout's caller waits less. The gateway gives each try **3 s** (`per_try_timeout: 3s`). At 3 s it abandons the try and sends a retry. Checkout's code does not notice: its worker keeps waiting, gets the answer at 4 s, builds the summary, and answers a caller that left a second ago.\n\nThis is a **timeout longer than the caller's**. The work is wasted and the worker held for nothing. The fallback never runs either: 4 s is inside checkout's own 5 s.",
+        "facts": [
+          [
+            "Injected",
+            "+4 s on recommendations"
+          ],
+          [
+            "Checkout waits",
+            "up to 5 s"
+          ],
+          [
+            "Gateway waits",
+            "3 s per try"
+          ],
+          [
+            "Result",
+            "every try times out at the gateway"
+          ]
+        ],
+        "callouts": {
+          "gateway": "3 s: give up, retry",
+          "checkout": "still waiting: 4 s of its 5",
+          "recs": "answers after 4 s"
+        },
+        "packets": [
+          {
+            "path": [
+              "exp",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /v1/checkout + header",
+            "kind": "request",
+            "info": "Customer → gateway → checkout: a tagged order"
+          },
+          {
+            "path": [
+              "checkout",
+              "recs"
+            ],
+            "label": "GET /v1/recs (+4 s)",
+            "kind": "internal",
+            "info": "Checkout → recommendations: held 4 s by the sidecar"
+          },
+          {
+            "path": [
+              "gateway",
+              "checkout"
+            ],
+            "label": "retry 1",
+            "kind": "retry",
+            "info": "Gateway → checkout: 3 s passed, the same order again"
+          },
+          {
+            "path": [
+              "recs",
+              "checkout"
+            ],
+            "label": "200 after 4 s",
+            "kind": "response",
+            "info": "Recommendations → checkout: the answer, 4 s later"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway"
+            ],
+            "label": "201, nobody waiting",
+            "kind": "response",
+            "info": "Checkout → gateway: an answer for a try the gateway already abandoned"
+          }
+        ],
+        "artefact": {
+          "title": "gateway route   (Envoy)",
+          "text": "routes:\n- match: { prefix: \"/v1/checkout\" }\n  route:\n    cluster: checkout\n    timeout: 15s\n    retry_policy:\n      retry_on: 5xx,reset,connect-failure\n      num_retries: 2\n      per_try_timeout: 3s"
+        }
+      },
+      {
+        "title": "Three tries, three workers, one failed order",
+        "subtitle": "The retry storm, and why the groups must not share too much",
+        "focus": [
+          "gateway",
+          "checkout"
+        ],
+        "text": "Each experiment-group order now makes **3 tries**, and each holds a checkout worker for about 4.2 s: 12.6 worker-seconds for an order that fails anyway. At 1%, one order a second, that is about 13 of checkout's 480 workers. The abort rule ends the run 30 seconds in; orders already tagged still fail, the last 9 s later. 30 customers saw an error.\n\nNow the sum for a real slowdown, recommendations 4 s slower for **everyone**: 100 orders a second need 1,260 workers, and there are 480. Checkout would refuse every customer. The experiment found that outage for the price of 30 errors.\n\nAnd the groups share checkout's workers. At 40% each, the experiment alone would need 504 of them, so the control group would fail too and the gap the abort rule looks for would shrink. ChAP avoids this by sending each group to its own small copy of the service.",
+        "facts": [
+          [
+            "Per failed order",
+            "3 tries × 4.2 s = 12.6 worker-s"
+          ],
+          [
+            "At 1%",
+            "about 13 of 480 workers"
+          ],
+          [
+            "If everyone",
+            "1,260 workers needed, 480 exist"
+          ],
+          [
+            "Customers who saw an error",
+            "30"
+          ]
+        ],
+        "callouts": {
+          "checkout": "each try holds a worker 4.2 s",
+          "gateway": "retries triple the work"
+        },
+        "badges": {
+          "checkout": "+13 workers busy"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "checkout"
+            ],
+            "label": "retry 2",
+            "kind": "retry",
+            "info": "Gateway → checkout: the third try of the same order"
+          },
+          {
+            "path": [
+              "checkout",
+              "recs"
+            ],
+            "label": "GET /v1/recs (+4 s)",
+            "kind": "internal",
+            "info": "Checkout → recommendations: a third worker waits 4 s"
+          },
+          {
+            "path": [
+              "gateway",
+              "exp"
+            ],
+            "label": "504 Gateway Timeout",
+            "kind": "error",
+            "info": "Gateway → customer: 504 after three tries of 3 s"
+          }
+        ],
+        "artefact": {
+          "title": "the arithmetic",
+          "text": "one experiment order: 3 tries x 4.2 s held      = 12.6 worker-seconds\nat 1%   (1 order/s):     1 x 12.6                 =     13 workers\nat 40%  (40 orders/s):  40 x 12.6 + 60 x 0.3      =    522 workers\nat 100% (100 orders/s): 100 x 12.6                =  1,260 workers\ncheckout has 40 instances x 12 workers           =    480 workers"
+        }
+      },
+      {
+        "title": "Run it as a game day first",
+        "subtitle": "People in the room, then automation",
+        "text": "The fixes are small. Checkout now waits 300 ms for recommendations and falls back to bestsellers, far inside the gateway's 3 s. The gateway retries a checkout once, not twice. Every timeout in the chain is now shorter than its caller's.\n\nThe process matters as much. A new kind of experiment first runs as a **game day**: a planned hour with the owners of every service in the path watching, one named person holding the stop button, and notes on every surprise. Only an experiment that has passed a game day is automated, the way Netflix runs Chaos Monkey every weekday.\n\nRealism costs risk. The blast radius, the abort rules and the game day decide how much of it you pay.",
+        "facts": [
+          [
+            "Checkout timeout for recs",
+            "5 s → 300 ms"
+          ],
+          [
+            "Gateway retries",
+            "2 → 1"
+          ],
+          [
+            "New experiments",
+            "game day first"
+          ],
+          [
+            "Proven ones",
+            "automated, weekly"
+          ]
+        ],
+        "callouts": {
+          "gateway": "1 retry, 3 s per try",
+          "checkout": "300 ms for suggestions, then bestsellers"
+        },
+        "packets": [
+          {
+            "path": [
+              "exp",
+              "gateway",
+              "checkout"
+            ],
+            "label": "POST /v1/checkout + header",
+            "kind": "request",
+            "info": "Customer → gateway → checkout: a tagged order, recommendations still 4 s slow"
+          },
+          {
+            "path": [
+              "checkout",
+              "gateway",
+              "exp"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Checkout → gateway → customer: placed in 0.6 s, with bestsellers"
+          }
+        ],
+        "artefact": {
+          "title": "game day plan: recs latency   (2026-11-13)",
+          "text": "14:00  start: +4 s on recommendations, 1% + 1%\n       watch: orders a minute by group, checkout workers busy\n       stop button: the on-call SRE; stop on any surprise\n14:30  end, whatever has happened\n       in the room: checkout, recommendations, gateway owners\nafter  write down every surprise, one ticket each"
+        }
+      }
+    ]
+  }
+]

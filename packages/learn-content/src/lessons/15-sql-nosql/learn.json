@@ -1,0 +1,224 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "The order must outlive the app server",
+        "subtitle": "The app's memory is wiped on restart. The database keeps data on disk.",
+        "focus": ["client", "app", "pg"],
+        "callouts": { "app": "keeps nothing between requests" },
+        "badges": { "pg": "order 1001: on disk" },
+        "packets": [
+          { "path": ["client", "app"], "label": "POST /orders", "kind": "request", "info": "Ada orders two blue mugs." },
+          { "path": ["app", "pg"], "label": "INSERT INTO orders …", "kind": "request", "info": "The app hands order 1001 to the database." },
+          { "path": ["pg", "app"], "label": "INSERT 0 1", "kind": "response", "info": "One row is saved on disk." },
+          { "path": ["app", "client"], "label": "201 Created", "kind": "response", "info": "Order 1001 is safe, even if the app server restarts." }
+        ]
+      },
+      {
+        "title": "One shop, three kinds of database",
+        "subtitle": "Each is good at one shape of question, so a request goes where it fits.",
+        "callouts": { "pg": "relational: rows in tables", "mongo": "document: whole JSON-like documents", "redis": "key-value: one value per key" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /products/42", "kind": "request", "info": "Ada opens the blue mug's page." },
+          { "path": ["app", "redis"], "label": "GET session:…", "kind": "request", "info": "Who is this visitor? One GET by key, to Redis." },
+          { "path": ["redis", "app"], "label": "the session", "kind": "response", "info": "Redis returns the visitor's session." },
+          { "path": ["app", "mongo"], "label": "findOne({ _id: 42 })", "kind": "request", "info": "The product is one document, so the app asks MongoDB." },
+          { "path": ["mongo", "app"], "label": "the product", "kind": "response", "info": "MongoDB returns the whole product in one read." },
+          { "path": ["app", "client"], "label": "200 OK", "kind": "response", "info": "The page arrives. Her orders live in the third store, PostgreSQL." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Tables and schema",
+    "steps": [
+      {
+        "title": "A row that fits the columns is stored",
+        "subtitle": "Every row of orders has the same columns, fixed in advance by the schema.",
+        "focus": ["app", "pg"],
+        "callouts": { "pg": "orders: 6 columns, each with a name and a type" },
+        "packets": [
+          { "path": ["app", "pg"], "label": "INSERT … total = 24.00", "kind": "request", "info": "Order 1001 has a value of the right type for every column." },
+          { "path": ["pg", "app"], "label": "INSERT 0 1", "kind": "response", "info": "PostgreSQL adds one row to the orders table." }
+        ]
+      },
+      {
+        "title": "A row that does not fit is refused",
+        "subtitle": "Text where a number belongs never gets into the table.",
+        "focus": ["app", "pg"],
+        "callouts": { "pg": "total must be a number" },
+        "badges": { "pg": "nothing stored" },
+        "packets": [
+          { "path": ["app", "pg"], "label": "INSERT … total = 'twelve'", "kind": "request", "drop": true, "info": "The app sends an order whose total is text, not a number." },
+          { "path": ["pg", "app"], "label": "ERROR: wrong type", "kind": "error", "info": "PostgreSQL refuses the row, so bad data cannot reach the table." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Keys and joins",
+    "steps": [
+      {
+        "title": "An order points at its customer by key",
+        "subtitle": "Ada's details are stored once, in customers. The order holds only her key.",
+        "focus": ["app", "pg"],
+        "callouts": { "pg": "orders.customer_id = 7 → customers.id = 7" },
+        "packets": [
+          { "path": ["app", "pg"], "label": "INSERT … customer_id = 7", "kind": "request", "info": "Order 1001 is saved with customer_id = 7, not with Ada's name and email." },
+          { "path": ["pg", "app"], "label": "INSERT 0 1", "kind": "response", "info": "One row in orders, pointing at one row in customers." }
+        ]
+      },
+      {
+        "title": "A join combines two tables in one query",
+        "subtitle": "One question, two tables read, one query sent.",
+        "focus": ["client", "app", "pg"],
+        "callouts": { "pg": "matches order 1001 with customer 7" },
+        "badges": { "pg": "2 tables, 1 query" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /orders/1001", "kind": "request", "info": "Ada opens her order." },
+          { "path": ["app", "pg"], "label": "SELECT … JOIN customers", "kind": "request", "info": "The app asks for order 1001 joined with its customer." },
+          { "path": ["pg", "app"], "label": "1 row", "kind": "response", "info": "One combined row: the order, with Ada's name and email." },
+          { "path": ["app", "client"], "label": "200 OK", "kind": "response", "info": "The order page shows both, and nothing was stored twice." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Transactions",
+    "steps": [
+      {
+        "title": "Two changes, grouped as one",
+        "subtitle": "Taking the mug out of stock and saving the order succeed together.",
+        "focus": ["client", "app", "pg"],
+        "callouts": { "pg": "all or nothing, from BEGIN to COMMIT" },
+        "badges": { "pg": "stock: 1, then 0" },
+        "packets": [
+          { "path": ["client", "app"], "label": "POST /orders (Ada)", "kind": "request", "info": "Ada buys the last blue mug." },
+          { "path": ["app", "pg"], "label": "BEGIN", "kind": "internal", "info": "The app opens a transaction." },
+          { "path": ["app", "pg"], "label": "UPDATE … stock > 0", "kind": "request", "info": "Change 1: take one mug, only if stock is above zero." },
+          { "path": ["app", "pg"], "label": "INSERT orders 1002", "kind": "request", "info": "Change 2: save Ada's order." },
+          { "path": ["app", "pg"], "label": "COMMIT", "kind": "internal", "info": "The app asks PostgreSQL to keep both changes." },
+          { "path": ["pg", "app"], "label": "COMMIT", "kind": "response", "info": "Both are saved together. A crash before this would have kept neither." },
+          { "path": ["app", "client"], "label": "201 Created · order 1002", "kind": "response", "info": "The mug is Ada's." }
+        ]
+      },
+      {
+        "title": "Ben buys at the same moment: none of it",
+        "subtitle": "His stock change finds nothing to take, so no order is saved either.",
+        "focus": ["client2", "app", "pg"],
+        "callouts": { "pg": "stock = 0: nothing left to take" },
+        "badges": { "pg": "1 mug sold, 1 order" },
+        "packets": [
+          { "path": ["client2", "app"], "label": "POST /orders (Ben)", "kind": "request", "info": "Ben pressed Buy two thousandths of a second after Ada." },
+          { "path": ["app", "pg"], "label": "UPDATE … stock > 0 (Ben)", "kind": "request", "info": "The same change in Ben's transaction. It waits for Ada's row lock, then finds stock 0." },
+          { "path": ["pg", "app"], "label": "UPDATE 0", "kind": "error", "info": "No row changed: the mug is already gone." },
+          { "path": ["app", "pg"], "label": "ROLLBACK", "kind": "internal", "info": "The app gives up the transaction, so no order is saved for Ben." },
+          { "path": ["app", "client2"], "label": "409 Conflict · sold out", "kind": "error", "info": "Ben is told the mug is sold out. It was not sold twice." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Documents",
+    "steps": [
+      {
+        "title": "One read returns the whole product",
+        "subtitle": "Options and reviews sit inside the document, so the page needs no join.",
+        "focus": ["client", "app", "mongo"],
+        "callouts": { "mongo": "product 42: options and reviews inside" },
+        "badges": { "mongo": "1 query, no join" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /products/42", "kind": "request", "info": "A customer opens the blue mug's page." },
+          { "path": ["app", "mongo"], "label": "findOne({ _id: 42 })", "kind": "request", "info": "One read by _id." },
+          { "path": ["mongo", "app"], "label": "the whole product", "kind": "response", "info": "The document comes back with its lists and objects inside." },
+          { "path": ["app", "client"], "label": "200 OK", "kind": "response", "info": "The page is built from that one document." }
+        ]
+      },
+      {
+        "title": "The cost: the same data in many copies",
+        "subtitle": "Ada's details sit inside every one of her orders, and each copy must change.",
+        "focus": ["app", "mongo"],
+        "callouts": { "mongo": "Ada's details: copied into every order" },
+        "packets": [
+          { "path": ["app", "mongo"], "label": "updateMany: customer 7", "kind": "internal", "info": "To add Ada's country, the app writes it into each of her order documents." },
+          { "path": ["mongo", "app"], "label": "acknowledged", "kind": "response", "info": "Many documents changed, and not all-or-nothing unless you ask for a transaction." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Key-value",
+    "steps": [
+      {
+        "title": "SET under a key, GET by that key",
+        "subtitle": "Very fast and very simple: one key in, one value out.",
+        "focus": ["client", "app", "redis"],
+        "callouts": { "redis": "cart:ada holds Ada's cart" },
+        "packets": [
+          { "path": ["client", "app"], "label": "PUT /cart", "kind": "request", "info": "Ada puts two blue mugs in her cart." },
+          { "path": ["app", "redis"], "label": "SET cart:ada", "kind": "request", "info": "The app stores the cart under one key." },
+          { "path": ["redis", "app"], "label": "OK", "kind": "response", "info": "Redis keeps the value in memory." },
+          { "path": ["app", "redis"], "label": "GET cart:ada", "kind": "request", "info": "On her next click the app asks for the same key." },
+          { "path": ["redis", "app"], "label": "2 blue mugs", "kind": "response", "info": "The value comes straight back." }
+        ]
+      },
+      {
+        "title": "It cannot search by anything but the key",
+        "subtitle": "A question about what is inside the values has nowhere to go.",
+        "focus": ["owner", "app", "redis"],
+        "callouts": { "redis": "finds a value by its exact key, nothing else" },
+        "packets": [
+          { "path": ["owner", "app"], "label": "GET /reports/carts", "kind": "request", "info": "The owner asks which carts hold a blue mug." },
+          { "path": ["app", "redis"], "label": "carts with a blue mug?", "kind": "request", "drop": true, "info": "There is no key for that question, so Redis cannot answer it." },
+          { "path": ["app", "owner"], "label": "no answer", "kind": "error", "info": "Unless the app keeps its own index, such as a set of carts per product, it must read every cart." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Other kinds",
+    "steps": [
+      {
+        "title": "Some questions fit none of these three",
+        "subtitle": "Wide-column, search, graph and time-series stores each fit one more shape.",
+        "callouts": { "app": "needs a kind of store this shop does not run" },
+        "badges": { "pg": "relational", "mongo": "document", "redis": "key-value" },
+        "packets": [
+          { "path": ["client", "app"], "label": "GET /search?q=blue+mug", "kind": "request", "info": "Text search is one more shape of question. A search engine is built for it." },
+          { "path": ["client2", "app"], "label": "POST /events", "kind": "request", "info": "Heavy writes, read back by a known key, suit a wide-column store such as Cassandra." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Indexes",
+    "steps": [
+      {
+        "title": "Without an index: read every row",
+        "subtitle": "To find October's orders, PostgreSQL looks at every order ever placed.",
+        "focus": ["owner", "app", "pg"],
+        "callouts": { "pg": "no index: checks the date of every row" },
+        "badges": { "pg": "reads the whole table" },
+        "packets": [
+          { "path": ["owner", "app"], "label": "GET /reports/revenue", "kind": "request", "info": "The owner asks for October's revenue by country." },
+          { "path": ["app", "pg"], "label": "SELECT … October's orders", "kind": "request", "info": "The query wants only the rows created in October." },
+          { "path": ["pg", "app"], "label": "1,200 orders, slowly", "kind": "response", "info": "It finds the 1,200, after reading all the other rows too." }
+        ]
+      },
+      {
+        "title": "With an index: go straight to the rows",
+        "subtitle": "A sorted lookup beside the table, like the index at the back of a book.",
+        "focus": ["owner", "app", "pg"],
+        "callouts": { "pg": "index on orders.created_at: sorted by date" },
+        "badges": { "pg": "reads only October" },
+        "packets": [
+          { "path": ["app", "pg"], "label": "CREATE INDEX … created_at", "kind": "internal", "info": "The team adds an index on the column the report filters by." },
+          { "path": ["app", "pg"], "label": "SELECT … October's orders", "kind": "request", "info": "The same query again." },
+          { "path": ["pg", "app"], "label": "1,200 orders, fast", "kind": "response", "info": "PostgreSQL goes straight to October in the index and skips the rest." },
+          { "path": ["app", "owner"], "label": "200 OK · the report", "kind": "response", "info": "The report arrives without a pass over the whole table." }
+        ]
+      }
+    ]
+  }
+]

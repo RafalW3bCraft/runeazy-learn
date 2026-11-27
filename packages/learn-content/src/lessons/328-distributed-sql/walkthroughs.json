@@ -1,0 +1,1243 @@
+[
+  {
+    "id": "baseline",
+    "title": "An order across two ranges",
+    "summary": "An order for skus 7 and 1042 writes rows in 2 ranges, each with 3 replicas: parallel commits, 6 Raft appends, one round of consensus.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "An order for skus 7 and 1042 writes rows in 2 ranges, each with 3 replicas: parallel commits, 6 Raft appends, one round of consensus. CockroachDB keeps each range in a Raft group and commits across ranges in one round of consensus.",
+      "facts": [
+        [
+          "Ranges written",
+          "2"
+        ],
+        [
+          "Replication factor",
+          "3"
+        ],
+        [
+          "Raft appends",
+          "6"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One statement, its own transaction",
+        "subtitle": "Implicit, SERIALIZABLE.",
+        "show": [
+          "app",
+          "gateway"
+        ],
+        "focus": [
+          "app",
+          "gateway"
+        ],
+        "text": "The checkout service sends **UPDATE stock SET qty = qty - 1 WHERE sku IN (7, 1042)** with no BEGIN, so CockroachDB runs it as one implicit transaction at the default isolation, **SERIALIZABLE**. The node it is connected to becomes the gateway: it plans the statement and coordinates the transaction.",
+        "callouts": {
+          "app": "2 skus"
+        },
+        "facts": [
+          [
+            "Ranges written",
+            "2"
+          ],
+          [
+            "Replication factor",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "UPDATE stock SET qty = qty - 1 WHERE sku IN (7, 1042);"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "One implicit transaction."
+          }
+        ]
+      },
+      {
+        "title": "Which ranges hold the rows",
+        "subtitle": "Split at 1000, 2000, 3000.",
+        "show": [
+          "r1",
+          "rest"
+        ],
+        "focus": [
+          "gateway",
+          "r1",
+          "rest"
+        ],
+        "text": "The stock table was split with SPLIT AT VALUES (1000), (2000), (3000), so its keys fall in four ranges. This order’s rows are in **range 1, range 2**. The gateway looks up each range’s leaseholder in its range cache and sends each write there.",
+        "callouts": {
+          "r1": "sku < 1000"
+        },
+        "facts": [
+          [
+            "Ranges written",
+            "2"
+          ],
+          [
+            "Rows",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "SHOW RANGES FROM TABLE stock (excerpt)",
+          "text": "start_key | end_key | range_id | lease_holder\n…/Min     | …/1000  | …        | …\n…/1000    | …/2000  | …        | …"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "r1"
+            ],
+            "label": "sku 7",
+            "kind": "request",
+            "info": "To range 1’s leaseholder."
+          },
+          {
+            "path": [
+              "gateway",
+              "rest"
+            ],
+            "label": "sku 1042",
+            "kind": "request",
+            "info": "To range 2’s leaseholder."
+          }
+        ]
+      },
+      {
+        "title": "Parallel commits",
+        "subtitle": "Intents and STAGING at once.",
+        "show": [
+          "followers"
+        ],
+        "focus": [
+          "gateway",
+          "r1",
+          "rest",
+          "followers"
+        ],
+        "text": "The rows are in 2 ranges, so the gateway uses **parallel commits**: it writes an **intent** on every range and a **STAGING** transaction record on range 1, the anchor, all at the same time. Each leaseholder replicates its entry with Raft: 2 ranges x 3 replicas = **6 appends**.",
+        "callouts": {
+          "followers": "6 appends"
+        },
+        "facts": [
+          [
+            "Raft appends",
+            "6"
+          ],
+          [
+            "Intents",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Transaction record on range 1",
+          "text": "status: STAGING\nin-flight writes: 2\n# committed once every write is replicated"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "r1"
+            ],
+            "label": "STAGING",
+            "kind": "request",
+            "info": "Record plus the first intent."
+          },
+          {
+            "path": [
+              "gateway",
+              "rest"
+            ],
+            "label": "intent",
+            "kind": "request",
+            "info": "In parallel."
+          },
+          {
+            "path": [
+              "r1",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Raft for range 1."
+          },
+          {
+            "path": [
+              "rest",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Raft for the others."
+          }
+        ]
+      },
+      {
+        "title": "Quorum of 2",
+        "subtitle": "3 replicas per range.",
+        "show": [],
+        "focus": [
+          "r1",
+          "followers"
+        ],
+        "text": "An entry is committed in a range once a majority of its replicas has it: **3 // 2 + 1 = 2**, the leaseholder included. The leaseholder does not wait for the slowest follower. With 3 replicas a range keeps working with 1 of them down.",
+        "callouts": {
+          "r1": "quorum 2"
+        },
+        "facts": [
+          [
+            "Quorum",
+            "2"
+          ],
+          [
+            "Survives",
+            "1 down"
+          ]
+        ],
+        "artefact": {
+          "title": "Zone configuration",
+          "text": "ALTER RANGE default CONFIGURE ZONE\n  USING num_replicas = 3;"
+        },
+        "packets": [
+          {
+            "path": [
+              "followers",
+              "r1"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "1 follower ack complete the quorum."
+          }
+        ]
+      },
+      {
+        "title": "COMMIT after one round",
+        "subtitle": "Cleanup happens later.",
+        "show": [],
+        "focus": [
+          "app",
+          "gateway",
+          "rest"
+        ],
+        "text": "As soon as every intent and the STAGING record are replicated, the transaction is committed, and the gateway answers **COMMIT** after a single round of consensus, however many ranges were written. Afterwards it marks the record COMMITTED and resolves the intents into ordinary values.",
+        "callouts": {
+          "gateway": "COMMIT"
+        },
+        "facts": [
+          [
+            "Consensus rounds",
+            "1"
+          ],
+          [
+            "Async cleanup",
+            "2 intents"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "COMMIT",
+            "kind": "response",
+            "info": "One round of consensus."
+          },
+          {
+            "path": [
+              "gateway",
+              "rest"
+            ],
+            "label": "resolve",
+            "kind": "internal",
+            "info": "Intent becomes a value."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Ranges, Raft, one round.",
+        "text": "The order’s rows sit in 2 ranges, each a Raft group of 3 replicas with a quorum of 2. The commit appends **6** Raft entries, 2 x 3, in one round of consensus, using parallel commits and resolving the intents afterwards.",
+        "callouts": {
+          "followers": "6 appends"
+        },
+        "facts": [
+          [
+            "Raft appends",
+            "6"
+          ],
+          [
+            "Quorum",
+            "2"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "The next order."
+          },
+          {
+            "path": [
+              "r1",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Replicated again."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "one-range",
+    "title": "Rows that live together",
+    "summary": "An order for skus 7 and 12 keeps every write in range 1, so it commits in one phase: 3 appends and no intents.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "An order for skus 7 and 12 keeps every write in range 1, so it commits in one phase: 3 appends and no intents. CockroachDB keeps each range in a Raft group and commits across ranges in one round of consensus.",
+      "facts": [
+        [
+          "Ranges written",
+          "1"
+        ],
+        [
+          "Replication factor",
+          "3"
+        ],
+        [
+          "Raft appends",
+          "3"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One statement, its own transaction",
+        "subtitle": "Implicit, SERIALIZABLE.",
+        "show": [
+          "app",
+          "gateway"
+        ],
+        "focus": [
+          "app",
+          "gateway"
+        ],
+        "text": "The checkout service sends **UPDATE stock SET qty = qty - 1 WHERE sku IN (7)** with no BEGIN, so CockroachDB runs it as one implicit transaction at the default isolation, **SERIALIZABLE**. The node it is connected to becomes the gateway: it plans the statement and coordinates the transaction.",
+        "callouts": {
+          "app": "1 sku"
+        },
+        "facts": [
+          [
+            "Ranges written",
+            "1"
+          ],
+          [
+            "Replication factor",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "UPDATE stock SET qty = qty - 1 WHERE sku IN (7);"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "One implicit transaction."
+          }
+        ]
+      },
+      {
+        "title": "Which ranges hold the rows",
+        "subtitle": "Split at 1000, 2000, 3000.",
+        "show": [
+          "r1"
+        ],
+        "focus": [
+          "gateway",
+          "r1"
+        ],
+        "text": "The stock table was split with SPLIT AT VALUES (1000), (2000), (3000), so its keys fall in four ranges. This order’s rows are in **range 1**. The gateway looks up each range’s leaseholder in its range cache and sends each write there.",
+        "callouts": {
+          "r1": "sku < 1000"
+        },
+        "facts": [
+          [
+            "Ranges written",
+            "1"
+          ],
+          [
+            "Rows",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "SHOW RANGES FROM TABLE stock (excerpt)",
+          "text": "start_key | end_key | range_id | lease_holder\n…/Min     | …/1000  | …        | …\n…/1000    | …/2000  | …        | …"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "r1"
+            ],
+            "label": "sku 7",
+            "kind": "request",
+            "info": "To range 1’s leaseholder."
+          }
+        ]
+      },
+      {
+        "title": "One range: one phase",
+        "subtitle": "1PC, no intents.",
+        "show": [
+          "followers"
+        ],
+        "focus": [
+          "gateway",
+          "r1",
+          "followers"
+        ],
+        "text": "Every write is in range 1, so the gateway sends the writes and the commit as one batch. The leaseholder proposes **one Raft entry**, the followers append it, and once 2 of the 3 replicas have it the transaction is committed: **3 appends**, no intents and no separate transaction record to clean up.",
+        "callouts": {
+          "r1": "1PC"
+        },
+        "facts": [
+          [
+            "Raft appends",
+            "3"
+          ],
+          [
+            "Intents",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "r1",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Writes and commit together."
+          },
+          {
+            "path": [
+              "followers",
+              "r1"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Quorum reached."
+          }
+        ]
+      },
+      {
+        "title": "Quorum of 2",
+        "subtitle": "3 replicas per range.",
+        "show": [],
+        "focus": [
+          "r1",
+          "followers"
+        ],
+        "text": "An entry is committed in a range once a majority of its replicas has it: **3 // 2 + 1 = 2**, the leaseholder included. The leaseholder does not wait for the slowest follower. With 3 replicas a range keeps working with 1 of them down.",
+        "callouts": {
+          "r1": "quorum 2"
+        },
+        "facts": [
+          [
+            "Quorum",
+            "2"
+          ],
+          [
+            "Survives",
+            "1 down"
+          ]
+        ],
+        "artefact": {
+          "title": "Zone configuration",
+          "text": "ALTER RANGE default CONFIGURE ZONE\n  USING num_replicas = 3;"
+        },
+        "packets": [
+          {
+            "path": [
+              "followers",
+              "r1"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "1 follower ack complete the quorum."
+          }
+        ]
+      },
+      {
+        "title": "COMMIT after one round",
+        "subtitle": "Cleanup happens later.",
+        "show": [],
+        "focus": [
+          "app",
+          "gateway"
+        ],
+        "text": "The one Raft entry is committed, so the gateway answers **COMMIT**. A one-range transaction has nothing to clean up afterwards, which is why keeping rows that change together in one range is cheaper.",
+        "callouts": {
+          "gateway": "COMMIT"
+        },
+        "facts": [
+          [
+            "Consensus rounds",
+            "1"
+          ],
+          [
+            "Async cleanup",
+            "0 intents"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "COMMIT",
+            "kind": "response",
+            "info": "One round of consensus."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Ranges, Raft, one round.",
+        "text": "The order’s rows sit in 1 range, each a Raft group of 3 replicas with a quorum of 2. The commit appends **3** Raft entries, 1 x 3, in one round of consensus, on the one-phase path with no intents.",
+        "callouts": {
+          "followers": "3 appends"
+        },
+        "facts": [
+          [
+            "Raft appends",
+            "3"
+          ],
+          [
+            "Quorum",
+            "2"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "The next order."
+          },
+          {
+            "path": [
+              "r1",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Replicated again."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rf5",
+    "title": "Five replicas per range",
+    "summary": "The team raises num_replicas to 5 to survive two failures. The same order now appends 10 entries and each range needs 3 for a quorum.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The team raises num_replicas to 5 to survive two failures. The same order now appends 10 entries and each range needs 3 for a quorum. CockroachDB keeps each range in a Raft group and commits across ranges in one round of consensus.",
+      "facts": [
+        [
+          "Ranges written",
+          "2"
+        ],
+        [
+          "Replication factor",
+          "5"
+        ],
+        [
+          "Raft appends",
+          "10"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One statement, its own transaction",
+        "subtitle": "Implicit, SERIALIZABLE.",
+        "show": [
+          "app",
+          "gateway"
+        ],
+        "focus": [
+          "app",
+          "gateway"
+        ],
+        "text": "The checkout service sends **UPDATE stock SET qty = qty - 1 WHERE sku IN (7, 1042)** with no BEGIN, so CockroachDB runs it as one implicit transaction at the default isolation, **SERIALIZABLE**. The node it is connected to becomes the gateway: it plans the statement and coordinates the transaction.",
+        "callouts": {
+          "app": "2 skus"
+        },
+        "facts": [
+          [
+            "Ranges written",
+            "2"
+          ],
+          [
+            "Replication factor",
+            "5"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "UPDATE stock SET qty = qty - 1 WHERE sku IN (7, 1042);"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "One implicit transaction."
+          }
+        ]
+      },
+      {
+        "title": "Which ranges hold the rows",
+        "subtitle": "Split at 1000, 2000, 3000.",
+        "show": [
+          "r1",
+          "rest"
+        ],
+        "focus": [
+          "gateway",
+          "r1",
+          "rest"
+        ],
+        "text": "The stock table was split with SPLIT AT VALUES (1000), (2000), (3000), so its keys fall in four ranges. This order’s rows are in **range 1, range 2**. The gateway looks up each range’s leaseholder in its range cache and sends each write there.",
+        "callouts": {
+          "r1": "sku < 1000"
+        },
+        "facts": [
+          [
+            "Ranges written",
+            "2"
+          ],
+          [
+            "Rows",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "SHOW RANGES FROM TABLE stock (excerpt)",
+          "text": "start_key | end_key | range_id | lease_holder\n…/Min     | …/1000  | …        | …\n…/1000    | …/2000  | …        | …"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "r1"
+            ],
+            "label": "sku 7",
+            "kind": "request",
+            "info": "To range 1’s leaseholder."
+          },
+          {
+            "path": [
+              "gateway",
+              "rest"
+            ],
+            "label": "sku 1042",
+            "kind": "request",
+            "info": "To range 2’s leaseholder."
+          }
+        ]
+      },
+      {
+        "title": "Parallel commits",
+        "subtitle": "Intents and STAGING at once.",
+        "show": [
+          "followers"
+        ],
+        "focus": [
+          "gateway",
+          "r1",
+          "rest",
+          "followers"
+        ],
+        "text": "The rows are in 2 ranges, so the gateway uses **parallel commits**: it writes an **intent** on every range and a **STAGING** transaction record on range 1, the anchor, all at the same time. Each leaseholder replicates its entry with Raft: 2 ranges x 5 replicas = **10 appends**.",
+        "callouts": {
+          "followers": "10 appends"
+        },
+        "facts": [
+          [
+            "Raft appends",
+            "10"
+          ],
+          [
+            "Intents",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Transaction record on range 1",
+          "text": "status: STAGING\nin-flight writes: 2\n# committed once every write is replicated"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "r1"
+            ],
+            "label": "STAGING",
+            "kind": "request",
+            "info": "Record plus the first intent."
+          },
+          {
+            "path": [
+              "gateway",
+              "rest"
+            ],
+            "label": "intent",
+            "kind": "request",
+            "info": "In parallel."
+          },
+          {
+            "path": [
+              "r1",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Raft for range 1."
+          },
+          {
+            "path": [
+              "rest",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Raft for the others."
+          }
+        ]
+      },
+      {
+        "title": "Quorum of 3",
+        "subtitle": "5 replicas per range.",
+        "show": [],
+        "focus": [
+          "r1",
+          "followers"
+        ],
+        "text": "An entry is committed in a range once a majority of its replicas has it: **5 // 2 + 1 = 3**, the leaseholder included. The leaseholder does not wait for the slowest follower. With 5 replicas a range keeps working with 2 of them down.",
+        "callouts": {
+          "r1": "quorum 3"
+        },
+        "facts": [
+          [
+            "Quorum",
+            "3"
+          ],
+          [
+            "Survives",
+            "2 down"
+          ]
+        ],
+        "artefact": {
+          "title": "Zone configuration",
+          "text": "ALTER RANGE default CONFIGURE ZONE\n  USING num_replicas = 5;"
+        },
+        "packets": [
+          {
+            "path": [
+              "followers",
+              "r1"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "2 follower acks complete the quorum."
+          }
+        ]
+      },
+      {
+        "title": "COMMIT after one round",
+        "subtitle": "Cleanup happens later.",
+        "show": [],
+        "focus": [
+          "app",
+          "gateway",
+          "rest"
+        ],
+        "text": "As soon as every intent and the STAGING record are replicated, the transaction is committed, and the gateway answers **COMMIT** after a single round of consensus, however many ranges were written. Afterwards it marks the record COMMITTED and resolves the intents into ordinary values.",
+        "callouts": {
+          "gateway": "COMMIT"
+        },
+        "facts": [
+          [
+            "Consensus rounds",
+            "1"
+          ],
+          [
+            "Async cleanup",
+            "2 intents"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "COMMIT",
+            "kind": "response",
+            "info": "One round of consensus."
+          },
+          {
+            "path": [
+              "gateway",
+              "rest"
+            ],
+            "label": "resolve",
+            "kind": "internal",
+            "info": "Intent becomes a value."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Ranges, Raft, one round.",
+        "text": "The order’s rows sit in 2 ranges, each a Raft group of 5 replicas with a quorum of 3. The commit appends **10** Raft entries, 2 x 5, in one round of consensus, using parallel commits and resolving the intents afterwards.",
+        "callouts": {
+          "followers": "10 appends"
+        },
+        "facts": [
+          [
+            "Raft appends",
+            "10"
+          ],
+          [
+            "Quorum",
+            "3"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "The next order."
+          },
+          {
+            "path": [
+              "r1",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Replicated again."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "contention",
+    "title": "Two orders for the last unit",
+    "summary": "A flash sale sends many orders for sku 7 at once. They conflict on one row of range 1 and some come back with SQLSTATE 40001.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "A flash sale sends many orders for sku 7 at once. They conflict on one row of range 1 and some come back with SQLSTATE 40001. CockroachDB keeps each range in a Raft group and commits across ranges in one round of consensus.",
+      "facts": [
+        [
+          "Ranges written",
+          "2"
+        ],
+        [
+          "Replication factor",
+          "3"
+        ],
+        [
+          "Raft appends",
+          "6"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One statement, its own transaction",
+        "subtitle": "Implicit, SERIALIZABLE.",
+        "show": [
+          "app",
+          "gateway"
+        ],
+        "focus": [
+          "app",
+          "gateway"
+        ],
+        "text": "The checkout service sends **UPDATE stock SET qty = qty - 1 WHERE sku IN (7, 1042)** with no BEGIN, so CockroachDB runs it as one implicit transaction at the default isolation, **SERIALIZABLE**. The node it is connected to becomes the gateway: it plans the statement and coordinates the transaction.",
+        "callouts": {
+          "app": "2 skus"
+        },
+        "facts": [
+          [
+            "Ranges written",
+            "2"
+          ],
+          [
+            "Replication factor",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "UPDATE stock SET qty = qty - 1 WHERE sku IN (7, 1042);"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "One implicit transaction."
+          }
+        ]
+      },
+      {
+        "title": "Which ranges hold the rows",
+        "subtitle": "Split at 1000, 2000, 3000.",
+        "show": [
+          "r1",
+          "rest"
+        ],
+        "focus": [
+          "gateway",
+          "r1",
+          "rest"
+        ],
+        "text": "The stock table was split with SPLIT AT VALUES (1000), (2000), (3000), so its keys fall in four ranges. This order’s rows are in **range 1, range 2**. The gateway looks up each range’s leaseholder in its range cache and sends each write there.",
+        "callouts": {
+          "r1": "sku < 1000"
+        },
+        "facts": [
+          [
+            "Ranges written",
+            "2"
+          ],
+          [
+            "Rows",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "SHOW RANGES FROM TABLE stock (excerpt)",
+          "text": "start_key | end_key | range_id | lease_holder\n…/Min     | …/1000  | …        | …\n…/1000    | …/2000  | …        | …"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "r1"
+            ],
+            "label": "sku 7",
+            "kind": "request",
+            "info": "To range 1’s leaseholder."
+          },
+          {
+            "path": [
+              "gateway",
+              "rest"
+            ],
+            "label": "sku 1042",
+            "kind": "request",
+            "info": "To range 2’s leaseholder."
+          }
+        ]
+      },
+      {
+        "title": "Parallel commits",
+        "subtitle": "Intents and STAGING at once.",
+        "show": [
+          "followers"
+        ],
+        "focus": [
+          "gateway",
+          "r1",
+          "rest",
+          "followers"
+        ],
+        "text": "The rows are in 2 ranges, so the gateway uses **parallel commits**: it writes an **intent** on every range and a **STAGING** transaction record on range 1, the anchor, all at the same time. Each leaseholder replicates its entry with Raft: 2 ranges x 3 replicas = **6 appends**.",
+        "callouts": {
+          "followers": "6 appends"
+        },
+        "facts": [
+          [
+            "Raft appends",
+            "6"
+          ],
+          [
+            "Intents",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Transaction record on range 1",
+          "text": "status: STAGING\nin-flight writes: 2\n# committed once every write is replicated"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "r1"
+            ],
+            "label": "STAGING",
+            "kind": "request",
+            "info": "Record plus the first intent."
+          },
+          {
+            "path": [
+              "gateway",
+              "rest"
+            ],
+            "label": "intent",
+            "kind": "request",
+            "info": "In parallel."
+          },
+          {
+            "path": [
+              "r1",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Raft for range 1."
+          },
+          {
+            "path": [
+              "rest",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Raft for the others."
+          }
+        ]
+      },
+      {
+        "title": "Quorum of 2",
+        "subtitle": "3 replicas per range.",
+        "show": [],
+        "focus": [
+          "r1",
+          "followers"
+        ],
+        "text": "An entry is committed in a range once a majority of its replicas has it: **3 // 2 + 1 = 2**, the leaseholder included. The leaseholder does not wait for the slowest follower. With 3 replicas a range keeps working with 1 of them down.",
+        "callouts": {
+          "r1": "quorum 2"
+        },
+        "facts": [
+          [
+            "Quorum",
+            "2"
+          ],
+          [
+            "Survives",
+            "1 down"
+          ]
+        ],
+        "artefact": {
+          "title": "Zone configuration",
+          "text": "ALTER RANGE default CONFIGURE ZONE\n  USING num_replicas = 3;"
+        },
+        "packets": [
+          {
+            "path": [
+              "followers",
+              "r1"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "1 follower ack complete the quorum."
+          }
+        ]
+      },
+      {
+        "title": "COMMIT after one round",
+        "subtitle": "Cleanup happens later.",
+        "show": [],
+        "focus": [
+          "app",
+          "gateway",
+          "rest"
+        ],
+        "text": "As soon as every intent and the STAGING record are replicated, the transaction is committed, and the gateway answers **COMMIT** after a single round of consensus, however many ranges were written. Afterwards it marks the record COMMITTED and resolves the intents into ordinary values.",
+        "callouts": {
+          "gateway": "COMMIT"
+        },
+        "facts": [
+          [
+            "Consensus rounds",
+            "1"
+          ],
+          [
+            "Async cleanup",
+            "2 intents"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "COMMIT",
+            "kind": "response",
+            "info": "One round of consensus."
+          },
+          {
+            "path": [
+              "gateway",
+              "rest"
+            ],
+            "label": "resolve",
+            "kind": "internal",
+            "info": "Intent becomes a value."
+          }
+        ]
+      },
+      {
+        "title": "A conflict on sku 7",
+        "subtitle": "SQLSTATE 40001, restart.",
+        "show": [],
+        "focus": [
+          "app",
+          "gateway",
+          "r1"
+        ],
+        "text": "Two orders decrement sku 7 at the same moment. The second finds the first one’s **intent** on the row; it waits in range 1’s lock table, and if its read timestamp can no longer be kept serializable it is aborted. The client receives **SQLSTATE 40001**, restart transaction. Nothing from that attempt was committed, so the service simply runs the transaction again, with a capped number of attempts and backoff.",
+        "callouts": {
+          "gateway": "40001"
+        },
+        "facts": [
+          [
+            "SQLSTATE",
+            "40001"
+          ],
+          [
+            "Isolation",
+            "SERIALIZABLE"
+          ]
+        ],
+        "artefact": {
+          "title": "Error and retry",
+          "text": "ERROR: restart transaction:\n  TransactionRetryWithProtoRefreshError: ...\nSQLSTATE: 40001\n# for attempt in 1..5: run txn; break on success"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "r1"
+            ],
+            "label": "intent",
+            "kind": "request",
+            "info": "Blocked by another intent."
+          },
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "40001",
+            "kind": "error",
+            "info": "Restart transaction."
+          },
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "retry",
+            "kind": "request",
+            "info": "The same order again."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Ranges, Raft, one round.",
+        "text": "The order’s rows sit in 2 ranges, each a Raft group of 3 replicas with a quorum of 2. The commit appends **6** Raft entries, 2 x 3, in one round of consensus, using parallel commits and resolving the intents afterwards.",
+        "callouts": {
+          "followers": "6 appends"
+        },
+        "facts": [
+          [
+            "Raft appends",
+            "6"
+          ],
+          [
+            "Quorum",
+            "2"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "The next order."
+          },
+          {
+            "path": [
+              "r1",
+              "followers"
+            ],
+            "label": "MsgApp",
+            "kind": "internal",
+            "info": "Replicated again."
+          }
+        ]
+      }
+    ]
+  }
+]

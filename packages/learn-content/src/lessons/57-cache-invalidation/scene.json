@@ -1,0 +1,51 @@
+{
+  "nodes": [
+    { "id": "shoppers", "type": "client", "pos": [-9, 0, -2.5], "label": "SHOPPERS", "tech": "chrome", "info": "People opening product pages. Each page view reads one product, such as product:42, the kettle. A few products get most of the views." },
+    { "id": "admin", "type": "client", "pos": [-9, 0, 2.5], "label": "SHOP ADMIN", "tech": "chrome", "info": "The shop's staff changing prices on the admin page. An edit usually saves twice, a second or two apart: the new price, then a correction." },
+    { "id": "app", "type": "server", "pos": [-4, 0, 0], "label": "APP SERVER", "tech": "nodejs", "info": "The shop's Node.js app. It reads with cache-aside (see Caching): Redis first, MySQL on a miss, then SET. After saving a price it deletes or updates the key, unless the binlog does that job." },
+    { "id": "cache", "type": "cache", "pos": [1, 0, -3.5], "label": "CACHE (REDIS)", "tech": "redis", "failable": true, "info": "Redis at 10.0.1.20, holding product:40 to product:69 as JSON. It has room for every product, so a key only leaves when it is deleted or its TTL runs out." },
+    { "id": "db", "type": "database", "pos": [1, 0, 3.5], "label": "PRODUCTS DB", "tech": "mysql", "failable": true, "info": "MySQL, the source of truth. Each product row has a price and a version, and version goes up by one on every change. Every commit is also written to the binlog." },
+    { "id": "script", "type": "client", "pos": [-4, 0, 5.5], "label": "PRICE SCRIPT", "tech": "pythonbot", "when": { "param": "script", "eq": true }, "info": "A nightly pricing script that runs UPDATE products straight against MySQL. It never goes through the app, so app code never hears of its changes." },
+    { "id": "cdc", "type": "service", "pos": [5.5, 0, 3.5], "label": "CDC (DEBEZIUM)", "failable": true, "info": "A Debezium MySQL connector on Kafka Connect. It reads MySQL's binlog like a replica and publishes every change to products, in commit order, to the topic shop.products. Drawn as a generic part: the stage has no Debezium model." },
+    { "id": "kafka", "type": "queue", "pos": [8.5, 0, 0], "label": "KAFKA", "tech": "kafka", "failable": true, "info": "Kafka keeps the change events in the topic shop.products, keyed by product id, so the changes to one product stay in order." },
+    { "id": "inv", "type": "worker", "pos": [5.5, 0, -3.5], "label": "INVALIDATOR", "tech": "nodejs", "failable": true, "info": "A small consumer of shop.products. For each change event it deletes product:<id> from Redis (or sets the new row, with Update the cache), then commits its Kafka offset." }
+  ],
+  "edges": [
+    ["shoppers", "app"],
+    ["admin", "app"],
+    ["app", "cache"],
+    ["app", "db"],
+    ["script", "db"],
+    ["db", "cdc"],
+    ["cdc", "kafka"],
+    ["kafka", "inv"],
+    ["inv", "cache"]
+  ],
+  "sim": {
+    "kind": "cache-invalidation",
+    "controls": [
+      { "type": "select", "key": "onWrite", "label": "When a price changes", "options": [["delete", "Delete the key"], ["update", "Update the cache"]], "default": "delete", "target": ["app", "cache"] },
+      { "type": "select", "key": "source", "label": "Invalidate from", "options": [["app", "App code"], ["binlog", "Binlog (CDC)"]], "default": "app", "target": ["app", "cdc", "kafka", "inv"] },
+      { "type": "toggle", "key": "stalls", "label": "Slow requests", "default": false, "target": ["app"] },
+      { "type": "slider", "key": "ttl", "label": "TTL", "min": 0, "max": 60, "step": 5, "default": 0, "unit": "s", "target": ["cache"] },
+      { "type": "toggle", "key": "lease", "label": "Lease: fill only if unchanged", "default": false, "target": ["cache"] },
+      { "type": "toggle", "key": "script", "label": "Price script writes to the DB", "default": false, "target": ["script", "db"] },
+      { "type": "slider", "key": "rps", "label": "Traffic", "min": 1, "max": 10, "step": 1, "default": 6, "unit": "reads/s", "target": ["shoppers"] }
+    ],
+    "legend": [
+      { "color": "#ffc53d", "label": "A page view (read)" },
+      { "color": "#34d399", "label": "Fresh answer from the cache" },
+      { "color": "#a78bfa", "label": "Stale answer: an old price" },
+      { "color": "#fb923c", "label": "Miss: read from MySQL" },
+      { "color": "#60a5fa", "label": "Cache fill, or a binlog change event" },
+      { "color": "#f472b6", "label": "Price change, and its DEL or update" },
+      { "color": "#ef4444", "label": "Fill refused by the lease, or a part down" }
+    ],
+    "commands": [
+      { "id": "get", "cmd": "redis-cli -h 10.0.1.20 GET product:42", "about": "See the kettle's cached copy and its version" },
+      { "id": "select", "cmd": "mysql -h products-db shop -e \"SELECT id, name, price, version FROM products WHERE id = 42\"", "about": "See the kettle's row in the database" },
+      { "id": "ttl", "cmd": "redis-cli -h 10.0.1.20 TTL product:42", "about": "How long before the cached copy expires" },
+      { "id": "check", "cmd": "node bin/staleness-check.js --all", "about": "Compare every cached product with MySQL" }
+    ]
+  }
+}

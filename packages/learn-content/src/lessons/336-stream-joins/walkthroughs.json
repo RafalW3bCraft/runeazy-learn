@@ -1,0 +1,811 @@
+[
+  {
+    "id": "baseline",
+    "title": "Six clicks, a 4 second window",
+    "summary": "Six ads shown and clicked. With a 4 s window and 2 s grace, 3 clicks join their impression and reach billing.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "Six ads shown and clicked. With a 4 s window and 2 s grace, 3 clicks join their impression and reach billing. A Kafka Streams KStream-KStream join keeps both sides in window stores, joins records with the same key within the time difference, and drops records that arrive after the window and grace have passed.",
+      "facts": [
+        [
+          "Window",
+          "4 s"
+        ],
+        [
+          "Grace",
+          "2 s"
+        ],
+        [
+          "Joined",
+          "3"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two topics, one key",
+        "subtitle": "Impressions and clicks, keyed by ad id.",
+        "show": [
+          "adserver",
+          "tracker",
+          "kafka"
+        ],
+        "focus": [
+          "adserver",
+          "tracker",
+          "kafka"
+        ],
+        "text": "The **ad server** writes an impression each time it shows an ad, and the **click tracker** writes a click each time someone follows one, both keyed by ad id and stamped with event time. The two topics have the same number of partitions and the same key, so a click and its impression land in partitions with the same number and reach the same Kafka Streams task.",
+        "callouts": {
+          "kafka": "6 + 6 records"
+        },
+        "facts": [
+          [
+            "Impressions",
+            "6"
+          ],
+          [
+            "Clicks",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Topics",
+          "text": "kafka-topics.sh --create --topic impressions --partitions 12\nkafka-topics.sh --create --topic clicks --partitions 12"
+        },
+        "packets": [
+          {
+            "path": [
+              "adserver",
+              "kafka"
+            ],
+            "label": "imp ad-1",
+            "kind": "request",
+            "info": "Shown at second 0."
+          },
+          {
+            "path": [
+              "tracker",
+              "kafka"
+            ],
+            "label": "clk ad-1",
+            "kind": "request",
+            "info": "Clicked at second 1."
+          }
+        ]
+      },
+      {
+        "title": "The join and its window",
+        "subtitle": "4 s apart at most, 2 s grace.",
+        "show": [
+          "joiner",
+          "store"
+        ],
+        "focus": [
+          "joiner",
+          "store"
+        ],
+        "text": "The **attribution app** joins clicks to impressions with a time difference of **4 s** and a grace of **2 s**. Every record from either side is put into a RocksDB **window store**, then the other side’s store is fetched for the same ad within 4 s of its timestamp. The stores keep records for 2 x 4 + 2 = 10 s.",
+        "callouts": {
+          "store": "10 s kept"
+        },
+        "facts": [
+          [
+            "Window",
+            "4 s"
+          ],
+          [
+            "Grace",
+            "2 s"
+          ]
+        ],
+        "artefact": {
+          "title": "Topology, Java",
+          "text": "KStream<String, Imp> imps = b.stream(\"impressions\");\nKStream<String, Clk> clicks = b.stream(\"clicks\");\nclicks.join(imps, Attributed::of,\n    JoinWindows.ofTimeDifferenceAndGrace(\n        Duration.ofSeconds(4), Duration.ofSeconds(2)),\n    StreamJoined.with(Serdes.String(), clkSerde, impSerde))\n  .to(\"attributed-clicks\");"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "joiner"
+            ],
+            "label": "clk ad-5",
+            "kind": "request",
+            "info": "Polled from clicks."
+          },
+          {
+            "path": [
+              "joiner",
+              "store"
+            ],
+            "label": "fetch",
+            "kind": "internal",
+            "info": "Impressions for ad-5 near second 11."
+          }
+        ]
+      },
+      {
+        "title": "Late and unmatched",
+        "subtitle": "1 late, 2 with no match.",
+        "show": [],
+        "focus": [
+          "kafka",
+          "joiner"
+        ],
+        "text": "Stream time is the largest timestamp the task has seen. The click for ad-3, stamped at second 5, arrives when stream time is 12: a delay of 7 s. That is more than 4 + 2, so it is **dropped** and counted as a dropped record. 2 other clicks came more than 4 s after their impression and find nothing to join; an inner join emits nothing for them.",
+        "callouts": {
+          "joiner": "1 late"
+        },
+        "facts": [
+          [
+            "Late drops",
+            "1"
+          ],
+          [
+            "No match",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Task metric, simplified",
+          "text": "stream-task-metrics dropped-records-total = 1"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "joiner"
+            ],
+            "label": "clk ad-3",
+            "kind": "request",
+            "info": "Stamped 5, arrives at stream time 12."
+          }
+        ]
+      },
+      {
+        "title": "Joined clicks are billed",
+        "subtitle": "3 of 6 clicks billed.",
+        "show": [
+          "billing"
+        ],
+        "focus": [
+          "joiner",
+          "kafka",
+          "billing"
+        ],
+        "text": "An inner KStream-KStream join emits a pair as soon as both sides are there, so **3** joined clicks go to attributed-clicks within milliseconds of the second record. **Billing** reads that topic and charges the advertiser once per joined click; clicks with no impression are never billed.",
+        "callouts": {
+          "billing": "3 billed"
+        },
+        "facts": [
+          [
+            "Joined",
+            "3"
+          ],
+          [
+            "Not billed",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "Billing consumer",
+          "text": "kafka-console-consumer.sh --topic attributed-clicks\n# 3 records"
+        },
+        "packets": [
+          {
+            "path": [
+              "joiner",
+              "kafka"
+            ],
+            "label": "3 joined",
+            "kind": "response",
+            "info": "To attributed-clicks."
+          },
+          {
+            "path": [
+              "billing",
+              "kafka"
+            ],
+            "label": "poll",
+            "kind": "request",
+            "info": "Charges each joined click."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Key, window, grace and state.",
+        "text": "Six clicks went in. The key brought each click to its impression’s task, the 4 s window decided which pairs were close enough, stream time with 2 s of grace decided which arrivals were too late, and 3 joined clicks reached billing. Both window stores held every record for 10 s to make that possible.",
+        "callouts": {
+          "joiner": "3 joined"
+        },
+        "facts": [
+          [
+            "Joined",
+            "3"
+          ],
+          [
+            "Kept",
+            "10 s"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "adserver",
+              "kafka"
+            ],
+            "label": "imp",
+            "kind": "request",
+            "info": "The next impression."
+          },
+          {
+            "path": [
+              "tracker",
+              "kafka"
+            ],
+            "label": "clk",
+            "kind": "request",
+            "info": "The next click."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "grace",
+    "title": "One more second of grace",
+    "summary": "The same clicks with 3 s of grace: the click that arrived 7 s behind stream time now joins, 4 in all.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The same clicks with 3 s of grace: the click that arrived 7 s behind stream time now joins, 4 in all. A Kafka Streams KStream-KStream join keeps both sides in window stores, joins records with the same key within the time difference, and drops records that arrive after the window and grace have passed.",
+      "facts": [
+        [
+          "Window",
+          "4 s"
+        ],
+        [
+          "Grace",
+          "3 s"
+        ],
+        [
+          "Joined",
+          "4"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two topics, one key",
+        "subtitle": "Impressions and clicks, keyed by ad id.",
+        "show": [
+          "adserver",
+          "tracker",
+          "kafka"
+        ],
+        "focus": [
+          "adserver",
+          "tracker",
+          "kafka"
+        ],
+        "text": "The **ad server** writes an impression each time it shows an ad, and the **click tracker** writes a click each time someone follows one, both keyed by ad id and stamped with event time. The two topics have the same number of partitions and the same key, so a click and its impression land in partitions with the same number and reach the same Kafka Streams task.",
+        "callouts": {
+          "kafka": "6 + 6 records"
+        },
+        "facts": [
+          [
+            "Impressions",
+            "6"
+          ],
+          [
+            "Clicks",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Topics",
+          "text": "kafka-topics.sh --create --topic impressions --partitions 12\nkafka-topics.sh --create --topic clicks --partitions 12"
+        },
+        "packets": [
+          {
+            "path": [
+              "adserver",
+              "kafka"
+            ],
+            "label": "imp ad-1",
+            "kind": "request",
+            "info": "Shown at second 0."
+          },
+          {
+            "path": [
+              "tracker",
+              "kafka"
+            ],
+            "label": "clk ad-1",
+            "kind": "request",
+            "info": "Clicked at second 1."
+          }
+        ]
+      },
+      {
+        "title": "The join and its window",
+        "subtitle": "4 s apart at most, 3 s grace.",
+        "show": [
+          "joiner",
+          "store"
+        ],
+        "focus": [
+          "joiner",
+          "store"
+        ],
+        "text": "The **attribution app** joins clicks to impressions with a time difference of **4 s** and a grace of **3 s**. Every record from either side is put into a RocksDB **window store**, then the other side’s store is fetched for the same ad within 4 s of its timestamp. The stores keep records for 2 x 4 + 3 = 11 s.",
+        "callouts": {
+          "store": "11 s kept"
+        },
+        "facts": [
+          [
+            "Window",
+            "4 s"
+          ],
+          [
+            "Grace",
+            "3 s"
+          ]
+        ],
+        "artefact": {
+          "title": "Topology, Java",
+          "text": "KStream<String, Imp> imps = b.stream(\"impressions\");\nKStream<String, Clk> clicks = b.stream(\"clicks\");\nclicks.join(imps, Attributed::of,\n    JoinWindows.ofTimeDifferenceAndGrace(\n        Duration.ofSeconds(4), Duration.ofSeconds(3)),\n    StreamJoined.with(Serdes.String(), clkSerde, impSerde))\n  .to(\"attributed-clicks\");"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "joiner"
+            ],
+            "label": "clk ad-5",
+            "kind": "request",
+            "info": "Polled from clicks."
+          },
+          {
+            "path": [
+              "joiner",
+              "store"
+            ],
+            "label": "fetch",
+            "kind": "internal",
+            "info": "Impressions for ad-5 near second 11."
+          }
+        ]
+      },
+      {
+        "title": "Late and unmatched",
+        "subtitle": "0 late, 2 with no match.",
+        "show": [],
+        "focus": [
+          "kafka",
+          "joiner"
+        ],
+        "text": "Stream time is the largest timestamp the task has seen. The click for ad-3, stamped at second 5, arrives when stream time is 12: a delay of 7 s. That is within 4 + 3, so it still joins. 2 other clicks came more than 4 s after their impression and find nothing to join; an inner join emits nothing for them.",
+        "callouts": {
+          "joiner": "0 late"
+        },
+        "facts": [
+          [
+            "Late drops",
+            "0"
+          ],
+          [
+            "No match",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Task metric, simplified",
+          "text": "stream-task-metrics dropped-records-total = 0"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "joiner"
+            ],
+            "label": "clk ad-3",
+            "kind": "request",
+            "info": "Stamped 5, arrives at stream time 12."
+          }
+        ]
+      },
+      {
+        "title": "Joined clicks are billed",
+        "subtitle": "4 of 6 clicks billed.",
+        "show": [
+          "billing"
+        ],
+        "focus": [
+          "joiner",
+          "kafka",
+          "billing"
+        ],
+        "text": "An inner KStream-KStream join emits a pair as soon as both sides are there, so **4** joined clicks go to attributed-clicks within milliseconds of the second record. **Billing** reads that topic and charges the advertiser once per joined click; clicks with no impression are never billed.",
+        "callouts": {
+          "billing": "4 billed"
+        },
+        "facts": [
+          [
+            "Joined",
+            "4"
+          ],
+          [
+            "Not billed",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "Billing consumer",
+          "text": "kafka-console-consumer.sh --topic attributed-clicks\n# 4 records"
+        },
+        "packets": [
+          {
+            "path": [
+              "joiner",
+              "kafka"
+            ],
+            "label": "4 joined",
+            "kind": "response",
+            "info": "To attributed-clicks."
+          },
+          {
+            "path": [
+              "billing",
+              "kafka"
+            ],
+            "label": "poll",
+            "kind": "request",
+            "info": "Charges each joined click."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Key, window, grace and state.",
+        "text": "Six clicks went in. The key brought each click to its impression’s task, the 4 s window decided which pairs were close enough, stream time with 3 s of grace decided which arrivals were too late, and 4 joined clicks reached billing. Both window stores held every record for 11 s to make that possible.",
+        "callouts": {
+          "joiner": "4 joined"
+        },
+        "facts": [
+          [
+            "Joined",
+            "4"
+          ],
+          [
+            "Kept",
+            "11 s"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "adserver",
+              "kafka"
+            ],
+            "label": "imp",
+            "kind": "request",
+            "info": "The next impression."
+          },
+          {
+            "path": [
+              "tracker",
+              "kafka"
+            ],
+            "label": "clk",
+            "kind": "request",
+            "info": "The next click."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "wide",
+    "title": "A six second window and the cost",
+    "summary": "Widening the window to 6 s joins all 6 clicks, and shows what the extra matches cost in state.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Widening the window to 6 s joins all 6 clicks, and shows what the extra matches cost in state. A Kafka Streams KStream-KStream join keeps both sides in window stores, joins records with the same key within the time difference, and drops records that arrive after the window and grace have passed.",
+      "facts": [
+        [
+          "Window",
+          "6 s"
+        ],
+        [
+          "Grace",
+          "2 s"
+        ],
+        [
+          "Joined",
+          "6"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two topics, one key",
+        "subtitle": "Impressions and clicks, keyed by ad id.",
+        "show": [
+          "adserver",
+          "tracker",
+          "kafka"
+        ],
+        "focus": [
+          "adserver",
+          "tracker",
+          "kafka"
+        ],
+        "text": "The **ad server** writes an impression each time it shows an ad, and the **click tracker** writes a click each time someone follows one, both keyed by ad id and stamped with event time. The two topics have the same number of partitions and the same key, so a click and its impression land in partitions with the same number and reach the same Kafka Streams task.",
+        "callouts": {
+          "kafka": "6 + 6 records"
+        },
+        "facts": [
+          [
+            "Impressions",
+            "6"
+          ],
+          [
+            "Clicks",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Topics",
+          "text": "kafka-topics.sh --create --topic impressions --partitions 12\nkafka-topics.sh --create --topic clicks --partitions 12"
+        },
+        "packets": [
+          {
+            "path": [
+              "adserver",
+              "kafka"
+            ],
+            "label": "imp ad-1",
+            "kind": "request",
+            "info": "Shown at second 0."
+          },
+          {
+            "path": [
+              "tracker",
+              "kafka"
+            ],
+            "label": "clk ad-1",
+            "kind": "request",
+            "info": "Clicked at second 1."
+          }
+        ]
+      },
+      {
+        "title": "The join and its window",
+        "subtitle": "6 s apart at most, 2 s grace.",
+        "show": [
+          "joiner",
+          "store"
+        ],
+        "focus": [
+          "joiner",
+          "store"
+        ],
+        "text": "The **attribution app** joins clicks to impressions with a time difference of **6 s** and a grace of **2 s**. Every record from either side is put into a RocksDB **window store**, then the other side’s store is fetched for the same ad within 6 s of its timestamp. The stores keep records for 2 x 6 + 2 = 14 s.",
+        "callouts": {
+          "store": "14 s kept"
+        },
+        "facts": [
+          [
+            "Window",
+            "6 s"
+          ],
+          [
+            "Grace",
+            "2 s"
+          ]
+        ],
+        "artefact": {
+          "title": "Topology, Java",
+          "text": "KStream<String, Imp> imps = b.stream(\"impressions\");\nKStream<String, Clk> clicks = b.stream(\"clicks\");\nclicks.join(imps, Attributed::of,\n    JoinWindows.ofTimeDifferenceAndGrace(\n        Duration.ofSeconds(6), Duration.ofSeconds(2)),\n    StreamJoined.with(Serdes.String(), clkSerde, impSerde))\n  .to(\"attributed-clicks\");"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "joiner"
+            ],
+            "label": "clk ad-5",
+            "kind": "request",
+            "info": "Polled from clicks."
+          },
+          {
+            "path": [
+              "joiner",
+              "store"
+            ],
+            "label": "fetch",
+            "kind": "internal",
+            "info": "Impressions for ad-5 near second 11."
+          }
+        ]
+      },
+      {
+        "title": "Late and unmatched",
+        "subtitle": "0 late, 0 with no match.",
+        "show": [],
+        "focus": [
+          "kafka",
+          "joiner"
+        ],
+        "text": "Stream time is the largest timestamp the task has seen. The click for ad-3, stamped at second 5, arrives when stream time is 12: a delay of 7 s. That is within 6 + 2, so it still joins. Every other click is within 6 s of its impression, so none is left without a partner.",
+        "callouts": {
+          "joiner": "0 late"
+        },
+        "facts": [
+          [
+            "Late drops",
+            "0"
+          ],
+          [
+            "No match",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Task metric, simplified",
+          "text": "stream-task-metrics dropped-records-total = 0"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "joiner"
+            ],
+            "label": "clk ad-3",
+            "kind": "request",
+            "info": "Stamped 5, arrives at stream time 12."
+          }
+        ]
+      },
+      {
+        "title": "Joined clicks are billed",
+        "subtitle": "6 of 6 clicks billed.",
+        "show": [
+          "billing"
+        ],
+        "focus": [
+          "joiner",
+          "kafka",
+          "billing"
+        ],
+        "text": "An inner KStream-KStream join emits a pair as soon as both sides are there, so **6** joined clicks go to attributed-clicks within milliseconds of the second record. **Billing** reads that topic and charges the advertiser once per joined click; clicks with no impression are never billed.",
+        "callouts": {
+          "billing": "6 billed"
+        },
+        "facts": [
+          [
+            "Joined",
+            "6"
+          ],
+          [
+            "Not billed",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Billing consumer",
+          "text": "kafka-console-consumer.sh --topic attributed-clicks\n# 6 records"
+        },
+        "packets": [
+          {
+            "path": [
+              "joiner",
+              "kafka"
+            ],
+            "label": "6 joined",
+            "kind": "response",
+            "info": "To attributed-clicks."
+          },
+          {
+            "path": [
+              "billing",
+              "kafka"
+            ],
+            "label": "poll",
+            "kind": "request",
+            "info": "Charges each joined click."
+          }
+        ]
+      },
+      {
+        "title": "State grows with the window",
+        "subtitle": "Kept 14 s, not 10.",
+        "show": [],
+        "focus": [
+          "joiner",
+          "store"
+        ],
+        "text": "Both window stores now keep every impression and every click for 2 x 6 + 2 = **14 s** instead of 10. On a real ad network the window is minutes, not seconds, and the stores hold every record of both topics for that long, matched or not, plus a changelog topic each. Restoring a moved task means replaying that changelog before it can join again.",
+        "callouts": {
+          "store": "14 s"
+        },
+        "facts": [
+          [
+            "Retention",
+            "14 s"
+          ],
+          [
+            "Joined",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "Streams config",
+          "text": "num.standby.replicas=1\nstate.dir=/var/lib/kafka-streams"
+        },
+        "packets": [
+          {
+            "path": [
+              "joiner",
+              "store"
+            ],
+            "label": "put",
+            "kind": "internal",
+            "info": "Every record, matched or not."
+          },
+          {
+            "path": [
+              "joiner",
+              "kafka"
+            ],
+            "label": "changelog",
+            "kind": "internal",
+            "info": "Backs up the store."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Key, window, grace and state.",
+        "text": "Six clicks went in. The key brought each click to its impression’s task, the 6 s window decided which pairs were close enough, stream time with 2 s of grace decided which arrivals were too late, and 6 joined clicks reached billing. Both window stores held every record for 14 s to make that possible.",
+        "callouts": {
+          "joiner": "6 joined"
+        },
+        "facts": [
+          [
+            "Joined",
+            "6"
+          ],
+          [
+            "Kept",
+            "14 s"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "adserver",
+              "kafka"
+            ],
+            "label": "imp",
+            "kind": "request",
+            "info": "The next impression."
+          },
+          {
+            "path": [
+              "tracker",
+              "kafka"
+            ],
+            "label": "clk",
+            "kind": "request",
+            "info": "The next click."
+          }
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,1442 @@
+[
+ {
+  "id": "breaker-opens-and-closes",
+  "title": "A breaker opens, waits and closes again",
+  "level": "professional",
+  "kind": "normal",
+  "summary": "Follow the recommendations breaker in the product page API through one bad deploy: closed, open with a fallback, half-open with three trial calls, and closed again.",
+  "overview": {
+   "text": "The product page API calls three services for every page, and each call goes through its own **circuit breaker** and **bulkhead** from Resilience4j.\n\nAt 12:00:05 a bad deploy makes the recommendations service answer `500` to every call. You follow its breaker through all three states, and see what the customers get while it is open.",
+   "facts": [
+    [
+     "Page",
+     "GET /products/42, one Tomcat worker"
+    ],
+    [
+     "Breaker opens at",
+     "5 failures in the last 10 calls"
+    ],
+    [
+     "Open for",
+     "5 s, then 3 trial calls"
+    ],
+    [
+     "Fallback",
+     "bestsellers from Redis"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "One page, three calls side by side",
+    "subtitle": "12:00:00: a customer opens product 42",
+    "show": [
+     "client",
+     "gateway",
+     "api",
+     "reviews",
+     "recs",
+     "prices"
+    ],
+    "text": "A product page holds **one Tomcat worker** from the moment it arrives until the last of its three calls is over. The calls to reviews, recommendations and prices run side by side, so the page takes as long as the slowest one.\n\nOn a normal afternoon that is about 60 ms. The API has 20 workers and serves 6 pages a second, so most workers are idle.\n\nEvery one of those calls passes through two guards in the API, one pair per service: a **bulkhead**, which limits how many calls to that service may be in progress, and a **circuit breaker**, which keeps a record of how the recent calls went.",
+    "facts": [
+     [
+      "Workers",
+      "20 Tomcat threads"
+     ],
+     [
+      "Calls per page",
+      "3, side by side"
+     ],
+     [
+      "Page time",
+      "about 60 ms"
+     ],
+     [
+      "Worker held",
+      "until the slowest call is over"
+     ]
+    ],
+    "callouts": {
+     "api": "one worker per page, until all 3 answer"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "gateway",
+       "api"
+      ],
+      "label": "GET /products/42",
+      "kind": "request",
+      "info": "Customer → gateway → API: GET /products/42"
+     },
+     {
+      "path": [
+       "api",
+       "reviews"
+      ],
+      "label": "GET /reviews?product=42",
+      "kind": "request",
+      "info": "API → reviews service: the reviews for product 42"
+     },
+     {
+      "path": [
+       "api",
+       "recs"
+      ],
+      "label": "GET /recs?customer=318",
+      "kind": "request",
+      "info": "API → recommendations: picks for customer 318"
+     },
+     {
+      "path": [
+       "api",
+       "prices"
+      ],
+      "label": "GET /prices/42",
+      "kind": "request",
+      "info": "API → price service: price and stock of product 42"
+     },
+     {
+      "path": [
+       "prices",
+       "api"
+      ],
+      "label": "200 · 12 ms",
+      "kind": "response",
+      "info": "Price service → API: 200 OK after 12 ms"
+     },
+     {
+      "path": [
+       "reviews",
+       "api"
+      ],
+      "label": "200 · 38 ms",
+      "kind": "response",
+      "info": "Reviews service → API: 200 OK after 38 ms"
+     },
+     {
+      "path": [
+       "recs",
+       "api"
+      ],
+      "label": "200 · 55 ms",
+      "kind": "response",
+      "info": "Recommendations → API: 200 OK after 55 ms"
+     },
+     {
+      "path": [
+       "api",
+       "gateway",
+       "client"
+      ],
+      "label": "200 OK",
+      "kind": "response",
+      "info": "API → gateway → customer: the full page, after 61 ms"
+     }
+    ],
+    "artefact": {
+     "title": "api.log   (the page above)",
+     "text": "12:00:00.118 GET /products/42 200 61ms worker=http-nio-8080-exec-7\n    reviews=38ms recommendations=55ms prices=12ms"
+    }
+   },
+   {
+    "title": "Each service gets a breaker and a bulkhead",
+    "subtitle": "Resilience4j, one instance per service",
+    "focus": [
+     "api",
+     "recs"
+    ],
+    "text": "In the code, each client method carries two annotations: `@CircuitBreaker` and `@Bulkhead`, each with the name of the service. The settings live in `application.yml`, one block per name, so recommendations has its own breaker and its own bulkhead.\n\nThe **bulkhead** lets 10 calls to recommendations be in progress at once and refuses the 11th at once (`maxWaitDuration: 0`). The **breaker** keeps the results of the last 10 calls in a sliding window. Once it has 10 results and half or more are failures, it opens.\n\nResilience4j's own defaults are larger: a window of 100 calls, at least 100 before it judges, and 60 seconds open. This shop lowered them to react within seconds at its traffic. The third example is about that choice.",
+    "facts": [
+     [
+      "Window",
+      "last 10 calls"
+     ],
+     [
+      "Opens at",
+      "50% failures, after 10 calls"
+     ],
+     [
+      "Open for",
+      "5 s"
+     ],
+     [
+      "Bulkhead",
+      "10 calls in progress"
+     ]
+    ],
+    "callouts": {
+     "recs": "breaker closed · 0 of last 10 failed"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "recs"
+      ],
+      "label": "GET /recs?customer=318",
+      "kind": "request",
+      "info": "API → recommendations: a call that passes the bulkhead and the closed breaker"
+     },
+     {
+      "path": [
+       "recs",
+       "api"
+      ],
+      "label": "200 · 55 ms",
+      "kind": "response",
+      "info": "Recommendations → API: 200 OK, a success in the breaker's window"
+     }
+    ],
+    "artefact": {
+     "title": "/app/config/application.yml   (product page API)",
+     "text": "resilience4j.circuitbreaker.instances.recommendations:\n  slidingWindowSize: 10\n  minimumNumberOfCalls: 10\n  failureRateThreshold: 50\n  waitDurationInOpenState: 5s\n  permittedNumberOfCallsInHalfOpenState: 3\nresilience4j.bulkhead.instances.recommendations:\n  maxConcurrentCalls: 10\n  maxWaitDuration: 0"
+    }
+   },
+   {
+    "title": "Recommendations starts to fail, and the breaker opens",
+    "subtitle": "12:00:05: a bad deploy, every call answers 500",
+    "focus": [
+     "api",
+     "recs"
+    ],
+    "text": "At 12:00:05 a new version of the recommendations service goes out with a bug, and it answers `500 Internal Server Error` to every call. Each `500` is a failure in the breaker's window.\n\nThe pages do not break: every failed call goes to the **fallback**, and the page shows bestsellers instead. But the API keeps calling a service that is known to fail, and a failing service under load often gets slower before it gets better.\n\nAt 12:00:06 the window holds 5 failures in its last 10 calls: 50%. The breaker **opens**, and the API writes a line to its log.",
+    "facts": [
+     [
+      "Answers from recs",
+      "500, every time"
+     ],
+     [
+      "Window at 12:00:06",
+      "5 of the last 10 failed"
+     ],
+     [
+      "Threshold",
+      "50%"
+     ],
+     [
+      "New state",
+      "OPEN"
+     ]
+    ],
+    "callouts": {
+     "recs": "5 of the last 10 calls failed",
+     "api": "50% reached: the breaker opens"
+    },
+    "badges": {
+     "recs": "breaker: OPEN"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "recs"
+      ],
+      "label": "GET /recs?customer=318",
+      "kind": "request",
+      "info": "API → recommendations: a call while the breaker is still closed"
+     },
+     {
+      "path": [
+       "recs",
+       "api"
+      ],
+      "label": "500",
+      "kind": "error",
+      "info": "Recommendations → API: 500 Internal Server Error, failure 5 of the last 10"
+     }
+    ],
+    "artefact": {
+     "title": "api.log   (from the breaker's event listener)",
+     "text": "12:00:06.204 WARN  CircuitBreaker 'recommendations' changed state\n    from CLOSED to OPEN (failure rate 50.0%)"
+    }
+   },
+   {
+    "title": "Open: fail at once, answer with bestsellers",
+    "subtitle": "12:00:07: the next page does not call recommendations at all",
+    "show": [
+     "cache"
+    ],
+    "focus": [
+     "api",
+     "cache",
+     "recs"
+    ],
+    "text": "The next page arrives. The breaker is open, so the call to recommendations **is not made**. Resilience4j throws `CallNotPermittedException` inside the API, without touching the network, and the annotation sends it to the fallback method.\n\nThe fallback reads the shop's bestsellers from Redis, a list rebuilt every hour, and the page shows them under the heading **Popular right now**. Reviews and prices are called as usual.\n\nThe recommendations service now gets no calls from this API at all. That is the second job of an open breaker: it stops the pressure on a service that is failing, which gives it room to recover.",
+    "facts": [
+     [
+      "Call to recommendations",
+      "not made"
+     ],
+     [
+      "Exception",
+      "CallNotPermittedException"
+     ],
+     [
+      "Fallback",
+      "12 bestsellers from Redis"
+     ],
+     [
+      "Page",
+      "200, with Popular right now"
+     ]
+    ],
+    "callouts": {
+     "recs": "no calls from the API for 5 s",
+     "cache": "shop:bestsellers, rebuilt hourly"
+    },
+    "badges": {
+     "recs": "breaker: OPEN"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "gateway",
+       "api"
+      ],
+      "label": "GET /products/42",
+      "kind": "request",
+      "info": "Customer → gateway → API: GET /products/42"
+     },
+     {
+      "path": [
+       "api",
+       "cache"
+      ],
+      "label": "GET shop:bestsellers",
+      "kind": "request",
+      "info": "API → Redis: the fallback reads the bestseller list"
+     },
+     {
+      "path": [
+       "cache",
+       "api"
+      ],
+      "label": "12 products",
+      "kind": "response",
+      "info": "Redis → API: the 12 bestsellers"
+     },
+     {
+      "path": [
+       "api",
+       "gateway",
+       "client"
+      ],
+      "label": "200 OK · bestsellers",
+      "kind": "response",
+      "info": "API → gateway → customer: the page, with bestsellers in place of personal picks"
+     }
+    ],
+    "artefact": {
+     "title": "RecommendationsClient.java",
+     "text": "@CircuitBreaker(name = \"recommendations\", fallbackMethod = \"bestsellers\")\n@Bulkhead(name = \"recommendations\")\npublic List<Product> forCustomer(long customerId) {\n    return recs.get(customerId);      // GET /recs?customer=318\n}\n\n// same signature, plus the exception: open, full or failed\nList<Product> bestsellers(long customerId, Throwable cause) {\n    return cache.bestsellers();       // GET shop:bestsellers\n}"
+    }
+   },
+   {
+    "title": "Half-open: three trial calls test the way",
+    "subtitle": "12:00:11: the wait is over, and the deploy was rolled back",
+    "focus": [
+     "api",
+     "recs"
+    ],
+    "text": "The team rolled the deploy back at 12:00:09. The API cannot know that. It only knows that 5 seconds have passed since the breaker opened.\n\nWhen the next call comes, the breaker moves to **half-open** and lets **3 trial calls** through. Any other call that arrives while they are out still fails at once. The trials are real calls for real pages: if they fail, those pages get the fallback like the others.\n\nAll three answer `200`. The failure rate among the trials is 0%, below the 50% threshold, so the breaker **closes** and every call goes through again. Had they failed, it would have opened for another 5 seconds.",
+    "facts": [
+     [
+      "Opened at",
+      "12:00:06"
+     ],
+     [
+      "Half-open at",
+      "12:00:11, on the next call"
+     ],
+     [
+      "Trial calls",
+      "3, all 200"
+     ],
+     [
+      "New state",
+      "CLOSED"
+     ]
+    ],
+    "callouts": {
+     "recs": "3 of 3 trial calls answered 200",
+     "api": "trials passed: the breaker closes"
+    },
+    "badges": {
+     "recs": "breaker: HALF_OPEN"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "recs"
+      ],
+      "label": "trial 1: GET /recs",
+      "kind": "request",
+      "info": "API → recommendations: trial call 1 of 3"
+     },
+     {
+      "path": [
+       "recs",
+       "api"
+      ],
+      "label": "200",
+      "kind": "response",
+      "info": "Recommendations → API: 200 OK"
+     },
+     {
+      "path": [
+       "api",
+       "recs"
+      ],
+      "label": "trial 2: GET /recs",
+      "kind": "request",
+      "info": "API → recommendations: trial call 2 of 3"
+     },
+     {
+      "path": [
+       "recs",
+       "api"
+      ],
+      "label": "200",
+      "kind": "response",
+      "info": "Recommendations → API: 200 OK"
+     },
+     {
+      "path": [
+       "api",
+       "recs"
+      ],
+      "label": "trial 3: GET /recs",
+      "kind": "request",
+      "info": "API → recommendations: trial call 3 of 3"
+     },
+     {
+      "path": [
+       "recs",
+       "api"
+      ],
+      "label": "200",
+      "kind": "response",
+      "info": "Recommendations → API: 200 OK, the breaker closes"
+     }
+    ],
+    "artefact": {
+     "title": "api.log",
+     "text": "12:00:11.630 INFO  CircuitBreaker 'recommendations' changed state\n    from OPEN to HALF_OPEN\n12:00:11.981 INFO  CircuitBreaker 'recommendations' changed state\n    from HALF_OPEN to CLOSED"
+    }
+   },
+   {
+    "title": "Six seconds of bestsellers, and nothing else",
+    "subtitle": "What each part did",
+    "text": "From the customers' side the incident was small: for about 6 seconds, product pages showed bestsellers instead of personal picks. Every page loaded, at its normal speed.\n\nThe **breaker** turned a known failure into an instant answer, kept load off the failing service, and found out by itself when it was safe to call again. The **fallback** made the instant answer a useful one. The **bulkhead** had nothing to do this time: a service that fails fast never fills it. The next example is the case it was made for, a service that is slow.\n\nThe metrics show the whole story: the state gauge, and the count of calls that were not made.",
+    "facts": [
+     [
+      "Errors began",
+      "12:00:05"
+     ],
+     [
+      "Breaker open",
+      "12:00:06 to 12:00:11"
+     ],
+     [
+      "Pages that failed",
+      "0"
+     ],
+     [
+      "Calls not made",
+      "about 30"
+     ]
+    ],
+    "callouts": {
+     "api": "breaker closed again by itself",
+     "recs": "got no traffic while it was broken"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "gateway",
+       "api"
+      ],
+      "label": "GET /products/42",
+      "kind": "request",
+      "info": "Customer → gateway → API: GET /products/42"
+     },
+     {
+      "path": [
+       "api",
+       "recs"
+      ],
+      "label": "GET /recs?customer=318",
+      "kind": "request",
+      "info": "API → recommendations: called again, the breaker is closed"
+     },
+     {
+      "path": [
+       "recs",
+       "api"
+      ],
+      "label": "200 · 51 ms",
+      "kind": "response",
+      "info": "Recommendations → API: 200 OK, personal picks"
+     },
+     {
+      "path": [
+       "api",
+       "gateway",
+       "client"
+      ],
+      "label": "200 OK",
+      "kind": "response",
+      "info": "API → gateway → customer: the full page"
+     }
+    ],
+    "artefact": {
+     "title": "GET /actuator/prometheus   (trimmed)",
+     "text": "resilience4j_circuitbreaker_state{name=\"recommendations\",state=\"closed\",} 1.0\nresilience4j_circuitbreaker_state{name=\"recommendations\",state=\"open\",} 0.0\nresilience4j_circuitbreaker_not_permitted_calls_total{kind=\"not_permitted\",\n    name=\"recommendations\",} 31.0"
+    }
+   }
+  ]
+ },
+ {
+  "id": "slow-service-takes-every-worker",
+  "title": "One slow service takes every worker",
+  "level": "professional",
+  "kind": "failure",
+  "summary": "Before breakers and bulkheads: the reviews service gets slow, every Tomcat worker ends up waiting on it, and customers get 504s for pages that two healthy services could have built.",
+  "overview": {
+   "text": "This is the product page API before it had any protection. Every call has a timeout of 10 seconds, which the team thought was safe.\n\nAt 12:00 a query in the reviews service loses its index and takes 15 seconds. Reviews is not down, only slow. Follow how that takes the whole product page down within seconds, what customers and operators see, and the fix.",
+   "facts": [
+    [
+     "Workers",
+     "20 Tomcat threads"
+    ],
+    [
+     "Traffic",
+     "6 pages a second"
+    ],
+    [
+     "Timeout per call",
+     "10 s"
+    ],
+    [
+     "Trigger",
+     "reviews takes 15 s per call"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "A normal afternoon, with timeouts only",
+    "subtitle": "Every call has a timeout. Nothing else limits it",
+    "show": [
+     "client",
+     "gateway",
+     "api",
+     "reviews",
+     "recs",
+     "prices"
+    ],
+    "text": "The API serves **6 pages a second** with **20 Tomcat workers**. A page takes about 60 ms, so on average less than one worker is busy. There is a lot of room.\n\nEvery call to another service has a **read timeout of 10 seconds**. The team followed the advice of Timeouts, retries and backoff: never wait forever. What they did not add is a limit on **how many** calls may wait at once, or a way to stop calling a service that keeps failing.\n\nIn front sits NGINX, which waits up to 15 seconds for the API before it gives up.",
+    "facts": [
+     [
+      "Pages",
+      "6 a second, about 60 ms each"
+     ],
+     [
+      "Workers busy",
+      "less than 1 of 20 on average"
+     ],
+     [
+      "Read timeout",
+      "10 s on every call"
+     ],
+     [
+      "NGINX waits",
+      "15 s"
+     ]
+    ],
+    "callouts": {
+     "api": "20 workers, lots of room",
+     "reviews": "38 ms per call"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "gateway",
+       "api"
+      ],
+      "label": "GET /products/42",
+      "kind": "request",
+      "info": "Customer → gateway → API: GET /products/42"
+     },
+     {
+      "path": [
+       "api",
+       "reviews"
+      ],
+      "label": "GET /reviews?product=42",
+      "kind": "request",
+      "info": "API → reviews service: the reviews for product 42"
+     },
+     {
+      "path": [
+       "reviews",
+       "api"
+      ],
+      "label": "200 · 38 ms",
+      "kind": "response",
+      "info": "Reviews service → API: 200 OK after 38 ms"
+     },
+     {
+      "path": [
+       "api",
+       "gateway",
+       "client"
+      ],
+      "label": "200 OK",
+      "kind": "response",
+      "info": "API → gateway → customer: the full page"
+     }
+    ],
+    "artefact": {
+     "title": "/app/config/application.yml   (before)",
+     "text": "server:\n  tomcat:\n    threads:\n      max: 20               # workers for pages\nshop:\n  clients:\n    read-timeout: 10s       # our own setting, for every service"
+    }
+   },
+   {
+    "title": "Reviews gets slow, not down",
+    "subtitle": "12:00:00: a query loses its index",
+    "focus": [
+     "api",
+     "reviews"
+    ],
+    "text": "At 12:00 a migration in the reviews database drops and rebuilds an index. Until it is back, the query for a product's reviews reads the whole table and takes **15 seconds**.\n\nThe reviews service is up. It accepts every connection and returns no error. It just does not answer in time. For a caller this is the worst kind of failure: a service that is down usually refuses a connection in a millisecond, and a slow one says nothing at all.\n\nEach call from the API now waits the full 10 second timeout and then fails. The page then goes out without reviews. That sounds harmless. It is not, because of what the page held while it waited.",
+    "facts": [
+     [
+      "Reviews service",
+      "up, no errors"
+     ],
+     [
+      "Each query",
+      "15 s, the index is missing"
+     ],
+     [
+      "Each call from the API",
+      "waits 10 s, then times out"
+     ]
+    ],
+    "callouts": {
+     "reviews": "accepts every call, answers none in time"
+    },
+    "badges": {
+     "reviews": "15 s per call"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "reviews"
+      ],
+      "label": "GET /reviews?product=42",
+      "kind": "request",
+      "info": "API → reviews service: the call is accepted, and no answer comes for 15 s"
+     }
+    ],
+    "artefact": {
+     "title": "postgresql.log   (reviews database)",
+     "text": "2026-11-13 12:00:16 UTC LOG:  duration: 15032.114 ms  statement:\n    SELECT * FROM reviews WHERE product_id = 42\n    ORDER BY created_at DESC LIMIT 20"
+    }
+   },
+   {
+    "title": "Every worker ends up waiting on reviews",
+    "subtitle": "12:00:03: 20 of 20 workers busy",
+    "focus": [
+     "api",
+     "reviews"
+    ],
+    "text": "Each page now holds its worker for 10 seconds. The number of workers a dependency ties up is its **calls per second times how long each one waits**: 6 × 10 = **60 workers**. The API has 20.\n\nSo within about 3 seconds all 20 workers are waiting on reviews. Each of those pages already has its price and its recommendations: those services answered in milliseconds. The workers wait anyway, because a page is done only when its last call is.\n\nA thread dump shows it plainly: every request thread is in the same method, reading from the reviews socket.",
+    "facts": [
+     [
+      "Needed",
+      "6 calls/s × 10 s = 60 workers"
+     ],
+     [
+      "Available",
+      "20"
+     ],
+     [
+      "Full after",
+      "about 3 s"
+     ],
+     [
+      "Waiting in",
+      "ReviewsClient.fetch"
+     ]
+    ],
+    "callouts": {
+     "api": "every worker waits on reviews",
+     "recs": "answered in 55 ms, the page still waits"
+    },
+    "badges": {
+     "api": "20 of 20 workers busy"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "gateway",
+       "api"
+      ],
+      "label": "GET /products/7",
+      "kind": "request",
+      "info": "Customer → gateway → API: another page, which takes the last free worker"
+     },
+     {
+      "path": [
+       "api",
+       "reviews"
+      ],
+      "label": "GET /reviews?product=7",
+      "kind": "request",
+      "info": "API → reviews service: one more call that will wait 10 s"
+     },
+     {
+      "path": [
+       "api",
+       "recs"
+      ],
+      "label": "GET /recs?customer=502",
+      "kind": "request",
+      "info": "API → recommendations: a healthy call"
+     },
+     {
+      "path": [
+       "recs",
+       "api"
+      ],
+      "label": "200 · 55 ms",
+      "kind": "response",
+      "info": "Recommendations → API: 200 OK, but the worker keeps waiting for reviews"
+     }
+    ],
+    "artefact": {
+     "title": "jstack 4127   (the API's JVM, counted with grep)",
+     "text": "$ jstack 4127 | grep -c '^\"http-nio-8080-exec'\n20\n$ jstack 4127 | grep -c 'ReviewsClient.fetch'\n20"
+    }
+   },
+   {
+    "title": "Customers wait 15 seconds, then get a 504",
+    "subtitle": "12:00:20: NGINX gives up",
+    "focus": [
+     "client",
+     "gateway",
+     "api"
+    ],
+    "text": "A new page request reaches the API, and there is no worker to take it. Tomcat still accepts the connection, and the request waits in the queue of its thread pool, but no thread is free to take it.\n\nNGINX waits for an answer for 15 seconds, then gives up and sends the customer `504 Gateway Time-out`. Product pages are now failing for everyone, including products whose reviews are fine and pages that would have been glad to show none.\n\nThe few pages that do get a worker wait 10 seconds for the reviews timeout. To customers, the shop is down.",
+    "facts": [
+     [
+      "Customer sees",
+      "a spinner, then 504"
+     ],
+     [
+      "NGINX waited",
+      "15 s"
+     ],
+     [
+      "Tomcat",
+      "accepts it, no thread takes it"
+     ],
+     [
+      "Pages answered",
+      "about 2 a second, after 10 s"
+     ]
+    ],
+    "callouts": {
+     "gateway": "no answer in 15 s: sends 504"
+    },
+    "badges": {
+     "api": "20 of 20 · queue filling"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "gateway",
+       "api"
+      ],
+      "label": "GET /products/42",
+      "kind": "request",
+      "info": "Customer → gateway → API: the request is queued, and no worker takes it"
+     },
+     {
+      "path": [
+       "gateway",
+       "client"
+      ],
+      "label": "504 Gateway Time-out",
+      "kind": "error",
+      "info": "Gateway → customer: 504, the API did not answer in 15 s"
+     }
+    ],
+    "artefact": {
+     "title": "/var/log/nginx/error.log",
+     "text": "2026/11/13 12:00:20 [error] 31#31: *4412 upstream timed out\n    (110: Connection timed out) while reading response header from\n    upstream, client: 198.51.100.40, server: shop.example.com,\n    request: \"GET /products/42 HTTP/1.1\",\n    upstream: \"http://10.0.1.21:8080/products/42\""
+    }
+   },
+   {
+    "title": "What the operators see",
+    "subtitle": "Healthy services, an idle CPU, and errors everywhere",
+    "focus": [
+     "api",
+     "recs",
+     "prices"
+    ],
+    "text": "The alarm is about errors at the gateway. The dashboards are confusing at first. The API's CPU is at 4%: its threads are not working, they are waiting. Recommendations and prices look healthy, but the calls they get fell from 6 a second to about 2. Nothing in their graphs says why.\n\nThe one graph that tells the story is the API's thread pool: **busy threads equal to the maximum**, and next to it the answer time of reviews.\n\nThe first reflex, restarting the API, buys about 3 seconds. The new process fills its 20 workers on the same slow calls and the errors are back.",
+    "facts": [
+     [
+      "API CPU",
+      "4%"
+     ],
+     [
+      "Busy threads",
+      "20 of 20"
+     ],
+     [
+      "Calls to prices",
+      "6/s down to about 2/s"
+     ],
+     [
+      "Restart helps for",
+      "about 3 s"
+     ]
+    ],
+    "callouts": {
+     "prices": "healthy, and almost idle",
+     "api": "CPU 4%, answers almost nothing"
+    },
+    "badges": {
+     "api": "20 of 20 workers busy",
+     "reviews": "15 s per call"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "prices"
+      ],
+      "label": "GET /prices/42",
+      "kind": "request",
+      "info": "API → price service: one of the few calls it still makes"
+     },
+     {
+      "path": [
+       "prices",
+       "api"
+      ],
+      "label": "200 · 12 ms",
+      "kind": "response",
+      "info": "Price service → API: 200 OK in 12 ms"
+     }
+    ],
+    "artefact": {
+     "title": "GET /actuator/prometheus   (product page API, trimmed)",
+     "text": "tomcat_threads_busy_threads{name=\"http-nio-8080\",} 20.0\ntomcat_threads_config_max_threads{name=\"http-nio-8080\",} 20.0\nprocess_cpu_usage 0.04"
+    }
+   },
+   {
+    "title": "The fix: a bulkhead, a breaker and a fallback",
+    "subtitle": "One of each per service, in the API",
+    "focus": [
+     "api",
+     "reviews"
+    ],
+    "text": "The index is rebuilt at 12:14 and the shop recovers by itself. The fix that follows makes sure the next slow service cannot do it again.\n\nA **bulkhead** per service: at most 10 calls to reviews in progress, and the 11th is refused at once. Reviews can then hold at most half of the 20 workers, never all of them.\n\nA **circuit breaker** per service: when half of the last 10 calls failed, stop calling for 5 seconds, then try 3 calls. A **fallback** per service: no reviews, bestsellers, or for prices, a fast error.\n\nThe bulkhead sits inside the breaker, so a call it refuses is a failure the breaker sees. That makes the breaker open within seconds, long before the first 10 second timeout.",
+    "facts": [
+     [
+      "Bulkhead",
+      "10 calls per service"
+     ],
+     [
+      "Breaker",
+      "50% of last 10, open 5 s"
+     ],
+     [
+      "Reviews fallback",
+      "hide the reviews"
+     ],
+     [
+      "Most workers reviews can hold",
+      "10 of 20"
+     ]
+    ],
+    "callouts": {
+     "api": "bulkhead + breaker + fallback per service"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "reviews"
+      ],
+      "label": "GET /reviews?product=42",
+      "kind": "request",
+      "info": "API → reviews service: a call that takes 1 of the 10 places in the bulkhead"
+     },
+     {
+      "path": [
+       "reviews",
+       "api"
+      ],
+      "label": "200 · 38 ms",
+      "kind": "response",
+      "info": "Reviews service → API: 200 OK, the place is free again"
+     }
+    ],
+    "artefact": {
+     "title": "/app/config/application.yml   (after)",
+     "text": "resilience4j.circuitbreaker.instances.reviews:\n  slidingWindowSize: 10\n  minimumNumberOfCalls: 10\n  failureRateThreshold: 50\n  waitDurationInOpenState: 5s\n  permittedNumberOfCallsInHalfOpenState: 3\nresilience4j.bulkhead.instances.reviews:\n  maxConcurrentCalls: 10\n  maxWaitDuration: 0"
+    }
+   },
+   {
+    "title": "The same slow query, with protection",
+    "subtitle": "A week later the index is dropped again",
+    "text": "A week later a similar migration slows reviews down again. This time the first 10 calls fill the bulkhead and the next ones are refused in microseconds. Those refusals fill the breaker's window, and within about 2 seconds it **opens**.\n\nPages now come back at normal speed, with a note in place of the reviews: **Reviews are not available right now**. The 10 workers that were waiting are freed when their timeouts run out, and from then on only the 3 trial calls every 15 seconds wait on reviews. Prices and recommendations get all their calls.\n\n**The lesson:** a timeout limits one wait. A bulkhead limits how many waits, and a breaker stops the waiting altogether.",
+    "facts": [
+     [
+      "Workers busy",
+      "a handful of 20"
+     ],
+     [
+      "Pages failed",
+      "0"
+     ],
+     [
+      "Pages without reviews",
+      "all, until the index is back"
+     ],
+     [
+      "Breaker opened after",
+      "about 2 s"
+     ]
+    ],
+    "callouts": {
+     "reviews": "slow again: breaker open, no calls",
+     "api": "workers free, pages at normal speed"
+    },
+    "badges": {
+     "reviews": "breaker: OPEN"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "gateway",
+       "api"
+      ],
+      "label": "GET /products/42",
+      "kind": "request",
+      "info": "Customer → gateway → API: GET /products/42"
+     },
+     {
+      "path": [
+       "api",
+       "prices"
+      ],
+      "label": "GET /prices/42",
+      "kind": "request",
+      "info": "API → price service: called as usual"
+     },
+     {
+      "path": [
+       "prices",
+       "api"
+      ],
+      "label": "200 · 12 ms",
+      "kind": "response",
+      "info": "Price service → API: 200 OK"
+     },
+     {
+      "path": [
+       "api",
+       "gateway",
+       "client"
+      ],
+      "label": "200 OK · no reviews",
+      "kind": "response",
+      "info": "API → gateway → customer: the page at normal speed, without reviews"
+     }
+    ],
+    "artefact": {
+     "title": "api.log",
+     "text": "12:00:02.517 WARN  CircuitBreaker 'reviews' changed state\n    from CLOSED to OPEN (failure rate 50.0%)\n12:00:02.531 GET /products/42 200 14ms reviews=fallback\n    cause=CallNotPermittedException"
+    }
+   }
+  ]
+ },
+ {
+  "id": "tuning-limits-honest-fallbacks",
+  "title": "Tuning the limits, and honest fallbacks",
+  "level": "professional",
+  "kind": "tradeoff",
+  "summary": "Every number in a breaker and a bulkhead is a trade: too tight and healthy calls are refused, too loose and the protection comes late. And a fallback is only worth having if it tells the truth.",
+  "overview": {
+   "text": "Breakers and bulkheads come with numbers: how many calls in progress, how many results in the window, what share of failures, how long to stay open. Each one can be wrong in two directions.\n\nThis example sizes the shop's limits from its own traffic, shows what goes wrong when they are too tight or too loose, and then asks the harder question: when a call fails, what may the page honestly show instead?",
+   "facts": [
+    [
+     "Bulkhead size",
+     "rate × slow answer time, plus room"
+    ],
+    [
+     "Breaker window",
+     "short reacts fast, long is steady"
+    ],
+    [
+     "Slow calls",
+     "count them as failures"
+    ],
+    [
+     "A price",
+     "has no honest fallback"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Size the bulkhead from the traffic",
+    "subtitle": "Calls in progress = calls per second × time per call",
+    "show": [
+     "client",
+     "gateway",
+     "api",
+     "reviews",
+     "recs",
+     "prices"
+    ],
+    "focus": [
+     "api",
+     "reviews"
+    ],
+    "text": "A bulkhead must be large enough for a **healthy** service on a busy day, and small enough that a slow one cannot take the caller's workers.\n\nStart from what is in progress at once: calls per second times how long each call takes. At the Black Friday peak this API makes 12 calls a second to reviews, and their 99th percentile answer time is 0.4 s: 12 × 0.4 is about **5 in progress** at the worst normal moment.\n\nA bulkhead of 10 leaves twice that as room. And 10 is half of the 20 workers, so a slow reviews service can never take more than half the API. The same sum for prices and recommendations gives their limits.",
+    "facts": [
+     [
+      "Peak",
+      "12 calls/s to reviews"
+     ],
+     [
+      "99th percentile",
+      "0.4 s"
+     ],
+     [
+      "In progress at peak",
+      "about 5"
+     ],
+     [
+      "Bulkhead",
+      "10, half of the workers"
+     ]
+    ],
+    "callouts": {
+     "reviews": "about 5 calls in progress at peak",
+     "api": "reviews may hold at most 10 of 20"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "reviews"
+      ],
+      "label": "GET /reviews?product=42",
+      "kind": "request",
+      "info": "API → reviews service: one of about 5 calls in progress at peak"
+     },
+     {
+      "path": [
+       "reviews",
+       "api"
+      ],
+      "label": "200 · 0.4 s",
+      "kind": "response",
+      "info": "Reviews service → API: 200 OK, a slow but normal answer"
+     }
+    ],
+    "artefact": {
+     "title": "Sizing the reviews bulkhead",
+     "text": "peak rate             12 calls/s\n99th percentile time  0.4 s\nin progress at peak   12 x 0.4 = 4.8\nbulkhead              10        (about 2x room)\nworkers               20        (reviews can hold at most half)"
+    }
+   },
+   {
+    "title": "Too tight: a healthy service is refused",
+    "subtitle": "A bulkhead of 3, sized on a quiet Tuesday",
+    "focus": [
+     "api",
+     "reviews"
+    ],
+    "text": "Suppose the bulkhead had been sized from an average day: 3 calls. On Black Friday reviews is healthy but busier: its answers take about half a second, so about 6 calls want to be in progress. Every call above 3 is refused at once, about half of them, and those pages go out **without reviews for no reason**.\n\nIt gets worse. In Resilience4j's default order the bulkhead sits inside the breaker, so every refused call is a failure in the breaker's window. Soon half of the last 10 results are refusals, and the breaker **opens on a healthy service**.\n\nThe sign to watch is the bulkhead's free places at 0 while the service's own answer times are normal. Too tight is as bad as too loose: size from peaks, not averages.",
+    "facts": [
+     [
+      "Bulkhead",
+      "3"
+     ],
+     [
+      "Wanted in progress",
+      "about 6"
+     ],
+     [
+      "Refused",
+      "about half the calls"
+     ],
+     [
+      "Breaker",
+      "opens, the service is fine"
+     ]
+    ],
+    "callouts": {
+     "api": "bulkhead full: 3 of 3",
+     "reviews": "healthy, yet the breaker is open"
+    },
+    "badges": {
+     "reviews": "breaker: OPEN"
+    },
+    "packets": [
+     {
+      "path": [
+       "client",
+       "gateway",
+       "api"
+      ],
+      "label": "GET /products/42",
+      "kind": "request",
+      "info": "Customer → gateway → API: a page on Black Friday"
+     },
+     {
+      "path": [
+       "api",
+       "prices"
+      ],
+      "label": "GET /prices/42",
+      "kind": "request",
+      "info": "API → price service: called as usual"
+     },
+     {
+      "path": [
+       "prices",
+       "api"
+      ],
+      "label": "200 · 12 ms",
+      "kind": "response",
+      "info": "Price service → API: 200 OK"
+     },
+     {
+      "path": [
+       "api",
+       "gateway",
+       "client"
+      ],
+      "label": "200 OK · no reviews",
+      "kind": "response",
+      "info": "API → gateway → customer: no reviews, although the reviews service is healthy"
+     }
+    ],
+    "artefact": {
+     "title": "GET /actuator/prometheus   (trimmed)",
+     "text": "resilience4j_bulkhead_available_concurrent_calls{name=\"reviews\",} 0.0\nresilience4j_bulkhead_max_allowed_concurrent_calls{name=\"reviews\",} 3.0\nresilience4j_circuitbreaker_state{name=\"reviews\",state=\"open\",} 1.0"
+    }
+   },
+   {
+    "title": "The window: quick and jumpy, or steady and late",
+    "subtitle": "How many results the breaker judges, and how many it needs",
+    "focus": [
+     "api",
+     "recs"
+    ],
+    "text": "The breaker judges the last N calls once it has at least a minimum number. Resilience4j's defaults are cautious: a window of 100 calls, at least 100 before it decides, and 50% failures to open.\n\nThis shop uses 10 and 10. At 6 calls a second that is under 2 seconds of traffic, so a broken service is cut off almost at once. The cost shows at 3 a.m.: at one call every few seconds, a short network blip that fails 5 calls in a row opens the breaker on a healthy service.\n\nA **time-based** window (`slidingWindowType: TIME_BASED`) judges the last N seconds instead, so old results do not linger through a quiet night. Whatever you pick, the minimum number of calls is what keeps a few unlucky failures from opening it.",
+    "facts": [
+     [
+      "Resilience4j default",
+      "window 100, minimum 100"
+     ],
+     [
+      "This shop",
+      "window 10, minimum 10"
+     ],
+     [
+      "10 calls at noon",
+      "under 2 s of traffic"
+     ],
+     [
+      "10 calls at 3 a.m.",
+      "half a minute or more"
+     ]
+    ],
+    "callouts": {
+     "recs": "5 blips in a row: open at 3 a.m."
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "recs"
+      ],
+      "label": "GET /recs?customer=91",
+      "kind": "request",
+      "info": "API → recommendations: a call at 3 a.m."
+     },
+     {
+      "path": [
+       "recs",
+       "api"
+      ],
+      "label": "connection reset",
+      "kind": "error",
+      "info": "Recommendations → API: a reset during a short network blip, failure 5 of 10"
+     }
+    ],
+    "artefact": {
+     "title": "application.yml   (two ways to judge recommendations)",
+     "text": "# count-based: the last 10 calls, whenever they happened\nslidingWindowType: COUNT_BASED\nslidingWindowSize: 10\nminimumNumberOfCalls: 10\n\n# time-based: the calls of the last 30 seconds, at least 20 of them\nslidingWindowType: TIME_BASED\nslidingWindowSize: 30\nminimumNumberOfCalls: 20"
+    }
+   },
+   {
+    "title": "Slow is a failure too",
+    "subtitle": "A breaker that only counts errors misses the worst case",
+    "focus": [
+     "api",
+     "reviews"
+    ],
+    "text": "A call that answers after 9 seconds with `200` is a success to a breaker that only counts errors. Yet it held a worker for 9 seconds, which is exactly how the second example went wrong.\n\nResilience4j can count slow calls on their own: a call longer than `slowCallDurationThreshold` is slow, and when the share of slow calls reaches `slowCallRateThreshold`, the breaker opens. The defaults, 60 seconds and 100%, do almost nothing. This shop calls anything over 2 seconds slow and opens at 50%.\n\nTimeouts help too: a call that times out is an error the breaker counts. The two settings work together: the timeout caps the wait, the slow-call rule catches calls that are slow but finish under it.",
+    "facts": [
+     [
+      "Default slow call",
+      "over 60 s"
+     ],
+     [
+      "Default slow rate",
+      "100%"
+     ],
+     [
+      "This shop",
+      "over 2 s, at 50%"
+     ],
+     [
+      "Timeout",
+      "10 s, counted as a failure"
+     ]
+    ],
+    "callouts": {
+     "reviews": "200 after 9 s: slow, not failed",
+     "api": "counts it as slow: over 2 s"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "reviews"
+      ],
+      "label": "GET /reviews?product=42",
+      "kind": "request",
+      "info": "API → reviews service: a call that will take 9 s"
+     },
+     {
+      "path": [
+       "reviews",
+       "api"
+      ],
+      "label": "200 · 9 s",
+      "kind": "response",
+      "info": "Reviews service → API: 200 OK, after 9 s"
+     }
+    ],
+    "artefact": {
+     "title": "application.yml   (reviews breaker, slow calls)",
+     "text": "resilience4j.circuitbreaker.instances.reviews:\n  slowCallDurationThreshold: 2s     # default 60s\n  slowCallRateThreshold: 50         # default 100\n  failureRateThreshold: 50"
+    }
+   },
+   {
+    "title": "How long to stay open",
+    "subtitle": "A short wait hammers a sick service, a long one hides a healthy one",
+    "focus": [
+     "api",
+     "reviews"
+    ],
+    "text": "While a breaker is open, customers get the fallback even if the service has already recovered. With `waitDurationInOpenState: 60s`, the default, a service that was fixed in 10 seconds is still not called 50 seconds later.\n\nToo short has its own cost. A service that is overloaded, not broken, needs a quiet moment to drain its queue. Trials every second, from every instance of the API, never give it one. And each instance keeps its own breaker: with 8 API instances, 3 trials each means 24 trial calls per round.\n\nThis shop opens for 5 seconds with 3 trials. Calls to reviews are cheap reads, and a slow trial is cut off by the timeout. For a costly or fragile service, wait longer and send fewer trials.",
+    "facts": [
+     [
+      "Default wait",
+      "60 s"
+     ],
+     [
+      "This shop",
+      "5 s, 3 trials"
+     ],
+     [
+      "API instances",
+      "8, each with its own breaker"
+     ],
+     [
+      "Trial calls per round",
+      "up to 24"
+     ]
+    ],
+    "callouts": {
+     "reviews": "needs a quiet moment to recover",
+     "api": "every instance sends its own trials"
+    },
+    "badges": {
+     "reviews": "breaker: HALF_OPEN"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "reviews"
+      ],
+      "label": "trial 1: GET /reviews",
+      "kind": "request",
+      "info": "API → reviews service: trial call 1 of 3"
+     },
+     {
+      "path": [
+       "reviews",
+       "api"
+      ],
+      "label": "timeout after 10 s",
+      "kind": "error",
+      "info": "Reviews service → API: no answer within the 10 s timeout"
+     },
+     {
+      "path": [
+       "api",
+       "reviews"
+      ],
+      "label": "trial 2: GET /reviews",
+      "kind": "request",
+      "info": "API → reviews service: trial call 2 of 3, sent while trial 1 waits"
+     },
+     {
+      "path": [
+       "reviews",
+       "api"
+      ],
+      "label": "timeout after 10 s",
+      "kind": "error",
+      "info": "Reviews service → API: no answer either. When trial 3 ends too, the breaker opens again"
+     }
+    ],
+    "artefact": {
+     "title": "api.log   (one instance, reviews still sick)",
+     "text": "12:00:02.517 WARN  CircuitBreaker 'reviews' changed state\n    from CLOSED to OPEN (failure rate 50.0%)\n12:00:07.540 INFO  CircuitBreaker 'reviews' changed state\n    from OPEN to HALF_OPEN\n12:00:17.552 WARN  CircuitBreaker 'reviews' changed state\n    from HALF_OPEN to OPEN (failure rate 100.0%)"
+    }
+   },
+   {
+    "title": "What a fallback may honestly return",
+    "subtitle": "Reviews, recommendations and a price",
+    "show": [
+     "cache"
+    ],
+    "focus": [
+     "api",
+     "cache",
+     "recs",
+     "prices"
+    ],
+    "text": "A fallback is a smaller **true** answer, never a made-up one.\n\n**Reviews:** hide the section and say so: \"Reviews are not available right now.\" Showing \"0 reviews\" would be a lie about the product. **Recommendations:** the bestsellers from Redis are real, but they are not personal, so the heading changes from \"Picked for you\" to \"Popular right now\".\n\n**Prices:** a cached price looks tempting, and it is wrong. A price can change at noon for a sale, and stock can sell out. Selling at a stale price or overselling costs more than a refused page. So the price call has no fallback: the page fails fast with a `503`, and the shop front shows \"This product can't be bought right now\". Fast and honest is the best a breaker can do here.",
+    "facts": [
+     [
+      "Reviews",
+      "hidden, with a note"
+     ],
+     [
+      "Recommendations",
+      "bestsellers, relabelled"
+     ],
+     [
+      "Price",
+      "no fallback: a fast 503"
+     ],
+     [
+      "Never",
+      "a guess shown as the truth"
+     ]
+    ],
+    "callouts": {
+     "cache": "real bestsellers, not personal picks",
+     "prices": "a stale price is a wrong price"
+    },
+    "badges": {
+     "prices": "breaker: OPEN"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "cache"
+      ],
+      "label": "GET shop:bestsellers",
+      "kind": "request",
+      "info": "API → Redis: the recommendations fallback"
+     },
+     {
+      "path": [
+       "cache",
+       "api"
+      ],
+      "label": "12 products",
+      "kind": "response",
+      "info": "Redis → API: the bestsellers, rebuilt within the hour"
+     },
+     {
+      "path": [
+       "api",
+       "gateway",
+       "client"
+      ],
+      "label": "503 · no price",
+      "kind": "error",
+      "info": "API → gateway → customer: 503, the price is not available, and the page says so"
+     }
+    ],
+    "artefact": {
+     "title": "Fallbacks of the product page",
+     "text": "service           fallback                      page shows\nreviews           none needed: hide it          \"Reviews are not available\"\nrecommendations   bestsellers from Redis        \"Popular right now\"\nprices            none: fail fast with 503      \"Can't be bought right now\""
+    }
+   },
+   {
+    "title": "Every limit is a trade, and every fallback a promise",
+    "subtitle": "How the shop keeps its numbers honest",
+    "text": "None of these numbers is right for ever. Traffic grows, a service gets a new database, a peak comes. The shop reviews them the way it reviews timeouts: from measurements.\n\n**Bulkheads** from the peak rate times the 99th percentile, with room to spare, and well below the worker count. **Breaker windows** large enough that a short blip cannot open them, small enough to react within seconds. **Slow calls** counted as failures. **Waits** in the open state that suit the service behind them.\n\nAnd **fallbacks** that tell the customer what they are getting. When there is no honest one, fail fast and say so: that keeps the rest of the shop working, which is what these patterns are for.",
+    "facts": [
+     [
+      "Bulkhead",
+      "peak rate × p99, with room"
+     ],
+     [
+      "Window",
+      "survives a blip, reacts in seconds"
+     ],
+     [
+      "Open wait",
+      "suits the service behind it"
+     ],
+     [
+      "Fallback",
+      "true, or a fast error"
+     ]
+    ],
+    "callouts": {
+     "api": "limits from measurements, not guesses",
+     "prices": "no honest fallback: fail fast"
+    },
+    "artefact": {
+     "title": "Alerts that keep the limits honest",
+     "text": "bulkhead full, service answer time normal  -> bulkhead too tight\nbreaker opens at night, closes at once     -> window too small\nbusy workers near max, breaker closed      -> slow calls not counted\nfallback rate above 1% for 10 min          -> page a human"
+    }
+   }
+  ]
+ }
+]

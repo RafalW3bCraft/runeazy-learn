@@ -1,0 +1,1349 @@
+[
+  {
+    "id": "one-row-two-engines",
+    "title": "One row through a B-tree and an LSM tree",
+    "level": "expert",
+    "kind": "normal",
+    "summary": "Follow one cart event, an INSERT of about 100 bytes, into InnoDB's B-tree and into RocksDB's LSM tree: what each engine writes, when it writes it, and what reading the row back touches.",
+    "overview": {
+      "text": "The shop's MySQL server (Percona Server 8.0) can keep a table with either of two engines. `ENGINE=InnoDB` stores it as a B-tree of pages. `ENGINE=ROCKSDB` is MyRocks: RocksDB, an LSM tree, under MySQL.\n\nYou follow one row, a customer adding a mug to cart 88412, through both. Both make it durable the same way, with a log. After that they part ways: one finds a page and changes it, the other only appends and sorts in memory, and pays later.",
+      "facts": [
+        [
+          "Table",
+          "cart_events, key (cart_id, seq)"
+        ],
+        [
+          "Row",
+          "about 100 bytes"
+        ],
+        [
+          "InnoDB",
+          "16 KB pages, changed in place"
+        ],
+        [
+          "RocksDB",
+          "64 MB memtable, flushed to new files"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Both engines start by writing the log",
+        "subtitle": "12:00:03.120: the app commits one INSERT",
+        "show": [
+          "app",
+          "wal"
+        ],
+        "focus": [
+          "app",
+          "wal"
+        ],
+        "text": "Before either engine touches its own structures, the change is appended to a **log** and synced to disk before the commit returns. InnoDB calls it the redo log, RocksDB the write-ahead log (WAL).\n\nAppending is the cheapest write a disk can do: no seeking, nothing to read first. With `innodb_flush_log_at_trx_commit=1` and `rocksdb_flush_log_at_trx_commit=1`, both the default, every commit waits for that `fsync`, so a commit that has returned is on disk.\n\nIf the server crashes a second later, the engine replays the log at startup and rebuilds whatever had not reached its data files. Everything else in this example happens **after** the log.",
+        "facts": [
+          [
+            "Log write",
+            "sequential append + fsync"
+          ],
+          [
+            "InnoDB",
+            "innodb_flush_log_at_trx_commit=1"
+          ],
+          [
+            "MyRocks",
+            "rocksdb_flush_log_at_trx_commit=1"
+          ],
+          [
+            "After a crash",
+            "replay the log"
+          ]
+        ],
+        "callouts": {
+          "wal": "append + fsync before the commit returns",
+          "app": "one INSERT, about 100 bytes"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "wal"
+            ],
+            "label": "INSERT … COMMIT",
+            "kind": "request",
+            "info": "Shop app → log: the new row, appended to the log and synced"
+          },
+          {
+            "path": [
+              "wal",
+              "app"
+            ],
+            "label": "COMMIT ok (1 ms)",
+            "kind": "response",
+            "info": "Log → shop app: synced to disk, the commit returns"
+          }
+        ],
+        "artefact": {
+          "title": "The table and the statement",
+          "text": "CREATE TABLE cart_events (\n  cart_id BIGINT      NOT NULL,\n  seq     INT         NOT NULL,\n  event   VARCHAR(16) NOT NULL,\n  sku     VARCHAR(32),\n  qty     INT,\n  PRIMARY KEY (cart_id, seq)\n) ENGINE=ROCKSDB;          -- or ENGINE=InnoDB\nINSERT INTO cart_events VALUES (88412, 17, 'add', 'MUG-042', 1);"
+        }
+      },
+      {
+        "title": "InnoDB: find the leaf page, change it in place",
+        "subtitle": "Root, internal page, leaf: three pages for this table",
+        "show": [
+          "btree"
+        ],
+        "focus": [
+          "wal",
+          "btree"
+        ],
+        "text": "InnoDB stores the table itself as a B-tree, sorted by the primary key. To insert `(88412, 17)` it walks from the root page through an internal page to the **leaf page** that covers cart 88412, and puts the row into that page, in key order.\n\nThe change is made in the **buffer pool**, InnoDB's cache of pages in memory, and the page is marked dirty. The commit does not wait for the page: the log already holds the change. A background thread writes dirty pages back later, and always the **whole page**: 16 KB for a 100-byte row, unless other rows on that page changed meanwhile.\n\nCart ids arrive in random order, so the next insert lands on a different leaf, somewhere else on disk. A B-tree under random keys does **random writes**.",
+        "facts": [
+          [
+            "Page size",
+            "16 KB (innodb_page_size)"
+          ],
+          [
+            "Pages walked",
+            "3: root, internal, leaf"
+          ],
+          [
+            "Page written back",
+            "later, whole, by a background flush"
+          ]
+        ],
+        "callouts": {
+          "btree": "changes leaf page 4417 in place",
+          "wal": "already holds the change"
+        },
+        "badges": {
+          "btree": "1 dirty page · 16 KB"
+        },
+        "packets": [
+          {
+            "path": [
+              "wal",
+              "btree"
+            ],
+            "label": "row → leaf page 4417",
+            "kind": "internal",
+            "info": "InnoDB: the row goes into leaf page 4417, in the buffer pool"
+          }
+        ],
+        "artefact": {
+          "title": "mysql   (the InnoDB settings on db1)",
+          "text": "mysql> SHOW VARIABLES WHERE Variable_name IN ('innodb_page_size',\n    -> 'innodb_doublewrite', 'innodb_flush_log_at_trx_commit');\n+--------------------------------+-------+\n| Variable_name                  | Value |\n+--------------------------------+-------+\n| innodb_doublewrite             | ON    |\n| innodb_flush_log_at_trx_commit | 1     |\n| innodb_page_size               | 16384 |\n+--------------------------------+-------+\n3 rows in set (0.00 sec)"
+        }
+      },
+      {
+        "title": "A full leaf splits, and pages are written twice",
+        "subtitle": "The cost of keeping sorted pages in place",
+        "focus": [
+          "btree"
+        ],
+        "text": "Leaf page 4417 had room this time. When a leaf is full, InnoDB **splits** it: half its rows move to a new page, and the parent gets a pointer to it.\n\nOne insert then dirties three pages. With rows arriving in random order, InnoDB's manual says pages end up between 1/2 and 15/16 full, so part of every page is empty space. When a dirty page is finally written, InnoDB writes it twice: first to the **doublewrite buffer**, then to its place in the data file. If the power fails in the middle of a 16 KB write, recovery takes the good copy from the doublewrite buffer. The manual notes that the first write is one large sequential chunk, so it costs less than double the I/O.\n\nAdd it up for one small row: a log record now, and later a 16 KB page, twice. That is a B-tree's **write amplification**.",
+        "facts": [
+          [
+            "Random inserts",
+            "pages 1/2 to 15/16 full"
+          ],
+          [
+            "A split",
+            "1 page becomes 2, parent updated"
+          ],
+          [
+            "Each page write",
+            "doublewrite buffer, then data file"
+          ]
+        ],
+        "callouts": {
+          "btree": "split: 1 full page becomes 2 half-full"
+        },
+        "badges": {
+          "btree": "3 dirty pages"
+        },
+        "packets": [
+          {
+            "path": [
+              "wal",
+              "btree"
+            ],
+            "label": "row → full leaf: split",
+            "kind": "internal",
+            "info": "InnoDB: the next row's leaf is full, so it splits into two pages"
+          }
+        ],
+        "artefact": {
+          "title": "mysql   (page splits, counted since the counter was enabled)",
+          "text": "mysql> SET GLOBAL innodb_monitor_enable = 'index_page_splits';\nQuery OK, 0 rows affected (0.00 sec)\n\nmysql> SELECT name, count FROM information_schema.INNODB_METRICS\n    ->  WHERE name = 'index_page_splits';\n+-------------------+-------+\n| name              | count |\n+-------------------+-------+\n| index_page_splits |  2841 |\n+-------------------+-------+"
+        }
+      },
+      {
+        "title": "RocksDB: the log, then the memtable, and done",
+        "subtitle": "No page to find, nothing on disk changed in place",
+        "show": [
+          "memtable"
+        ],
+        "focus": [
+          "app",
+          "wal",
+          "memtable"
+        ],
+        "text": "In MyRocks the same INSERT goes to the WAL and then into the **memtable**: a sorted skip list in memory. That is the whole write. No leaf page is looked up, no page is dirtied, nothing on disk is changed in place.\n\nOne read hides in it: `(88412, 17)` is a primary key, so MyRocks first checks that no row has it yet. That is a point lookup in the memtable and the files on disk, made cheap by bloom filters, as the last step shows.\n\nThe memtable grows until it reaches `write_buffer_size`, 64 MB by default. With `max_write_buffer_number=2`, a full memtable can be written out while new writes fill the next one.",
+        "facts": [
+          [
+            "Memtable",
+            "sorted skip list in memory"
+          ],
+          [
+            "write_buffer_size",
+            "64 MB (default)"
+          ],
+          [
+            "max_write_buffer_number",
+            "2 (default)"
+          ],
+          [
+            "Disk writes so far",
+            "the WAL only"
+          ]
+        ],
+        "callouts": {
+          "memtable": "sorted in memory: 38 of 64 MB",
+          "wal": "the only disk write so far"
+        },
+        "badges": {
+          "memtable": "38 MB of 64 MB"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "wal",
+              "memtable"
+            ],
+            "label": "INSERT (88412, 17)",
+            "kind": "request",
+            "info": "Shop app → WAL → memtable: logged, then added to the sorted memtable"
+          },
+          {
+            "path": [
+              "memtable",
+              "app"
+            ],
+            "label": "COMMIT ok (1 ms)",
+            "kind": "response",
+            "info": "MyRocks → shop app: committed. Nothing else was written"
+          }
+        ],
+        "artefact": {
+          "title": "/var/lib/mysql/.rocksdb/OPTIONS-000012   (excerpt)",
+          "text": "[CFOptions \"default\"]\n  write_buffer_size=67108864\n  max_write_buffer_number=2\n  level0_file_num_compaction_trigger=4\n  level0_slowdown_writes_trigger=20\n  level0_stop_writes_trigger=36\n  max_bytes_for_level_base=268435456\n  max_bytes_for_level_multiplier=10.000000"
+        }
+      },
+      {
+        "title": "A full memtable becomes a level-0 file",
+        "subtitle": "12:00:41: flush job 812 writes SST file #9032",
+        "show": [
+          "l0"
+        ],
+        "focus": [
+          "memtable",
+          "l0"
+        ],
+        "text": "When the memtable is full, RocksDB starts a new one, and a background **flush** writes the full one to disk as one **SST file**: sorted, written once, and never changed again.\n\nThe file holds the rows in key order, in blocks, with an index and a bloom filter at the end. It lands in **level 0**. Each level-0 file holds whatever keys its memtable happened to collect, so level-0 files **overlap**: cart 88412 can have events in several of them. Once the data is safe in the SST, the WAL that covered it is no longer needed.\n\nOur 100-byte row has now been written twice: in the WAL and in this file.",
+        "facts": [
+          [
+            "Flush",
+            "one memtable → one SST in level 0"
+          ],
+          [
+            "SST file",
+            "sorted, immutable, with a bloom filter"
+          ],
+          [
+            "Level-0 files",
+            "may overlap each other"
+          ]
+        ],
+        "callouts": {
+          "l0": "new file #9032, overlaps the others",
+          "memtable": "immutable now: a new one takes writes"
+        },
+        "badges": {
+          "l0": "3 files"
+        },
+        "packets": [
+          {
+            "path": [
+              "memtable",
+              "l0"
+            ],
+            "label": "flush: SST #9032",
+            "kind": "internal",
+            "info": "Memtable → level 0: written out as one sorted, immutable file"
+          }
+        ],
+        "artefact": {
+          "title": "/var/lib/mysql/.rocksdb/LOG",
+          "text": "2026/11/13-12:00:41.204816 7f3c1e7fc640 [db/flush_job.cc:893]\n    [default] [JOB 812] Level-0 flush table #9032: started\n2026/11/13-12:00:41.733102 7f3c1e7fc640 [db/flush_job.cc:1052]\n    [default] [JOB 812] Level-0 flush table #9032: 61473219 bytes OK"
+        }
+      },
+      {
+        "title": "Compaction merges level 0 into the levels below",
+        "subtitle": "Four level-0 files trigger a merge into level 1",
+        "show": [
+          "compaction",
+          "levels"
+        ],
+        "focus": [
+          "l0",
+          "compaction",
+          "levels"
+        ],
+        "text": "At 4 level-0 files (`level0_file_num_compaction_trigger`) a **compaction** job merges them into level 1, keeping only the newest version of each key.\n\nIt reads the level-0 files and the level-1 files whose key ranges they overlap, merges them in key order, drops deleted rows, writes new level-1 files and deletes its inputs. Each level is about 10 times the size of the one above: 256 MB for level 1 by default, then about 2.5 GB, 25 GB and so on. Inside a level, files do not overlap. When a level outgrows its target, a file is merged into the next level down, rewriting the overlapping files there.\n\nSo our row is written again at each level it moves through. RocksDB's tuning guide works an example out to a write amplification of about 33. That is the bill the LSM tree put off, and compaction pays it in the background.",
+        "facts": [
+          [
+            "Compaction starts at",
+            "4 level-0 files"
+          ],
+          [
+            "Level 1 target",
+            "256 MB, then ×10 per level"
+          ],
+          [
+            "Write amplification",
+            "about 33 in the tuning guide"
+          ]
+        ],
+        "callouts": {
+          "compaction": "merges overlapping files into level 1",
+          "levels": "each level about 10× the one above"
+        },
+        "badges": {
+          "l0": "4 files → compacting"
+        },
+        "packets": [
+          {
+            "path": [
+              "l0",
+              "compaction"
+            ],
+            "label": "4 level-0 files",
+            "kind": "internal",
+            "info": "Level 0 → compaction: four overlapping files to merge"
+          },
+          {
+            "path": [
+              "compaction",
+              "levels"
+            ],
+            "label": "new level-1 files",
+            "kind": "internal",
+            "info": "Compaction → level 1: merged, sorted files with no overlap"
+          }
+        ],
+        "artefact": {
+          "title": "mysql> SHOW ENGINE ROCKSDB STATUS\\G   (compaction stats, trimmed)",
+          "text": "** Compaction Stats [default] **\nLevel    Files   Size(MB)  Score  Write(GB)  W-Amp\n  L0       2/0      117.4    0.5       38.2    1.0\n  L1       4/0      241.8    0.9       91.6    2.4\n  L2      38/0     2397.1    1.0      203.4    9.1\n  L3     371/0    23741.6    0.9      188.0    8.6\n Sum     415/0    26497.9    0.0      521.2   13.6"
+        }
+      },
+      {
+        "title": "Reading it back: four pages, or many files",
+        "subtitle": "Point lookups use bloom filters, range scans cannot",
+        "text": "To read cart 88412's latest events, InnoDB walks root, internal page and leaf, then reads along the leaves: about **4 pages**, however many writes came before.\n\nRocksDB must look wherever the key might be: the memtable, **every** level-0 file, and one file in each lower level. For a point lookup, each SST's **bloom filter**, about 10 bits per key, says \"certainly not here\" for most files and is wrong about 1% of the time. A range scan has no single key to test, so it seeks in every level-0 file and every non-empty level: here 3 level-0 files and 3 levels, plus the memtable. MyRocks can add **prefix** bloom filters on the first bytes of the key, so a scan of one cart can skip files too.\n\n**The trade:** the B-tree pays on every write, at a random place, and its reads stay cheap. The LSM tree writes sequentially and pays later in compaction, and its reads slow down whenever level 0 piles up.",
+        "facts": [
+          [
+            "InnoDB scan",
+            "about 4 pages"
+          ],
+          [
+            "RocksDB point lookup",
+            "memtable, all L0, 1 file per level"
+          ],
+          [
+            "Bloom filter",
+            "10 bits/key, about 1% false positives"
+          ],
+          [
+            "RocksDB range scan",
+            "every L0 file + every level"
+          ]
+        ],
+        "callouts": {
+          "btree": "root → internal → leaf: about 4 pages",
+          "l0": "a scan reads every level-0 file",
+          "memtable": "checked first"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "btree"
+            ],
+            "label": "SELECT … cart 88412",
+            "kind": "request",
+            "info": "Shop app → InnoDB: the cart's latest 20 events"
+          },
+          {
+            "path": [
+              "btree",
+              "app"
+            ],
+            "label": "20 rows · 4 pages",
+            "kind": "response",
+            "info": "InnoDB → shop app: 20 rows, after reading about 4 pages"
+          },
+          {
+            "path": [
+              "app",
+              "memtable",
+              "l0",
+              "levels"
+            ],
+            "label": "SELECT … cart 88412",
+            "kind": "request",
+            "info": "Shop app → RocksDB: the same scan seeks in the memtable, each L0 file and each level"
+          },
+          {
+            "path": [
+              "levels",
+              "l0",
+              "memtable",
+              "app"
+            ],
+            "label": "20 rows · 7 sorted runs",
+            "kind": "response",
+            "info": "RocksDB → shop app: 20 rows, merged from 7 sorted runs"
+          }
+        ],
+        "artefact": {
+          "title": "mysql   (bloom filter counters on db1)",
+          "text": "mysql> SHOW GLOBAL STATUS LIKE 'rocksdb_bloom_filter%';\n+-----------------------------------------+----------+\n| Variable_name                           | Value    |\n+-----------------------------------------+----------+\n| rocksdb_bloom_filter_full_positive      | 1873402  |\n| rocksdb_bloom_filter_full_true_positive | 1855911  |\n| rocksdb_bloom_filter_prefix_checked     | 0        |\n| rocksdb_bloom_filter_prefix_useful      | 0        |\n| rocksdb_bloom_filter_useful             | 96204117 |\n+-----------------------------------------+----------+"
+        }
+      }
+    ]
+  },
+  {
+    "id": "flash-sale-write-stall",
+    "title": "A flash sale outruns compaction",
+    "level": "expert",
+    "kind": "failure",
+    "summary": "At 12:00 a flash sale quadruples cart writes. Compaction falls behind, level 0 piles up, scans slow, and RocksDB first slows and then stops every write to cart_events.",
+    "overview": {
+      "text": "The shop moved `cart_events` to MyRocks for its cheap writes. On a normal day the table takes about 8 MB of new rows a second, and compaction keeps level 0 at a handful of files.\n\nOn Friday 13 November at 12:00 a flash sale opens. Customers add, remove and re-add items, and the write rate quadruples within a minute. Follow what RocksDB does as compaction falls behind, what the customers and the on-call engineer see, and the fix.",
+      "facts": [
+        [
+          "Normal writes",
+          "about 8 MB/s"
+        ],
+        [
+          "Sale writes",
+          "about 32 MB/s"
+        ],
+        [
+          "Compaction rate limit",
+          "120 MB/s"
+        ],
+        [
+          "Stall triggers",
+          "slow at 20 L0 files, stop at 36"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A normal Friday: compaction keeps up",
+        "subtitle": "11:55: 8 MB/s of cart writes, 3 level-0 files",
+        "show": [
+          "app",
+          "wal",
+          "memtable",
+          "l0",
+          "compaction",
+          "levels"
+        ],
+        "text": "Before the sale the shop writes about **8 MB of cart events a second**. A 64 MB memtable fills every 8 seconds, and each flush adds a level-0 file. Compaction merges them into the levels below about as fast as they come, so level 0 holds 2 to 5 files.\n\nCompaction's writes are capped by a rate limiter, `rocksdb_rate_limiter_bytes_per_sec`, at 120 MB/s, so that merging never takes the disk bandwidth the queries need. This table's write amplification is about 12, so 8 MB/s of new rows costs about 96 MB/s of flush and compaction writes: just under the cap.\n\nNobody has noticed that the margin is only about 25%.",
+        "facts": [
+          [
+            "New rows",
+            "about 8 MB/s"
+          ],
+          [
+            "Flush + compaction writes",
+            "about 96 MB/s"
+          ],
+          [
+            "Rate limit",
+            "120 MB/s"
+          ],
+          [
+            "Level-0 files",
+            "2 to 5"
+          ]
+        ],
+        "callouts": {
+          "compaction": "uses 96 of its 120 MB/s",
+          "l0": "2 to 5 files: healthy"
+        },
+        "badges": {
+          "l0": "3 files"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "wal",
+              "memtable"
+            ],
+            "label": "INSERT cart event",
+            "kind": "request",
+            "info": "Shop app → WAL → memtable: one cart event"
+          },
+          {
+            "path": [
+              "memtable",
+              "l0"
+            ],
+            "label": "flush: 64 MB",
+            "kind": "internal",
+            "info": "Memtable → level 0: a full memtable becomes one file"
+          },
+          {
+            "path": [
+              "l0",
+              "compaction"
+            ],
+            "label": "4 level-0 files",
+            "kind": "internal",
+            "info": "Level 0 → compaction: the trigger of 4 files is reached"
+          },
+          {
+            "path": [
+              "compaction",
+              "levels"
+            ],
+            "label": "merged into level 1",
+            "kind": "internal",
+            "info": "Compaction → levels: merged files, written within the rate limit"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/my.cnf.d/rocksdb.cnf   (db1, which holds cart_events)",
+          "text": "[mysqld]\nrocksdb_max_background_jobs=2\nrocksdb_rate_limiter_bytes_per_sec=125829120   # 120 MB/s\nrocksdb_flush_log_at_trx_commit=1\nrocksdb_default_cf_options=write_buffer_size=64m"
+        }
+      },
+      {
+        "title": "12:00: the sale quadruples the writes",
+        "subtitle": "32 MB/s of new rows, and compaction absorbs about 10",
+        "focus": [
+          "app",
+          "wal",
+          "memtable",
+          "l0"
+        ],
+        "text": "At 12:00 the sale opens and cart writes jump to about **32 MB/s**. The memtable now fills every 2 seconds, and a new level-0 file arrives every 2 seconds.\n\nCompaction is still capped at 120 MB/s, and at a write amplification of 12 that clears about 10 MB/s of new rows. The other 22 MB/s stays in level 0: about one more file every 3 seconds. The limiter that protected reads is now the bottleneck. Worse, only one level-0 to level-1 merge runs at a time, so each merge takes in more files and runs longer than the last.\n\nNothing looks wrong yet. Commits still take a millisecond, and no alert fires.",
+        "facts": [
+          [
+            "New rows",
+            "about 32 MB/s"
+          ],
+          [
+            "Compaction can absorb",
+            "about 10 MB/s of new rows"
+          ],
+          [
+            "Level 0 grows",
+            "about 1 file every 3 s"
+          ],
+          [
+            "Commit time",
+            "still 1 ms"
+          ]
+        ],
+        "callouts": {
+          "app": "cart writes ×4",
+          "l0": "a new file every 2 seconds"
+        },
+        "badges": {
+          "l0": "9 files"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "wal",
+              "memtable"
+            ],
+            "label": "INSERT cart event",
+            "kind": "request",
+            "info": "Shop app → WAL → memtable: a cart event, four times as often"
+          },
+          {
+            "path": [
+              "app",
+              "wal",
+              "memtable"
+            ],
+            "label": "INSERT cart event",
+            "kind": "request",
+            "info": "Shop app → WAL → memtable: and another"
+          },
+          {
+            "path": [
+              "memtable",
+              "l0"
+            ],
+            "label": "flush: 64 MB",
+            "kind": "internal",
+            "info": "Memtable → level 0: a new file every 2 seconds"
+          }
+        ]
+      },
+      {
+        "title": "Level 0 piles up, and the cart page slows",
+        "subtitle": "12:00:41: 16 level-0 files, and every scan reads them all",
+        "focus": [
+          "app",
+          "memtable",
+          "l0",
+          "levels"
+        ],
+        "text": "The cart page runs one range scan: the cart's last 20 events. A bloom filter cannot help a scan, so RocksDB seeks in **every** level-0 file and every non-empty level. With 3 level-0 files that was 7 sorted runs. With 16 it is 20.\n\nThe page's query goes from about 2 ms to about 30 ms, and the slow-query log, set at 25 ms, starts to fill. The query also reads backwards (`ORDER BY seq DESC`), which RocksDB does more slowly than forwards: its blocks and its memtable are built to be read forwards.\n\nCustomers notice a sluggish cart. The dashboards show read latency rising, and nothing about compaction yet.",
+        "facts": [
+          [
+            "Level-0 files",
+            "16"
+          ],
+          [
+            "Sorted runs per scan",
+            "7 → 20"
+          ],
+          [
+            "Cart query",
+            "2 ms → about 30 ms"
+          ],
+          [
+            "long_query_time",
+            "0.025 s"
+          ]
+        ],
+        "callouts": {
+          "l0": "16 files: a scan seeks in each one",
+          "app": "cart page slower, no errors"
+        },
+        "badges": {
+          "l0": "16 files"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "memtable",
+              "l0",
+              "levels"
+            ],
+            "label": "SELECT … LIMIT 20",
+            "kind": "request",
+            "info": "Shop app → RocksDB: the cart scan seeks in 20 sorted runs"
+          },
+          {
+            "path": [
+              "levels",
+              "l0",
+              "memtable",
+              "app"
+            ],
+            "label": "20 rows (31 ms)",
+            "kind": "response",
+            "info": "RocksDB → shop app: 20 rows, after 31 ms"
+          }
+        ],
+        "artefact": {
+          "title": "/var/lib/mysql/db1-slow.log",
+          "text": "# Time: 2026-11-13T12:00:41.418551Z\n# User@Host: shop[shop] @  [10.0.1.11]  Id: 48213\n# Query_time: 0.031207  Lock_time: 0.000004 Rows_sent: 20  Rows_examined: 20\nSET timestamp=1794571241;\nSELECT * FROM cart_events WHERE cart_id = 88412\n    ORDER BY seq DESC LIMIT 20;"
+        }
+      },
+      {
+        "title": "12:01: RocksDB starts slowing every write",
+        "subtitle": "20 level-0 files: level0_slowdown_writes_trigger",
+        "focus": [
+          "app",
+          "wal",
+          "memtable",
+          "l0"
+        ],
+        "text": "At **20 level-0 files** RocksDB puts on the brakes. From now on it delays writes so that no more than `delayed_write_rate` gets in: 16 MB/s, the value RocksDB uses when none is set. The shop is sending 32.\n\nTo the app this is not an error. Each `COMMIT` simply takes longer: 1 ms, then 50, then 400. Requests hold their database connections longer, the app's pool of 20 connections is soon all busy, and new requests queue for a connection. The cart's Add button spins.\n\nThe brake protects reads and the engine itself: without it level 0 would grow without limit. But 16 MB/s is still more than compaction absorbs, so level 0 keeps growing, only more slowly.",
+        "facts": [
+          [
+            "Trigger",
+            "level0_slowdown_writes_trigger = 20"
+          ],
+          [
+            "Writes let in",
+            "about 16 MB/s"
+          ],
+          [
+            "Commit time",
+            "1 ms → 400 ms"
+          ],
+          [
+            "Compaction absorbs",
+            "still about 10 MB/s"
+          ]
+        ],
+        "callouts": {
+          "l0": "20 files: slow every write",
+          "app": "commits take 400 ms, the pool fills"
+        },
+        "badges": {
+          "l0": "20 files · slowing"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "wal",
+              "memtable"
+            ],
+            "label": "INSERT (held 380 ms)",
+            "kind": "request",
+            "info": "Shop app → MyRocks: the write is delayed before it may enter the WAL"
+          },
+          {
+            "path": [
+              "memtable",
+              "app"
+            ],
+            "label": "COMMIT (412 ms)",
+            "kind": "response",
+            "info": "MyRocks → shop app: committed, 412 ms after it was sent"
+          }
+        ],
+        "artefact": {
+          "title": "/var/lib/mysql/.rocksdb/LOG",
+          "text": "2026/11/13-12:01:02.311402 7f3c1d7fa640 [WARN] [db/column_family.cc:1012]\n    [default] Stalling writes because we have 20 level-0 files\n    rate 16777216"
+        }
+      },
+      {
+        "title": "12:04: 36 files, and writes stop",
+        "subtitle": "level0_stop_writes_trigger: no write gets in",
+        "focus": [
+          "app",
+          "wal",
+          "l0",
+          "compaction"
+        ],
+        "text": "Level 0 reaches **36 files**, `level0_stop_writes_trigger`, and RocksDB lets no write in at all until compaction brings the count down.\n\nA stall stops writes to the whole RocksDB instance, so every MyRocks table on db1 stops, not only `cart_events`. The InnoDB tables on the same server carry on, which makes it look like an app bug. The app gives each statement 5 seconds, then answers the customer `503`. Adding to cart fails for everyone, while showing a cart still works, slowly: each scan now seeks in 40 sorted runs.\n\nThe on-call engineer finds the cause in RocksDB's own counters: the level-0 stall counters climb every second. Compaction is running the whole time, at its cap.",
+        "facts": [
+          [
+            "Trigger",
+            "level0_stop_writes_trigger = 36"
+          ],
+          [
+            "Writes let in",
+            "none"
+          ],
+          [
+            "Stopped",
+            "every RocksDB table on db1"
+          ],
+          [
+            "Customers see",
+            "503 on Add to cart"
+          ]
+        ],
+        "callouts": {
+          "l0": "36 files: writes stopped",
+          "app": "INSERT waits 5 s, then 503",
+          "compaction": "still at its 120 MB/s cap"
+        },
+        "badges": {
+          "l0": "36 files · stopped"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "wal"
+            ],
+            "label": "INSERT cart event",
+            "kind": "error",
+            "info": "Shop app → MyRocks: writes are stopped; after 5 s the app gives up",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "memtable",
+              "l0",
+              "levels"
+            ],
+            "label": "SELECT … LIMIT 20",
+            "kind": "request",
+            "info": "Shop app → RocksDB: reads still work, through 40 sorted runs"
+          },
+          {
+            "path": [
+              "levels",
+              "l0",
+              "memtable",
+              "app"
+            ],
+            "label": "20 rows (64 ms)",
+            "kind": "response",
+            "info": "RocksDB → shop app: 20 rows, slowly"
+          }
+        ],
+        "artefact": {
+          "title": "mysql   (on db1, during the stall)",
+          "text": "mysql> SHOW GLOBAL STATUS LIKE 'rocksdb_stall%l0%';\n+----------------------------------------------------+-------+\n| Variable_name                                      | Value |\n+----------------------------------------------------+-------+\n| rocksdb_stall_l0_file_count_limit_slowdowns        | 18402 |\n| rocksdb_stall_l0_file_count_limit_stops            | 3317  |\n| rocksdb_stall_locked_l0_file_count_limit_slowdowns | 18402 |\n| rocksdb_stall_locked_l0_file_count_limit_stops     | 3317  |\n+----------------------------------------------------+-------+"
+        }
+      },
+      {
+        "title": "Raising the triggers moves the wall",
+        "subtitle": "12:06: what helps during the incident, and what does not",
+        "focus": [
+          "l0",
+          "compaction"
+        ],
+        "text": "Raising the triggers would let writes flow for a few minutes, but it does not make compaction any faster: it only moves the wall.\n\nThat is the first idea on the incident call: slow at 200 files, stop at 400. Level 0 would keep growing at the same rate, every scan would seek in hundreds of files, and the stall would come back later, with a far bigger debt to merge.\n\nThe real limit is the rate limiter. Lifting it has a cost too, the one it exists for: compaction at full speed takes disk bandwidth from the reads. The team raises it from 120 to 400 MB/s for the rest of the sale and watches read latency.\n\nWrites resume within a minute, and level 0 is back under 10 files by 12:15.",
+        "facts": [
+          [
+            "Raise the triggers",
+            "bigger pile, slower scans, later stall"
+          ],
+          [
+            "Rate limit",
+            "120 → 400 MB/s for the sale"
+          ],
+          [
+            "Writes resume",
+            "within a minute"
+          ],
+          [
+            "Level 0 under 10 files",
+            "12:15"
+          ]
+        ],
+        "callouts": {
+          "l0": "higher triggers: a bigger pile, not a faster merge",
+          "compaction": "given 400 MB/s for the sale"
+        },
+        "packets": [
+          {
+            "path": [
+              "l0",
+              "compaction"
+            ],
+            "label": "36 level-0 files",
+            "kind": "internal",
+            "info": "Level 0 → compaction: the whole pile, merged at the new limit"
+          },
+          {
+            "path": [
+              "compaction",
+              "levels"
+            ],
+            "label": "merged at 400 MB/s",
+            "kind": "internal",
+            "info": "Compaction → levels: the debt paid down"
+          }
+        ],
+        "artefact": {
+          "title": "mysql   (on db1, 12:06)",
+          "text": "mysql> SET GLOBAL rocksdb_rate_limiter_bytes_per_sec = 419430400;\nQuery OK, 0 rows affected (0.00 sec)"
+        }
+      },
+      {
+        "title": "The fix: compaction sized for the peak",
+        "subtitle": "Capacity, parallelism, and an alert before the wall",
+        "text": "After the sale the team gives compaction capacity for the peak, lets it run in parallel, and adds an alert long before the wall.\n\n**Capacity:** the rate limit goes to 300 MB/s, measured against what the flash can do while it serves reads, and `rocksdb_max_background_jobs` to 8, so flushes never wait behind merges. **Parallelism:** `rocksdb_max_subcompactions=4` splits each large level-0 merge into four parts that run at once.\n\n**A warning before the wall:** an alert at 12 level-0 files and on pending compaction bytes, well before the slowdown at 20. Bulk jobs, such as backfilling old carts, use MyRocks' bulk loading, which writes sorted files straight into the bottom level and skips the memtable and compaction.\n\n**The lesson:** an LSM tree takes a write cheaply and sends the bill to compaction. Size compaction for the peak write rate, not the average.",
+        "facts": [
+          [
+            "Rate limit",
+            "120 → 300 MB/s"
+          ],
+          [
+            "Background jobs",
+            "2 → 8"
+          ],
+          [
+            "Subcompactions",
+            "1 → 4"
+          ],
+          [
+            "Alert",
+            "at 12 level-0 files"
+          ]
+        ],
+        "callouts": {
+          "compaction": "8 jobs, 4 subcompactions, 300 MB/s",
+          "l0": "alert at 12 files, long before 20"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "wal",
+              "memtable"
+            ],
+            "label": "INSERT cart event",
+            "kind": "request",
+            "info": "Shop app → WAL → memtable: at sale rates again"
+          },
+          {
+            "path": [
+              "memtable",
+              "l0"
+            ],
+            "label": "flush: 64 MB",
+            "kind": "internal",
+            "info": "Memtable → level 0: a new file every 2 seconds"
+          },
+          {
+            "path": [
+              "l0",
+              "compaction"
+            ],
+            "label": "level-0 files",
+            "kind": "internal",
+            "info": "Level 0 → compaction: merged in four parallel parts"
+          },
+          {
+            "path": [
+              "compaction",
+              "levels"
+            ],
+            "label": "merged into level 1",
+            "kind": "internal",
+            "info": "Compaction → levels: keeping up with the peak"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/my.cnf.d/rocksdb.cnf   (db1, after the sale)",
+          "text": "[mysqld]\nrocksdb_max_background_jobs=8\nrocksdb_max_subcompactions=4\nrocksdb_rate_limiter_bytes_per_sec=314572800   # 300 MB/s\nrocksdb_flush_log_at_trx_commit=1\nrocksdb_default_cf_options=write_buffer_size=64m"
+        }
+      }
+    ]
+  },
+  {
+    "id": "leveled-or-universal",
+    "title": "Leveled or universal compaction",
+    "level": "expert",
+    "kind": "tradeoff",
+    "summary": "Compaction decides how an LSM tree splits its costs between writes, reads and disk space. Compare leveled and universal compaction on cart_events, and see where a B-tree sits among them.",
+    "overview": {
+      "text": "Every storage engine pays three costs: bytes written per byte of data, reads per query, and disk used per byte of data. The RUM conjecture, which Facebook's MyRocks paper cites, says that making two of them small makes the third larger.\n\nIn an LSM tree the dial is the compaction style. After the flash sale, the shop's team asks whether `cart_events` should leave RocksDB's default, **leveled** compaction, for **universal** compaction, which RocksDB says targets lower write amplification. You follow the numbers they compare.",
+      "facts": [
+        [
+          "Write amplification",
+          "bytes on disk ÷ bytes written"
+        ],
+        [
+          "Read amplification",
+          "disk reads per query"
+        ],
+        [
+          "Space amplification",
+          "bytes on disk ÷ bytes of data"
+        ],
+        [
+          "RocksDB default",
+          "leveled compaction"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Three costs, and compaction sets them",
+        "subtitle": "The definitions in RocksDB's tuning guide",
+        "show": [
+          "app",
+          "wal",
+          "memtable",
+          "l0",
+          "compaction",
+          "levels"
+        ],
+        "focus": [
+          "compaction",
+          "levels"
+        ],
+        "text": "RocksDB's tuning guide defines the three costs. **Write amplification:** bytes written to storage per byte written to the database. **Read amplification:** disk reads per query. **Space amplification:** the size of the database files on disk per byte of data.\n\nAn LSM tree can make any one of them small. Never compact, and writes cost almost nothing, but reads search ever more files and old versions are never removed. Merge everything into one sorted file after every flush, and reads are cheap, but each byte is rewritten again and again.\n\nThe guide's own summary: compaction is the key to changing the trade-off among the three.",
+        "facts": [
+          [
+            "Write amplification",
+            "bytes to storage ÷ bytes to the DB"
+          ],
+          [
+            "Read amplification",
+            "disk reads per query"
+          ],
+          [
+            "Space amplification",
+            "files on disk ÷ data"
+          ]
+        ],
+        "callouts": {
+          "compaction": "decides which cost you pay"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "wal",
+              "memtable"
+            ],
+            "label": "INSERT cart event",
+            "kind": "request",
+            "info": "Shop app → WAL → memtable: a write, cheap now"
+          },
+          {
+            "path": [
+              "app",
+              "memtable",
+              "l0",
+              "levels"
+            ],
+            "label": "SELECT … LIMIT 20",
+            "kind": "request",
+            "info": "Shop app → RocksDB: a scan, as cheap as compaction left it"
+          },
+          {
+            "path": [
+              "levels",
+              "l0",
+              "memtable",
+              "app"
+            ],
+            "label": "20 rows",
+            "kind": "response",
+            "info": "RocksDB → shop app: 20 rows"
+          }
+        ]
+      },
+      {
+        "title": "Leveled: one sorted run per level",
+        "subtitle": "RocksDB's default, measured on cart_events",
+        "focus": [
+          "l0",
+          "compaction",
+          "levels"
+        ],
+        "text": "With **leveled** compaction each level below level 0 is one sorted run, about 10 times the size of the level above.\n\nA level's files do not overlap. When a level outgrows its target, one of its files is merged into the overlapping files of the next level. Reads are cheap: a point lookup checks at most one file per level. With ten-fold growth about 90% of the data sits in the last level, so few old versions take up space. Writes are the cost: a byte is rewritten each time it moves down a level. The tuning guide's example adds up to about 33.\n\nOn `cart_events` the team reads a write amplification of 13.6 from the compaction stats, and about 26 GB on disk for 24 GB of data.",
+        "facts": [
+          [
+            "Sorted runs",
+            "1 per level, plus each L0 file"
+          ],
+          [
+            "Write amplification",
+            "13.6 on cart_events"
+          ],
+          [
+            "Space amplification",
+            "about 1.1"
+          ],
+          [
+            "Point lookup",
+            "at most 1 file per level"
+          ]
+        ],
+        "callouts": {
+          "levels": "one sorted run per level",
+          "compaction": "rewrites data at every level"
+        },
+        "packets": [
+          {
+            "path": [
+              "l0",
+              "compaction"
+            ],
+            "label": "level-0 files",
+            "kind": "internal",
+            "info": "Level 0 → compaction: merged into level 1"
+          },
+          {
+            "path": [
+              "compaction",
+              "levels"
+            ],
+            "label": "level 1 → level 2",
+            "kind": "internal",
+            "info": "Compaction → levels: an overgrown level pushes a file down"
+          }
+        ],
+        "artefact": {
+          "title": "mysql> SHOW ENGINE ROCKSDB STATUS\\G   (compaction stats, trimmed)",
+          "text": "** Compaction Stats [default] **\nLevel    Files   Size(MB)  Score  Write(GB)  W-Amp\n  L0       2/0      117.4    0.5       38.2    1.0\n  L1       4/0      241.8    0.9       91.6    2.4\n  L2      38/0     2397.1    1.0      203.4    9.1\n  L3     371/0    23741.6    0.9      188.0    8.6\n Sum     415/0    26497.9    0.0      521.2   13.6"
+        }
+      },
+      {
+        "title": "Universal: merge whole sorted runs, less often",
+        "subtitle": "compaction_style=kCompactionStyleUniversal",
+        "focus": [
+          "compaction",
+          "levels"
+        ],
+        "text": "**Universal** compaction, RocksDB's tiered style, merges whole sorted runs of similar size, and only now and then, so each byte is rewritten far fewer times.\n\nRocksDB's wiki says it gives \"far better write amplification\", and suggests trying it when leveled compaction cannot keep up with the write rate.\n\nThe team tests it on a copy of `cart_events`, with the sale's writes replayed. Write amplification falls from 13.6 to about 5. The sale's 32 MB/s of new rows would need about 160 MB/s of compaction writes instead of about 430.",
+        "facts": [
+          [
+            "Style",
+            "universal (tiered)"
+          ],
+          [
+            "Write amplification on the copy",
+            "about 5 (leveled: 13.6)"
+          ],
+          [
+            "Compaction writes at 32 MB/s",
+            "about 160 MB/s, not 430"
+          ]
+        ],
+        "callouts": {
+          "compaction": "merges whole runs, and rarely"
+        },
+        "packets": [
+          {
+            "path": [
+              "l0",
+              "compaction"
+            ],
+            "label": "4 runs of similar size",
+            "kind": "internal",
+            "info": "Sorted runs → compaction: merged only when enough similar runs exist"
+          },
+          {
+            "path": [
+              "compaction",
+              "levels"
+            ],
+            "label": "one bigger run",
+            "kind": "internal",
+            "info": "Compaction → disk: one larger sorted run"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/my.cnf.d/rocksdb.cnf   (the test copy of db1)",
+          "text": "[mysqld]\n# every column family on this copy uses universal compaction\nrocksdb_default_cf_options=compaction_style=kCompactionStyleUniversal"
+        }
+      },
+      {
+        "title": "Universal's bill: more runs to read, double disk",
+        "subtitle": "Read and space amplification go up",
+        "focus": [
+          "app",
+          "l0",
+          "levels"
+        ],
+        "text": "The write savings are paid in the other two costs. Universal compaction leaves more sorted runs at any moment, and a scan seeks in every one. On the copy, the cart scan reads 12 to 20 sorted runs where leveled read 7, and its median time doubles.\n\nSpace is the bigger surprise. Older runs keep old versions until they are merged, and a full merge writes a complete new copy before the old one is deleted. RocksDB's wiki warns that the database is then temporarily double its disk space, and says to keep enough free space for it. For a 26 GB table that is easy. For a 2 TB table it means 2 TB of free disk, kept free.",
+        "facts": [
+          [
+            "Sorted runs per scan",
+            "12 to 20 (leveled: 7)"
+          ],
+          [
+            "Cart scan, median",
+            "about twice as slow"
+          ],
+          [
+            "Full merge",
+            "needs room for a whole new copy"
+          ]
+        ],
+        "callouts": {
+          "l0": "more sorted runs: a scan reads each",
+          "levels": "a full merge needs a second copy's space"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "memtable",
+              "l0",
+              "levels"
+            ],
+            "label": "SELECT … LIMIT 20",
+            "kind": "request",
+            "info": "Shop app → RocksDB on the copy: the scan seeks in up to 20 runs"
+          },
+          {
+            "path": [
+              "levels",
+              "l0",
+              "memtable",
+              "app"
+            ],
+            "label": "20 rows (2× slower)",
+            "kind": "response",
+            "info": "RocksDB → shop app: 20 rows, at twice the median time"
+          }
+        ]
+      },
+      {
+        "title": "The B-tree corner",
+        "subtitle": "Few reads, but space and bytes written",
+        "show": [
+          "btree"
+        ],
+        "focus": [
+          "app",
+          "wal",
+          "btree"
+        ],
+        "text": "A B-tree sits in a third corner. Reads are its strength: about 4 pages per scan, whatever was written before, and no compaction competing for the disk. It has no level 0 to pile up.\n\nIt pays in the other two costs. Every small change rewrites a 16 KB page, twice with the doublewrite buffer. Pages split and fill unevenly: InnoDB's manual says random inserts leave them between half and 15/16 full. Facebook measured 25 to 30% of InnoDB's page space wasted this way in its user database, one reason it moved that database to MyRocks.\n\nFor a read-heavy table whose data fits in memory the B-tree is usually the better engine: Facebook's MyRocks paper says MyRocks was hardly better than InnoDB there.",
+        "facts": [
+          [
+            "Scan",
+            "about 4 pages"
+          ],
+          [
+            "Each small write",
+            "a 16 KB page, written twice"
+          ],
+          [
+            "Wasted page space",
+            "25 to 30% (Facebook's UDB)"
+          ]
+        ],
+        "callouts": {
+          "btree": "4 pages per read; pages half to 15/16 full"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "btree"
+            ],
+            "label": "SELECT … cart 88412",
+            "kind": "request",
+            "info": "Shop app → InnoDB: the cart scan"
+          },
+          {
+            "path": [
+              "btree",
+              "app"
+            ],
+            "label": "20 rows · 4 pages",
+            "kind": "response",
+            "info": "InnoDB → shop app: 20 rows from about 4 pages"
+          },
+          {
+            "path": [
+              "app",
+              "wal",
+              "btree"
+            ],
+            "label": "INSERT cart event",
+            "kind": "request",
+            "info": "Shop app → redo log → leaf page: a small change, a whole page dirtied"
+          }
+        ]
+      },
+      {
+        "title": "The choice, table by table",
+        "subtitle": "What the team decides for each table on db1",
+        "focus": [
+          "compaction",
+          "levels",
+          "btree"
+        ],
+        "text": "The team keeps **leveled** compaction for `cart_events`, because the cart page reads it on every visit.\n\nThere scan time matters more than bytes written, and the flash sale is solved by giving compaction capacity for the peak. Universal would have cut write amplification to a third, at the price of slower scans and merges that need double the space. They choose **universal** for `cart_events_log`, written far more than it is read and read back in bulk once a night. In MyRocks the compaction style belongs to a column family, so that table gets its own. And `orders`, read constantly and updated rarely, stays in **InnoDB**.\n\nOne MySQL server runs all three choices.",
+        "facts": [
+          [
+            "cart_events",
+            "RocksDB, leveled"
+          ],
+          [
+            "cart_events_log",
+            "RocksDB, universal"
+          ],
+          [
+            "orders",
+            "InnoDB B-tree"
+          ]
+        ],
+        "callouts": {
+          "levels": "cart_events: leveled, sized for the peak",
+          "btree": "orders: read-heavy, stays in InnoDB"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "wal",
+              "memtable"
+            ],
+            "label": "INSERT cart event",
+            "kind": "request",
+            "info": "Shop app → MyRocks: cart_events, leveled"
+          },
+          {
+            "path": [
+              "app",
+              "btree"
+            ],
+            "label": "SELECT order 6117",
+            "kind": "request",
+            "info": "Shop app → InnoDB: orders, a B-tree"
+          }
+        ],
+        "artefact": {
+          "title": "mysql   (on db1)",
+          "text": "mysql> SELECT table_name, engine FROM information_schema.tables\n    ->  WHERE table_schema = 'shop'\n    ->    AND table_name IN ('cart_events', 'cart_events_log', 'orders');\n+-----------------+---------+\n| TABLE_NAME      | ENGINE  |\n+-----------------+---------+\n| cart_events     | ROCKSDB |\n| cart_events_log | ROCKSDB |\n| orders          | InnoDB  |\n+-----------------+---------+"
+        }
+      },
+      {
+        "title": "Measure, then choose",
+        "subtitle": "Three numbers to read before picking an engine",
+        "text": "No engine wins all three costs. A B-tree reads cheaply and pays for small writes. Leveled LSM writes more cheaply and reads a little worse. Universal LSM writes most cheaply and pays in reads and disk space.\n\nSo measure the table before choosing: write amplification and stall time from `SHOW ENGINE ROCKSDB STATUS`, the sorted runs a typical query touches, and the free disk a full merge would need. For InnoDB, watch bytes written per row changed, and how full the pages are.\n\n**The rule:** choose the engine and the compaction style per table, by the shape of its reads and writes, and size compaction for the peak.",
+        "facts": [
+          [
+            "B-tree",
+            "cheap reads, costly small writes"
+          ],
+          [
+            "Leveled LSM",
+            "cheaper writes, more files per read"
+          ],
+          [
+            "Universal LSM",
+            "cheapest writes, more reads and disk"
+          ]
+        ],
+        "callouts": {
+          "compaction": "the dial between the three costs",
+          "btree": "the read-cheap corner"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "memtable",
+              "l0",
+              "levels"
+            ],
+            "label": "SELECT … LIMIT 20",
+            "kind": "request",
+            "info": "Shop app → RocksDB: the scan whose sorted runs you count"
+          },
+          {
+            "path": [
+              "levels",
+              "l0",
+              "memtable",
+              "app"
+            ],
+            "label": "20 rows",
+            "kind": "response",
+            "info": "RocksDB → shop app: 20 rows"
+          }
+        ],
+        "artefact": {
+          "title": "mysql> SHOW ENGINE ROCKSDB STATUS\\G   (DB stats, trimmed)",
+          "text": "** DB Stats **\nUptime(secs): 86400.0 total, 60.0 interval\nCumulative writes: 412M writes, 412M keys, 98M commit groups, 4.2 writes\n    per commit group, ingest: 401.27 GB, 4.75 MB/s\nCumulative stall: 00:04:12.418 H:M:S, 0.3 percent"
+        }
+      }
+    ]
+  }
+]

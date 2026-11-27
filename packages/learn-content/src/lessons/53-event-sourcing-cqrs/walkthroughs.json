@@ -1,0 +1,1113 @@
+[
+ {
+  "id": "one-checkout",
+  "title": "One checkout, from command to view",
+  "level": "associate",
+  "kind": "normal",
+  "summary": "Follow one kettle reservation: the command, the load from a snapshot, the append with an expected version, the projector, and the page that reads it back.",
+  "overview": {
+   "text": "It is 14:05 on a Tuesday at shop.example.com. A shopper checks out a kettle, and two kettles are left. The stock service does not keep a stock number anywhere: it keeps the kettle's stream of events in EventStoreDB, and two read models built from them.\n\nFollow one checkout from the click to the moment the page shows the new stock, and see which part knows what, and when.",
+   "facts": [
+    [
+     "Stream",
+     "stock-kettle-42, 1,108 events"
+    ],
+    [
+     "Last snapshot",
+     "at revision 1100"
+    ],
+    [
+     "Read models",
+     "PostgreSQL stock_levels, Elasticsearch products"
+    ],
+    [
+     "Projection lag",
+     "about 1 s on the stage"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "A shopper sends a command",
+    "subtitle": "ReserveStock: a request that may still be refused",
+    "show": [
+     "shoppers",
+     "cmd",
+     "store",
+     "proj",
+     "pg",
+     "es",
+     "query"
+    ],
+    "focus": [
+     "shoppers",
+     "cmd"
+    ],
+    "text": "The checkout page posts to the stock service. The body is a **command**: reserve one kettle for order 9142. It is written in the imperative because it is a request, and the handler may still say no.\n\nThe command goes to the write side only. The read side, the query API and its two views, plays no part until the event exists.",
+    "facts": [
+     [
+      "Command",
+      "ReserveStock"
+     ],
+     [
+      "Product",
+      "kettle-42"
+     ],
+     [
+      "Order",
+      "9142"
+     ]
+    ],
+    "callouts": {
+     "cmd": "write side: takes commands, appends events"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "cmd"
+      ],
+      "label": "ReserveStock kettle-42",
+      "kind": "request",
+      "info": "Shopper to command handler: reserve one kettle for order 9142"
+     }
+    ],
+    "artefact": {
+     "title": "The request",
+     "text": "POST /stock/kettle-42/reservations HTTP/1.1\nHost: shop.example.com\nContent-Type: application/json\n\n{ \"orderId\": 9142, \"qty\": 1 }"
+    }
+   },
+   {
+    "title": "Load: the snapshot, then 7 events",
+    "subtitle": "The state is rebuilt, not looked up",
+    "focus": [
+     "cmd",
+     "store"
+    ],
+    "text": "To decide, the handler needs the kettle's current stock, and the only place it exists is the stream. It reads the latest snapshot, saved at revision 1100, then only the seven events after it.\n\nReplayed in order, a few reservations and a delivery, they leave 2 kettles at revision 1107. The handler did not look a number up: it worked it out from what happened, as it does for every command.",
+    "facts": [
+     [
+      "Snapshot",
+      "revision 1100, 3 available"
+     ],
+     [
+      "Events replayed",
+      "7, not 1,108"
+     ],
+     [
+      "State",
+      "2 available at revision 1107"
+     ]
+    ],
+    "callouts": {
+     "store": "keeps every event, changes none"
+    },
+    "packets": [
+     {
+      "path": [
+       "cmd",
+       "store"
+      ],
+      "label": "read from 1101",
+      "kind": "request",
+      "info": "Handler to EventStoreDB: the events of stock-kettle-42 after the snapshot"
+     },
+     {
+      "path": [
+       "store",
+       "cmd"
+      ],
+      "label": "7 events",
+      "kind": "response",
+      "info": "EventStoreDB to handler: revisions 1101 to 1107"
+     }
+    ],
+    "artefact": {
+     "title": "stock-service log",
+     "text": "14:05:01.204 load stock-kettle-42 snapshot=1100 replayed=7 took=0.6ms\n14:05:01.204 state available=2 revision=1107"
+    }
+   },
+   {
+    "title": "Decide, and append expecting 1107",
+    "subtitle": "One new event, only if nobody got there first",
+    "focus": [
+     "cmd",
+     "store"
+    ],
+    "text": "Two kettles are left, so the answer is yes. The handler appends one **event**, `StockReserved`, in the past tense because it has now happened, with `streamState: 1107`.\n\nEventStoreDB checks that the stream is still at 1107 and writes the event as revision 1108, at position 34112 of `$all`. Had another handler appended first, the append would have been refused with WrongExpectedVersion and this handler would reload and decide again.",
+    "facts": [
+     [
+      "Event",
+      "StockReserved, revision 1108"
+     ],
+     [
+      "Expected version",
+      "1107"
+     ],
+     [
+      "Position in $all",
+      "34112"
+     ]
+    ],
+    "callouts": {
+     "cmd": "appends with streamState 1107"
+    },
+    "packets": [
+     {
+      "path": [
+       "cmd",
+       "store"
+      ],
+      "label": "StockReserved, expect 1107",
+      "kind": "request",
+      "info": "Handler to EventStoreDB: append, only if the stream is still at 1107"
+     },
+     {
+      "path": [
+       "store",
+       "cmd"
+      ],
+      "label": "ok · 1108 · @34112",
+      "kind": "response",
+      "info": "EventStoreDB to handler: written as 1108 at position 34112"
+     }
+    ],
+    "artefact": {
+     "title": "The event as stored",
+     "text": "stream:   stock-kettle-42\nrevision: 1108\nposition: 34112\ntype:     StockReserved\ndata:     { \"sku\": \"kettle-42\", \"qty\": 1, \"orderId\": 9142 }\nmetadata: { \"schema\": 2, \"by\": \"stock-service\" }"
+    }
+   },
+   {
+    "title": "The checkout is done",
+    "subtitle": "201 as soon as the event is stored",
+    "focus": [
+     "shoppers",
+     "cmd",
+     "store"
+    ],
+    "text": "The handler answers `201 Created`. Nothing else had to be written first: no stock row, no search document. The event is the only write, so there is no dual write to get wrong (see Outbox and change data capture).\n\nThe answer includes the revision and the position of the new event. They let the page ask for a view that is at least that new, as the third example shows.",
+    "facts": [
+     [
+      "Answer",
+      "201 Created"
+     ],
+     [
+      "Writes in the request",
+      "one append"
+     ],
+     [
+      "Time on the stage",
+      "about 1 s"
+     ]
+    ],
+    "packets": [
+     {
+      "path": [
+       "cmd",
+       "shoppers"
+      ],
+      "label": "201 Created",
+      "kind": "response",
+      "info": "Handler to shopper: the kettle is reserved"
+     }
+    ],
+    "artefact": {
+     "title": "The response",
+     "text": "HTTP/1.1 201 Created\nContent-Type: application/json\n\n{ \"sku\": \"kettle-42\", \"revision\": 1108, \"position\": 34112 }"
+    }
+   },
+   {
+    "title": "The projector applies event 34112",
+    "subtitle": "Two read models, each from its own checkpoint",
+    "focus": [
+     "store",
+     "proj",
+     "pg",
+     "es"
+    ],
+    "text": "The projector's subscription to `$all` delivers the new event, about a second after it was written on the stage, in milliseconds in a real system.\n\nFor `stock_levels` it updates the kettle's row from 2 to 1 and moves its checkpoint to 34112 in the same PostgreSQL transaction. For the search view it rewrites the kettle's document in the `products` index. Each read model has its own shape and its own checkpoint.",
+    "facts": [
+     [
+      "stock_levels",
+      "kettle-42: 2 to 1"
+     ],
+     [
+      "Checkpoint",
+      "34111 to 34112"
+     ],
+     [
+      "Search view",
+      "document kettle-42 updated"
+     ]
+    ],
+    "callouts": {
+     "proj": "follows $all, writes both views",
+     "pg": "row and checkpoint in one commit"
+    },
+    "packets": [
+     {
+      "path": [
+       "store",
+       "proj"
+      ],
+      "label": "StockReserved @34112",
+      "kind": "internal",
+      "info": "EventStoreDB to projector: the new event, through the subscription"
+     },
+     {
+      "path": [
+       "proj",
+       "pg"
+      ],
+      "label": "UPDATE stock_levels",
+      "kind": "internal",
+      "info": "Projector to PostgreSQL: kettle-42 now 1, checkpoint 34112"
+     },
+     {
+      "path": [
+       "proj",
+       "es"
+      ],
+      "label": "_bulk kettle-42",
+      "kind": "internal",
+      "info": "Projector to Elasticsearch: the kettle's document, still in stock"
+     }
+    ],
+    "artefact": {
+     "title": "psql",
+     "text": "readmodels=> SELECT sku, available FROM stock_levels\n             WHERE sku = 'kettle-42';\n    sku    | available\n-----------+-----------\n kettle-42 |         1\n(1 row)"
+    }
+   },
+   {
+    "title": "The page reads its own checkout",
+    "subtitle": "From the read model, never from the event store",
+    "focus": [
+     "shoppers",
+     "query",
+     "pg"
+    ],
+    "text": "The order page asks the query API for the kettle. The query API reads one row of `stock_levels`: no replay, no event store. It is fast because the read model is already in the shape the page needs.\n\nThe read arrives after the projector has applied 34112, so it shows 1 left. Had it come a moment earlier it would have shown 2: a stale read, which experiment 4 makes happen on purpose.",
+    "facts": [
+     [
+      "Query",
+      "GET /products/kettle-42"
+     ],
+     [
+      "Read from",
+      "stock_levels"
+     ],
+     [
+      "Answer",
+      "1 available"
+     ]
+    ],
+    "callouts": {
+     "query": "reads views only"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "query"
+      ],
+      "label": "GET /products/kettle-42",
+      "kind": "request",
+      "info": "Shopper to query API: show the kettle"
+     },
+     {
+      "path": [
+       "query",
+       "pg"
+      ],
+      "label": "SELECT available",
+      "kind": "request",
+      "info": "Query API to PostgreSQL: the kettle's row"
+     },
+     {
+      "path": [
+       "pg",
+       "query",
+       "shoppers"
+      ],
+      "label": "200 · 1 available",
+      "kind": "response",
+      "info": "The answer, from the read model"
+     }
+    ],
+    "artefact": {
+     "title": "The response",
+     "text": "HTTP/1.1 200 OK\nContent-Type: application/json\n\n{ \"sku\": \"kettle-42\", \"available\": 1, \"asOf\": 34112 }"
+    }
+   },
+   {
+    "title": "What now exists, and where",
+    "subtitle": "One fact in the store, two copies in the views",
+    "text": "The event store gained one event and changed nothing else. The two views changed, but they are copies: drop either and it can be built again from `$all`, which experiment 5 does.\n\nThe kettle's history is complete: every reservation with its order, every delivery, in order. Asked why the kettle sold out at 14:05, the shop can answer from the stream alone.",
+    "facts": [
+     [
+      "Source of truth",
+      "the stream stock-kettle-42"
+     ],
+     [
+      "Derived",
+      "stock_levels, products index"
+     ],
+     [
+      "Overwritten",
+      "nothing in the event store"
+     ]
+    ],
+    "artefact": {
+     "title": "Reading the stream",
+     "text": "$ curl -s 'http://eventstore:2113/streams/stock-kettle-42/head/backward/2\n    ?embed=body' -H 'Accept: application/vnd.eventstore.atom+json'\n  { \"eventNumber\": 1108, \"eventType\": \"StockReserved\", ... }\n  { \"eventNumber\": 1107, \"eventType\": \"StockReserved\", ... }"
+    },
+    "callouts": {
+     "store": "the history, complete and unchanged"
+    }
+   }
+  ]
+ },
+ {
+  "id": "renamed-field-stops-projector",
+  "title": "A renamed field stops the projector",
+  "level": "professional",
+  "kind": "failure",
+  "summary": "A deploy renames qty to quantity in StockReserved. The projector crashes on the first new event, again and again, and the views freeze for 41 minutes while checkouts carry on.",
+  "overview": {
+   "text": "On a Monday at 10:02 the stock service ships a tidy-up: the field `qty` in `StockReserved` becomes `quantity`. Its own tests pass, because the handler reads its own events with the new name.\n\nThe projector was not part of the change. Follow what happens to it, to the two views and to shoppers, why nothing is lost, and the rule that would have prevented it.",
+   "facts": [
+    [
+     "Change",
+     "qty renamed to quantity"
+    ],
+    [
+     "First bad event",
+     "position 51877"
+    ],
+    [
+     "Views frozen",
+     "41 minutes"
+    ],
+    [
+     "Events lost",
+     "none"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "10:02: the deploy renames a field",
+    "subtitle": "A change to an event is a change to a contract",
+    "show": [
+     "shoppers",
+     "cmd",
+     "store",
+     "proj",
+     "pg",
+     "es",
+     "query"
+    ],
+    "focus": [
+     "cmd",
+     "store"
+    ],
+    "text": "Events are read by code the writer does not own: projectors now, and others in years to come. Renaming a field breaks every one of them.\n\nThe handler starts writing `StockReserved` with `quantity`. The events from before 10:02 still say `qty`, and always will, because the store never rewrites anything. So the stream now holds two shapes of the same event.",
+    "facts": [
+     [
+      "Before",
+      "{ sku, qty }"
+     ],
+     [
+      "After",
+      "{ sku, quantity }"
+     ],
+     [
+      "Old events rewritten",
+      "none: they never are"
+     ]
+    ],
+    "callouts": {
+     "store": "now holds both shapes"
+    },
+    "packets": [
+     {
+      "path": [
+       "cmd",
+       "store"
+      ],
+      "label": "StockReserved {quantity}",
+      "kind": "request",
+      "info": "Handler to EventStoreDB: the first event in the new shape"
+     }
+    ],
+    "artefact": {
+     "title": "git show 4e1c9a0 -- src/events.ts",
+     "text": "   export type StockReserved = {\n     sku: string\n-    qty: number\n+    quantity: number\n     orderId: number\n   }"
+    }
+   },
+   {
+    "title": "The projector meets event 51877",
+    "subtitle": "event.data.qty is undefined, and PostgreSQL refuses",
+    "focus": [
+     "store",
+     "proj",
+     "pg"
+    ],
+    "down": [
+     "proj"
+    ],
+    "text": "The projector reads the new event and works out `-event.data.qty`, which is `NaN` because there is no `qty`. PostgreSQL refuses to add `NaN` to an integer column, the transaction rolls back, and the projector process exits.\n\nThe rollback is the good news: the row and the checkpoint stay together, at 51876. Nothing half-applied is left behind.",
+    "facts": [
+     [
+      "Position",
+      "51877"
+     ],
+     [
+      "Error",
+      "invalid input syntax for type integer"
+     ],
+     [
+      "Checkpoint",
+      "stays at 51876"
+     ]
+    ],
+    "callouts": {
+     "proj": "exits on the same event every time"
+    },
+    "packets": [
+     {
+      "path": [
+       "store",
+       "proj"
+      ],
+      "label": "StockReserved @51877",
+      "kind": "internal",
+      "info": "EventStoreDB to projector: the first event with quantity"
+     },
+     {
+      "path": [
+       "proj",
+       "pg"
+      ],
+      "label": "available + NaN",
+      "kind": "error",
+      "info": "Projector to PostgreSQL: refused, the transaction rolls back"
+     }
+    ],
+    "artefact": {
+     "title": "projector log",
+     "text": "10:02:14.881 stock_levels apply 51877 StockReserved kettle-42\n10:02:14.884 error: invalid input syntax for type integer: \"NaN\"\n    at stock-levels.ts:14\n10:02:14.890 process exited with code 1"
+    }
+   },
+   {
+    "title": "Restart, same event, same crash",
+    "subtitle": "A poison event: the checkpoint brings it back each time",
+    "focus": [
+     "proj"
+    ],
+    "down": [
+     "proj"
+    ],
+    "text": "Kubernetes restarts the projector. It resumes after its checkpoint, 51876, which is exactly right, and gets event 51877 again. It crashes again. The waits between restarts grow, and the pod sits in `CrashLoopBackOff`.\n\nSkipping the event would be worse: the stock view would then be wrong for ever, silently. A projector must stop on an event it cannot read.",
+    "facts": [
+     [
+      "Restarts",
+      "9 in 41 minutes"
+     ],
+     [
+      "Resumes after",
+      "51876, each time"
+     ],
+     [
+      "Skipping it",
+      "a view wrong for good"
+     ]
+    ],
+    "badges": {
+     "proj": "CrashLoopBackOff"
+    },
+    "artefact": {
+     "title": "kubectl get pods -l app=projector",
+     "text": "NAME                         READY   STATUS             RESTARTS   AGE\nprojector-6d8b7c9f4-k2xwq    0/1     CrashLoopBackOff   9          41m"
+    }
+   },
+   {
+    "title": "Checkouts carry on, the views freeze",
+    "subtitle": "The write side never waits for the read side",
+    "focus": [
+     "shoppers",
+     "cmd",
+     "store",
+     "pg",
+     "es"
+    ],
+    "down": [
+     "proj"
+    ],
+    "text": "Shoppers keep checking out. Each command is loaded from the stream, which is correct, and appended, so stock is never oversold. The write side does not know or care that the projector is down.\n\nThe two views stop at 51876. Over 41 minutes about 2,460 events pile up behind them. The kettle sells out at 10:20, but `stock_levels` and the search index still say 3 in stock.",
+    "facts": [
+     [
+      "Write side",
+      "correct the whole time"
+     ],
+     [
+      "Events behind",
+      "about 2,460"
+     ],
+     [
+      "Read side",
+      "frozen at 10:02"
+     ]
+    ],
+    "badges": {
+     "pg": "41 min behind",
+     "es": "41 min behind"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "cmd"
+      ],
+      "label": "ReserveStock kettle-42",
+      "kind": "request",
+      "info": "A checkout at 10:20"
+     },
+     {
+      "path": [
+       "cmd",
+       "store"
+      ],
+      "label": "StockReserved",
+      "kind": "request",
+      "info": "Appended, with the expected version: correct"
+     },
+     {
+      "path": [
+       "cmd",
+       "shoppers"
+      ],
+      "label": "201 Created",
+      "kind": "response",
+      "info": "The shopper gets the kettle"
+     }
+    ],
+    "artefact": {
+     "title": "psql",
+     "text": "readmodels=> SELECT name, position FROM projection_checkpoints;\n     name     | position\n--------------+----------\n stock_levels |    51876\n products_v1  |    51876\n(2 rows)"
+    }
+   },
+   {
+    "title": "In stock on the page, sold out at checkout",
+    "subtitle": "The complaints that found the bug",
+    "focus": [
+     "shoppers",
+     "query",
+     "es",
+     "cmd"
+    ],
+    "text": "Search, built from the frozen view, shows the kettle in stock. The shopper adds it and checks out, and the write side, which reads the stream, correctly says sold out.\n\nThat contradiction is the first thing anyone notices, through customer complaints at 10:39. An alert on projection lag, the age of the oldest unapplied event, would have fired at 10:03.",
+    "facts": [
+     [
+      "Search says",
+      "kettle in stock"
+     ],
+     [
+      "Checkout says",
+      "409 sold out"
+     ],
+     [
+      "Alert that was missing",
+      "projection lag over 60 s"
+     ]
+    ],
+    "callouts": {
+     "es": "frozen at 10:02: in stock",
+     "cmd": "reads the stream: sold out"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "query"
+      ],
+      "label": "GET /search?q=kettle",
+      "kind": "request",
+      "info": "A shopper searches for kettles"
+     },
+     {
+      "path": [
+       "query",
+       "es"
+      ],
+      "label": "search products",
+      "kind": "request",
+      "info": "The query API asks the frozen search view"
+     },
+     {
+      "path": [
+       "es",
+       "query",
+       "shoppers"
+      ],
+      "label": "kettle-42 in stock",
+      "kind": "response",
+      "info": "Out of date by 19 minutes"
+     },
+     {
+      "path": [
+       "shoppers",
+       "cmd"
+      ],
+      "label": "ReserveStock kettle-42",
+      "kind": "request",
+      "info": "The shopper tries to buy it"
+     },
+     {
+      "path": [
+       "cmd",
+       "shoppers"
+      ],
+      "label": "409 sold out",
+      "kind": "response",
+      "info": "The write side knows better"
+     }
+    ]
+   },
+   {
+    "title": "The fix: an upcaster, then restart",
+    "subtitle": "Read both shapes; never rename again",
+    "focus": [
+     "proj"
+    ],
+    "text": "The team adds an upcaster to the projector: an event with `quantity` and no `qty` is read as one with `qty`. Old and new events now look the same to the code that applies them.\n\nThe real lesson goes in the team's rules: events are a public contract. Add fields, never rename or remove them, mark the schema version in the metadata, and ship readers before writers.",
+    "facts": [
+     [
+      "Fix",
+      "upcaster in the projector"
+     ],
+     [
+      "Rule",
+      "add fields, never rename"
+     ],
+     [
+      "Deploy order",
+      "readers first, then writers"
+     ]
+    ],
+    "callouts": {
+     "proj": "upcasts quantity to qty"
+    },
+    "artefact": {
+     "title": "projector/upcast.ts",
+     "text": "// StockReserved written 10:02 to 10:51 used `quantity`\nif (e.type === 'StockReserved' && e.data.qty === undefined) {\n  e.data = { ...e.data, qty: e.data.quantity }\n}"
+    }
+   },
+   {
+    "title": "Catching up from the checkpoint",
+    "subtitle": "2,460 events in a few seconds, and nothing lost",
+    "text": "The new projector resumes after 51876 and applies the 2,460 waiting events as fast as PostgreSQL takes them, a few seconds. The views jump from 10:02 to now.\n\nNo event was lost and no stock was oversold, because the events, the source of truth, were never at risk. Only the copies were late. That is the safety of event sourcing, and the reason to watch projection lag.",
+    "facts": [
+     [
+      "Applied",
+      "2,460 events"
+     ],
+     [
+      "Catch-up time",
+      "about 6 s"
+     ],
+     [
+      "Events lost",
+      "none"
+     ]
+    ],
+    "callouts": {
+     "pg": "back to the head of $all"
+    },
+    "packets": [
+     {
+      "path": [
+       "store",
+       "proj"
+      ],
+      "label": "51877 to 54336",
+      "kind": "internal",
+      "info": "EventStoreDB to projector: everything after the checkpoint"
+     },
+     {
+      "path": [
+       "proj",
+       "pg"
+      ],
+      "label": "UPDATE stock_levels",
+      "kind": "internal",
+      "info": "Applied in order, with the checkpoint"
+     },
+     {
+      "path": [
+       "proj",
+       "es"
+      ],
+      "label": "_bulk",
+      "kind": "internal",
+      "info": "The search view catches up too"
+     }
+    ],
+    "artefact": {
+     "title": "projector log",
+     "text": "10:51:30.117 stock_levels resuming after 51876\n10:51:36.402 stock_levels caught up at 54336 (2460 events in 6.3 s)\n10:51:36.405 products_v1 caught up at 54336"
+    }
+   }
+  ]
+ },
+ {
+  "id": "read-your-own-checkout",
+  "title": "Showing shoppers their own checkout",
+  "level": "professional",
+  "kind": "tradeoff",
+  "summary": "The views lag by up to a second, so a shopper can see stock from before their own checkout. Three ways to fix that page, and what each costs.",
+  "overview": {
+   "text": "After launch, a few shoppers a day write in: they bought the last kettle and the order page still said 1 left. Nothing is broken. The page read `stock_levels` before the projector had applied their event.\n\nThere are three common answers to read-your-own-writes in CQRS. Each is right for some pages and wrong for others.",
+   "facts": [
+    [
+     "Projection lag",
+     "p50 40 ms, p99 800 ms"
+    ],
+    [
+     "Pages affected",
+     "order confirmation, basket"
+    ],
+    [
+     "Options",
+     "return the state, wait, or say so"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "The complaint: it still says 1 left",
+    "subtitle": "The page beat the projector to the view",
+    "show": [
+     "shoppers",
+     "cmd",
+     "store",
+     "proj",
+     "pg",
+     "es",
+     "query"
+    ],
+    "focus": [
+     "shoppers",
+     "query",
+     "pg"
+    ],
+    "text": "The append was done at position 34112. The page read `stock_levels` 300 ms later, while its checkpoint was still at 34111, because the projector was busy with a burst of other events.\n\nThe view was right about the past, only not yet about the shopper's own action, the one thing they are sure of. That is what makes a stale read feel like a bug.",
+    "facts": [
+     [
+      "Append at",
+      "position 34112"
+     ],
+     [
+      "View checkpoint",
+      "34111"
+     ],
+     [
+      "Page showed",
+      "1 available, really 0"
+     ]
+    ],
+    "badges": {
+     "pg": "checkpoint 34111"
+    },
+    "callouts": {
+     "query": "an honest answer, just too early"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "query"
+      ],
+      "label": "GET /products/kettle-42",
+      "kind": "request",
+      "info": "The confirmation page asks for the kettle"
+     },
+     {
+      "path": [
+       "query",
+       "pg"
+      ],
+      "label": "SELECT available",
+      "kind": "request",
+      "info": "From the stock view, one event behind"
+     },
+     {
+      "path": [
+       "pg",
+       "query",
+       "shoppers"
+      ],
+      "label": "1 available",
+      "kind": "response",
+      "info": "The stock before the shopper's own checkout"
+     }
+    ],
+    "artefact": {
+     "title": "query-api log",
+     "text": "14:05:02.511 GET /products/kettle-42 200 3ms view=stock_levels@34111"
+    }
+   },
+   {
+    "title": "Option 1: the command returns the state",
+    "subtitle": "The handler already knows the new stock",
+    "focus": [
+     "shoppers",
+     "cmd",
+     "store"
+    ],
+    "text": "The handler has just replayed the stream and appended, so it knows that 0 are left. It can put that in the `201` answer, and the confirmation page shows it without reading any view.\n\nIt costs nothing and is exact, but only for the page that sent the command. The basket in another tab, or a page loaded a second later, still reads the view.",
+    "facts": [
+     [
+      "Extra cost",
+      "none"
+     ],
+     [
+      "Exact for",
+      "the page that sent the command"
+     ],
+     [
+      "Not for",
+      "other pages and tabs"
+     ]
+    ],
+    "callouts": {
+     "cmd": "returns available: 0 with the 201"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "cmd"
+      ],
+      "label": "ReserveStock kettle-42",
+      "kind": "request",
+      "info": "The checkout"
+     },
+     {
+      "path": [
+       "cmd",
+       "store"
+      ],
+      "label": "StockReserved, expect 1107",
+      "kind": "request",
+      "info": "Appended as 1108"
+     },
+     {
+      "path": [
+       "cmd",
+       "shoppers"
+      ],
+      "label": "201 · available 0",
+      "kind": "response",
+      "info": "The new state, straight from the write side"
+     }
+    ],
+    "artefact": {
+     "title": "The 201 answer",
+     "text": "HTTP/1.1 201 Created\n\n{ \"sku\": \"kettle-42\", \"available\": 0,\n  \"revision\": 1108, \"position\": 34112 }"
+    }
+   },
+   {
+    "title": "Option 2: wait for the checkpoint",
+    "subtitle": "Ask for a view at least as new as your write",
+    "focus": [
+     "shoppers",
+     "query",
+     "pg"
+    ],
+    "text": "The page passes the position it got back, `?after=34112`. The query API checks the view's checkpoint and, if it is behind, waits and checks again every 20 ms, up to 2 seconds, before reading.\n\nEvery page can use it, and the answer is never older than the shopper's own write. The cost is a slower answer while the projector is behind, and a choice to make when it times out.",
+    "facts": [
+     [
+      "Waits",
+      "until checkpoint is 34112 or more"
+     ],
+     [
+      "Polls",
+      "every 20 ms"
+     ],
+     [
+      "Gives up after",
+      "2 s, then answers with a warning"
+     ]
+    ],
+    "callouts": {
+     "query": "waits until the view has 34112"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "query"
+      ],
+      "label": "GET ...?after=34112",
+      "kind": "request",
+      "info": "The page names the position of its own write"
+     },
+     {
+      "path": [
+       "query",
+       "pg"
+      ],
+      "label": "checkpoint?",
+      "kind": "request",
+      "info": "Is stock_levels at 34112 yet?"
+     },
+     {
+      "path": [
+       "pg",
+       "query"
+      ],
+      "label": "34111",
+      "kind": "response",
+      "info": "Not yet: wait 20 ms"
+     },
+     {
+      "path": [
+       "query",
+       "pg"
+      ],
+      "label": "checkpoint?",
+      "kind": "request",
+      "info": "Ask again, 20 ms later"
+     },
+     {
+      "path": [
+       "pg",
+       "query",
+       "shoppers"
+      ],
+      "label": "34112 · 0 available",
+      "kind": "response",
+      "info": "Now the read reflects the checkout"
+     }
+    ],
+    "artefact": {
+     "title": "query-api/after.sql",
+     "text": "SELECT position >= $1 AS ready\n  FROM projection_checkpoints\n WHERE name = 'stock_levels';"
+    }
+   },
+   {
+    "title": "Option 3: accept the lag, and say so",
+    "subtitle": "Some pages do not need to be exact",
+    "focus": [
+     "shoppers",
+     "query",
+     "es"
+    ],
+    "text": "Search results and category pages are read by people who did not just change anything. A second of lag there is invisible, and making every search wait for a checkpoint would slow the whole site for nothing.\n\nWhere a page might show the user's own change late, it can say so: Reserved, stock updating. Cheap, honest, and enough for most screens.",
+    "facts": [
+     [
+      "Cost",
+      "none"
+     ],
+     [
+      "Right for",
+      "search, category pages"
+     ],
+     [
+      "Wrong for",
+      "the page right after a checkout"
+     ]
+    ],
+    "callouts": {
+     "es": "a second behind: nobody can tell"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "query"
+      ],
+      "label": "GET /search?q=kettle",
+      "kind": "request",
+      "info": "Someone else searches"
+     },
+     {
+      "path": [
+       "query",
+       "es"
+      ],
+      "label": "search products",
+      "kind": "request",
+      "info": "From the search view, whatever its checkpoint"
+     },
+     {
+      "path": [
+       "es",
+       "query",
+       "shoppers"
+      ],
+      "label": "results",
+      "kind": "response",
+      "info": "Possibly a second old, and that is fine"
+     }
+    ]
+   },
+   {
+    "title": "What each choice costs",
+    "subtitle": "Exactness, speed and reach pull in different ways",
+    "text": "Returning the state is free and exact but helps one page. Waiting for the checkpoint works on any page but makes reads slower exactly when the system is busy. Accepting the lag costs nothing and suits pages that show other people's changes.\n\nReading the event store from the query API would also be exact, but it puts read load on the write side and brings back the replay that CQRS took away.",
+    "facts": [
+     [
+      "Return the state",
+      "free, one page"
+     ],
+     [
+      "Wait for checkpoint",
+      "any page, slower under load"
+     ],
+     [
+      "Accept the lag",
+      "free, not for own writes"
+     ]
+    ],
+    "artefact": {
+     "title": "Summary",
+     "text": "option              exact  any page  extra latency\nreturn the state    yes    no        none\nwait for 34112      yes    yes       up to the lag\naccept, say so      no     yes       none"
+    }
+   },
+   {
+    "title": "The shop's choice: all three",
+    "subtitle": "One rule per page, written down",
+    "focus": [
+     "shoppers",
+     "cmd",
+     "query"
+    ],
+    "text": "The confirmation page shows the state returned by the command. The basket and My orders pass `after=` with a 2-second cap. Search and category pages accept the lag.\n\nThe complaints stop, search stays as fast as before, and the team adds an alert on projection lag above 5 seconds, because every option gets worse when the projector falls behind.",
+    "facts": [
+     [
+      "Confirmation page",
+      "state from the 201"
+     ],
+     [
+      "Basket, My orders",
+      "wait for checkpoint, 2 s cap"
+     ],
+     [
+      "Search",
+      "accept the lag"
+     ]
+    ],
+    "callouts": {
+     "cmd": "returns the new state",
+     "query": "waits only when asked to"
+    },
+    "artefact": {
+     "title": "alerts/projection-lag.yaml",
+     "text": "- alert: ProjectionLagHigh\n  expr: max(projection_lag_seconds{name=\"stock_levels\"}) > 5\n  for: 1m\n  labels: { severity: page }"
+    }
+   }
+  ]
+ }
+]

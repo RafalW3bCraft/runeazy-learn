@@ -1,0 +1,703 @@
+[
+  {
+    "id": "retry",
+    "title": "ADD COLUMN with lock_timeout and retries",
+    "summary": "A safe ALTER: 2 s lock budget, 5 attempts, no query waits more than 2 s.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "A safe ALTER: 2 s lock budget, 5 attempts, no query waits more than 2 s. The orders API sends 10 queries a second, a report transaction reads the table from 0 s, and the deploy job starts the migration at 5 s.",
+      "facts": [
+        [
+          "Migration",
+          "ALTER TABLE"
+        ],
+        [
+          "Report runs",
+          "30 s"
+        ],
+        [
+          "lock_timeout",
+          "2 s"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The setup",
+        "subtitle": "A busy table and a long reader.",
+        "show": [
+          "deploy",
+          "app",
+          "report",
+          "pg"
+        ],
+        "focus": [
+          "report",
+          "pg"
+        ],
+        "text": "The orders API runs 10 queries a second against orders. At 0 s the nightly report opens a transaction and starts reading the table; until it commits at 30 s it holds ACCESS SHARE, which only conflicts with ACCESS EXCLUSIVE. Nothing is wrong yet: reads and writes flow normally.",
+        "callouts": {
+          "report": "ACCESS SHARE until 30 s"
+        },
+        "facts": [
+          [
+            "API load",
+            "10 queries/s"
+          ],
+          [
+            "Report",
+            "0 s to 30 s"
+          ]
+        ],
+        "artefact": {
+          "title": "report job",
+          "text": "BEGIN;\nSELECT customer_id, sum(total) FROM orders GROUP BY 1;"
+        },
+        "packets": [
+          {
+            "path": [
+              "report",
+              "pg"
+            ],
+            "label": "BEGIN; SELECT",
+            "kind": "internal",
+            "info": "A 30 s transaction."
+          },
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Normal traffic."
+          }
+        ]
+      },
+      {
+        "title": "Attempt 1 times out",
+        "subtitle": "Cancelled after 2 s.",
+        "show": [],
+        "focus": [
+          "deploy",
+          "pg",
+          "app"
+        ],
+        "text": "At 5 s the migration runs SET lock_timeout = '2s' then ALTER TABLE orders ADD COLUMN gift_note text. It queues for ACCESS EXCLUSIVE behind the report, and the API's queries queue behind it. After 2 s PostgreSQL cancels it: ERROR: canceling statement due to lock timeout. About 20 queries waited up to 2 s.",
+        "callouts": {
+          "deploy": "lock timeout"
+        },
+        "facts": [
+          [
+            "Waited",
+            "2 s"
+          ],
+          [
+            "Queued queries",
+            "20"
+          ]
+        ],
+        "artefact": {
+          "title": "migrations/0042.sql",
+          "text": "SET lock_timeout = '2s';\nALTER TABLE orders ADD COLUMN gift_note text;"
+        },
+        "packets": [
+          {
+            "path": [
+              "deploy",
+              "pg"
+            ],
+            "label": "ALTER TABLE",
+            "kind": "request",
+            "info": "Waits for ACCESS EXCLUSIVE."
+          },
+          {
+            "path": [
+              "pg",
+              "deploy"
+            ],
+            "label": "lock timeout",
+            "kind": "error",
+            "info": "Cancelled after 2 s."
+          }
+        ]
+      },
+      {
+        "title": "Retries",
+        "subtitle": "Every 7 s until the report ends.",
+        "show": [],
+        "focus": [
+          "deploy",
+          "app"
+        ],
+        "text": "The deploy job waits 5 s and tries again: at 12 s, 19 s and 26 s, each attempt timing out after 2 s while the report is still open. Between attempts the queue drains at once and the API is healthy. Users see a few slow requests, never an outage.",
+        "callouts": {
+          "app": "short stalls only"
+        },
+        "facts": [
+          [
+            "Failed attempts",
+            "4"
+          ],
+          [
+            "Worst wait",
+            "2 s"
+          ]
+        ],
+        "artefact": {
+          "title": "deploy log",
+          "text": " 5 s  attempt 1: lock timeout\n12 s  attempt 2: lock timeout\n19 s  attempt 3: lock timeout\n26 s  attempt 4: lock timeout"
+        },
+        "packets": [
+          {
+            "path": [
+              "deploy",
+              "pg"
+            ],
+            "label": "ALTER TABLE",
+            "kind": "retry",
+            "info": "Another attempt."
+          },
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "Runs between attempts."
+          }
+        ]
+      },
+      {
+        "title": "Success",
+        "subtitle": "Attempt 5 at 33 s.",
+        "show": [],
+        "focus": [
+          "deploy",
+          "pg"
+        ],
+        "text": "The report commits at 30 s. Attempt 5 at 33 s finds the table free, takes ACCESS EXCLUSIVE, adds the nullable column by changing only the catalogue, and releases the lock within milliseconds. The migration is done.",
+        "callouts": {
+          "pg": "column added"
+        },
+        "facts": [
+          [
+            "Attempts",
+            "5"
+          ],
+          [
+            "Done at",
+            "33 s"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "deploy",
+              "pg"
+            ],
+            "label": "ALTER TABLE",
+            "kind": "request",
+            "info": "The lock is free."
+          },
+          {
+            "path": [
+              "pg",
+              "deploy"
+            ],
+            "label": "ALTER TABLE",
+            "kind": "response",
+            "info": "Done in milliseconds."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "80 short stalls.",
+        "text": "In sixty seconds 80 queries waited, none for more than 2 s, against 250 queries and up to 25 s without lock_timeout. The cost was a migration that took 28 s instead of 25 s. Set lock_timeout on every migration and let the tool retry.",
+        "callouts": {
+          "deploy": "retry until free",
+          "app": "80 stalled"
+        },
+        "facts": [
+          [
+            "Stalled",
+            "80"
+          ],
+          [
+            "Without timeout",
+            "250"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Traffic continues normally."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "outage",
+    "title": "The 25-second outage",
+    "summary": "The same ALTER without lock_timeout: 250 queries stall behind it until the report commits.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "The same ALTER without lock_timeout: 250 queries stall behind it until the report commits. The orders API sends 10 queries a second, a report transaction reads the table from 0 s, and the deploy job starts the migration at 5 s.",
+      "facts": [
+        [
+          "Migration",
+          "ALTER TABLE"
+        ],
+        [
+          "Report runs",
+          "30 s"
+        ],
+        [
+          "lock_timeout",
+          "off"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "ALTER starts waiting",
+        "subtitle": "Behind the report.",
+        "show": [
+          "deploy",
+          "app",
+          "report",
+          "pg"
+        ],
+        "focus": [
+          "deploy",
+          "pg"
+        ],
+        "text": "At 5 s ALTER TABLE orders ADD COLUMN gift_note text asks for ACCESS EXCLUSIVE. The report has held ACCESS SHARE since 0 s, so the ALTER waits. With no lock_timeout, and the default of 0 meaning wait forever, it will wait until the report commits.",
+        "callouts": {
+          "deploy": "waiting for lock"
+        },
+        "facts": [
+          [
+            "Lock wanted",
+            "ACCESS EXCLUSIVE"
+          ],
+          [
+            "lock_timeout",
+            "0 (off)"
+          ]
+        ],
+        "artefact": {
+          "title": "postgresql.log",
+          "text": "LOG:  process 4242 still waiting for AccessExclusiveLock\n      on relation \"orders\" after 1000.000 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "deploy",
+              "pg"
+            ],
+            "label": "ALTER TABLE",
+            "kind": "request",
+            "info": "Queues for the lock."
+          }
+        ]
+      },
+      {
+        "title": "The queue grows",
+        "subtitle": "10 queries a second.",
+        "show": [],
+        "focus": [
+          "app",
+          "pg"
+        ],
+        "text": "Every query the API sends from now on conflicts with the waiting ALTER, SELECTs included, and queues behind it. Connections pile up in the pool, requests time out at the load balancer, and the error rate climbs, while the database's CPU is idle.",
+        "callouts": {
+          "app": "timeouts"
+        },
+        "facts": [
+          [
+            "Queue at 30 s",
+            "250"
+          ],
+          [
+            "CPU",
+            "idle"
+          ]
+        ],
+        "artefact": {
+          "title": "pg_stat_activity",
+          "text": "pid   wait           query\n4242  Lock:relation  ALTER TABLE orders ...\n5101  Lock:relation  SELECT * FROM orders ..."
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Queues behind the ALTER."
+          },
+          {
+            "path": [
+              "pg",
+              "app"
+            ],
+            "label": "waiting",
+            "kind": "error",
+            "info": "No answer yet."
+          }
+        ]
+      },
+      {
+        "title": "The report commits",
+        "subtitle": "At 30 s, at last.",
+        "show": [],
+        "focus": [
+          "report",
+          "pg",
+          "deploy"
+        ],
+        "text": "At 30 s the report commits and releases ACCESS SHARE. The ALTER gets ACCESS EXCLUSIVE, changes the catalogue in milliseconds and releases it. Then all the queued queries run at once, a burst the API and database must absorb.",
+        "callouts": {
+          "report": "COMMIT"
+        },
+        "facts": [
+          [
+            "ALTER ran for",
+            "milliseconds"
+          ],
+          [
+            "Waited",
+            "25 s"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "report",
+              "pg"
+            ],
+            "label": "COMMIT",
+            "kind": "internal",
+            "info": "Releases ACCESS SHARE."
+          },
+          {
+            "path": [
+              "pg",
+              "deploy"
+            ],
+            "label": "ALTER TABLE",
+            "kind": "response",
+            "info": "Done at last."
+          }
+        ]
+      },
+      {
+        "title": "Counting the damage",
+        "subtitle": "250 stalled.",
+        "show": [],
+        "focus": [
+          "app"
+        ],
+        "text": "From 5 s to 30 s every query waited: 250 in all, the first for 25 s. Anything with a timeout shorter than that failed. The migration itself was trivial; the outage came entirely from the lock queue.",
+        "callouts": {
+          "app": "250 stalled"
+        },
+        "facts": [
+          [
+            "Stalled",
+            "250"
+          ],
+          [
+            "Worst wait",
+            "25 s"
+          ]
+        ],
+        "artefact": {
+          "title": "API error log",
+          "text": "upstream timed out (504) x 180\nActiveRecord::ConnectionTimeoutError x 40"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "Also queued."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "A lock queue, not a slow change.",
+        "text": "A metadata-only ALTER caused a 25 s outage because it waited behind a long transaction while holding a place at the front of the lock queue. The fixes: SET lock_timeout and retry, kill or avoid long transactions during deploys (idle_in_transaction_session_timeout helps), and alert on log_lock_waits.",
+        "callouts": {
+          "pg": "lock queue",
+          "report": "long transaction"
+        },
+        "facts": [
+          [
+            "Root cause",
+            "lock queue"
+          ],
+          [
+            "Fix",
+            "lock_timeout + retry"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "deploy",
+              "pg"
+            ],
+            "label": "ALTER TABLE",
+            "kind": "request",
+            "info": "Next time, with lock_timeout."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index",
+    "title": "CREATE INDEX or CONCURRENTLY",
+    "summary": "A plain build blocks 100 writes; CONCURRENTLY blocks none and finishes at 45 s.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "A plain build blocks 100 writes; CONCURRENTLY blocks none and finishes at 45 s. The orders API sends 10 queries a second, a report transaction reads the table from 0 s, and the deploy job starts the migration at 5 s.",
+      "facts": [
+        [
+          "Migration",
+          "CREATE INDEX"
+        ],
+        [
+          "Report runs",
+          "30 s"
+        ],
+        [
+          "lock_timeout",
+          "off"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A plain CREATE INDEX",
+        "subtitle": "SHARE lock, at once.",
+        "show": [
+          "deploy",
+          "app",
+          "report",
+          "pg"
+        ],
+        "focus": [
+          "deploy",
+          "pg"
+        ],
+        "text": "At 5 s the deploy runs CREATE INDEX orders_customer_idx ON orders (customer_id). It takes SHARE, which is compatible with the report's ACCESS SHARE, so it starts immediately and scans the table to build the index: 20 s for this table.",
+        "callouts": {
+          "pg": "SHARE for 20 s"
+        },
+        "facts": [
+          [
+            "Lock",
+            "SHARE"
+          ],
+          [
+            "Build",
+            "20 s"
+          ]
+        ],
+        "artefact": {
+          "title": "migrations/0043.sql",
+          "text": "CREATE INDEX orders_customer_idx ON orders (customer_id);"
+        },
+        "packets": [
+          {
+            "path": [
+              "deploy",
+              "pg"
+            ],
+            "label": "CREATE INDEX",
+            "kind": "request",
+            "info": "Starts at once."
+          }
+        ]
+      },
+      {
+        "title": "Writes wait",
+        "subtitle": "100 UPDATEs.",
+        "show": [],
+        "focus": [
+          "app",
+          "pg"
+        ],
+        "text": "SELECTs keep working, but SHARE conflicts with ROW EXCLUSIVE, so every UPDATE, INSERT and DELETE on orders waits until the build ends at 25 s: 100 writes, the first for almost 20 s. Checkout is down; browsing is fine.",
+        "callouts": {
+          "app": "writes stalled"
+        },
+        "facts": [
+          [
+            "Stalled writes",
+            "100"
+          ],
+          [
+            "Reads",
+            "unaffected"
+          ]
+        ],
+        "artefact": {
+          "title": "pg_locks (excerpt)",
+          "text": "relation  mode              granted\norders    ShareLock         t\norders    RowExclusiveLock  f"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "Waits for the build."
+          },
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Answered normally."
+          }
+        ]
+      },
+      {
+        "title": "CONCURRENTLY instead",
+        "subtitle": "SHARE UPDATE EXCLUSIVE.",
+        "show": [],
+        "focus": [
+          "deploy",
+          "pg",
+          "app"
+        ],
+        "text": "CREATE INDEX CONCURRENTLY takes SHARE UPDATE EXCLUSIVE, which conflicts with neither reads nor writes. It builds the index in two passes over the table and waits for transactions that started before it, so no query is blocked at any point.",
+        "callouts": {
+          "pg": "no blocking"
+        },
+        "facts": [
+          [
+            "Lock",
+            "SHARE UPDATE EXCLUSIVE"
+          ],
+          [
+            "Stalled",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "migrations/0043.sql",
+          "text": "-- cannot run inside a transaction block\nCREATE INDEX CONCURRENTLY orders_customer_idx\n  ON orders (customer_id);"
+        },
+        "packets": [
+          {
+            "path": [
+              "deploy",
+              "pg"
+            ],
+            "label": "CONCURRENTLY",
+            "kind": "request",
+            "info": "Builds alongside traffic."
+          },
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "Never waits."
+          }
+        ]
+      },
+      {
+        "title": "The price",
+        "subtitle": "Ready at 45 s.",
+        "show": [],
+        "focus": [
+          "deploy",
+          "report"
+        ],
+        "text": "Two scans take twice as long here, and the build cannot finish before the older report transaction ends: ready at 45 s instead of 25 s. If it fails, it leaves an INVALID index behind that still costs writes; drop it and run again.",
+        "callouts": {
+          "deploy": "done at 45 s"
+        },
+        "facts": [
+          [
+            "Done at",
+            "45 s"
+          ],
+          [
+            "On failure",
+            "INVALID index"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "pg",
+              "deploy"
+            ],
+            "label": "CREATE INDEX",
+            "kind": "response",
+            "info": "Ready, later."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Time traded for availability.",
+        "text": "Plain CREATE INDEX: done at 25 s, 100 stalled writes. CONCURRENTLY: done at 45 s, nothing stalled. On any table that takes writes in production, build indexes concurrently, outside a transaction, and check pg_index.indisvalid afterwards.",
+        "callouts": {
+          "pg": "indisvalid?",
+          "app": "no stalls"
+        },
+        "facts": [
+          [
+            "Plain",
+            "100 stalled"
+          ],
+          [
+            "Concurrently",
+            "0 stalled"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "pg"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "Traffic unaffected."
+          }
+        ]
+      }
+    ]
+  }
+]

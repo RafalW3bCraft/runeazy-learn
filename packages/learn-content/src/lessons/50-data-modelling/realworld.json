@@ -1,0 +1,203 @@
+{
+  "parts": ["db", "cache"],
+  "where": "The data model sits inside the database and its caches: it decides what one read can answer, and how many writes one change costs.",
+  "company": "Meta (Facebook)",
+  "system": "TAO, the store behind Facebook's social graph",
+  "headline": "Facebook stores its social graph as objects and typed associations, kept in time-ordered lists built for the questions the site asks.",
+  "story": "Users, posts and comments are **objects**; a like, a friendship or a comment on a post is an **association**, a typed edge from one object to another with a time. All the edges of one type from one object form an **association list**, newest first, so \"the 50 most recent comments on this post\" is one lookup. Counts are stored beside the lists, and a two-way relationship is written as two edges: deliberate copies, kept in step by TAO.",
+  "facts": [
+    ["Reads", "over a billion a second (2013)"],
+    ["Writes", "millions a second (2013)"],
+    ["Shards", "hundreds of thousands, each one MySQL database"],
+    ["Data types", "thousands"]
+  ],
+  "takeaway": "Model the data as the questions read it, store the copies those questions need, and give the copies an owner that keeps them in step and repairs them when it fails.",
+  "sources": [
+    { "label": "engineering.fb.com: TAO, the power of the graph (2013)", "url": "https://engineering.fb.com/2013/06/25/core-infra/tao-the-power-of-the-graph/" },
+    { "label": "usenix.org: TAO, Facebook's distributed data store for the social graph (USENIX ATC 2013)", "url": "https://www.usenix.org/conference/atc13/technical-sessions/presentation/bronson" }
+  ],
+  "asOf": "2013",
+  "scene": {
+    "nodes": [
+      {
+        "id": "web",
+        "type": "server",
+        "pos": [-8, 0, 0],
+        "label": "WEB SERVERS",
+        "tech": "meta",
+        "info": "Facebook's web servers. To render a page they ask TAO for objects and association lists through a small graph API, not SQL."
+      },
+      {
+        "id": "follower",
+        "type": "cache",
+        "pos": [-3.5, 0, 0],
+        "label": "FOLLOWER CACHE",
+        "tech": "meta",
+        "info": "The front tier of TAO's caches in a region. It answers most reads, such as an association list or a count, from memory, and passes writes and misses to a leader."
+      },
+      {
+        "id": "leaderA",
+        "type": "cache",
+        "pos": [1, 0, -3],
+        "label": "LEADER (SHARD A)",
+        "tech": "meta",
+        "info": "The back-tier cache for the shard that holds a user's objects and edges. It reads and writes that shard's MySQL database and keeps the caches consistent."
+      },
+      {
+        "id": "leaderB",
+        "type": "cache",
+        "pos": [1, 0, 3],
+        "label": "LEADER (SHARD B)",
+        "tech": "meta",
+        "info": "The back-tier cache for another shard, here the one holding a post. An edge and its inverse usually live on two different shards."
+      },
+      {
+        "id": "mysqlA",
+        "type": "database",
+        "pos": [6, 0, -3],
+        "label": "MYSQL (SHARD A)",
+        "tech": "mysql",
+        "info": "One shard's MySQL database. Objects and associations are stored in it, with association counts in a table of their own."
+      },
+      {
+        "id": "mysqlB",
+        "type": "database",
+        "pos": [6, 0, 3],
+        "label": "MYSQL (SHARD B)",
+        "tech": "mysql",
+        "info": "Another shard's MySQL database. TAO's data set is split into hundreds of thousands of shards like these."
+      },
+      {
+        "id": "repair",
+        "type": "worker",
+        "pos": [8.5, 0, 0],
+        "label": "REPAIR JOB",
+        "tech": "meta",
+        "info": "An asynchronous job. When a two-way write fails halfway, the forward edge can exist without its inverse; this job is scheduled to repair it."
+      }
+    ],
+    "edges": [
+      ["web", "follower"],
+      ["follower", "leaderA"],
+      ["follower", "leaderB"],
+      ["leaderA", "leaderB"],
+      ["leaderA", "mysqlA"],
+      ["leaderB", "mysqlB"],
+      ["repair", "mysqlA"],
+      ["repair", "mysqlB"]
+    ]
+  },
+  "walk": {
+    "id": "real",
+    "title": "How TAO models a like on a post",
+    "level": "professional",
+    "summary": "Follow one like through TAO: objects and typed edges, time-ordered association lists, stored counts, an inverse edge on another shard, and the repair when the two writes come apart.",
+    "steps": [
+      {
+        "title": "Objects and associations, not tables",
+        "subtitle": "A user, a post and a like between them",
+        "show": ["web", "follower"],
+        "focus": ["web", "follower"],
+        "text": "TAO stores the social graph as two things. An **object** has an id, a type and its fields: a user, a post, a comment. An **association** is a typed, directed edge between two objects, with a time: user 318 `LIKES` post 7731.\n\nThe web servers do not write SQL. They call a small graph API that matches the questions pages ask, such as get one object, get a range of an association list, or count one.",
+        "facts": [
+          ["Object", "id, type, fields"],
+          ["Association", "id1, type, id2, time, data"],
+          ["Interface", "a restricted graph API"]
+        ],
+        "callouts": { "follower": "answers by object and edge type" },
+        "packets": [
+          { "path": ["web", "follower"], "label": "get post 7731", "kind": "request", "info": "Web server to follower cache: fetch one object by id." },
+          { "path": ["follower", "web"], "label": "post 7731", "kind": "response", "info": "Follower cache to web server: the post's fields, from memory." }
+        ]
+      },
+      {
+        "title": "An association list: keyed by the question",
+        "subtitle": "All COMMENT edges of one post, newest first",
+        "show": ["leaderB", "mysqlB"],
+        "focus": ["web", "follower", "leaderB"],
+        "text": "All the edges of one type from one object form an **association list**, ordered by time. The list is found by the pair (object, type), so the common question, the 50 newest comments on a post, is one lookup of one list, not a join and a sort.\n\nThat is a partition and sort key in other words: the object id and edge type pick the list, the time orders it. A follower cache usually holds the list; on a miss it asks the leader of the post's shard.",
+        "facts": [
+          ["List key", "(id1, association type)"],
+          ["Order", "by time, newest first"],
+          ["Typical question", "the 50 most recent comments"]
+        ],
+        "callouts": { "leaderB": "reads the list from its shard on a miss" },
+        "packets": [
+          { "path": ["web", "follower"], "label": "range 7731 COMMENT 0..50", "kind": "request", "info": "Web server: the first 50 comments of post 7731." },
+          { "path": ["follower", "leaderB"], "label": "cache miss", "kind": "request", "info": "Follower to the leader of the post's shard." },
+          { "path": ["leaderB", "mysqlB"], "label": "SELECT … ORDER BY time", "kind": "request", "info": "Leader to MySQL: one index range on (id1, type, time)." },
+          { "path": ["leaderB", "follower", "web"], "label": "50 comments", "kind": "response", "info": "Back through both caches, which keep the list for the next reader." }
+        ]
+      },
+      {
+        "title": "Counts are stored, not counted",
+        "subtitle": "\"1,204 likes\" is one row, kept as the list changes",
+        "focus": ["follower", "leaderB", "mysqlB"],
+        "text": "Pages show counts everywhere: likes on a post, comments, friends. Counting a long list on every view would cost a scan each time, so TAO keeps an **association count** in a table of its own and updates it whenever an edge is added or removed.\n\nThat is denormalisation done on purpose: a copy of a fact that could be computed, stored because it is read far more often than it changes, and owned by TAO so every write keeps it right.",
+        "facts": [
+          ["Stored", "a count per (object, edge type)"],
+          ["Updated", "on every add and delete of an edge"],
+          ["Avoids", "a SELECT COUNT on every view"]
+        ],
+        "callouts": { "mysqlB": "count kept in its own table" },
+        "packets": [
+          { "path": ["web", "follower"], "label": "count 7731 LIKED_BY", "kind": "request", "info": "Web server: how many likes does post 7731 have?" },
+          { "path": ["follower", "web"], "label": "1,204", "kind": "response", "info": "The stored count, from the follower's memory: no list is read." }
+        ]
+      },
+      {
+        "title": "A like is written twice",
+        "subtitle": "The edge and its inverse, on two shards",
+        "show": ["leaderA", "mysqlA"],
+        "focus": ["follower", "leaderA", "leaderB", "mysqlA", "mysqlB"],
+        "text": "A two-way relationship has an **inverse** type: when user 318 `LIKES` post 7731, TAO also writes post 7731 `LIKED_BY` user 318, so both \"what did 318 like\" and \"who liked 7731\" are one list read.\n\nThe user and the post usually live on different shards. The leader for the user's shard first sends the inverse write to the post's leader, and once that is done writes the forward edge to its own MySQL. Two writes, two databases, one relationship.",
+        "facts": [
+          ["Forward edge", "318 LIKES 7731, shard A"],
+          ["Inverse edge", "7731 LIKED_BY 318, shard B"],
+          ["Written by", "TAO itself, not the web server"]
+        ],
+        "callouts": { "leaderA": "inverse first, then its own edge", "leaderB": "writes LIKED_BY and the count" },
+        "packets": [
+          { "path": ["web", "follower", "leaderA"], "label": "add 318 LIKES 7731", "kind": "request", "info": "The write goes to the leader of the user's shard." },
+          { "path": ["leaderA", "leaderB"], "label": "add 7731 LIKED_BY 318", "kind": "internal", "info": "Leader A asks leader B to write the inverse edge first." },
+          { "path": ["leaderB", "mysqlB"], "label": "INSERT inverse, count+1", "kind": "internal", "info": "Shard B stores the inverse edge and updates the count." },
+          { "path": ["leaderA", "mysqlA"], "label": "INSERT forward edge", "kind": "internal", "info": "Then shard A stores the forward edge." }
+        ]
+      },
+      {
+        "title": "When the two writes come apart",
+        "subtitle": "No atomicity across shards: a hanging edge, then a repair",
+        "show": ["repair"],
+        "focus": ["leaderA", "leaderB", "mysqlA", "mysqlB", "repair"],
+        "text": "TAO does not make the two writes atomic: they are on different databases, and a transaction across shards would cost every like. If a failure falls between them, one edge exists without its inverse, a **hanging association**.\n\nTAO accepts that and repairs it: such edges are scheduled for an asynchronous job that brings the pair back in step. This is the update anomaly of every denormalised model, handled the way it must be at scale: by an owner that finds and fixes the copies that went wrong.",
+        "facts": [
+          ["Atomic across shards", "no"],
+          ["Failure leaves", "a hanging association"],
+          ["Fixed by", "an asynchronous repair job"]
+        ],
+        "callouts": { "repair": "puts the missing edge back" },
+        "down": ["leaderA"],
+        "packets": [
+          { "path": ["leaderB", "mysqlB"], "label": "inverse stored", "kind": "internal", "info": "Shard B has 7731 LIKED_BY 318." },
+          { "path": ["leaderA", "mysqlA"], "label": "forward edge", "kind": "error", "drop": true, "info": "Leader A fails before shard A stores 318 LIKES 7731." },
+          { "path": ["repair", "mysqlA"], "label": "add missing edge", "kind": "retry", "info": "The repair job later writes the missing half of the pair." }
+        ]
+      },
+      {
+        "title": "A billion reads a second, on this model",
+        "subtitle": "Read-shaped lists, stored counts, copies with an owner",
+        "text": "TAO serves thousands of data types and, in 2013, over a billion reads and millions of writes every second, from hundreds of thousands of MySQL shards behind two tiers of caches.\n\nThe model is why the reads are cheap: every common question is one list or one count, found by its key. The price is paid on writes, which update a count and an inverse on another shard, and in the machinery that keeps those copies right.",
+        "facts": [
+          ["Reads", "over a billion a second"],
+          ["Writes", "millions a second"],
+          ["Shards", "hundreds of thousands"]
+        ],
+        "callouts": { "follower": "most reads end here", "web": "one call per list or count" },
+        "packets": [
+          { "path": ["web", "follower"], "label": "range 318 LIKES 0..10", "kind": "request", "info": "What has user 318 liked lately? One list, by its key." },
+          { "path": ["follower", "web"], "label": "10 edges", "kind": "response", "info": "Answered from the follower cache." }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,231 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "One slow service takes every worker",
+        "subtitle": "Every page waits on reviews, so two healthy services cannot help.",
+        "callouts": { "api": "every worker waits on reviews" },
+        "badges": { "reviews": "15 s per call", "api": "20 of 20 workers busy" },
+        "packets": [
+          { "path": ["client", "gateway", "api"], "label": "GET /products/42", "kind": "request", "info": "A customer opens product 42." },
+          { "path": ["api", "reviews"], "label": "GET /reviews?product=42", "kind": "request", "info": "The API calls reviews. No answer comes for 15 seconds." },
+          { "path": ["api", "prices", "api"], "label": "200 · 12 ms", "kind": "response", "info": "The price service answers in 12 ms, but the worker keeps waiting for reviews." },
+          { "path": ["gateway", "client"], "label": "504 Gateway Time-out", "kind": "error", "info": "NGINX gives up after 15 s. The customer gets a 504." }
+        ]
+      },
+      {
+        "title": "A breaker and a bulkhead stop the spread",
+        "subtitle": "Reviews is cut off, and the page goes out without that part.",
+        "callouts": { "reviews": "slow again: breaker open, no calls", "api": "workers free, pages at normal speed" },
+        "badges": { "reviews": "breaker: OPEN" },
+        "packets": [
+          { "path": ["client", "gateway", "api"], "label": "GET /products/42", "kind": "request", "info": "The same page, with protection in the API." },
+          { "path": ["api", "prices", "api"], "label": "200 · 12 ms", "kind": "response", "info": "The price service is called as usual." },
+          { "path": ["api", "recs", "api"], "label": "200 · 55 ms", "kind": "response", "info": "So is recommendations." },
+          { "path": ["api", "gateway", "client"], "label": "200 OK · no reviews", "kind": "response", "info": "The page goes out at normal speed, without reviews." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Why a timeout is not enough",
+    "steps": [
+      {
+        "title": "One call waits 10 seconds, then gives up",
+        "subtitle": "The timeout frees that worker, but only after 10 seconds.",
+        "focus": ["api", "reviews"],
+        "callouts": { "api": "this worker is held for 10 s" },
+        "badges": { "reviews": "15 s per call" },
+        "packets": [
+          { "path": ["api", "reviews"], "label": "GET /reviews?product=42", "kind": "request", "info": "Reviews accepts the call. Its query now takes 15 seconds." },
+          { "path": ["reviews", "api"], "label": "timeout after 10 s", "kind": "error", "info": "No answer within the 10 second timeout. The worker is free again." }
+        ]
+      },
+      {
+        "title": "6 pages a second need 60 workers",
+        "subtitle": "6 calls a second times 10 s is 60 waits at once. The API has 20.",
+        "callouts": { "api": "full after about 3 s" },
+        "badges": { "reviews": "15 s per call", "api": "20 of 20 workers busy" },
+        "packets": [
+          { "path": ["api", "reviews"], "label": "GET /reviews?product=7", "kind": "request", "info": "Another page, another worker that will wait 10 seconds." },
+          { "path": ["api", "reviews"], "label": "GET /reviews?product=19", "kind": "request", "info": "And another. The waits pile up faster than they end." },
+          { "path": ["client", "gateway", "api"], "label": "GET /products/42", "kind": "request", "info": "A new page arrives. No worker is free to take it." },
+          { "path": ["gateway", "client"], "label": "504 Gateway Time-out", "kind": "error", "info": "NGINX waits 15 s, then sends a 504." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Closed",
+    "steps": [
+      {
+        "title": "Closed: calls go through and are counted",
+        "subtitle": "The breaker keeps the results of the last 10 calls.",
+        "focus": ["api", "recs"],
+        "callouts": { "recs": "0 of the last 10 calls failed" },
+        "badges": { "recs": "breaker: CLOSED" },
+        "packets": [
+          { "path": ["api", "recs"], "label": "GET /recs?customer=318", "kind": "request", "info": "The call passes the closed breaker." },
+          { "path": ["recs", "api"], "label": "200 · 55 ms", "kind": "response", "info": "A success. The breaker notes it in its window." }
+        ]
+      },
+      {
+        "title": "5 of the last 10 fail: the breaker opens",
+        "subtitle": "Half or more of the window failed, so it stops calling.",
+        "focus": ["api", "recs"],
+        "callouts": { "recs": "5 of the last 10 calls failed", "api": "50% reached: the breaker opens" },
+        "badges": { "recs": "breaker: OPEN" },
+        "packets": [
+          { "path": ["api", "recs"], "label": "GET /recs?customer=318", "kind": "request", "info": "A bad deploy: recommendations now answers 500 every time." },
+          { "path": ["recs", "api"], "label": "500", "kind": "error", "info": "Failure 4 of the last 10." },
+          { "path": ["api", "recs"], "label": "GET /recs?customer=502", "kind": "request", "info": "One more call while the breaker is still closed." },
+          { "path": ["recs", "api"], "label": "500", "kind": "error", "info": "Failure 5 of the last 10. That is 50%, so the breaker opens." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Open",
+    "steps": [
+      {
+        "title": "Open: the call is not made at all",
+        "subtitle": "It fails at once in the API, and the worker is free in microseconds.",
+        "callouts": { "recs": "no calls from the API for 5 s", "api": "CallNotPermittedException, at once" },
+        "badges": { "recs": "breaker: OPEN" },
+        "packets": [
+          { "path": ["client", "gateway", "api"], "label": "GET /products/42", "kind": "request", "info": "A page arrives while the breaker is open." },
+          { "path": ["api", "reviews", "api"], "label": "200 · 38 ms", "kind": "response", "info": "Reviews is called as usual." },
+          { "path": ["api", "prices", "api"], "label": "200 · 12 ms", "kind": "response", "info": "So is the price service." },
+          { "path": ["api", "gateway", "client"], "label": "200 OK · bestsellers", "kind": "response", "info": "No call went to recommendations. The page shows bestsellers instead." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Half-open",
+    "steps": [
+      {
+        "title": "After 5 s, three trial calls go through",
+        "subtitle": "Every other call still fails at once while the trials run.",
+        "focus": ["api", "recs"],
+        "callouts": { "recs": "3 of 3 trial calls answered 200", "api": "trials passed: the breaker closes" },
+        "badges": { "recs": "breaker: HALF_OPEN" },
+        "packets": [
+          { "path": ["api", "recs"], "label": "trial 1: GET /recs", "kind": "request", "info": "Trial call 1 of 3." },
+          { "path": ["recs", "api"], "label": "200", "kind": "response", "info": "Recommendations answers 200 OK." },
+          { "path": ["api", "recs"], "label": "trial 2: GET /recs", "kind": "request", "info": "Trial call 2 of 3." },
+          { "path": ["recs", "api"], "label": "200", "kind": "response", "info": "200 OK again." },
+          { "path": ["api", "recs"], "label": "trial 3: GET /recs", "kind": "request", "info": "Trial call 3 of 3." },
+          { "path": ["recs", "api"], "label": "200", "kind": "response", "info": "200 OK. The trials passed, so the breaker closes." }
+        ]
+      },
+      {
+        "title": "If the trials fail, it opens again",
+        "subtitle": "The service is still broken, so it gets another 5 s of quiet.",
+        "focus": ["api", "recs"],
+        "callouts": { "recs": "open for another 5 s" },
+        "badges": { "recs": "breaker: OPEN" },
+        "packets": [
+          { "path": ["api", "recs"], "label": "trial 1: GET /recs", "kind": "request", "info": "Trial call 1 of 3, on a day the service is not yet fixed." },
+          { "path": ["recs", "api"], "label": "500", "kind": "error", "info": "The service is still broken." },
+          { "path": ["api", "recs"], "label": "trial 2: GET /recs", "kind": "request", "info": "Trial call 2 of 3." },
+          { "path": ["recs", "api"], "label": "500", "kind": "error", "info": "A second failure. Once the third trial ends, 2 of 3 have failed and it opens again." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Fallback",
+    "steps": [
+      {
+        "title": "Recommendations fail: show bestsellers",
+        "subtitle": "Honest: real bestsellers in place of personal picks.",
+        "show": ["cache"],
+        "focus": ["api", "cache", "recs"],
+        "callouts": { "cache": "shop:bestsellers, rebuilt hourly" },
+        "badges": { "recs": "breaker: OPEN" },
+        "packets": [
+          { "path": ["api", "cache"], "label": "GET shop:bestsellers", "kind": "request", "info": "The fallback reads the bestseller list from Redis." },
+          { "path": ["cache", "api"], "label": "12 products", "kind": "response", "info": "Redis returns the 12 bestsellers." },
+          { "path": ["api", "gateway", "client"], "label": "200 OK · bestsellers", "kind": "response", "info": "The page goes out with bestsellers in place of personal picks." }
+        ]
+      },
+      {
+        "title": "A price has no honest fallback",
+        "subtitle": "It cannot be guessed, so the page fails fast with a clear error.",
+        "down": ["prices"],
+        "callouts": { "prices": "a stale price is a wrong price" },
+        "badges": { "prices": "breaker: OPEN" },
+        "packets": [
+          { "path": ["client", "gateway", "api"], "label": "GET /products/42", "kind": "request", "info": "A page arrives while the price service is down." },
+          { "path": ["api", "gateway", "client"], "label": "503 · no price", "kind": "error", "info": "A fast 503: the price is not available, and the page says so." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Bulkhead",
+    "steps": [
+      {
+        "title": "Reviews gets 10 places, and no more",
+        "subtitle": "Call 11 is refused at once, and the page uses the fallback.",
+        "callouts": { "api": "bulkhead full: 10 of 10", "reviews": "10 calls in progress, none answered" },
+        "badges": { "reviews": "15 s per call" },
+        "packets": [
+          { "path": ["api", "reviews"], "label": "GET /reviews?product=42", "kind": "request", "info": "Call 9 takes a place in the bulkhead and waits." },
+          { "path": ["api", "reviews"], "label": "GET /reviews?product=7", "kind": "request", "info": "Call 10 takes the last place." },
+          { "path": ["api", "gateway", "client"], "label": "200 OK · no reviews", "kind": "response", "info": "Call 11 is refused inside the API. Its page goes out without reviews." }
+        ]
+      },
+      {
+        "title": "The other workers keep building pages",
+        "subtitle": "A slow service can only use up its own share of the 20 workers.",
+        "focus": ["api", "recs", "prices"],
+        "callouts": { "api": "reviews holds at most 10 of 20 workers" },
+        "packets": [
+          { "path": ["api", "prices"], "label": "GET /prices/42", "kind": "request", "info": "A free worker calls the price service." },
+          { "path": ["prices", "api"], "label": "200 · 12 ms", "kind": "response", "info": "200 OK after 12 ms." },
+          { "path": ["api", "recs"], "label": "GET /recs?customer=318", "kind": "request", "info": "It calls recommendations too." },
+          { "path": ["recs", "api"], "label": "200 · 55 ms", "kind": "response", "info": "200 OK after 55 ms. The healthy services still get their calls." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Together",
+    "steps": [
+      {
+        "title": "First seconds: the bulkhead holds the line",
+        "subtitle": "The breaker has not seen enough failures yet to open.",
+        "focus": ["api", "reviews"],
+        "callouts": { "api": "bulkhead: at most 10 such waits", "reviews": "slow: no answer, no error yet" },
+        "badges": { "reviews": "breaker: CLOSED" },
+        "packets": [
+          { "path": ["api", "reviews"], "label": "GET /reviews?product=42", "kind": "request", "info": "Reviews gets slow. This call takes a place in the bulkhead and waits." },
+          { "path": ["reviews", "api"], "label": "timeout after 10 s", "kind": "error", "info": "A timeout is only known when it runs out, 10 seconds later." }
+        ]
+      },
+      {
+        "title": "Then the breaker opens: no calls at all",
+        "subtitle": "Once open, it stops new calls. Calls already sent run to their timeout.",
+        "callouts": { "reviews": "no traffic while it recovers", "api": "workers free, pages at normal speed" },
+        "badges": { "reviews": "breaker: OPEN" },
+        "packets": [
+          { "path": ["client", "gateway", "api"], "label": "GET /products/7", "kind": "request", "info": "A page arrives after the breaker has opened." },
+          { "path": ["api", "gateway", "client"], "label": "200 OK · no reviews", "kind": "response", "info": "No call to reviews is made. The page goes out without them." }
+        ]
+      },
+      {
+        "title": "Size the bulkhead from normal traffic",
+        "subtitle": "12 calls a second times 0.4 s is about 5 in progress. 10 leaves room.",
+        "focus": ["api", "reviews"],
+        "callouts": { "reviews": "about 5 calls in progress at peak", "api": "reviews may hold at most 10 of 20" },
+        "packets": [
+          { "path": ["api", "reviews"], "label": "GET /reviews?product=42", "kind": "request", "info": "A healthy day: one of about 5 calls in progress at peak." },
+          { "path": ["reviews", "api"], "label": "200 · 0.4 s", "kind": "response", "info": "A slow but normal answer. The bulkhead is never full on a normal day." }
+        ]
+      }
+    ]
+  }
+]

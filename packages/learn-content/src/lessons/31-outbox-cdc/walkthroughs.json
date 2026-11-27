@@ -1,0 +1,545 @@
+[
+  {
+    "id": "order-through-outbox",
+    "title": "One order, one transaction, one event",
+    "level": "professional",
+    "kind": "normal",
+    "summary": "Follow order 7731 from its INSERT into an outbox row, through PostgreSQL's WAL and Debezium, to one Kafka message that two services read.",
+    "overview": {
+      "text": "A customer orders a 42.00 kettle. The order service must save the order and tell two other services: the search indexer, so the order shows up in the customer's order history, and the email sender, which sends the confirmation.\n\nYou follow that one order. The service never talks to Kafka. It writes the event as a row next to the order, in the same transaction, and **Debezium** reads the change out of PostgreSQL's log and publishes it. You will see where each guarantee comes from, and the one it does not give: exactly once.",
+      "facts": [
+        ["Order", "7731, 42.00, customer 318"],
+        ["Tables written", "orders and outbox, in one transaction"],
+        ["Reader", "Debezium, from PostgreSQL's WAL"],
+        ["Delivery", "at least once, in order per order id"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The order and its event, in one transaction",
+        "subtitle": "12:00:03: the customer pays, and one COMMIT saves both rows",
+        "show": ["shoppers", "orders", "db"],
+        "focus": ["orders", "db"],
+        "text": "The order service saves the order **and** an event that announces it, in one transaction. Either both rows exist after the `COMMIT`, or neither does.\n\nThe event is a row in a table called `outbox`: an id made up now (a UUID), the kind of thing it is about (`order`), which one (`7731`), what happened (`OrderPlaced`) and a JSON payload with what consumers need. The column names are the ones Debezium's outbox router expects by default.\n\nNotice what the request does not do: it never connects to Kafka. The customer gets `201 Created` as soon as PostgreSQL has committed, and a Kafka outage cannot fail or slow down an order.",
+        "facts": [
+          ["Order", "7731, 42.00"],
+          ["Rows written", "1 in orders, 1 in outbox"],
+          ["Event id", "0b7e5c1a-…, a UUID made now"],
+          ["Kafka calls in the request", "none"]
+        ],
+        "callouts": {
+          "orders": "writes the event as a row, not to Kafka",
+          "db": "order and event: both rows or neither"
+        },
+        "packets": [
+          { "path": ["shoppers", "orders"], "label": "POST /orders", "kind": "request", "info": "Shopper → order service: POST /orders, one kettle, 42.00" },
+          { "path": ["orders", "db"], "label": "BEGIN … 2 INSERTs … COMMIT", "kind": "request", "info": "Order service → PostgreSQL: one transaction, the order row and the outbox row" },
+          { "path": ["db", "orders"], "label": "COMMIT", "kind": "response", "info": "PostgreSQL → order service: COMMIT, both rows are saved" },
+          { "path": ["orders", "shoppers"], "label": "201 Created · 7731", "kind": "response", "info": "Order service → shopper: 201 Created, order 7731" }
+        ],
+        "artefact": {
+          "title": "What the order service sends to PostgreSQL",
+          "text": "BEGIN;\nINSERT INTO orders (id, customer_id, total_cents, status)\n     VALUES (7731, 318, 4200, 'placed');\nINSERT INTO outbox (id, aggregatetype, aggregateid, type, payload)\n     VALUES ('0b7e5c1a-4f2d-4c8e-9a61-3d2f7e8b1c55', 'order', '7731',\n             'OrderPlaced', '{\"orderId\": 7731, \"totalCents\": 4200}');\nCOMMIT;"
+        }
+      },
+      {
+        "title": "The commit lands in the WAL first",
+        "subtitle": "PostgreSQL's own log of every change, in commit order",
+        "focus": ["db"],
+        "text": "Before PostgreSQL tells the service \"committed\", it writes the change to its **write-ahead log**, the WAL, and flushes it to disk. The WAL is how PostgreSQL survives a crash and feeds its replicas (see Replication). It holds every committed change in the order of commit.\n\nWith `wal_level = logical` the WAL carries enough to rebuild each row change, and a program can read it through **logical decoding**. It reads through a **replication slot**: a named bookmark that stores how far its reader has confirmed. Here the slot is called `debezium` and decodes with `pgoutput`, the plugin built into PostgreSQL.\n\nThe slot is a promise: PostgreSQL keeps every WAL file the reader still needs, however long it takes to come back.",
+        "facts": [
+          ["wal_level", "logical (the default is replica)"],
+          ["Changing it", "needs a server restart"],
+          ["Slot", "debezium, plugin pgoutput"],
+          ["Position", "an LSN, such as 0/1A3F2C8"]
+        ],
+        "callouts": {
+          "db": "commit order is kept in the WAL"
+        },
+        "badges": {
+          "db": "WAL · LSN 0/1A3F2C8"
+        },
+        "artefact": {
+          "title": "postgresql.conf, and the slot as psql shows it",
+          "text": "wal_level = logical\nmax_replication_slots = 10\nmax_wal_senders = 10\n\nshop=> SELECT slot_name, plugin, active, confirmed_flush_lsn\nshop->   FROM pg_replication_slots;\n slot_name |  plugin  | active | confirmed_flush_lsn\n-----------+----------+--------+---------------------\n debezium  | pgoutput | t      | 0/1A3F2A0\n(1 row)"
+        }
+      },
+      {
+        "title": "Debezium reads the change from the slot",
+        "subtitle": "No query on the outbox table: the change arrives by itself",
+        "show": ["relay"],
+        "focus": ["db", "relay"],
+        "text": "Debezium's PostgreSQL connector runs inside **Kafka Connect**, a framework for moving data in and out of Kafka. It holds a streaming replication connection to the slot, and PostgreSQL pushes it each change as it is committed. It never runs `SELECT` on the outbox.\n\nThe connector is set to capture only `public.outbox`. So the new row in `orders` is skipped, and the outbox row arrives a few milliseconds after the commit, as a change event with `op: c` (create) and the row's values.\n\nThe transform named `outbox`, Debezium's **outbox event router**, will turn that row into a plain event. The connector does not tell PostgreSQL that it has finished with this change yet: that waits until Kafka has stored it.",
+        "facts": [
+          ["Runs in", "Kafka Connect"],
+          ["Captures", "public.outbox only"],
+          ["Change event", "op c, the new row's values"]
+        ],
+        "callouts": {
+          "relay": "reads the WAL: never queries the table"
+        },
+        "packets": [
+          { "path": ["db", "relay"], "label": "outbox row · 0/1A3F2C8", "kind": "internal", "info": "PostgreSQL → Debezium: the new outbox row, decoded from the WAL at LSN 0/1A3F2C8" }
+        ],
+        "artefact": {
+          "title": "The connector, as registered with Kafka Connect (trimmed)",
+          "text": "{\n  \"name\": \"orders-outbox\",\n  \"config\": {\n    \"connector.class\":\n        \"io.debezium.connector.postgresql.PostgresConnector\",\n    \"plugin.name\": \"pgoutput\",\n    \"slot.name\": \"debezium\",\n    \"database.hostname\": \"10.0.2.15\",\n    \"database.dbname\": \"shop\",\n    \"topic.prefix\": \"shop\",\n    \"table.include.list\": \"public.outbox\",\n    \"transforms\": \"outbox\",\n    \"transforms.outbox.type\":\n        \"io.debezium.transforms.outbox.EventRouter\"\n  }\n}"
+        }
+      },
+      {
+        "title": "The row becomes a Kafka message, keyed by order",
+        "subtitle": "Topic from aggregatetype, key from aggregateid, id in a header",
+        "show": ["kafka"],
+        "focus": ["relay", "kafka"],
+        "text": "The event router builds one Kafka message from the row. The topic comes from `aggregatetype`: by default `outbox.event.order`. The **key** is `aggregateid`, the order id `7731`. The value is the payload, and the event id goes into a header named `id`.\n\nThe key matters most. The producer sends every message with the same key to the same partition, and keeps order only inside a partition (see Publish and subscribe). Every event about order 7731, placed, paid, cancelled, is read in the order it was committed.\n\nAfter Kafka has acknowledged the message, Kafka Connect records the WAL position as done (on a timer, not for each message), and the connector confirms it to the slot. Only then may PostgreSQL recycle that part of the WAL.",
+        "facts": [
+          ["Topic", "outbox.event.order"],
+          ["Key", "7731, from aggregateid"],
+          ["Header id", "the event's UUID"],
+          ["Order kept", "per key, inside one partition"]
+        ],
+        "callouts": {
+          "relay": "row → message: topic, key, header, value",
+          "kafka": "same key, same partition, same order"
+        },
+        "packets": [
+          { "path": ["relay", "kafka"], "label": "OrderPlaced · key 7731", "kind": "request", "info": "Debezium → Kafka: OrderPlaced for order 7731 on outbox.event.order, key 7731" },
+          { "path": ["kafka", "relay"], "label": "ack", "kind": "response", "info": "Kafka → Debezium: stored. The WAL position can now be recorded" }
+        ],
+        "artefact": {
+          "title": "The message on outbox.event.order, field by field",
+          "text": "topic      outbox.event.order\nkey        7731\nheaders    id=0b7e5c1a-4f2d-4c8e-9a61-3d2f7e8b1c55\nvalue      {\"orderId\": 7731, \"totalCents\": 4200}\npartition  chosen from a hash of the key: all of 7731's events\n           go to the same one"
+        }
+      },
+      {
+        "title": "Each consumer group gets its own copy",
+        "subtitle": "The search indexer and the email sender read independently",
+        "show": ["search", "email"],
+        "focus": ["kafka", "search", "email"],
+        "text": "Two consumer groups read the topic: `search-indexer` and `email-sender`. Each gets every message and keeps its own position (see Publish and subscribe). The search indexer writes order 7731 into the Elasticsearch index. The email sender sends the confirmation.\n\nNeither knows the other exists, and the order service knows neither. A third consumer, say for the warehouse, can start reading tomorrow from the beginning of the topic without a change anywhere else.\n\nThe whole trip, from `COMMIT` to both consumers, takes tens of milliseconds when everything is healthy.",
+        "facts": [
+          ["Groups", "search-indexer, email-sender"],
+          ["Each has", "its own offset per partition"],
+          ["Lag", "0: both have read everything"]
+        ],
+        "callouts": {
+          "search": "indexes order 7731",
+          "email": "sends the confirmation for 7731"
+        },
+        "packets": [
+          { "path": ["kafka", "search"], "label": "OrderPlaced 7731", "kind": "request", "info": "Kafka → search indexer: OrderPlaced for order 7731" },
+          { "path": ["kafka", "email"], "label": "OrderPlaced 7731", "kind": "request", "info": "Kafka → email sender: OrderPlaced for order 7731" }
+        ],
+        "artefact": {
+          "title": "kafka-consumer-groups.sh --describe (columns trimmed)",
+          "text": "$ kafka-consumer-groups.sh --bootstrap-server 10.0.3.21:9092 \\\n    --describe --group email-sender\nGROUP         TOPIC               PARTITION  CURRENT-OFFSET  LAG\nemail-sender  outbox.event.order  4          18342           0"
+        }
+      },
+      {
+        "title": "At least once: the email sender checks the id",
+        "subtitle": "After a connector crash, 7731's event arrives a second time",
+        "focus": ["kafka", "email", "search"],
+        "text": "Debezium's documentation is precise: while everything runs normally each change is delivered exactly once, but after a crash it is **at least once**. A Kafka Connect worker that dies before it records its latest position restarts from the last one it recorded, and publishes the changes after it again.\n\nSo the email sender may see `OrderPlaced 7731` twice. Before it sends, it inserts the event id into a table with a unique key. `INSERT 0 0` means \"already handled\": it sends nothing (see Idempotency).\n\nThe search indexer needs no table. It writes the document with the order id as the document id, so the second write leaves the index exactly as the first did.",
+        "facts": [
+          ["Debezium after a crash", "at least once"],
+          ["Email sender", "skips an event id it has seen"],
+          ["Search indexer", "writes by order id: safe to repeat"]
+        ],
+        "callouts": {
+          "email": "id seen before: no second email",
+          "search": "same id, same document: no change"
+        },
+        "packets": [
+          { "path": ["kafka", "email"], "label": "OrderPlaced 7731 (again)", "kind": "retry", "info": "Kafka → email sender: the same event a second time, republished after a connector restart" },
+          { "path": ["kafka", "search"], "label": "OrderPlaced 7731 (again)", "kind": "retry", "info": "Kafka → search indexer: the same event again. Indexing it by id changes nothing" }
+        ],
+        "artefact": {
+          "title": "What the email sender runs before it sends",
+          "text": "INSERT INTO processed_events (event_id)\n     VALUES ('0b7e5c1a-4f2d-4c8e-9a61-3d2f7e8b1c55')\nON CONFLICT (event_id) DO NOTHING;\nINSERT 0 0        -- seen before: skip, send nothing"
+        }
+      },
+      {
+        "title": "One write, and everyone hears of it",
+        "subtitle": "What each part guarantees, and what it leaves to the next",
+        "text": "Each part guarantees one thing. The **transaction** makes the event exist exactly when the order does. The **WAL and the slot** keep every committed change, in order, until the connector confirms it. **Kafka** keeps order per key and gives every consumer group its own copy.\n\nNone of them guarantees \"exactly once\" across a crash. That last step belongs to the **consumers**: skip a repeat by its id, or make the write safe to repeat.\n\nThe next example shows what happens without the outbox, and the third weighs this connector against a simpler polling relay.",
+        "facts": [
+          ["Lost events", "none: the row commits with the order"],
+          ["Repeats", "possible after a crash: consumers skip them"],
+          ["Order", "per order id, in commit order"],
+          ["Cost", "one extra row per event, and a connector to run"]
+        ],
+        "callouts": {
+          "db": "event exists exactly when the order does",
+          "relay": "may publish twice, never zero times",
+          "email": "skips a repeat by its event id"
+        }
+      }
+    ]
+  },
+  {
+    "id": "dual-write-lost-event",
+    "title": "Dual write: orders nobody hears of",
+    "level": "professional",
+    "kind": "failure",
+    "summary": "The order service commits, then publishes to Kafka. A routine deploy kills it between the two, and 37 paid orders never get an email or a search entry.",
+    "overview": {
+      "text": "This is the shop a few months earlier. The order service saves each order, then publishes `OrderPlaced` to Kafka itself, with the kafkajs client, right after the `COMMIT`. It worked for months, and every test passed.\n\nOn 13 November a normal afternoon deploy restarts the service. A handful of orders are caught between their commit and their publish. Follow what happens to them, how it is found days later, why publishing first is no better, and the fix.",
+      "facts": [
+        ["Pattern", "COMMIT, then producer.send()"],
+        ["Trigger", "a rolling restart at 14:02"],
+        ["Orders without an event", "37 in one week"],
+        ["Errors in the logs", "none that pointed at it"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Commit, then publish: code that looks right",
+        "subtitle": "Two writes, to two systems, one after the other",
+        "show": ["shoppers", "orders", "db", "kafka", "search", "email"],
+        "focus": ["orders", "db", "kafka"],
+        "text": "The handler is short. Save the order in a transaction. When the commit succeeds, publish `OrderPlaced` to the `orders` topic. Then answer `201`.\n\nIt reads correctly, and it works almost every time. Kafka answers in a few milliseconds, the search indexer and the email sender each get the event, and the customer gets the confirmation a second later.\n\nThe problem is not in any line. It is between two of them: after `COMMIT` returns and before `producer.send()` has been acknowledged.",
+        "facts": [
+          ["Write 1", "PostgreSQL COMMIT"],
+          ["Write 2", "producer.send() to Kafka"],
+          ["Shared transaction", "none: two separate systems"]
+        ],
+        "callouts": {
+          "orders": "commits, then publishes, then answers"
+        },
+        "packets": [
+          { "path": ["shoppers", "orders"], "label": "POST /orders", "kind": "request", "info": "Shopper → order service: POST /orders" },
+          { "path": ["orders", "db"], "label": "BEGIN … COMMIT", "kind": "request", "info": "Order service → PostgreSQL: save order 9119" },
+          { "path": ["db", "orders"], "label": "COMMIT", "kind": "response", "info": "PostgreSQL → order service: committed" },
+          { "path": ["orders", "kafka"], "label": "OrderPlaced 9119", "kind": "request", "info": "Order service → Kafka: OrderPlaced for order 9119" },
+          { "path": ["kafka", "search"], "label": "OrderPlaced 9119", "kind": "request", "info": "Kafka → search indexer: OrderPlaced 9119" },
+          { "path": ["kafka", "email"], "label": "OrderPlaced 9119", "kind": "request", "info": "Kafka → email sender: OrderPlaced 9119" }
+        ],
+        "artefact": {
+          "title": "routes/orders.js   (the handler, trimmed)",
+          "text": "await db.query('BEGIN')\nconst order = await insertOrder(db, req.body)\nawait db.query('COMMIT')\n\n// the order is saved: now tell everyone else\nawait producer.send({\n  topic: 'orders',\n  messages: [{ key: String(order.id), value: JSON.stringify(order) }],\n})\nres.status(201).json(order)"
+        }
+      },
+      {
+        "title": "A gap that no transaction covers",
+        "subtitle": "The order exists for a few milliseconds before its event does",
+        "focus": ["orders", "db", "kafka"],
+        "text": "A transaction makes several changes **in one database** all or nothing (see Transactions and locks). PostgreSQL cannot include a Kafka write in its `COMMIT`, and Kafka's own transactions only cover writes to Kafka.\n\nSo for a few milliseconds of every order there is a window where the order is saved and its event exists only in the memory of one Node.js process. If that process stops in the window, the event is gone. No retry can help: the only code that knew about it is no longer running.\n\nAt 2 orders a second and 3 ms per window, the process spends less than 1% of its time there. That is why months pass without a problem.",
+        "facts": [
+          ["Window per order", "about 3 ms"],
+          ["Event held in", "one process's memory"],
+          ["If the process stops", "the event is gone for good"]
+        ],
+        "callouts": {
+          "orders": "saved, not yet published: the risky window",
+          "kafka": "has not heard of the order yet"
+        },
+        "artefact": {
+          "title": "order-service log   (one normal order)",
+          "text": "2026-11-13T14:01:58.112Z order=9119 committed\n2026-11-13T14:01:58.115Z order=9119 published topic=orders partition=2\n    offset=88411\n2026-11-13T14:01:58.116Z POST /orders 201 41ms"
+        }
+      },
+      {
+        "title": "14:02: a deploy stops the process mid-request",
+        "subtitle": "Kubernetes sends SIGTERM, and Node.js exits at once",
+        "focus": ["shoppers", "orders", "db"],
+        "down": ["orders"],
+        "text": "At 14:02 a new version rolls out. Kubernetes sends each old pod `SIGTERM` and starts a new one. The service has no handler for `SIGTERM`, so Node.js exits immediately, with code 143, in the middle of whatever it was doing.\n\nOrder 9120 had just committed. Its `producer.send()` had not been acknowledged. The process is gone, the event with it.\n\nThe customer's request dies too: the connection closes and the shop's load balancer answers `502 Bad Gateway`. The customer, unsure, checks their account later and finds the order there, paid.",
+        "facts": [
+          ["Signal", "SIGTERM, from the rolling restart"],
+          ["Node.js with no handler", "exits at once, code 143"],
+          ["Order 9120", "committed, event never sent"],
+          ["Customer saw", "502 Bad Gateway"]
+        ],
+        "callouts": {
+          "orders": "exits between COMMIT and send",
+          "db": "order 9120 is saved and paid"
+        },
+        "badges": {
+          "orders": "terminating"
+        },
+        "packets": [
+          { "path": ["shoppers", "orders"], "label": "POST /orders", "kind": "request", "info": "Shopper → order service: POST /orders, order 9120" },
+          { "path": ["orders", "db"], "label": "BEGIN … COMMIT", "kind": "request", "info": "Order service → PostgreSQL: save order 9120" },
+          { "path": ["db", "orders"], "label": "COMMIT", "kind": "response", "info": "PostgreSQL → order service: committed. The process exits before it can publish", "drop": true }
+        ],
+        "artefact": {
+          "title": "The deploy, from a terminal",
+          "text": "$ kubectl rollout restart deployment/orders\ndeployment.apps/orders restarted\n$ kubectl get pods -l app=orders\nNAME                      READY   STATUS        RESTARTS   AGE\norders-7c9d8f6b5-x2kqp    1/1     Terminating   0          3d\norders-5f4b9c7d8-q8mzt    1/1     Running       0          4s"
+        }
+      },
+      {
+        "title": "The order exists, and nothing else knows",
+        "subtitle": "No email, no search entry, no error on any dashboard",
+        "focus": ["db", "kafka", "search", "email"],
+        "text": "PostgreSQL has order 9120. Kafka never got its event, so neither consumer did. The customer gets no confirmation email, and the order is missing from their order history, which reads from the search index.\n\nNo part of the system reports a problem. Kafka saw nothing to complain about. The consumers have zero lag: they have read everything there is. The only error was a `502` during a deploy, which looks like every other deploy.\n\nAcross the week, deploys and two node restarts did the same to 37 orders.",
+        "facts": [
+          ["In PostgreSQL", "order 9120, paid"],
+          ["In Kafka", "nothing for 9120"],
+          ["Consumer lag", "0: nothing waiting, nothing missing"],
+          ["Alerts", "none"]
+        ],
+        "callouts": {
+          "search": "never heard of 9120",
+          "email": "no confirmation sent"
+        },
+        "badges": {
+          "search": "9120 missing",
+          "email": "no email for 9120"
+        },
+        "packets": [
+          { "path": ["shoppers", "orders"], "label": "GET /orders?mine", "kind": "request", "info": "Shopper → order service: show my orders. Order 9120 is not in the search index" },
+          { "path": ["orders", "shoppers"], "label": "200 OK, without 9120", "kind": "response", "info": "Order service → shopper: the order history, without the order they just paid for" }
+        ]
+      },
+      {
+        "title": "Found days later, by counting",
+        "subtitle": "Orders in PostgreSQL against orders in the search index",
+        "focus": ["db", "search"],
+        "text": "A customer writes to support: \"I paid but got no email, and the order is not in my account\". Support finds the order in the database, so the bug is somewhere after it.\n\nAn engineer counts the same day's orders in both places. PostgreSQL has 18,402. The search index has 18,365. The 37 missing orders all have a creation time within a second of a pod restart.\n\nThe first repair is by hand: a script reads the 37 orders and publishes their events again. That mends the past, and every future deploy can open the window again.",
+        "facts": [
+          ["Orders in PostgreSQL", "18,402"],
+          ["Orders in the index", "18,365"],
+          ["Missing", "37, all at pod restarts"],
+          ["Repair", "republish 37 events by hand"]
+        ],
+        "callouts": {
+          "db": "18,402 orders since midnight",
+          "search": "18,365: 37 never arrived"
+        },
+        "artefact": {
+          "title": "Counting both sides",
+          "text": "shop=> SELECT count(*) FROM orders\nshop->  WHERE created_at >= '2026-11-13';\n count\n-------\n 18402\n(1 row)\n\n$ curl -s 'http://10.0.3.40:9200/orders/_count?q=created_at:>=2026-11-13'\n{\"count\":18365,\"_shards\":{\"total\":1,\"successful\":1,\"skipped\":0,\n    \"failed\":0}}"
+        }
+      },
+      {
+        "title": "Publishing first is not a fix",
+        "subtitle": "Swap the two writes, and the failure turns around",
+        "focus": ["orders", "db", "kafka"],
+        "text": "The first idea in the review is to publish first and commit second. Then an event can never be missing for a saved order.\n\nBut now the commit can fail after the event is out. A deadlock, a failed constraint, or the same `SIGTERM` before the `COMMIT`, and the transaction is rolled back. Consumers have already read `OrderPlaced 9121`: the customer gets a confirmation for an order that does not exist.\n\nRetries and careful ordering cannot close the gap, because there are two systems and no shared commit. The event has to become part of the database's transaction.",
+        "facts": [
+          ["Send, then COMMIT", "events for rolled-back orders"],
+          ["COMMIT, then send", "orders without events"],
+          ["Two-phase commit", "not available between PostgreSQL and Kafka"]
+        ],
+        "callouts": {
+          "kafka": "OrderPlaced 9121 is already out",
+          "db": "deadlock: 9121 rolled back"
+        },
+        "packets": [
+          { "path": ["orders", "kafka"], "label": "OrderPlaced 9121", "kind": "request", "info": "Order service → Kafka: OrderPlaced 9121, sent before the commit" },
+          { "path": ["orders", "db"], "label": "COMMIT", "kind": "request", "info": "Order service → PostgreSQL: COMMIT. The transaction was chosen as a deadlock victim and rolled back", "drop": true },
+          { "path": ["kafka", "email"], "label": "OrderPlaced 9121", "kind": "request", "info": "Kafka → email sender: a confirmation for an order that was never saved" }
+        ],
+        "artefact": {
+          "title": "postgresql.log",
+          "text": "2026-11-13 14:20:07.554 UTC [4127] ERROR:  deadlock detected\n2026-11-13 14:20:07.554 UTC [4127] DETAIL:  Process 4127 waits for\n    ShareLock on transaction 88123; blocked by process 4131."
+        }
+      },
+      {
+        "title": "The fix: the event is a row in the same commit",
+        "subtitle": "An outbox table in the transaction, a relay for the rest",
+        "show": ["relay"],
+        "text": "The handler now inserts the order and an `outbox` row in **one** transaction, and answers. It no longer calls Kafka. A separate process, here Debezium reading the WAL, publishes outbox rows to Kafka after they commit.\n\nRun the same deploy again. A pod dies right after a `COMMIT`: the outbox row is already saved, and the connector publishes it a moment later. A connector that dies itself restarts from its last recorded position and may publish an event twice, so the email sender skips ids it has seen.\n\n**The rule:** never write to two systems in one request and hope both succeed. Write once, to the database, and let the log carry it to everyone else.",
+        "facts": [
+          ["Request path", "one transaction, no Kafka call"],
+          ["A crash after COMMIT", "the event is still published"],
+          ["New risk", "repeats: consumers skip by event id"]
+        ],
+        "callouts": {
+          "orders": "order and outbox row, one COMMIT",
+          "relay": "publishes whatever is committed"
+        },
+        "packets": [
+          { "path": ["orders", "db"], "label": "BEGIN … order + outbox …", "kind": "request", "info": "Order service → PostgreSQL: the order and its outbox row, in one transaction" },
+          { "path": ["db", "relay"], "label": "outbox row 9120", "kind": "internal", "info": "PostgreSQL → Debezium: the committed outbox row, from the WAL" },
+          { "path": ["relay", "kafka"], "label": "OrderPlaced 9120", "kind": "request", "info": "Debezium → Kafka: OrderPlaced 9120, even though the order service has died" }
+        ],
+        "artefact": {
+          "title": "routes/orders.js   (fixed)",
+          "text": "await db.query('BEGIN')\nconst order = await insertOrder(db, req.body)\nawait db.query(\n  'INSERT INTO outbox (id, aggregatetype, aggregateid, type, payload)' +\n  ' VALUES ($1, $2, $3, $4, $5)',\n  [randomUUID(), 'order', String(order.id), 'OrderPlaced', order],\n)\nawait db.query('COMMIT')\nres.status(201).json(order)   // no Kafka call in the request"
+        }
+      }
+    ]
+  },
+  {
+    "id": "polling-or-log-cdc",
+    "title": "Polling relay or log-based CDC",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "Two ways to get rows out of the outbox: a relay that queries the table, or a connector that reads the WAL. Compare their latency, load, ordering and failure modes.",
+    "overview": {
+      "text": "The outbox table fixes the dual write. Something still has to read it and publish to Kafka, and there are two common ways.\n\nA **polling relay** is a small program that queries the table every few hundred milliseconds. **Log-based CDC** reads PostgreSQL's WAL, as Debezium does. Each is the right choice for some teams. This example walks through what each costs, where each breaks, and how teams decide.",
+      "facts": [
+        ["Polling relay", "SELECT every 500 ms, then mark sent"],
+        ["Log-based CDC", "a replication slot, no queries"],
+        ["Same in both", "at least once, consumers skip repeats"],
+        ["Differs", "latency, load, ordering, what to watch"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two ways to read the outbox",
+        "subtitle": "Query the table, or read the log",
+        "show": ["shoppers", "orders", "db", "relay", "kafka", "search", "email"],
+        "text": "The order service writes its outbox rows in the same transaction as each order, as before. Everything to the left of the database is the same in both designs.\n\nThe difference is the part in the middle. A **polling relay** asks PostgreSQL \"what is new?\" with an ordinary query, over and over. A **CDC connector** never asks: PostgreSQL pushes it each committed change from the WAL.\n\nBoth publish at least once and both need consumers that skip repeats. They differ in four ways: how late events arrive, how much work they put on the database, whether order survives, and what you must watch.",
+        "facts": [
+          ["Polling", "a query on the outbox table"],
+          ["CDC", "a stream of WAL changes"],
+          ["Both", "at least once"]
+        ],
+        "callouts": {
+          "relay": "the only part that differs",
+          "db": "outbox rows, written with each order"
+        },
+        "packets": [
+          { "path": ["orders", "db"], "label": "order + outbox row", "kind": "request", "info": "Order service → PostgreSQL: the order and its outbox row, one transaction" }
+        ]
+      },
+      {
+        "title": "A polling relay: one query every 500 ms",
+        "subtitle": "Lock a batch, publish it, mark it, commit",
+        "focus": ["relay", "db", "kafka"],
+        "text": "Every 500 ms the relay opens a transaction and selects up to 100 unsent rows, oldest first, with `FOR UPDATE SKIP LOCKED`: it locks the rows it takes, and skips rows another transaction has locked. It publishes them, waits for Kafka's acknowledgements, marks them sent and commits.\n\nIt is easy to write, easy to read, and works on any database that speaks SQL. A partial index on unsent rows keeps the query cheap however large the table grows.\n\nIts delay is the poll interval: an event committed just after a poll waits almost 500 ms, 250 ms on average. Shorter intervals mean more queries.",
+        "facts": [
+          ["Poll interval", "500 ms"],
+          ["Added delay", "250 ms on average, 500 ms at worst"],
+          ["Index", "partial: WHERE sent_at IS NULL"]
+        ],
+        "callouts": {
+          "relay": "asks every 500 ms: anything new?",
+          "db": "SKIP LOCKED: rows taken by others are skipped"
+        },
+        "packets": [
+          { "path": ["relay", "db"], "label": "SELECT … SKIP LOCKED", "kind": "request", "info": "Relay → PostgreSQL: lock and read up to 100 unsent outbox rows" },
+          { "path": ["db", "relay"], "label": "3 rows", "kind": "response", "info": "PostgreSQL → relay: 3 unsent rows" },
+          { "path": ["relay", "kafka"], "label": "3 events", "kind": "request", "info": "Relay → Kafka: publish the 3 events, keyed by order id" },
+          { "path": ["relay", "db"], "label": "UPDATE … sent_at; COMMIT", "kind": "request", "info": "Relay → PostgreSQL: mark the 3 rows sent and commit" }
+        ],
+        "artefact": {
+          "title": "The relay's loop, in SQL",
+          "text": "CREATE INDEX outbox_unsent ON outbox (created_at)\n    WHERE sent_at IS NULL;\n\nBEGIN;\nSELECT id, aggregateid, type, payload\n  FROM outbox\n WHERE sent_at IS NULL\n ORDER BY created_at\n LIMIT 100\n   FOR UPDATE SKIP LOCKED;\n-- publish each row, wait for Kafka's acks\nUPDATE outbox SET sent_at = now() WHERE id = ANY($1);\nCOMMIT;"
+        }
+      },
+      {
+        "title": "What polling costs the database",
+        "subtitle": "Queries when nothing happens, and rows left behind",
+        "focus": ["db"],
+        "text": "The relay queries whether or not anything happened. Two polls a second is 172,800 queries a day per relay, most of them at night returning nothing. Cheap one by one, but they never stop.\n\nEach `UPDATE ... SET sent_at` writes a new version of the row and leaves the old one dead, as every PostgreSQL update does. **Autovacuum** cleans them up, and a busy outbox gives it steady work. Sent rows also pile up unless a job deletes them.\n\nThe relay also holds its transaction open while it waits for Kafka. If Kafka slows down, the locks and the open transaction last as long.",
+        "facts": [
+          ["Polls per day", "172,800 per relay, at 500 ms"],
+          ["Each UPDATE", "leaves a dead row version"],
+          ["Sent rows", "kept until a job deletes them"]
+        ],
+        "callouts": {
+          "db": "autovacuum cleans up after every UPDATE"
+        },
+        "badges": {
+          "db": "41,877 dead row versions"
+        },
+        "artefact": {
+          "title": "psql shop",
+          "text": "shop=> SELECT n_live_tup, n_dead_tup, last_autovacuum\nshop->   FROM pg_stat_user_tables WHERE relname = 'outbox';\n n_live_tup | n_dead_tup |        last_autovacuum\n------------+------------+-------------------------------\n    1204331 |      41877 | 2026-11-13 13:58:12.40217+00\n(1 row)"
+        }
+      },
+      {
+        "title": "Two relays, and order 7731 arrives backwards",
+        "subtitle": "SKIP LOCKED shares the work, and loses the order",
+        "show": ["relay2"],
+        "focus": ["relay", "relay2", "db", "kafka"],
+        "text": "To publish faster, a second relay is started. `SKIP LOCKED` lets both run without waiting for each other: each takes rows the other has not locked.\n\nOrder 7731 is placed, then cancelled 80 ms later. Relay A locks a batch that includes `OrderPlaced 7731`. Relay B skips those locked rows and takes the next ones, including `OrderCancelled 7731`, and its batch is smaller, so it publishes first. Kafka stores what it receives: on the order's partition, cancelled comes **before** placed. The search index ends up showing the order as placed.\n\nThe fixes all keep one writer per key: run one active relay, with a lock such as `pg_try_advisory_lock` deciding which, or split the work by order id.",
+        "facts": [
+          ["OrderPlaced 7731", "taken by relay A"],
+          ["OrderCancelled 7731", "taken by relay B, published first"],
+          ["Fix", "one active relay, or split by order id"]
+        ],
+        "callouts": {
+          "relay2": "publishes the cancel first",
+          "kafka": "partition 4: cancelled, then placed"
+        },
+        "badges": {
+          "search": "7731: placed (wrong)"
+        },
+        "packets": [
+          { "path": ["relay", "db"], "label": "SELECT … SKIP LOCKED", "kind": "request", "info": "Relay A → PostgreSQL: locks a batch with OrderPlaced 7731" },
+          { "path": ["relay2", "db"], "label": "SELECT … SKIP LOCKED", "kind": "request", "info": "Relay B → PostgreSQL: skips A's rows, takes OrderCancelled 7731" },
+          { "path": ["relay2", "kafka"], "label": "OrderCancelled 7731", "kind": "request", "info": "Relay B → Kafka: OrderCancelled 7731, published first" },
+          { "path": ["relay", "kafka"], "label": "OrderPlaced 7731", "kind": "request", "info": "Relay A → Kafka: OrderPlaced 7731, published second" },
+          { "path": ["kafka", "search"], "label": "cancelled, then placed", "kind": "request", "info": "Kafka → search indexer: the two events in the wrong order. The order shows as placed" }
+        ],
+        "artefact": {
+          "title": "outbox.event.order, partition 4, as the indexer read it",
+          "text": "offset  key   type             published by\n18340   7731  OrderCancelled   relay-b\n18341   7731  OrderPlaced      relay-a"
+        }
+      },
+      {
+        "title": "Log-based CDC: no queries, commit order kept",
+        "subtitle": "One reader per slot, fed by PostgreSQL",
+        "focus": ["db", "relay", "kafka"],
+        "text": "Debezium never queries the outbox. PostgreSQL decodes each committed change from the WAL and streams it to the connector, a few milliseconds after the commit. There is no poll interval to wait for and no query when nothing happens.\n\nThe WAL is in commit order, and a slot has one reader, so the events of order 7731 leave in the order they were committed. Nothing marks rows as sent, so no dead rows pile up. Rows can even be deleted right after insert in the same transaction: the WAL still carries the insert.\n\nThe price is setup. `wal_level` must be `logical`, which needs a restart, and on a managed database a parameter such as `rds.logical_replication`. You also run Kafka Connect.",
+        "facts": [
+          ["Queries on outbox", "none"],
+          ["Delay", "milliseconds after the commit"],
+          ["Order", "commit order, one reader per slot"],
+          ["Needs", "wal_level = logical, Kafka Connect"]
+        ],
+        "callouts": {
+          "relay": "PostgreSQL pushes it each change",
+          "db": "no polls, no UPDATEs, no dead rows"
+        },
+        "packets": [
+          { "path": ["db", "relay"], "label": "OrderPlaced 7731 · WAL", "kind": "internal", "info": "PostgreSQL → Debezium: the outbox insert for OrderPlaced 7731, from the WAL" },
+          { "path": ["relay", "kafka"], "label": "OrderPlaced 7731", "kind": "request", "info": "Debezium → Kafka: OrderPlaced 7731" },
+          { "path": ["db", "relay"], "label": "OrderCancelled 7731 · WAL", "kind": "internal", "info": "PostgreSQL → Debezium: the cancel, after the placed event, in commit order" },
+          { "path": ["relay", "kafka"], "label": "OrderCancelled 7731", "kind": "request", "info": "Debezium → Kafka: OrderCancelled 7731, second, as committed" }
+        ],
+        "artefact": {
+          "title": "psql shop",
+          "text": "shop=> SHOW wal_level;\n wal_level\n-----------\n logical\n(1 row)\n\nshop=> SELECT pubname FROM pg_publication;\n     pubname\n-----------------\n dbz_publication\n(1 row)"
+        }
+      },
+      {
+        "title": "What CDC costs: a slot keeps WAL until it is read",
+        "subtitle": "The connector stops on Friday night; the disk fills on Sunday",
+        "focus": ["db", "relay"],
+        "down": ["relay"],
+        "text": "A replication slot promises its reader every change it has not confirmed. If the connector stops, PostgreSQL keeps **all** WAL from that point. The orders keep coming, so the WAL keeps growing.\n\nHere the Kafka Connect worker failed on Friday night and nobody was paged. By Sunday the slot holds 61 GB of WAL. When the WAL disk is full, PostgreSQL cannot write, and the shop stops taking orders: a stuck reader of the database took down the database.\n\nTeams alert on retained WAL per slot. `max_slot_wal_keep_size` (PostgreSQL 13 and later) caps it: past the cap the slot is invalidated, which saves the disk and loses the connector's place, so it must take a fresh snapshot.",
+        "facts": [
+          ["Connector down", "since Friday 23:10"],
+          ["WAL kept for the slot", "61 GB and growing"],
+          ["max_slot_wal_keep_size", "default -1: no limit"],
+          ["Alert on", "retained WAL per slot"]
+        ],
+        "callouts": {
+          "db": "keeps every WAL file for the slot",
+          "relay": "down: confirms nothing"
+        },
+        "badges": {
+          "db": "61 GB of WAL kept"
+        },
+        "artefact": {
+          "title": "psql shop   (Sunday morning)",
+          "text": "shop=> SELECT slot_name, active,\nshop->        pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(),\nshop(>                                        restart_lsn)) AS retained\nshop->   FROM pg_replication_slots;\n slot_name | active | retained\n-----------+--------+----------\n debezium  | f      | 61 GB\n(1 row)"
+        }
+      },
+      {
+        "title": "Schema coupling, and how teams choose",
+        "subtitle": "Capture the outbox, not your tables",
+        "text": "CDC can capture any table, so it is tempting to skip the outbox and publish the `orders` table itself. Then every consumer depends on your column names: rename `total_cents` and the email sender breaks. The outbox payload is a message you design and version; your tables stay private. Teams that capture raw tables usually do it for copying data, not for events.\n\nThe choice is mostly about what you already run. A polling relay suits a modest event rate and a team without Kafka Connect: add one relay and an index. Log-based CDC suits high rates, low latency, strict order, or many tables, if you can run Connect and watch your slots.\n\nEither way, the event is written in the order's transaction, and consumers skip repeats.",
+        "facts": [
+          ["Raw table capture", "consumers depend on your columns"],
+          ["Outbox payload", "a contract you version"],
+          ["Polling relay", "simple, any SQL database"],
+          ["Log-based CDC", "fast, ordered, more to run"]
+        ],
+        "callouts": {
+          "db": "publish the outbox, keep tables private",
+          "relay": "relay or connector: both at least once"
+        },
+        "artefact": {
+          "title": "Polling relay or log-based CDC",
+          "text": "                 polling relay            log-based CDC\nlatency          up to the poll interval  milliseconds after commit\nload on the DB   a query on every poll    streams the WAL, no queries\nsetup            any SQL database         wal_level, a slot, Connect\nordering         one active relay         commit order\nwatch            unsent rows piling up    WAL kept behind a slot"
+        }
+      }
+    ]
+  }
+]

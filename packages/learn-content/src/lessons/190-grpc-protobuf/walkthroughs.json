@@ -1,0 +1,814 @@
+[
+  {
+    "id": "in-time",
+    "title": "A call that fits its deadline",
+    "summary": "A unary CheckStock with a 400 ms deadline: the four lookups take 320 ms and checkout gets all 4 items with status OK.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "A unary CheckStock with a 400 ms deadline: the four lookups take 320 ms and checkout gets all 4 items with status OK. Checkout calls InventoryService/CheckStock through Envoy; inventory looks up four items at 80 ms each, 320 ms in all.",
+      "facts": [
+        [
+          "Deadline",
+          "400 ms"
+        ],
+        [
+          "Method",
+          "unary"
+        ],
+        [
+          "Delivered items",
+          "4"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Checkout calls CheckStock",
+        "subtitle": "Four items, a 400 ms deadline.",
+        "show": [
+          "client",
+          "proxy",
+          "server",
+          "db"
+        ],
+        "focus": [
+          "client",
+          "proxy"
+        ],
+        "text": "Before charging the card, the **checkout service** asks inventory whether four cart items are in stock. It calls the generated stub `inv.CheckStock(ctx, req)` with a context that expires in **400 ms**. The stub opens an HTTP/2 stream to **Envoy** with the method as its path and the deadline as a header.",
+        "callouts": {
+          "client": "deadline 400 ms"
+        },
+        "facts": [
+          [
+            "Items",
+            "4"
+          ],
+          [
+            "Deadline",
+            "400 ms"
+          ],
+          [
+            "Method",
+            "unary"
+          ]
+        ],
+        "artefact": {
+          "title": "HTTP/2 request headers",
+          "text": ":method: POST\n:path: /inventory.v1.InventoryService/CheckStock\ncontent-type: application/grpc\ngrpc-timeout: 400m\nte: trailers"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "proxy"
+            ],
+            "label": "CheckStock 400ms",
+            "kind": "request",
+            "info": "The call opens an HTTP/2 stream."
+          }
+        ]
+      },
+      {
+        "title": "Envoy routes the stream",
+        "subtitle": "By the method path.",
+        "show": [],
+        "focus": [
+          "proxy",
+          "server"
+        ],
+        "text": "Envoy matches the `:path` and forwards the stream to a healthy instance of the **inventory service**, keeping the headers. The server’s generated code decodes the Protobuf request and calls the handler with a context whose deadline came from `grpc-timeout`.",
+        "callouts": {
+          "proxy": "route by :path"
+        },
+        "facts": [
+          [
+            "Route prefix",
+            "/inventory.v1.InventoryService/"
+          ]
+        ],
+        "artefact": {
+          "title": "envoy.yaml (route)",
+          "text": "routes:\n- match: { prefix: \"/inventory.v1.InventoryService/\" }\n  route: { cluster: inventory }"
+        },
+        "packets": [
+          {
+            "path": [
+              "proxy",
+              "server"
+            ],
+            "label": "CheckStock",
+            "kind": "request",
+            "info": "Forwarded to an inventory instance."
+          }
+        ]
+      },
+      {
+        "title": "One lookup per item",
+        "subtitle": "80 ms each, one after another.",
+        "show": [],
+        "focus": [
+          "server",
+          "db"
+        ],
+        "text": "The handler looks up the four items in turn, about **80 ms each**, so the whole answer needs **320 ms**. Lookups finish at 80, 160, 240 and 320 ms. All four fit inside the deadline.",
+        "callouts": {
+          "db": "4 of 4 done in time"
+        },
+        "facts": [
+          [
+            "Work needed",
+            "320 ms"
+          ],
+          [
+            "Finished in time",
+            "4 of 4"
+          ]
+        ],
+        "artefact": {
+          "title": "Stock database",
+          "text": "SELECT available FROM stock WHERE item_id = $1  -- 80 ms\nitem 101: done at 80 ms\nitem 102: done at 160 ms\nitem 103: done at 240 ms\nitem 104: done at 320 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "db"
+            ],
+            "label": "item 1",
+            "kind": "request",
+            "info": "One lookup."
+          },
+          {
+            "path": [
+              "db",
+              "server"
+            ],
+            "label": "available: 12",
+            "kind": "response",
+            "info": "One row back."
+          }
+        ]
+      },
+      {
+        "title": "One response, or none",
+        "subtitle": "Unary is all or nothing.",
+        "show": [],
+        "focus": [
+          "server",
+          "proxy",
+          "client"
+        ],
+        "text": "This method is unary: the handler returns one `CheckStockResponse` after the last lookup, at 320 ms, well inside the deadline. Checkout gets all four stock levels in one message and the trailers carry `grpc-status: 0`.",
+        "callouts": {
+          "client": "Delivered items: 4"
+        },
+        "facts": [
+          [
+            "Delivered items",
+            "4"
+          ],
+          [
+            "Status",
+            "OK"
+          ]
+        ],
+        "artefact": {
+          "title": "Checkout log",
+          "text": "CheckStock OK: 4 items in 320 ms (deadline 400 ms)"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "proxy",
+              "client"
+            ],
+            "label": "4 items, OK",
+            "kind": "response",
+            "info": "One response with all four."
+          },
+          {
+            "path": [
+              "client",
+              "proxy"
+            ],
+            "label": "next call",
+            "kind": "request",
+            "info": "Checkout carries on."
+          }
+        ]
+      },
+      {
+        "title": "The server notices",
+        "subtitle": "Cancellation reaches the query.",
+        "show": [],
+        "focus": [
+          "server",
+          "db"
+        ],
+        "text": "Nothing to cancel: the handler returned at 320 ms, before the deadline, and its context ended normally when the call completed. The database ran exactly four queries, one per item, and every one of them was used in the answer.",
+        "callouts": {
+          "server": "returned OK"
+        },
+        "facts": [
+          [
+            "Queries started",
+            "4 of 4"
+          ]
+        ],
+        "artefact": {
+          "title": "Inventory log",
+          "text": "CheckStock OK items=4 duration=320ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "db"
+            ],
+            "label": "item 4",
+            "kind": "request",
+            "info": "The last lookup."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Deadline, method shape, status.",
+        "text": "The work needs 320 ms and the deadline allows 400 ms. It fits, so the call ends with OK and all four items. A deadline turns a slow dependency into a fast, explicit failure the caller can handle.",
+        "callouts": {
+          "client": "OK"
+        },
+        "facts": [
+          [
+            "Status",
+            "OK"
+          ],
+          [
+            "Delivered items",
+            "4"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "proxy",
+              "server"
+            ],
+            "label": "next CheckStock",
+            "kind": "request",
+            "info": "The next checkout calls again."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "deadline-exceeded",
+    "title": "Out of time: unary gets nothing",
+    "summary": "The same call with a 250 ms deadline: three lookups finish, the fourth is cancelled, and a unary call delivers 0 items with DEADLINE_EXCEEDED.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "The same call with a 250 ms deadline: three lookups finish, the fourth is cancelled, and a unary call delivers 0 items with DEADLINE_EXCEEDED. Checkout calls InventoryService/CheckStock through Envoy; inventory looks up four items at 80 ms each, 320 ms in all.",
+      "facts": [
+        [
+          "Deadline",
+          "250 ms"
+        ],
+        [
+          "Method",
+          "unary"
+        ],
+        [
+          "Delivered items",
+          "0"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Checkout calls CheckStock",
+        "subtitle": "Four items, a 250 ms deadline.",
+        "show": [
+          "client",
+          "proxy",
+          "server",
+          "db"
+        ],
+        "focus": [
+          "client",
+          "proxy"
+        ],
+        "text": "Before charging the card, the **checkout service** asks inventory whether four cart items are in stock. It calls the generated stub `inv.CheckStock(ctx, req)` with a context that expires in **250 ms**. The stub opens an HTTP/2 stream to **Envoy** with the method as its path and the deadline as a header.",
+        "callouts": {
+          "client": "deadline 250 ms"
+        },
+        "facts": [
+          [
+            "Items",
+            "4"
+          ],
+          [
+            "Deadline",
+            "250 ms"
+          ],
+          [
+            "Method",
+            "unary"
+          ]
+        ],
+        "artefact": {
+          "title": "HTTP/2 request headers",
+          "text": ":method: POST\n:path: /inventory.v1.InventoryService/CheckStock\ncontent-type: application/grpc\ngrpc-timeout: 250m\nte: trailers"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "proxy"
+            ],
+            "label": "CheckStock 250ms",
+            "kind": "request",
+            "info": "The call opens an HTTP/2 stream."
+          }
+        ]
+      },
+      {
+        "title": "Envoy routes the stream",
+        "subtitle": "By the method path.",
+        "show": [],
+        "focus": [
+          "proxy",
+          "server"
+        ],
+        "text": "Envoy matches the `:path` and forwards the stream to a healthy instance of the **inventory service**, keeping the headers. The server’s generated code decodes the Protobuf request and calls the handler with a context whose deadline came from `grpc-timeout`.",
+        "callouts": {
+          "proxy": "route by :path"
+        },
+        "facts": [
+          [
+            "Route prefix",
+            "/inventory.v1.InventoryService/"
+          ]
+        ],
+        "artefact": {
+          "title": "envoy.yaml (route)",
+          "text": "routes:\n- match: { prefix: \"/inventory.v1.InventoryService/\" }\n  route: { cluster: inventory }"
+        },
+        "packets": [
+          {
+            "path": [
+              "proxy",
+              "server"
+            ],
+            "label": "CheckStock",
+            "kind": "request",
+            "info": "Forwarded to an inventory instance."
+          }
+        ]
+      },
+      {
+        "title": "One lookup per item",
+        "subtitle": "80 ms each, one after another.",
+        "show": [],
+        "focus": [
+          "server",
+          "db"
+        ],
+        "text": "The handler looks up the four items in turn, about **80 ms each**, so the whole answer needs **320 ms**. Lookups finish at 80, 160, 240 and 320 ms. Only 3 finish before 250 ms; the fourth starts at 240 ms and is still running.",
+        "callouts": {
+          "db": "3 of 4 done in time"
+        },
+        "facts": [
+          [
+            "Work needed",
+            "320 ms"
+          ],
+          [
+            "Finished in time",
+            "3 of 4"
+          ]
+        ],
+        "artefact": {
+          "title": "Stock database",
+          "text": "SELECT available FROM stock WHERE item_id = $1  -- 80 ms\nitem 101: done at 80 ms\nitem 102: done at 160 ms\nitem 103: done at 240 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "db"
+            ],
+            "label": "item 1",
+            "kind": "request",
+            "info": "One lookup."
+          },
+          {
+            "path": [
+              "db",
+              "server"
+            ],
+            "label": "available: 12",
+            "kind": "response",
+            "info": "One row back."
+          }
+        ]
+      },
+      {
+        "title": "One response, or none",
+        "subtitle": "Unary is all or nothing.",
+        "show": [],
+        "focus": [
+          "server",
+          "proxy",
+          "client"
+        ],
+        "text": "This method is unary: it can only answer after the last lookup, at 320 ms. At 250 ms checkout’s context expires, the stub returns `DeadlineExceeded` and sends RST_STREAM to cancel. The three finished lookups are wasted: **0 items** delivered.",
+        "callouts": {
+          "client": "Delivered items: 0"
+        },
+        "facts": [
+          [
+            "Delivered items",
+            "0"
+          ],
+          [
+            "Status",
+            "DEADLINE_EXCEEDED"
+          ]
+        ],
+        "artefact": {
+          "title": "Checkout log",
+          "text": "rpc error: code = DeadlineExceeded desc = context deadline exceeded"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "proxy",
+              "server"
+            ],
+            "label": "cancel",
+            "kind": "error",
+            "info": "The client cancels the stream at the deadline."
+          },
+          {
+            "path": [
+              "client",
+              "proxy"
+            ],
+            "label": "next call",
+            "kind": "request",
+            "info": "Checkout carries on."
+          }
+        ]
+      },
+      {
+        "title": "The server notices",
+        "subtitle": "Cancellation reaches the query.",
+        "show": [],
+        "focus": [
+          "server",
+          "db"
+        ],
+        "text": "The server’s context was cancelled at the same moment, because the deadline travelled with the call. The lookup in progress is cancelled by the database driver and the handler returns. 4 queries were started; one was wasted.",
+        "callouts": {
+          "server": "context canceled"
+        },
+        "facts": [
+          [
+            "Queries started",
+            "4 of 4"
+          ]
+        ],
+        "artefact": {
+          "title": "Inventory log",
+          "text": "CheckStock: context canceled after 3 of 4 items\nERROR:  canceling statement due to user request"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "db"
+            ],
+            "label": "item 4",
+            "kind": "request",
+            "info": "The last lookup."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Deadline, method shape, status.",
+        "text": "The work needs 320 ms and the deadline allows 250 ms. It does not fit, so the call ends with DEADLINE_EXCEEDED; checkout holds 0 items because the method is unary. A deadline turns a slow dependency into a fast, explicit failure the caller can handle.",
+        "callouts": {
+          "client": "DEADLINE_EXCEEDED"
+        },
+        "facts": [
+          [
+            "Status",
+            "DEADLINE_EXCEEDED"
+          ],
+          [
+            "Delivered items",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "proxy",
+              "server"
+            ],
+            "label": "next CheckStock",
+            "kind": "request",
+            "info": "The next checkout calls again."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "streaming",
+    "title": "Streaming keeps what finished",
+    "summary": "Server streaming with the same 250 ms deadline: 3 items reach checkout before the call fails with DEADLINE_EXCEEDED.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Server streaming with the same 250 ms deadline: 3 items reach checkout before the call fails with DEADLINE_EXCEEDED. Checkout calls InventoryService/CheckStock through Envoy; inventory looks up four items at 80 ms each, 320 ms in all.",
+      "facts": [
+        [
+          "Deadline",
+          "250 ms"
+        ],
+        [
+          "Method",
+          "server streaming"
+        ],
+        [
+          "Delivered items",
+          "3"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Checkout calls CheckStock",
+        "subtitle": "Four items, a 250 ms deadline.",
+        "show": [
+          "client",
+          "proxy",
+          "server",
+          "db"
+        ],
+        "focus": [
+          "client",
+          "proxy"
+        ],
+        "text": "Before charging the card, the **checkout service** asks inventory whether four cart items are in stock. It calls the generated stub `inv.CheckStock(ctx, req)` with a context that expires in **250 ms**. The stub opens an HTTP/2 stream to **Envoy** with the method as its path and the deadline as a header.",
+        "callouts": {
+          "client": "deadline 250 ms"
+        },
+        "facts": [
+          [
+            "Items",
+            "4"
+          ],
+          [
+            "Deadline",
+            "250 ms"
+          ],
+          [
+            "Method",
+            "server streaming"
+          ]
+        ],
+        "artefact": {
+          "title": "HTTP/2 request headers",
+          "text": ":method: POST\n:path: /inventory.v1.InventoryService/CheckStock\ncontent-type: application/grpc\ngrpc-timeout: 250m\nte: trailers"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "proxy"
+            ],
+            "label": "CheckStock 250ms",
+            "kind": "request",
+            "info": "The call opens an HTTP/2 stream."
+          }
+        ]
+      },
+      {
+        "title": "Envoy routes the stream",
+        "subtitle": "By the method path.",
+        "show": [],
+        "focus": [
+          "proxy",
+          "server"
+        ],
+        "text": "Envoy matches the `:path` and forwards the stream to a healthy instance of the **inventory service**, keeping the headers. The server’s generated code decodes the Protobuf request and calls the handler with a context whose deadline came from `grpc-timeout`.",
+        "callouts": {
+          "proxy": "route by :path"
+        },
+        "facts": [
+          [
+            "Route prefix",
+            "/inventory.v1.InventoryService/"
+          ]
+        ],
+        "artefact": {
+          "title": "envoy.yaml (route)",
+          "text": "routes:\n- match: { prefix: \"/inventory.v1.InventoryService/\" }\n  route: { cluster: inventory }"
+        },
+        "packets": [
+          {
+            "path": [
+              "proxy",
+              "server"
+            ],
+            "label": "CheckStock",
+            "kind": "request",
+            "info": "Forwarded to an inventory instance."
+          }
+        ]
+      },
+      {
+        "title": "One lookup per item",
+        "subtitle": "80 ms each, one after another.",
+        "show": [],
+        "focus": [
+          "server",
+          "db"
+        ],
+        "text": "The handler looks up the four items in turn, about **80 ms each**, so the whole answer needs **320 ms**. Lookups finish at 80, 160, 240 and 320 ms. Only 3 finish before 250 ms; the fourth starts at 240 ms and is still running.",
+        "callouts": {
+          "db": "3 of 4 done in time"
+        },
+        "facts": [
+          [
+            "Work needed",
+            "320 ms"
+          ],
+          [
+            "Finished in time",
+            "3 of 4"
+          ]
+        ],
+        "artefact": {
+          "title": "Stock database",
+          "text": "SELECT available FROM stock WHERE item_id = $1  -- 80 ms\nitem 101: done at 80 ms\nitem 102: done at 160 ms\nitem 103: done at 240 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "db"
+            ],
+            "label": "item 1",
+            "kind": "request",
+            "info": "One lookup."
+          },
+          {
+            "path": [
+              "db",
+              "server"
+            ],
+            "label": "available: 12",
+            "kind": "response",
+            "info": "One row back."
+          }
+        ]
+      },
+      {
+        "title": "Results arrive as they are ready",
+        "subtitle": "3 items before the deadline.",
+        "show": [],
+        "focus": [
+          "server",
+          "proxy",
+          "client"
+        ],
+        "text": "This method is server-streaming, so the handler calls `stream.Send` after each lookup. Checkout receives items at 80, 160 and 240 ms. At 250 ms its deadline passes: `stream.Recv()` returns DEADLINE_EXCEEDED, but the 3 items already received stay usable.",
+        "callouts": {
+          "client": "Delivered items: 3"
+        },
+        "facts": [
+          [
+            "Delivered items",
+            "3"
+          ],
+          [
+            "Status",
+            "DEADLINE_EXCEEDED"
+          ]
+        ],
+        "artefact": {
+          "title": "Checkout log",
+          "text": "recv item 101\nrecv item 102\nrecv item 103\nrpc error: code = DeadlineExceeded desc = context deadline exceeded"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "proxy",
+              "client"
+            ],
+            "label": "item 1",
+            "kind": "response",
+            "info": "Sent as soon as it is ready."
+          },
+          {
+            "path": [
+              "server",
+              "proxy",
+              "client"
+            ],
+            "label": "item 2",
+            "kind": "response",
+            "info": "And the next."
+          },
+          {
+            "path": [
+              "client",
+              "proxy",
+              "server"
+            ],
+            "label": "cancel",
+            "kind": "error",
+            "info": "The client cancels the stream at the deadline."
+          }
+        ]
+      },
+      {
+        "title": "The server notices",
+        "subtitle": "Cancellation reaches the query.",
+        "show": [],
+        "focus": [
+          "server",
+          "db"
+        ],
+        "text": "The server’s context was cancelled at the same moment, because the deadline travelled with the call. The lookup in progress is cancelled by the database driver and the handler returns. 4 queries were started; one was wasted.",
+        "callouts": {
+          "server": "context canceled"
+        },
+        "facts": [
+          [
+            "Queries started",
+            "4 of 4"
+          ]
+        ],
+        "artefact": {
+          "title": "Inventory log",
+          "text": "CheckStock: context canceled after 3 of 4 items\nERROR:  canceling statement due to user request"
+        },
+        "packets": [
+          {
+            "path": [
+              "server",
+              "db"
+            ],
+            "label": "item 4",
+            "kind": "request",
+            "info": "The last lookup."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Deadline, method shape, status.",
+        "text": "The work needs 320 ms and the deadline allows 250 ms. It does not fit, so the call ends with DEADLINE_EXCEEDED; checkout holds 3 items because the method is server-streaming. A deadline turns a slow dependency into a fast, explicit failure the caller can handle.",
+        "callouts": {
+          "client": "DEADLINE_EXCEEDED"
+        },
+        "facts": [
+          [
+            "Status",
+            "DEADLINE_EXCEEDED"
+          ],
+          [
+            "Delivered items",
+            "3"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "proxy",
+              "server"
+            ],
+            "label": "next CheckStock",
+            "kind": "request",
+            "info": "The next checkout calls again."
+          }
+        ]
+      }
+    ]
+  }
+]

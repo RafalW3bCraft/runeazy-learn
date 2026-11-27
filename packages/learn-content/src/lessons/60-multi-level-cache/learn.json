@@ -1,0 +1,237 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Three servers, one shared Redis",
+        "subtitle": "Each server also keeps a small cache in its own memory.",
+        "callouts": { "app2": "own memory: about 100 ns", "redis": "shared: about 1 ms away" },
+        "packets": [
+          { "path": ["client", "app2"], "label": "GET /product/42", "kind": "request", "info": "A shopper opens the kettle's page; it lands on app server 2." },
+          { "path": ["app2", "client"], "label": "page, local hit", "kind": "response", "info": "Server 2 already holds product 42 in its own memory: no network at all." }
+        ]
+      },
+      {
+        "title": "A miss falls through the layers",
+        "subtitle": "Local memory, then Redis, then the database, filling on the way back.",
+        "callouts": { "db": "only what both caches missed" },
+        "packets": [
+          { "path": ["client", "app3"], "label": "GET /product/88", "kind": "request", "info": "A less popular product, on server 3." },
+          { "path": ["app3", "redis"], "label": "GET product:88", "kind": "request", "info": "Not in server 3's memory, so it asks Redis over the network." },
+          { "path": ["app3", "db"], "label": "SELECT id = 88", "kind": "retry", "info": "Redis misses too, so the database answers, in about 5 ms." },
+          { "path": ["app3", "redis"], "label": "SET product:88", "kind": "internal", "info": "On the way back the server fills Redis and its own memory." }
+        ]
+      },
+      {
+        "title": "The cost: one copy per server",
+        "subtitle": "A price change reaches Redis in one command, but not the three copies.",
+        "badges": { "app1": "product:42 v1", "app2": "product:42 v1", "app3": "product:42 v1" },
+        "callouts": { "app3": "still the old price" },
+        "packets": [
+          { "path": ["admin", "app1"], "label": "price 42: 39 to 35", "kind": "request", "info": "Staff lower the kettle's price on the admin page." },
+          { "path": ["app1", "redis"], "label": "DEL product:42", "kind": "internal", "info": "Redis forgets the old copy. Servers 2 and 3 are not told." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "The cache layers",
+    "steps": [
+      {
+        "title": "Browser and CDN come first",
+        "subtitle": "A page a CDN edge holds never reaches the app servers at all.",
+        "show": ["cdn"],
+        "focus": ["client", "cdn", "app3"],
+        "callouts": { "cdn": "public pages, a few minutes" },
+        "packets": [
+          { "path": ["client", "cdn"], "label": "GET /product/42", "kind": "request", "info": "The browser's own cache did not have it, so the CDN edge is asked." },
+          { "path": ["cdn", "client"], "label": "200, HIT at the edge", "kind": "response", "info": "The edge answers from its copy, close to the shopper." }
+        ]
+      },
+      {
+        "title": "Then the server's own memory",
+        "subtitle": "Personalised or uncached pages reach an app server, which checks itself first.",
+        "show": ["cdn"],
+        "badges": { "app2": "local: ~100 ns", "redis": "Redis: ~1 ms", "db": "PostgreSQL: ~5 ms" },
+        "packets": [
+          { "path": ["client", "app2"], "label": "GET /product/42", "kind": "request", "info": "This request carries a basket cookie, so the CDN passes it on." },
+          { "path": ["app2", "client"], "label": "from local memory", "kind": "response", "info": "Server 2 finds product 42 in its own process: a lookup in memory." }
+        ]
+      },
+      {
+        "title": "Each layer sees only the misses",
+        "subtitle": "Redis sees what the locals missed; the database what Redis missed.",
+        "show": ["cdn"],
+        "callouts": { "redis": "what the locals missed", "db": "what Redis missed too" },
+        "packets": [
+          { "path": ["app1", "redis"], "label": "GET product:613", "kind": "request", "info": "A product server 1 has not read lately goes to Redis." },
+          { "path": ["redis", "app1"], "label": "HIT, 1 ms", "kind": "response", "info": "Redis holds it, because another server read it a minute ago." },
+          { "path": ["app2", "db"], "label": "SELECT id = 504", "kind": "retry", "info": "A rare product misses both caches and is read from the database." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "In-process cache",
+    "steps": [
+      {
+        "title": "A hit with no network at all",
+        "subtitle": "An LRU map in the process: a memory lookup of about 100 ns.",
+        "focus": ["client", "app1", "app2", "app3"],
+        "callouts": { "app1": "new LRUCache({ max: 20 })" },
+        "packets": [
+          { "path": ["client", "app1"], "label": "GET /product/42", "kind": "request", "info": "The kettle's page, on server 1." },
+          { "path": ["app1", "client"], "label": "local hit, 0.0001 ms", "kind": "response", "info": "Served from server 1's own heap: no socket, no parsing." }
+        ]
+      },
+      {
+        "title": "N servers, N copies",
+        "subtitle": "Every server that reads product 42 keeps its own copy of it.",
+        "badges": { "app1": "20 of 20 entries", "app2": "20 of 20 entries", "app3": "20 of 20 entries" },
+        "callouts": { "app3": "the same 20 hot products again" },
+        "packets": [
+          { "path": ["app3", "redis"], "label": "GET product:42", "kind": "request", "info": "Server 3 has not got the kettle yet, so it fetches it from Redis." },
+          { "path": ["redis", "app3"], "label": "product:42", "kind": "response", "info": "Now all three servers hold a copy: three times the memory." }
+        ]
+      },
+      {
+        "title": "A deploy empties it",
+        "subtitle": "A restarted process starts with nothing; Redis is still warm.",
+        "badges": { "app2": "restarted: 0 entries" },
+        "callouts": { "redis": "still warm: catches the misses" },
+        "packets": [
+          { "path": ["client", "app2"], "label": "GET /product/42", "kind": "request", "info": "The first read after server 2 restarts." },
+          { "path": ["app2", "redis"], "label": "GET product:42", "kind": "request", "info": "Its memory is empty, so the read goes to Redis." },
+          { "path": ["redis", "app2"], "label": "HIT, 1 ms", "kind": "response", "info": "The shared layer softens the restart: the database is not touched." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Misses multiply",
+    "steps": [
+      {
+        "title": "60% stop at the server",
+        "subtitle": "Of 100 reads, 60 are answered from the servers' own memory.",
+        "badges": { "app1": "local: 60%", "app2": "local: 60%", "app3": "local: 60%" },
+        "packets": [
+          { "path": ["client", "app1"], "label": "100 reads", "kind": "request", "info": "A hundred product reads spread over the three servers." },
+          { "path": ["app1", "client"], "label": "60 local hits", "kind": "response", "info": "Sixty never leave the servers." }
+        ]
+      },
+      {
+        "title": "Redis answers 90% of the rest",
+        "subtitle": "40 reach Redis; 36 are hits and 4 go on to the database.",
+        "badges": { "redis": "36 of 40 hit", "db": "4 of 100 reads" },
+        "callouts": { "db": "0.4 x 0.1 = 4% of all reads" },
+        "packets": [
+          { "path": ["app2", "redis"], "label": "40 reads", "kind": "request", "info": "Only the local misses travel to Redis." },
+          { "path": ["redis", "app2"], "label": "36 hits", "kind": "response", "info": "Redis answers most of them in about 1 ms." },
+          { "path": ["app2", "db"], "label": "4 reads", "kind": "retry", "info": "The misses of both layers reach PostgreSQL." }
+        ]
+      },
+      {
+        "title": "Average: about 0.6 ms",
+        "subtitle": "Against about 1.25 ms with Redis alone, and 5 ms with no cache.",
+        "badges": { "client": "avg 0.6 ms" },
+        "callouts": { "redis": "its own hit rate looks lower now" },
+        "packets": [
+          { "path": ["app3", "redis"], "label": "GET product:777", "kind": "request", "info": "Redis now sees only the less popular items, so its hit rate drops." },
+          { "path": ["app3", "client"], "label": "page", "kind": "response", "info": "Yet the shopper's average read is twice as fast as with Redis alone." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Stale local copies",
+    "steps": [
+      {
+        "title": "The price changes on server 1",
+        "subtitle": "The database gets the new price; Redis and server 1 drop the old one.",
+        "badges": { "app2": "product:42 at 39", "app3": "product:42 at 39" },
+        "packets": [
+          { "path": ["admin", "app1", "db"], "label": "UPDATE price = 35", "kind": "request", "info": "The kettle goes from 39 to 35 in PostgreSQL." },
+          { "path": ["app1", "redis"], "label": "DEL product:42", "kind": "internal", "info": "Redis forgets it, and server 1 drops its own copy." }
+        ]
+      },
+      {
+        "title": "Servers 2 and 3 never hear",
+        "subtitle": "Their copies are still within their TTL, so they keep serving them.",
+        "callouts": { "app2": "still 39: TTL has 50 s left", "app1": "35, fetched fresh" },
+        "packets": [
+          { "path": ["client", "app2"], "label": "GET /product/42", "kind": "request", "info": "A shopper on server 2." },
+          { "path": ["app2", "client"], "label": "kettle: 39", "kind": "error", "info": "The old price, from server 2's own memory." },
+          { "path": ["client", "app1"], "label": "GET /product/42", "kind": "request", "info": "Another shopper, on server 1." },
+          { "path": ["app1", "client"], "label": "kettle: 35", "kind": "response", "info": "The new price: two shoppers, two prices." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Pub/sub and short TTLs",
+    "steps": [
+      {
+        "title": "Delete from Redis, then publish",
+        "subtitle": "The order matters: otherwise a server can refill from the old copy.",
+        "callouts": { "redis": "channel cache:invalidate, 3 subscribers" },
+        "packets": [
+          { "path": ["app1", "redis"], "label": "DEL product:42", "kind": "internal", "info": "First the shared copy goes." },
+          { "path": ["app1", "redis"], "label": "PUBLISH product:42", "kind": "internal", "info": "Then the key is published on cache:invalidate." }
+        ]
+      },
+      {
+        "title": "Every server drops its copy",
+        "subtitle": "Redis pushes the message to each subscriber within a millisecond or so.",
+        "badges": { "app2": "product:42 dropped", "app3": "product:42 dropped" },
+        "packets": [
+          { "path": ["redis", "app2"], "label": "message product:42", "kind": "internal", "info": "Server 2 deletes product 42 from its own memory." },
+          { "path": ["redis", "app3"], "label": "message product:42", "kind": "internal", "info": "So does server 3: the next read fetches the new price." }
+        ]
+      },
+      {
+        "title": "A short TTL is the safety net",
+        "subtitle": "Pub/sub is fire and forget: a server that was offline misses messages.",
+        "down": ["redis"],
+        "callouts": { "app3": "missed it: TTL caps the damage" },
+        "badges": { "app3": "local TTL 30 s" },
+        "packets": [
+          { "path": ["admin", "app1"], "label": "price 42: 35 to 33", "kind": "request", "info": "A price change while Redis is down: no message can be sent." },
+          { "path": ["app3", "client"], "label": "kettle: 35", "kind": "error", "info": "Server 3 is stale, but only until its 30-second TTL runs out." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "When a local layer pays",
+    "steps": [
+      {
+        "title": "Hot, small, rarely changing: yes",
+        "subtitle": "The front page's products and the shop's settings are read by everyone.",
+        "badges": { "app1": "local: 65%", "app2": "local: 65%", "app3": "local: 65%" },
+        "packets": [
+          { "path": ["client", "app2"], "label": "GET /", "kind": "request", "info": "The front page, read by every shopper." },
+          { "path": ["app2", "client"], "label": "local hit", "kind": "response", "info": "The same few items over and over: a local cache's best case." }
+        ]
+      },
+      {
+        "title": "Per-user data: no",
+        "subtitle": "A cart is read by one shopper, spread over three servers.",
+        "badges": { "app1": "local: 8%", "app2": "local: 8%", "app3": "local: 8%" },
+        "callouts": { "app3": "full of carts nobody asks for here" },
+        "packets": [
+          { "path": ["client", "app3"], "label": "GET /cart (user 1042)", "kind": "request", "info": "Shopper 1042's cart, this time on server 3." },
+          { "path": ["app3", "redis"], "label": "GET cart:user:1042", "kind": "request", "info": "Server 1 had it last time, so server 3 misses and asks Redis." }
+        ]
+      },
+      {
+        "title": "Must be exact now: no",
+        "subtitle": "Stock and balances go to Redis or the database, never a stale copy.",
+        "callouts": { "db": "stock: always read fresh" },
+        "packets": [
+          { "path": ["client", "app1"], "label": "POST /checkout", "kind": "request", "info": "A shopper buys the last kettle." },
+          { "path": ["app1", "db"], "label": "UPDATE stock - 1", "kind": "request", "info": "Stock is checked where it lives: an old copy would sell a kettle twice." }
+        ]
+      }
+    ]
+  }
+]

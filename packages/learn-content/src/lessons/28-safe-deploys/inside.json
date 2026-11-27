@@ -1,0 +1,1834 @@
+[
+  {
+    "id": "canary-loop",
+    "part": "controller",
+    "title": "The deploy controller: steps, a check, a way back",
+    "summary": "The loop a canary controller runs: shift a little traffic, compare the two versions once a minute, and go back by itself the moment the new one is worse.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "lb",
+        "kind": "table",
+        "label": "Load balancer: share of requests",
+        "cols": [
+          "version",
+          "weight"
+        ]
+      },
+      {
+        "id": "prom",
+        "kind": "table",
+        "label": "Prometheus: 5xx share, last 2 minutes",
+        "cols": [
+          "version",
+          "errors"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in rollout"
+      }
+    ],
+    "code": {
+      "title": "rollout.ts",
+      "lang": "ts",
+      "text": "const steps = [\n  { setWeight: 5 }, { pause: 10 },   // pause in minutes\n  { setWeight: 25 }, { pause: 10 },\n  { setWeight: 50 }, { pause: 10 },\n]\n\nasync function rollout(canary: string, stable: string) {\n  for (const step of steps) {\n    if ('setWeight' in step) {\n      await scaleCanary(step.setWeight) // pods first\n      await setCanaryWeight(step.setWeight) // then traffic\n      continue\n    }\n    for (let m = 0; m < step.pause; m++) { // once a minute\n      await sleep(60_000)\n      const gap = await errRate(canary) - await errRate(stable)\n      if (gap >= 0.01) return abort(canary)\n    }\n  }\n  await setCanaryWeight(100)\n  await makeStable(canary)             // v42 is the new v41\n}\n\nasync function abort(canary: string) {\n  await setCanaryWeight(0)             // everyone back on v41\n  await scaleCanary(0)\n  alert(`rollout of ${canary} aborted`)\n}"
+    },
+    "steps": [
+      {
+        "title": "v42 is set, nobody sees it yet",
+        "text": "An engineer sets the image of `shop-api` to v42. The controller reads the steps: 5%, 25%, 50%, each followed by a 10 minute pause. All traffic still goes to v41.",
+        "set": {
+          "lb": [
+            {
+              "id": "w-old",
+              "text": "v41",
+              "sub": "100%"
+            },
+            {
+              "id": "w-new",
+              "text": "v42",
+              "sub": "0%"
+            }
+          ],
+          "prom": [
+            {
+              "id": "p-old",
+              "text": "v41",
+              "sub": "0.2% 5xx"
+            },
+            {
+              "id": "p-new",
+              "text": "v42",
+              "sub": "-% 5xx"
+            }
+          ],
+          "vars": [
+            {
+              "id": "c-step",
+              "text": "step",
+              "sub": "none yet"
+            }
+          ]
+        },
+        "hi": [
+          "w-old"
+        ],
+        "line": [
+          1,
+          5
+        ]
+      },
+      {
+        "title": "Pods first, then traffic",
+        "text": "Step one is `setWeight: 5`. The controller starts one v42 pod and waits for it to be ready, and only then sets the canary weight. Traffic never goes to a pod that cannot take it.",
+        "set": {
+          "lb": [
+            {
+              "id": "w-old",
+              "text": "v41",
+              "sub": "95%"
+            },
+            {
+              "id": "w-new",
+              "text": "v42",
+              "sub": "5%"
+            }
+          ],
+          "vars": [
+            {
+              "id": "c-step",
+              "text": "step",
+              "sub": "setWeight 5"
+            }
+          ]
+        },
+        "hi": [
+          "w-new"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "Once a minute, one question",
+        "text": "The pause is not idle. Every minute the controller asks Prometheus for the 5xx share of each version over the last 2 minutes, and subtracts. Both read 0.2%: the gap is 0.",
+        "set": {
+          "prom": [
+            {
+              "id": "p-old",
+              "text": "v41",
+              "sub": "0.2% 5xx"
+            },
+            {
+              "id": "p-new",
+              "text": "v42",
+              "sub": "0.2% 5xx"
+            }
+          ],
+          "vars": [
+            {
+              "id": "c-step",
+              "text": "step",
+              "sub": "pause 10"
+            },
+            {
+              "id": "c-m",
+              "text": "m",
+              "sub": "0"
+            },
+            {
+              "id": "c-gap",
+              "text": "gap",
+              "sub": "0.000"
+            }
+          ]
+        },
+        "hi": [
+          "c-gap"
+        ],
+        "line": [
+          15,
+          17
+        ]
+      },
+      {
+        "title": "A bug only real traffic finds",
+        "text": "At minute 3 a promotion email goes out, and customers with discount codes reach v42's broken checkout path. v42 now fails 3.3% of its requests, v41 still 0.2%. The gap is 0.031.",
+        "set": {
+          "prom": [
+            {
+              "id": "p-old",
+              "text": "v41",
+              "sub": "0.2% 5xx"
+            },
+            {
+              "id": "p-new",
+              "text": "v42",
+              "sub": "3.3% 5xx"
+            }
+          ],
+          "vars": [
+            {
+              "id": "c-step",
+              "text": "step",
+              "sub": "pause 10"
+            },
+            {
+              "id": "c-m",
+              "text": "m",
+              "sub": "3"
+            },
+            {
+              "id": "c-gap",
+              "text": "gap",
+              "sub": "0.031"
+            }
+          ]
+        },
+        "bad": [
+          "p-new",
+          "c-gap"
+        ],
+        "line": 17
+      },
+      {
+        "title": "Compare per version, not per site",
+        "text": "At a 5% share the whole site moves from 0.2% to about 0.36% errors, which no site-wide alert notices. Per version, the gap is three times the 0.01 limit.",
+        "hi": [
+          "p-old",
+          "p-new"
+        ],
+        "bad": [
+          "c-gap"
+        ],
+        "line": 16
+      },
+      {
+        "title": "Abort: weight 0 first",
+        "text": "The controller returns into `abort`. Its first act is the one that helps customers: canary weight 0. Every new request goes to v41, which kept all its pods.",
+        "set": {
+          "lb": [
+            {
+              "id": "w-old",
+              "text": "v41",
+              "sub": "100%"
+            },
+            {
+              "id": "w-new",
+              "text": "v42",
+              "sub": "0%"
+            }
+          ],
+          "vars": [
+            {
+              "id": "c-step",
+              "text": "step",
+              "sub": "aborted"
+            },
+            {
+              "id": "c-m",
+              "text": "m",
+              "sub": "3"
+            },
+            {
+              "id": "c-gap",
+              "text": "gap",
+              "sub": "0.031"
+            }
+          ]
+        },
+        "hi": [
+          "w-old"
+        ],
+        "line": [
+          24,
+          25
+        ]
+      },
+      {
+        "title": "Then clean up and tell people",
+        "text": "Only then are the v42 pods scaled down and the team told. The bug met 5% of the requests for under two minutes, and nobody had to wake up to stop it.",
+        "hi": [
+          "c-step"
+        ],
+        "line": [
+          26,
+          27
+        ]
+      },
+      {
+        "title": "The good path: up in steps",
+        "text": "With no bug, each pause ends quietly and the next step raises the weight: 25, then 50. After the last pause v42 gets 100% and becomes the stable version.",
+        "set": {
+          "lb": [
+            {
+              "id": "w-old",
+              "text": "v41",
+              "sub": "0%"
+            },
+            {
+              "id": "w-new",
+              "text": "v42",
+              "sub": "100%"
+            }
+          ],
+          "prom": [
+            {
+              "id": "p-old",
+              "text": "v41",
+              "sub": "-% 5xx"
+            },
+            {
+              "id": "p-new",
+              "text": "v42",
+              "sub": "0.2% 5xx"
+            }
+          ],
+          "vars": [
+            {
+              "id": "c-step",
+              "text": "step",
+              "sub": "done"
+            }
+          ]
+        },
+        "hi": [
+          "w-new"
+        ],
+        "line": [
+          20,
+          21
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-percent-rollout",
+    "part": "new",
+    "title": "Build it: a feature flag with stable buckets",
+    "summary": "How a flag turns a feature on for 1%, then 20%, of customers: hash each customer into one of 100 buckets, so nobody flips back and forth.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "users",
+        "kind": "table",
+        "label": "Customers: bucket for new-shipping-calc",
+        "cols": [
+          "customer",
+          "bucket"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in isOn"
+      },
+      {
+        "id": "pct",
+        "kind": "meter",
+        "label": "flag.percent",
+        "max": 100,
+        "unit": "%"
+      }
+    ],
+    "code": {
+      "title": "flags.ts",
+      "lang": "ts",
+      "text": "type Flag = { name: string; percent: number; staff: boolean }\ntype User = { id: string; staff: boolean }\n\nfunction bucket(flag: string, userId: string): number {\n  const h = fnv1a(`${flag}:${userId}`)  // 32-bit hash\n  return h % 100                         // 0 to 99, for ever\n}\n\nfunction isOn(flag: Flag, user: User): boolean {\n  if (flag.staff && user.staff) return true  // staff first\n  return bucket(flag.name, user.id) < flag.percent\n}\n\n// in v42's checkout, on every request:\nconst useNew = isOn(flags['new-shipping-calc'], user)"
+    },
+    "steps": [
+      {
+        "title": "Deployed, switched off",
+        "text": "v42 runs on every pod, but `new-shipping-calc` is at 0% with `staff: true`. The new code is there and nobody outside the shop runs it.",
+        "set": {
+          "users": [
+            {
+              "id": "u-ana",
+              "text": "ana",
+              "sub": "staff, on"
+            },
+            {
+              "id": "u-c-107",
+              "text": "c-107",
+              "sub": "bucket 0, off"
+            },
+            {
+              "id": "u-c-101",
+              "text": "c-101",
+              "sub": "bucket 14, off"
+            },
+            {
+              "id": "u-c-106",
+              "text": "c-106",
+              "sub": "bucket 19, off"
+            },
+            {
+              "id": "u-c-104",
+              "text": "c-104",
+              "sub": "bucket 57, off"
+            },
+            {
+              "id": "u-c-102",
+              "text": "c-102",
+              "sub": "bucket 95, off"
+            }
+          ],
+          "vars": [],
+          "pct": 0
+        },
+        "hi": [
+          "u-ana"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "Staff first",
+        "text": "Ana works at the shop. `isOn` returns true for her before any hashing. Staff try the feature on real orders while customers see the old price.",
+        "set": {
+          "vars": [
+            {
+              "id": "f-user",
+              "text": "user.id",
+              "sub": "ana"
+            },
+            {
+              "id": "f-on",
+              "text": "isOn",
+              "sub": "true"
+            }
+          ]
+        },
+        "hi": [
+          "u-ana",
+          "f-on"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Each customer gets a bucket",
+        "text": "For c-101, the flag name and the id are hashed together with 32-bit FNV-1a, and the remainder by 100 is 14. No table is stored: any pod works out the same 14.",
+        "set": {
+          "vars": [
+            {
+              "id": "f-user",
+              "text": "user.id",
+              "sub": "c-101"
+            },
+            {
+              "id": "f-bucket",
+              "text": "bucket",
+              "sub": "14"
+            }
+          ]
+        },
+        "hi": [
+          "u-c-101",
+          "f-bucket"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "1%: bucket 0 only",
+        "text": "The team sets the flag to 1%. Only buckets below 1 are in, so c-107 in bucket 0 gets the new calculation. c-101, at 14, does not.",
+        "set": {
+          "users": [
+            {
+              "id": "u-ana",
+              "text": "ana",
+              "sub": "staff, on"
+            },
+            {
+              "id": "u-c-107",
+              "text": "c-107",
+              "sub": "bucket 0, on"
+            },
+            {
+              "id": "u-c-101",
+              "text": "c-101",
+              "sub": "bucket 14, off"
+            },
+            {
+              "id": "u-c-106",
+              "text": "c-106",
+              "sub": "bucket 19, off"
+            },
+            {
+              "id": "u-c-104",
+              "text": "c-104",
+              "sub": "bucket 57, off"
+            },
+            {
+              "id": "u-c-102",
+              "text": "c-102",
+              "sub": "bucket 95, off"
+            }
+          ],
+          "vars": [
+            {
+              "id": "f-user",
+              "text": "user.id",
+              "sub": "c-101"
+            },
+            {
+              "id": "f-bucket",
+              "text": "bucket",
+              "sub": "14"
+            },
+            {
+              "id": "f-on",
+              "text": "isOn",
+              "sub": "false"
+            }
+          ],
+          "pct": 1
+        },
+        "hi": [
+          "u-c-107"
+        ],
+        "line": 11
+      },
+      {
+        "title": "20%: more in, nobody out",
+        "text": "At 20% buckets 0 to 19 are in: c-101 and c-106 join. c-107 stays in, because its bucket never changes. A customer does not see two prices on two pages.",
+        "set": {
+          "users": [
+            {
+              "id": "u-ana",
+              "text": "ana",
+              "sub": "staff, on"
+            },
+            {
+              "id": "u-c-107",
+              "text": "c-107",
+              "sub": "bucket 0, on"
+            },
+            {
+              "id": "u-c-101",
+              "text": "c-101",
+              "sub": "bucket 14, on"
+            },
+            {
+              "id": "u-c-106",
+              "text": "c-106",
+              "sub": "bucket 19, on"
+            },
+            {
+              "id": "u-c-104",
+              "text": "c-104",
+              "sub": "bucket 57, off"
+            },
+            {
+              "id": "u-c-102",
+              "text": "c-102",
+              "sub": "bucket 95, off"
+            }
+          ],
+          "vars": [
+            {
+              "id": "f-user",
+              "text": "user.id",
+              "sub": "c-101"
+            },
+            {
+              "id": "f-bucket",
+              "text": "bucket",
+              "sub": "14"
+            },
+            {
+              "id": "f-on",
+              "text": "isOn",
+              "sub": "true"
+            }
+          ],
+          "pct": 20
+        },
+        "hi": [
+          "u-c-101",
+          "u-c-106",
+          "u-c-107"
+        ],
+        "line": 11
+      },
+      {
+        "title": "Why the flag name is in the hash",
+        "text": "Hashing the id alone would put the same customers first for every flag. With the name in it, `one-click-reorder` gives c-101 bucket 2 and c-107 bucket 40.",
+        "set": {
+          "vars": [
+            {
+              "id": "f-user",
+              "text": "user.id",
+              "sub": "c-107"
+            },
+            {
+              "id": "f-bucket",
+              "text": "bucket",
+              "sub": "40 (other flag)"
+            }
+          ]
+        },
+        "hi": [
+          "f-bucket"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Wrong prices: off in seconds",
+        "text": "A shipping price comes out wrong. Someone sets the flag to 0%. On the next request every customer is back on the old calculation, without a deploy or a rollback of v42.",
+        "set": {
+          "users": [
+            {
+              "id": "u-ana",
+              "text": "ana",
+              "sub": "staff, on"
+            },
+            {
+              "id": "u-c-107",
+              "text": "c-107",
+              "sub": "bucket 0, off"
+            },
+            {
+              "id": "u-c-101",
+              "text": "c-101",
+              "sub": "bucket 14, off"
+            },
+            {
+              "id": "u-c-106",
+              "text": "c-106",
+              "sub": "bucket 19, off"
+            },
+            {
+              "id": "u-c-104",
+              "text": "c-104",
+              "sub": "bucket 57, off"
+            },
+            {
+              "id": "u-c-102",
+              "text": "c-102",
+              "sub": "bucket 95, off"
+            }
+          ],
+          "vars": [],
+          "pct": 0
+        },
+        "bad": [
+          "u-c-107",
+          "u-c-101",
+          "u-c-106"
+        ],
+        "line": 11
+      }
+    ]
+  },
+  {
+    "id": "k8s-rolling-update",
+    "part": "new",
+    "title": "Inside Kubernetes: a rolling update that stalls",
+    "summary": "The Deployment controller's two sums: how many v42 pods may start and how many v41 pods may go, and why a version that cannot start never takes the shop down.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "old",
+        "kind": "list",
+        "label": "ReplicaSet v41: its pods"
+      },
+      {
+        "id": "new",
+        "kind": "list",
+        "label": "ReplicaSet v42: its pods"
+      },
+      {
+        "id": "avail",
+        "kind": "meter",
+        "label": "Pods ready for traffic (never under 8)",
+        "max": 10,
+        "unit": "pods"
+      },
+      {
+        "id": "status",
+        "kind": "table",
+        "label": "Deployment shop-api, this pass",
+        "cols": [
+          "name",
+          "value"
+        ]
+      }
+    ],
+    "code": {
+      "title": "rolling update, in short",
+      "lang": "ts",
+      "text": "// one pass of the Deployment controller, in short\nfunction reconcile(d: Deployment, oldRS: RS, newRS: RS) {\n  const surge = Math.ceil(d.replicas * 0.25)   // maxSurge 25%\n  const down = Math.floor(d.replicas * 0.25)   // maxUnavailable\n  const all = oldRS.replicas + newRS.replicas\n\n  // new pods: never more than replicas + surge in total\n  const up = Math.min(d.replicas + surge - all,\n    d.replicas - newRS.replicas)       // do not overshoot\n  if (up > 0) return scale(newRS, newRS.replicas + up)\n\n  // old pods: never fewer than minAvailable ready\n  if (oldRS.replicas === 0) return     // rollout complete\n  const minAvailable = d.replicas - down\n  const notReady = newRS.replicas - newRS.availableReplicas\n  const canGo = all - minAvailable - notReady\n  if (canGo <= 0) return               // wait for ready pods\n  const sick = oldRS.replicas - oldRS.availableReplicas\n  const spare = available(oldRS, newRS) - minAvailable\n  const go = Math.min(canGo, sick) + Math.max(0, spare)\n  return scale(oldRS, Math.max(0, oldRS.replicas - go))\n}"
+    },
+    "real": {
+      "label": "kubernetes: pkg/controller/deployment/rolling.go",
+      "url": "https://github.com/kubernetes/kubernetes/blob/master/pkg/controller/deployment/rolling.go",
+      "text": "reconcileOldReplicaSets() works out maxScaledDown = allPodsCount - minAvailable - newRSUnavailablePodCount. Its comment walks through this very case: 10 replicas, 3 surge, 2 unavailable, new pods in a crash loop, 13 - 8 - 5 = 0."
+    },
+    "steps": [
+      {
+        "title": "Ten pods of v41, and a new image",
+        "text": "Here `shop-api` is a plain Deployment: 10 pods of v41. An engineer sets the image to v42. The defaults are 25% and 25%: `surge` rounds up to 3 and `down` rounds down to 2. So there may be 13 pods at most, and 8 must always be ready.",
+        "set": {
+          "old": [
+            {
+              "id": "a1",
+              "text": "v41-1",
+              "sub": "ready"
+            },
+            {
+              "id": "a2",
+              "text": "v41-2",
+              "sub": "ready"
+            },
+            {
+              "id": "a3",
+              "text": "v41-3",
+              "sub": "ready"
+            },
+            {
+              "id": "a4",
+              "text": "v41-4",
+              "sub": "ready"
+            },
+            {
+              "id": "a5",
+              "text": "v41-5",
+              "sub": "ready"
+            },
+            {
+              "id": "a6",
+              "text": "v41-6",
+              "sub": "ready"
+            },
+            {
+              "id": "a7",
+              "text": "v41-7",
+              "sub": "ready"
+            },
+            {
+              "id": "a8",
+              "text": "v41-8",
+              "sub": "ready"
+            },
+            {
+              "id": "a9",
+              "text": "v41-9",
+              "sub": "ready"
+            },
+            {
+              "id": "a10",
+              "text": "v41-10",
+              "sub": "ready"
+            }
+          ],
+          "new": [],
+          "avail": 10,
+          "status": [
+            {
+              "id": "all",
+              "text": "all",
+              "sub": "10 of 13 at most"
+            },
+            {
+              "id": "prog",
+              "text": "Progressing",
+              "sub": "True"
+            }
+          ]
+        },
+        "hi": [
+          "all"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Surge: three v42 pods start",
+        "text": "The controller makes a second ReplicaSet for v42. `up` is the smaller of the room left, 13 - 10 = 3, and the pods still missing, 10. Three v42 pods start. None is ready yet, so no customer reaches them.",
+        "set": {
+          "new": [
+            {
+              "id": "b1",
+              "text": "v42-1",
+              "sub": "starting"
+            },
+            {
+              "id": "b2",
+              "text": "v42-2",
+              "sub": "starting"
+            },
+            {
+              "id": "b3",
+              "text": "v42-3",
+              "sub": "starting"
+            }
+          ],
+          "status": [
+            {
+              "id": "all",
+              "text": "all",
+              "sub": "13 of 13 at most"
+            },
+            {
+              "id": "prog",
+              "text": "Progressing",
+              "sub": "True"
+            }
+          ]
+        },
+        "hi": [
+          "b1",
+          "b2",
+          "b3"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "Two old pods may go",
+        "text": "Next pass: no room to add. `canGo` is all 13 pods, minus the 8 that must be ready, minus the 3 new ones that are not: 2. Ten pods are ready and 8 are enough, so two v41 pods are deleted.",
+        "set": {
+          "old": [
+            {
+              "id": "a1",
+              "text": "v41-1",
+              "sub": "ready"
+            },
+            {
+              "id": "a2",
+              "text": "v41-2",
+              "sub": "ready"
+            },
+            {
+              "id": "a3",
+              "text": "v41-3",
+              "sub": "ready"
+            },
+            {
+              "id": "a4",
+              "text": "v41-4",
+              "sub": "ready"
+            },
+            {
+              "id": "a5",
+              "text": "v41-5",
+              "sub": "ready"
+            },
+            {
+              "id": "a6",
+              "text": "v41-6",
+              "sub": "ready"
+            },
+            {
+              "id": "a7",
+              "text": "v41-7",
+              "sub": "ready"
+            },
+            {
+              "id": "a8",
+              "text": "v41-8",
+              "sub": "ready"
+            }
+          ],
+          "avail": 8,
+          "status": [
+            {
+              "id": "all",
+              "text": "all",
+              "sub": "11 of 13 at most"
+            },
+            {
+              "id": "cango",
+              "text": "canGo",
+              "sub": "13 - 8 - 3 = 2"
+            },
+            {
+              "id": "prog",
+              "text": "Progressing",
+              "sub": "True"
+            }
+          ]
+        },
+        "hi": [
+          "cango"
+        ],
+        "line": [
+          14,
+          21
+        ]
+      },
+      {
+        "title": "Room again: two more v42 pods",
+        "text": "11 pods leave room for 2 more, so v42 grows to 5. Now there are 13 pods and exactly 8 ready: both limits are reached. Nothing more can move until a v42 pod turns ready.",
+        "set": {
+          "new": [
+            {
+              "id": "b1",
+              "text": "v42-1",
+              "sub": "starting"
+            },
+            {
+              "id": "b2",
+              "text": "v42-2",
+              "sub": "starting"
+            },
+            {
+              "id": "b3",
+              "text": "v42-3",
+              "sub": "starting"
+            },
+            {
+              "id": "b4",
+              "text": "v42-4",
+              "sub": "starting"
+            },
+            {
+              "id": "b5",
+              "text": "v42-5",
+              "sub": "starting"
+            }
+          ],
+          "status": [
+            {
+              "id": "all",
+              "text": "all",
+              "sub": "13 of 13 at most"
+            },
+            {
+              "id": "prog",
+              "text": "Progressing",
+              "sub": "True"
+            }
+          ]
+        },
+        "hi": [
+          "b4",
+          "b5"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "v42 crashes as it starts",
+        "text": "This v42 needs a config value that production does not have, and exits. Kubernetes starts each pod again, and it exits again. No v42 pod ever passes its readiness probe, so `notReady` is 5.",
+        "set": {
+          "new": [
+            {
+              "id": "b1",
+              "text": "v42-1",
+              "sub": "crash loop"
+            },
+            {
+              "id": "b2",
+              "text": "v42-2",
+              "sub": "crash loop"
+            },
+            {
+              "id": "b3",
+              "text": "v42-3",
+              "sub": "crash loop"
+            },
+            {
+              "id": "b4",
+              "text": "v42-4",
+              "sub": "crash loop"
+            },
+            {
+              "id": "b5",
+              "text": "v42-5",
+              "sub": "crash loop"
+            }
+          ]
+        },
+        "bad": [
+          "b1",
+          "b2",
+          "b3",
+          "b4",
+          "b5"
+        ],
+        "line": 15
+      },
+      {
+        "title": "The rollout stalls, safely",
+        "text": "`canGo` is now 13 - 8 - 5 = 0, so the controller returns without touching v41. Eight v41 pods keep serving every customer, at four fifths of the usual capacity. The broken version never gets a request.",
+        "set": {
+          "status": [
+            {
+              "id": "all",
+              "text": "all",
+              "sub": "13 of 13 at most"
+            },
+            {
+              "id": "cango",
+              "text": "canGo",
+              "sub": "13 - 8 - 5 = 0"
+            },
+            {
+              "id": "prog",
+              "text": "Progressing",
+              "sub": "True"
+            }
+          ]
+        },
+        "hi": [
+          "cango",
+          "avail"
+        ],
+        "line": [
+          16,
+          17
+        ]
+      },
+      {
+        "title": "Ten minutes on: reported, not undone",
+        "text": "After `progressDeadlineSeconds`, 600 by default, the Deployment gets the condition `Progressing: False` with the reason `ProgressDeadlineExceeded`. Kubernetes does nothing else about it. A person or a tool has to act.",
+        "set": {
+          "status": [
+            {
+              "id": "all",
+              "text": "all",
+              "sub": "13 of 13 at most"
+            },
+            {
+              "id": "cango",
+              "text": "canGo",
+              "sub": "13 - 8 - 5 = 0"
+            },
+            {
+              "id": "prog",
+              "text": "Progressing",
+              "sub": "False: deadline exceeded"
+            }
+          ]
+        },
+        "bad": [
+          "prog"
+        ]
+      },
+      {
+        "title": "kubectl rollout undo",
+        "text": "An engineer runs `kubectl rollout undo`. Now v41's ReplicaSet is the one to grow and v42's is the old one. Its 5 pods are all `sick`, and `canGo` is 13 - 8 - 0 = 5, so all five go at once. Then v41 has room to grow back to 10.",
+        "set": {
+          "new": [],
+          "old": [
+            {
+              "id": "a1",
+              "text": "v41-1",
+              "sub": "ready"
+            },
+            {
+              "id": "a2",
+              "text": "v41-2",
+              "sub": "ready"
+            },
+            {
+              "id": "a3",
+              "text": "v41-3",
+              "sub": "ready"
+            },
+            {
+              "id": "a4",
+              "text": "v41-4",
+              "sub": "ready"
+            },
+            {
+              "id": "a5",
+              "text": "v41-5",
+              "sub": "ready"
+            },
+            {
+              "id": "a6",
+              "text": "v41-6",
+              "sub": "ready"
+            },
+            {
+              "id": "a7",
+              "text": "v41-7",
+              "sub": "ready"
+            },
+            {
+              "id": "a8",
+              "text": "v41-8",
+              "sub": "ready"
+            },
+            {
+              "id": "a11",
+              "text": "v41-11",
+              "sub": "ready"
+            },
+            {
+              "id": "a12",
+              "text": "v41-12",
+              "sub": "ready"
+            }
+          ],
+          "avail": 10,
+          "status": [
+            {
+              "id": "all",
+              "text": "all",
+              "sub": "10 of 13 at most"
+            },
+            {
+              "id": "cango",
+              "text": "canGo",
+              "sub": "13 - 8 - 0 = 5"
+            },
+            {
+              "id": "prog",
+              "text": "Progressing",
+              "sub": "True"
+            }
+          ]
+        },
+        "hi": [
+          "a11",
+          "a12"
+        ],
+        "line": [
+          18,
+          21
+        ]
+      },
+      {
+        "title": "A v42 that starts, but is wrong",
+        "text": "Now take the v42 from the lesson: it starts, passes `/healthz`, and fails checkouts that use a discount code. Every v42 pod turns ready, so v41 pods keep going until all ten run the bug. Readiness stops a version that cannot start, not one that is healthy and wrong.",
+        "set": {
+          "old": [],
+          "new": [
+            {
+              "id": "b1",
+              "text": "v42-1",
+              "sub": "ready"
+            },
+            {
+              "id": "b2",
+              "text": "v42-2",
+              "sub": "ready"
+            },
+            {
+              "id": "b3",
+              "text": "v42-3",
+              "sub": "ready"
+            },
+            {
+              "id": "b4",
+              "text": "v42-4",
+              "sub": "ready"
+            },
+            {
+              "id": "b5",
+              "text": "v42-5",
+              "sub": "ready"
+            },
+            {
+              "id": "b6",
+              "text": "v42-6",
+              "sub": "ready"
+            },
+            {
+              "id": "b7",
+              "text": "v42-7",
+              "sub": "ready"
+            },
+            {
+              "id": "b8",
+              "text": "v42-8",
+              "sub": "ready"
+            },
+            {
+              "id": "b9",
+              "text": "v42-9",
+              "sub": "ready"
+            },
+            {
+              "id": "b10",
+              "text": "v42-10",
+              "sub": "ready"
+            }
+          ],
+          "status": [
+            {
+              "id": "all",
+              "text": "all",
+              "sub": "10 of 13 at most"
+            },
+            {
+              "id": "prog",
+              "text": "Progressing",
+              "sub": "True"
+            }
+          ]
+        },
+        "bad": [
+          "b1",
+          "b2",
+          "b3",
+          "b4",
+          "b5",
+          "b6",
+          "b7",
+          "b8",
+          "b9",
+          "b10"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "expand-backfill-contract",
+    "part": "db",
+    "title": "The database: expand, backfill, contract",
+    "summary": "One table serves every version at once, so a column is renamed in four small changes, and a rollback at any point finds the schema it expects.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "cols",
+        "kind": "list",
+        "label": "orders: its address columns"
+      },
+      {
+        "id": "ver",
+        "kind": "table",
+        "label": "Versions running, and what each does",
+        "cols": [
+          "version",
+          "reads / writes"
+        ]
+      },
+      {
+        "id": "todo",
+        "kind": "list",
+        "label": "Rows with address only"
+      },
+      {
+        "id": "done",
+        "kind": "list",
+        "label": "Rows with both columns filled"
+      }
+    ],
+    "code": {
+      "title": "migrations and backfill",
+      "lang": "ts",
+      "text": "// 0042 expand: add the new column, remove nothing\nawait db.query(`SET lock_timeout = '2s'`)\nawait db.query(\n  `ALTER TABLE orders ADD COLUMN shipping_address text`)\n\n// v42 writes both columns and still reads address\nawait db.query(\n  `INSERT INTO orders\n     (customer_id, total_cents, address, shipping_address)\n   VALUES ($1, $2, $3, $3)`, [customer, total, address])\n\n// backfill job: old rows, 10,000 at a time\nasync function backfill(maxId: number) {\n  for (let from = 0; from < maxId; from += 10_000) {\n    await db.query(\n      `UPDATE orders SET shipping_address = address\n        WHERE id > $1 AND id <= $2\n          AND shipping_address IS NULL`,\n      [from, from + 10_000])\n    await sleep(1000)        // let normal traffic through\n  }\n}\n\n// v43 reads shipping_address and still writes both\n// v44 writes shipping_address only\n// 0045 contract, two weeks later: cannot be undone\nawait db.query(`ALTER TABLE orders DROP COLUMN address`)"
+    },
+    "real": {
+      "label": "PostgreSQL docs: ALTER TABLE, Notes",
+      "url": "https://www.postgresql.org/docs/current/sql-altertable.html",
+      "text": "Adding a column with no default needs no rewrite of the table: NULL is used. DROP COLUMN does not physically remove the column, it makes it invisible to SQL. ALTER TABLE takes an ACCESS EXCLUSIVE lock unless noted."
+    },
+    "steps": [
+      {
+        "title": "One table, and v41 reads address",
+        "text": "`orders` has 2.4 million rows and a column `address`. v41 reads and writes it. v42's author wants it called `shipping_address`. A one-line rename would break v41 the moment it ran, so the change is split into steps that each work with every running version.",
+        "set": {
+          "cols": [
+            {
+              "id": "c-old",
+              "text": "address"
+            }
+          ],
+          "ver": [
+            {
+              "id": "v41",
+              "text": "v41",
+              "sub": "reads old, writes old"
+            }
+          ],
+          "todo": [
+            {
+              "id": "r1",
+              "text": "orders 1 to 0.8M",
+              "sub": "old rows"
+            },
+            {
+              "id": "r2",
+              "text": "0.8M to 1.6M",
+              "sub": "old rows"
+            },
+            {
+              "id": "r3",
+              "text": "1.6M to 2.4M",
+              "sub": "old rows"
+            }
+          ],
+          "done": []
+        },
+        "hi": [
+          "c-old"
+        ]
+      },
+      {
+        "title": "Expand: add a column, remove nothing",
+        "text": "Migration 0042 adds `shipping_address` beside `address`. With no default, PostgreSQL only changes the table's description: no row is rewritten. It still needs a brief exclusive lock, so `lock_timeout` makes it give up rather than queue behind a long query.",
+        "set": {
+          "cols": [
+            {
+              "id": "c-old",
+              "text": "address"
+            },
+            {
+              "id": "c-new",
+              "text": "shipping_address"
+            }
+          ]
+        },
+        "hi": [
+          "c-new"
+        ],
+        "line": [
+          2,
+          4
+        ]
+      },
+      {
+        "title": "v42 writes both, reads the old one",
+        "text": "v42 starts as a 5% canary. Its orders fill both columns, so they will need no copying. v41 still takes 95% of the checkouts, and its orders have `address` only.",
+        "set": {
+          "ver": [
+            {
+              "id": "v41",
+              "text": "v41",
+              "sub": "reads old, writes old"
+            },
+            {
+              "id": "v42",
+              "text": "v42",
+              "sub": "reads old, writes both"
+            }
+          ],
+          "done": [
+            {
+              "id": "o1",
+              "text": "order 2,400,001",
+              "sub": "written by v42"
+            }
+          ],
+          "todo": [
+            {
+              "id": "r1",
+              "text": "orders 1 to 0.8M",
+              "sub": "old rows"
+            },
+            {
+              "id": "r2",
+              "text": "0.8M to 1.6M",
+              "sub": "old rows"
+            },
+            {
+              "id": "r3",
+              "text": "1.6M to 2.4M",
+              "sub": "old rows"
+            },
+            {
+              "id": "o2",
+              "text": "order 2,400,002",
+              "sub": "written by v41"
+            }
+          ]
+        },
+        "hi": [
+          "o1",
+          "o2"
+        ],
+        "line": [
+          7,
+          10
+        ]
+      },
+      {
+        "title": "The gate aborts v42: v41 still works",
+        "text": "The canary gate aborts v42 for an unrelated bug. v41 takes everything again and finds what it expects: `address` is filled on every row, the one v42 wrote included. It never asks for the new column. Nothing in the database has to be undone.",
+        "set": {
+          "ver": [
+            {
+              "id": "v41",
+              "text": "v41",
+              "sub": "reads old, writes old"
+            }
+          ]
+        },
+        "hi": [
+          "o1",
+          "c-old"
+        ]
+      },
+      {
+        "title": "v42 again, to 100%",
+        "text": "A fixed v42 goes out through the same canary and becomes the stable version. From now on every new order has both columns. Only the old rows, and the orders v41 wrote, still miss `shipping_address`.",
+        "set": {
+          "ver": [
+            {
+              "id": "v42",
+              "text": "v42",
+              "sub": "reads old, writes both"
+            }
+          ]
+        },
+        "hi": [
+          "v42"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Backfill: 10,000 rows at a time",
+        "text": "A job copies `address` into the new column in batches of 10,000, with a second of sleep between them. One `UPDATE` of all 2.4 million rows would hold its row locks for minutes. The first 800,000 rows are done.",
+        "set": {
+          "todo": [
+            {
+              "id": "r2",
+              "text": "0.8M to 1.6M",
+              "sub": "old rows"
+            },
+            {
+              "id": "r3",
+              "text": "1.6M to 2.4M",
+              "sub": "old rows"
+            },
+            {
+              "id": "o2",
+              "text": "order 2,400,002",
+              "sub": "written by v41"
+            }
+          ],
+          "done": [
+            {
+              "id": "o1",
+              "text": "order 2,400,001",
+              "sub": "written by v42"
+            },
+            {
+              "id": "r1",
+              "text": "orders 1 to 0.8M",
+              "sub": "old rows"
+            }
+          ]
+        },
+        "hi": [
+          "r1"
+        ],
+        "line": [
+          14,
+          20
+        ]
+      },
+      {
+        "title": "IS NULL makes it safe to run twice",
+        "text": "The rest follow, v41's late order with them. `AND shipping_address IS NULL` skips every row that already has a value. So the job can crash and start again from the top, and it never writes over what v42 wrote.",
+        "set": {
+          "todo": [],
+          "done": [
+            {
+              "id": "o1",
+              "text": "order 2,400,001",
+              "sub": "written by v42"
+            },
+            {
+              "id": "r1",
+              "text": "orders 1 to 0.8M",
+              "sub": "old rows"
+            },
+            {
+              "id": "r2",
+              "text": "0.8M to 1.6M",
+              "sub": "old rows"
+            },
+            {
+              "id": "r3",
+              "text": "1.6M to 2.4M",
+              "sub": "old rows"
+            },
+            {
+              "id": "o2",
+              "text": "order 2,400,002",
+              "sub": "written by v41"
+            }
+          ]
+        },
+        "hi": [
+          "r2",
+          "r3",
+          "o2"
+        ],
+        "line": [
+          16,
+          18
+        ]
+      },
+      {
+        "title": "v43 reads the new column",
+        "text": "Every row is filled, so v43 can read `shipping_address`. It still writes both columns. A rollback from v43 to v42, or even to v41, stays safe, because `address` is kept full.",
+        "set": {
+          "ver": [
+            {
+              "id": "v43",
+              "text": "v43",
+              "sub": "reads new, writes both"
+            }
+          ]
+        },
+        "hi": [
+          "c-new",
+          "v43"
+        ],
+        "line": 24
+      },
+      {
+        "title": "v44 stops writing the old column",
+        "text": "v44 writes `shipping_address` only. From its first order on, `address` has gaps, so v41 and v42, which read it, can no longer come back. The shop lets v44 run for two weeks before the last step.",
+        "set": {
+          "ver": [
+            {
+              "id": "v44",
+              "text": "v44",
+              "sub": "reads new, writes new"
+            }
+          ]
+        },
+        "bad": [
+          "c-old"
+        ],
+        "line": 25
+      },
+      {
+        "title": "Contract: drop the old column, last",
+        "text": "Migration 0045 drops `address`. This is the one step that cannot be undone, so it runs alone, when no version that reads or writes the column will ever run again. Add first, remove last, and never in the same deploy.",
+        "set": {
+          "cols": [
+            {
+              "id": "c-new",
+              "text": "shipping_address"
+            }
+          ]
+        },
+        "hi": [
+          "c-new"
+        ],
+        "line": [
+          26,
+          27
+        ]
+      }
+    ]
+  },
+  {
+    "id": "ingress-nginx-canary",
+    "part": "lb",
+    "title": "Inside ingress-nginx: how a request picks v42",
+    "summary": "Argo Rollouts never touches NGINX directly. It writes a second Ingress with a weight, and Lua inside NGINX rolls a number for every request.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "ann",
+        "kind": "table",
+        "label": "Canary Ingress annotations",
+        "cols": [
+          "annotation",
+          "value"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "This request"
+      },
+      {
+        "id": "tally",
+        "kind": "table",
+        "label": "Requests so far, by Service",
+        "cols": [
+          "backend",
+          "requests"
+        ]
+      }
+    ],
+    "code": {
+      "title": "canary routing, in short",
+      "lang": "ts",
+      "text": "// Argo Rollouts writes Ingress shop-api-shop-api-canary:\n//   nginx.ingress.kubernetes.io/canary: \"true\"\n//   nginx.ingress.kubernetes.io/canary-weight: \"5\"\n\n// balancer.lua, route_to_alternative_balancer, in short\nfunction routeToCanary(req, primary, canary): boolean {\n  if (primary.isAffinitized(req)) return false  // sticky\n  if (canary.isAffinitized(req)) return true\n  const p = canary.trafficShapingPolicy\n  const header = req.headers[p.header]      // canary-by-header\n  if (header !== undefined) {\n    if (p.headerValue) {\n      if (header === p.headerValue) return true\n    } else if (header === 'always') return true\n    else if (header === 'never') return false\n  }\n  const cookie = req.cookies[p.cookie]      // canary-by-cookie\n  if (cookie === 'always') return true\n  if (cookie === 'never') return false\n  const total = p.weightTotal > 100 ? p.weightTotal : 100\n  return randomInt(1, total) <= p.weight    // 5 in 100\n}"
+    },
+    "real": {
+      "label": "ingress-nginx rootfs/etc/nginx/lua/balancer.lua",
+      "url": "https://github.com/kubernetes/ingress-nginx/blob/main/rootfs/etc/nginx/lua/balancer.lua",
+      "text": "route_to_alternative_balancer() checks affinity, then the canary header and cookie, then sends a request to the canary if math.random(weightTotal) <= weight. weightTotal is 100 unless set higher."
+    },
+    "steps": [
+      {
+        "title": "A second Ingress, made by Argo",
+        "text": "Argo Rollouts copies the rules of Ingress `shop-api` that point at `shop-api-stable`, points them at `shop-api-canary`, and names the copy with a `-canary` suffix. Two annotations make it a canary.",
+        "set": {
+          "ann": [
+            {
+              "id": "a-canary",
+              "text": "canary",
+              "sub": "\"true\""
+            },
+            {
+              "id": "a-weight",
+              "text": "canary-weight",
+              "sub": "\"5\""
+            },
+            {
+              "id": "a-header",
+              "text": "canary-by-header",
+              "sub": "\"X-Canary\""
+            }
+          ],
+          "vars": [],
+          "tally": [
+            {
+              "id": "t-old",
+              "text": "shop-api-stable (v41)",
+              "sub": "0"
+            },
+            {
+              "id": "t-new",
+              "text": "shop-api-canary (v42)",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "a-canary",
+          "a-weight"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "NGINX turns it into a policy",
+        "text": "The ingress controller reads the annotations and gives the canary backend a traffic shaping policy: weight 5, and a header to look for, `X-Canary`, added through the Rollout.",
+        "hi": [
+          "a-weight",
+          "a-header"
+        ],
+        "line": 9
+      },
+      {
+        "title": "Sticky requests stay put",
+        "text": "A request arrives for `shop.example.com`. If session affinity tied it to one backend, it stays there. This one has no affinity cookie, so the checks go on.",
+        "set": {
+          "vars": [
+            {
+              "id": "r-req",
+              "text": "request",
+              "sub": "GET /cart"
+            }
+          ]
+        },
+        "hi": [
+          "r-req"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "A tester asks for v42",
+        "text": "A tester sends `X-Canary: always`. The policy has no exact header value set, so `always` sends the request to the canary, whatever the weight.",
+        "set": {
+          "vars": [
+            {
+              "id": "r-req",
+              "text": "request",
+              "sub": "GET /cart, X-Canary: always"
+            },
+            {
+              "id": "r-to",
+              "text": "goes to",
+              "sub": "v42"
+            }
+          ],
+          "tally": [
+            {
+              "id": "t-old",
+              "text": "shop-api-stable (v41)",
+              "sub": "0"
+            },
+            {
+              "id": "t-new",
+              "text": "shop-api-canary (v42)",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "r-to",
+          "a-header"
+        ],
+        "line": [
+          10,
+          14
+        ]
+      },
+      {
+        "title": "A customer: roll a number",
+        "text": "A customer sends no header and no cookie. The total is 100, so Lua rolls a number from 1 to 100. It comes up 63, which is more than 5: the request goes to v41.",
+        "set": {
+          "vars": [
+            {
+              "id": "r-req",
+              "text": "request",
+              "sub": "GET /products/42"
+            },
+            {
+              "id": "r-roll",
+              "text": "random",
+              "sub": "63"
+            },
+            {
+              "id": "r-to",
+              "text": "goes to",
+              "sub": "v41"
+            }
+          ],
+          "tally": [
+            {
+              "id": "t-old",
+              "text": "shop-api-stable (v41)",
+              "sub": "1"
+            },
+            {
+              "id": "t-new",
+              "text": "shop-api-canary (v42)",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "r-roll",
+          "t-old"
+        ],
+        "line": [
+          20,
+          21
+        ]
+      },
+      {
+        "title": "5 in 100, per request",
+        "text": "The next roll is 4, and that request goes to v42. Each request is rolled on its own, so over many requests about 5% reach the canary.",
+        "set": {
+          "vars": [
+            {
+              "id": "r-req",
+              "text": "request",
+              "sub": "GET /products/17"
+            },
+            {
+              "id": "r-roll",
+              "text": "random",
+              "sub": "4"
+            },
+            {
+              "id": "r-to",
+              "text": "goes to",
+              "sub": "v42"
+            }
+          ],
+          "tally": [
+            {
+              "id": "t-old",
+              "text": "shop-api-stable (v41)",
+              "sub": "1"
+            },
+            {
+              "id": "t-new",
+              "text": "shop-api-canary (v42)",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "r-roll",
+          "t-new"
+        ],
+        "line": 21
+      },
+      {
+        "title": "Abort: the weight becomes 0",
+        "text": "When the rollout aborts and all traffic goes back to stable, Argo writes `canary-weight: \"0\"`. No roll from 1 to 100 is ever 0 or less, so customers stop reaching v42.",
+        "set": {
+          "ann": [
+            {
+              "id": "a-canary",
+              "text": "canary",
+              "sub": "\"true\""
+            },
+            {
+              "id": "a-weight",
+              "text": "canary-weight",
+              "sub": "\"0\""
+            },
+            {
+              "id": "a-header",
+              "text": "canary-by-header",
+              "sub": "\"X-Canary\""
+            }
+          ],
+          "vars": [
+            {
+              "id": "r-req",
+              "text": "request",
+              "sub": "GET /products/9"
+            },
+            {
+              "id": "r-roll",
+              "text": "random",
+              "sub": "1"
+            },
+            {
+              "id": "r-to",
+              "text": "goes to",
+              "sub": "v41"
+            }
+          ],
+          "tally": [
+            {
+              "id": "t-old",
+              "text": "shop-api-stable (v41)",
+              "sub": "2"
+            },
+            {
+              "id": "t-new",
+              "text": "shop-api-canary (v42)",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "a-weight"
+        ],
+        "line": 21
+      },
+      {
+        "title": "The header still wins",
+        "text": "Header and cookie are checked before the weight, so `X-Canary: always` reaches the canary even at weight 0, while its pods still run. ingress-nginx documents this order of precedence.",
+        "hi": [
+          "a-header"
+        ],
+        "line": [
+          10,
+          14
+        ]
+      }
+    ]
+  }
+]

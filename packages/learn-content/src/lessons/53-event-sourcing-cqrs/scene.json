@@ -1,0 +1,157 @@
+{
+  "nodes": [
+    {
+      "id": "shoppers",
+      "type": "client",
+      "pos": [-9, 0, 0.5],
+      "label": "SHOPPERS",
+      "tech": "chrome",
+      "info": "Customers at shop.example.com. Checking out sends a ReserveStock command for one unit; the page then reads the product back. Other shoppers search the catalogue."
+    },
+    {
+      "id": "cmd",
+      "type": "service",
+      "pos": [-4.5, 0, -3.5],
+      "label": "COMMAND HANDLER",
+      "tech": "nodejs",
+      "info": "The stock service's write side, several Node.js handlers. For each command it loads the product's stream (from its latest snapshot), decides, and appends one event with the version it loaded as the expected version."
+    },
+    {
+      "id": "store",
+      "type": "database",
+      "pos": [0.5, 0, -4],
+      "label": "EVENT STORE",
+      "tech": "eventstore",
+      "info": "EventStoreDB. An append-only log of every event, split into streams such as stock-kettle-42, each with its own version. Every event also gets a position in $all, the log of all streams. Nothing is ever updated or deleted.",
+      "failable": true
+    },
+    {
+      "id": "proj",
+      "type": "worker",
+      "pos": [6, 0, -1.5],
+      "label": "PROJECTORS",
+      "tech": "nodejs",
+      "info": "Follows $all with a catch-up subscription and turns each event into writes on the read models. Each projection keeps a checkpoint: the last position it applied.",
+      "failable": true
+    },
+    {
+      "id": "pg",
+      "type": "database",
+      "pos": [3, 0, 2],
+      "label": "STOCK VIEW",
+      "tech": "postgresql",
+      "info": "A read model: the stock_levels table in PostgreSQL, one row per product with the units available. Built only from events, and safe to throw away and rebuild."
+    },
+    {
+      "id": "es",
+      "type": "database",
+      "pos": [8.5, 0, 4],
+      "label": "SEARCH VIEW",
+      "tech": "elasticsearch",
+      "info": "A second read model of the same events: the products index in Elasticsearch, with an in-stock flag for search. Searches use the alias products, which points at products_v1 or, after a rebuild, products_v2.",
+      "failable": true
+    },
+    {
+      "id": "query",
+      "type": "server",
+      "pos": [-3, 0, 4.5],
+      "label": "QUERY API",
+      "tech": "nodejs",
+      "info": "The read side. It answers GET /products/:sku from the stock view and GET /search from the search view, and never touches the event store."
+    }
+  ],
+  "edges": [
+    ["shoppers", "cmd"],
+    ["cmd", "store"],
+    ["store", "proj"],
+    ["proj", "pg"],
+    ["proj", "es"],
+    ["shoppers", "query"],
+    ["query", "pg"],
+    ["query", "es"]
+  ],
+  "sim": {
+    "kind": "event-sourcing-cqrs",
+    "controls": [
+      {
+        "type": "slider",
+        "key": "rps",
+        "label": "Checkouts per second",
+        "min": 1,
+        "max": 8,
+        "step": 1,
+        "default": 3,
+        "unit": "/s",
+        "target": ["shoppers", "cmd"]
+      },
+      {
+        "type": "select",
+        "key": "snapshot",
+        "label": "Snapshot every",
+        "options": [
+          ["off", "Never"],
+          ["20", "20 events"],
+          ["100", "100 events"],
+          ["500", "500 events"]
+        ],
+        "default": "100",
+        "target": ["cmd", "store"]
+      },
+      {
+        "type": "select",
+        "key": "writers",
+        "label": "Concurrent writers",
+        "options": [
+          ["single", "One writer per product"],
+          ["check", "Any handler, expected version"],
+          ["none", "Any handler, no version check"]
+        ],
+        "default": "check",
+        "target": ["cmd", "store"]
+      },
+      {
+        "type": "slider",
+        "key": "speed",
+        "label": "Projector speed",
+        "min": 2,
+        "max": 40,
+        "step": 2,
+        "default": 20,
+        "unit": " events/s",
+        "target": ["proj"]
+      },
+      {
+        "type": "toggle",
+        "key": "rebuild",
+        "label": "Rebuild search view",
+        "default": false,
+        "target": ["proj", "es"]
+      }
+    ],
+    "legend": [
+      { "color": "#ffc53d", "label": "Command, query, or a read of a stream" },
+      { "color": "#f472b6", "label": "Event appended to the store" },
+      { "color": "#34d399", "label": "Answer: 201, or fresh data" },
+      { "color": "#60a5fa", "label": "Events to a read model, or a snapshot" },
+      { "color": "#fb923c", "label": "Version conflict, sold out, or a stale read" },
+      { "color": "#ef4444", "label": "Failed: a part is down" }
+    ],
+    "commands": [
+      {
+        "id": "stream",
+        "cmd": "curl -s 'http://eventstore:2113/streams/stock-kettle-42?embed=body' -H 'Accept: application/vnd.eventstore.atom+json'",
+        "about": "Read the newest events of the kettle's stream"
+      },
+      {
+        "id": "checkpoints",
+        "cmd": "psql -d readmodels -c 'SELECT name, position FROM projection_checkpoints'",
+        "about": "See how far each projection has got through $all"
+      },
+      {
+        "id": "aliases",
+        "cmd": "curl -s 'http://elasticsearch:9200/_cat/aliases/products?v'",
+        "about": "See which index the search alias points at"
+      }
+    ]
+  }
+}

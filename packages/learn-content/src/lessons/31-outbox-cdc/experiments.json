@@ -1,0 +1,224 @@
+[
+  {
+    "do": [
+      "Watch it run for a few seconds: nothing to change yet."
+    ],
+    "watch": [
+      "Orders indexed",
+      "Emails sent",
+      "Lag",
+      "Events lost"
+    ],
+    "see": [
+      "In a dual write, each order goes from **SHOPPERS** through the **ORDER SERVICE** to the **ORDERS DB**, and a green `201` comes back.",
+      "Right after the commit the **ORDER SERVICE** itself publishes a blue event to **KAFKA**, which hands one copy to the **SEARCH INDEXER** and one to the **EMAIL SENDER**.",
+      "**Orders indexed** and **Emails sent** both climb by 2 a second, and **Lag** on both is about 2.3 s.",
+      "**Events lost** on the **ORDER SERVICE** stays at 0.",
+      "The **RELAY / CDC CONNECTOR** is idle."
+    ],
+    "why": "Nothing is wrong yet: nothing has crashed. A dual write is two writes with no transaction around both, first the commit and then the publish, and it loses an event only when something fails between the two. As long as the order service lives through both, every order reaches search and email.",
+    "idea": "Overview",
+    "expect": [
+      {
+        "stat": "Orders indexed",
+        "goes": "up"
+      },
+      {
+        "stat": "Emails sent",
+        "goes": "up"
+      },
+      {
+        "stat": "Lag",
+        "node": "search",
+        "goes": "above",
+        "value": 1.8
+      },
+      {
+        "stat": "Lag",
+        "node": "search",
+        "goes": "below",
+        "value": 2.8
+      },
+      {
+        "stat": "Lag",
+        "node": "email",
+        "goes": "above",
+        "value": 1.8
+      },
+      {
+        "stat": "Lag",
+        "node": "email",
+        "goes": "below",
+        "value": 2.8
+      },
+      {
+        "stat": "Events lost",
+        "goes": "zero"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Drag **Crashes after a write** to 10%."
+    ],
+    "watch": [
+      "Crashes after commit",
+      "Events lost",
+      "Missing from search"
+    ],
+    "see": [
+      "Now about one order in ten turns red at the **ORDER SERVICE**: the process died after its `COMMIT` and before it published.",
+      "**Crashes after commit** and **Events lost** on the **ORDER SERVICE** climb together, about one every 5 seconds.",
+      "**Missing from search** on the **SEARCH INDEXER** climbs with them."
+    ],
+    "why": "Those orders are in the database, but no email and no search entry will ever come: the only process that knew about them is gone, and nothing retries. The commit made the order permanent, while its event existed only in the memory of the process that died.",
+    "wait": 30,
+    "idea": "Dual write",
+    "expect": [
+      {
+        "stat": "Crashes after commit",
+        "goes": "up"
+      },
+      {
+        "stat": "Events lost",
+        "goes": "up"
+      },
+      {
+        "stat": "Missing from search",
+        "goes": "up"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Write mode** to Outbox and relay.",
+      "Leave **Crashes after a write** at 10%."
+    ],
+    "watch": [
+      "Events lost",
+      "Sent again",
+      "Repeats skipped",
+      "Lag"
+    ],
+    "see": [
+      "Orange packets show the **RELAY / CDC CONNECTOR** polling the **ORDERS DB**, publishing what it finds and marking those rows sent, over and over.",
+      "**Crashes after commit** keeps climbing, but **Events lost** stops.",
+      "The relay crashes too: **Restarts** on the **RELAY / CDC CONNECTOR** climbs, and rows it published but had not marked go out again in pink.",
+      "**Sent again** climbs, and **Repeats skipped** on the **EMAIL SENDER** climbs with it, while **Emails sent twice** stays at 0.",
+      "**Lag** rises from 2.3 s to about 3.5 s: each event waits for the next poll. After a relay crash it is higher for a while.",
+      "**Relay queries / s** on the **ORDERS DB** shows the price: the relay keeps querying, whether there are new rows or not."
+    ],
+    "why": "The event is now a row saved with the order, in the same transaction, so it exists exactly when the order does. When the order service dies after the commit, the row waits for the relay. The relay can die too, after publishing and before marking, and then it publishes those rows again: nothing is lost, some events arrive twice, and the email sender still skips the ones it has seen.",
+    "wait": 45,
+    "idea": "Outbox table",
+    "expect": [
+      {
+        "stat": "Crashes after commit",
+        "goes": "up"
+      },
+      {
+        "stat": "Restarts",
+        "goes": "up"
+      },
+      {
+        "stat": "Sent again",
+        "goes": "up"
+      },
+      {
+        "stat": "Repeats skipped",
+        "goes": "up"
+      },
+      {
+        "stat": "Emails sent twice",
+        "goes": "stays"
+      },
+      {
+        "stat": "Lag",
+        "node": "email",
+        "goes": "up"
+      },
+      {
+        "stat": "Lag",
+        "node": "email",
+        "goes": "above",
+        "value": 3
+      },
+      {
+        "stat": "Relay queries / s",
+        "goes": "above",
+        "value": 0.05
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Write mode** to CDC from the WAL.",
+      "Turn off **Email sender skips repeats**."
+    ],
+    "watch": [
+      "Relay queries / s",
+      "Sent again",
+      "Emails sent twice",
+      "Orders indexed"
+    ],
+    "see": [
+      "The orange polls stop: **Relay queries / s** on the **ORDERS DB** falls to 0, and each commit flows out of the **ORDERS DB** through the connector as it happens.",
+      "The connector also crashes now and then before it records its position, and restarts from the last one it recorded: **Sent again** climbs.",
+      "With repeats no longer skipped, **Emails sent twice** on the **EMAIL SENDER** climbs every few seconds: real customers get the same email twice.",
+      "**Orders indexed** on the **SEARCH INDEXER** stays exact."
+    ],
+    "why": "The connector reads each commit from the WAL, so it does not have to query a table. It is still at least once: whatever it published after the last position it recorded goes out again after a crash. The email sender now sends an email for every copy, while the search indexer stays exact because writing order 7731 by its id twice changes nothing.",
+    "wait": 20,
+    "idea": "At least once",
+    "expect": [
+      {
+        "stat": "Relay queries / s",
+        "goes": "zero"
+      },
+      {
+        "stat": "Sent again",
+        "goes": "up"
+      },
+      {
+        "stat": "Emails sent twice",
+        "goes": "up"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Stay in CDC mode and set **Crashes after a write** to 0.",
+      "Turn **Email sender skips repeats** back on.",
+      "Click **KAFKA** and press **Simulate failure**."
+    ],
+    "watch": [
+      "Waiting to publish",
+      "Events lost",
+      "Emails sent"
+    ],
+    "see": [
+      "Orders still succeed: green answers keep coming.",
+      "The connector stops publishing, and **Waiting to publish** on the **ORDERS DB** climbs by 2 a second, held in the WAL for the connector.",
+      "**Events lost** does not move."
+    ],
+    "why": "An order needs only its commit in PostgreSQL to succeed: the request path does not talk to Kafka at all. Every commit is in the WAL, and the connector keeps its place there until Kafka takes events again. In a dual write the same outage would add every single order to **Events lost**.",
+    "then": "Press **Bring back online**: within about 5 seconds **Waiting to publish** is back near 3 and **Emails sent** has caught up.",
+    "wait": 10,
+    "idea": "Log-based CDC",
+    "expect": [
+      {
+        "stat": "Waiting to publish",
+        "goes": "up"
+      },
+      {
+        "stat": "Waiting to publish",
+        "goes": "above",
+        "value": 12
+      },
+      {
+        "stat": "Events lost",
+        "goes": "stays"
+      }
+    ]
+  }
+]

@@ -1,0 +1,239 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Two writers overwrite each other",
+        "subtitle": "Each copy of the stock worker writes its own numbers over the other's.",
+        "focus": ["w1", "w2", "db"],
+        "callouts": { "w1": "keeps stock levels in memory", "db": "must hear from one writer only" },
+        "packets": [
+          { "path": ["w1", "db"], "label": "MUG-01 qty = 40", "kind": "request", "info": "Worker 1 sets MUG-01 to 40, from its own numbers." },
+          { "path": ["w2", "db"], "label": "MUG-01 qty = 43", "kind": "error", "info": "Worker 2 sets it to 43, from different numbers. This must not happen." }
+        ]
+      },
+      {
+        "title": "One lock: one copy writes, two wait",
+        "subtitle": "If the leader crashes, a waiting copy takes over.",
+        "callouts": { "lock": "decides who leads", "w1": "the only one that writes" },
+        "badges": { "w1": "leader", "w2": "waiting", "w3": "waiting" },
+        "packets": [
+          { "path": ["w1", "lock"], "label": "ask for the lock", "kind": "request", "info": "Worker 1 asks the lock service for the lock." },
+          { "path": ["lock", "w1"], "label": "you lead", "kind": "response", "info": "It got there first, so it leads." },
+          { "path": ["w2", "lock"], "label": "ask for the lock", "kind": "request", "info": "Worker 2 asks for the same lock." },
+          { "path": ["lock", "w2"], "label": "wait", "kind": "response", "info": "The lock is taken. Worker 2 waits in line, and so does worker 3." },
+          { "path": ["w1", "db"], "label": "MUG-01 qty = 40", "kind": "request", "info": "Only the leader writes stock levels to the database." },
+          { "path": ["db", "w1"], "label": "UPDATE 1", "kind": "response", "info": "One writer, so nothing is overwritten." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Lease",
+    "steps": [
+      {
+        "title": "A lease is a lock with a time limit",
+        "subtitle": "Worker 1 holds it for 10 seconds, unless it renews in time.",
+        "focus": ["w1", "lock"],
+        "callouts": { "lock": "grants a lease that ends by itself" },
+        "badges": { "lock": "lease left 10 s" },
+        "packets": [
+          { "path": ["w1", "lock"], "label": "LeaseGrant TTL=10", "kind": "request", "info": "Worker 1 asks etcd for a lease with a TTL of 10 seconds." },
+          { "path": ["lock", "w1"], "label": "lease 694d…7e05 · 10 s", "kind": "response", "info": "etcd grants lease 694d…7e05. It runs out in 10 seconds." }
+        ]
+      },
+      {
+        "title": "The holder dies, and the lease runs out",
+        "subtitle": "Nobody has to decide that worker 1 is dead. The time limit does it.",
+        "focus": ["w1", "w2", "lock", "db"],
+        "down": ["w1"],
+        "callouts": { "lock": "10 s without a renewal: lease over" },
+        "badges": { "w1": "crashed", "w2": "leader", "lock": "lease left 0 s" },
+        "packets": [
+          { "path": ["lock", "w2"], "label": "lock is free: you lead", "kind": "response", "info": "Worker 1's lease ran out, so etcd hands the lock to worker 2." },
+          { "path": ["w2", "db"], "label": "MUG-01 qty = 34", "kind": "request", "info": "Worker 2 carries on writing the stock levels." },
+          { "path": ["db", "w2"], "label": "UPDATE 1", "kind": "response", "info": "The shop's stock keeps changing with one worker gone." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Keepalive",
+    "steps": [
+      {
+        "title": "A renewal about every 3.3 seconds",
+        "subtitle": "A third of the way into a 10 second lease, the client renews it.",
+        "focus": ["w1", "lock"],
+        "callouts": { "w1": "renews every 3.3 s", "lock": "10 s more, from now" },
+        "packets": [
+          { "path": ["w1", "lock"], "label": "LeaseKeepAlive 694d…7e05", "kind": "request", "info": "After 3.3 seconds worker 1 asks etcd to keep its lease alive." },
+          { "path": ["lock", "w1"], "label": "TTL 10", "kind": "response", "info": "Renewed: 10 seconds from now." },
+          { "path": ["w1", "lock"], "label": "LeaseKeepAlive 694d…7e05", "kind": "request", "info": "3.3 seconds later, the next renewal." },
+          { "path": ["lock", "w1"], "label": "TTL 10", "kind": "response", "info": "Renewed again. The lease never gets close to running out." }
+        ]
+      },
+      {
+        "title": "Renewals stop arriving: the key is deleted",
+        "subtitle": "When a lease expires, etcd deletes every key attached to it.",
+        "focus": ["w1", "w2", "lock"],
+        "cut": [["w1", "lock"]],
+        "callouts": { "lock": "lease 694d…7e05 expired: key deleted", "w1": "running, but its renewals are lost" },
+        "badges": { "lock": "lease left 0 s" },
+        "packets": [
+          { "path": ["w1", "lock"], "label": "LeaseKeepAlive 694d…7e05", "kind": "request", "drop": true, "info": "The network between worker 1 and etcd breaks. This renewal is lost." },
+          { "path": ["w1", "lock"], "label": "LeaseKeepAlive 694d…7e05", "kind": "retry", "drop": true, "info": "So is the next one. Ten seconds pass with no renewal." },
+          { "path": ["lock", "w2"], "label": "1834 deleted: you lead", "kind": "response", "info": "The lease expired and worker 1's key went with it. Worker 2 leads." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Election",
+    "steps": [
+      {
+        "title": "Each candidate creates a key; the oldest leads",
+        "subtitle": "The key with the lowest creation revision under stock-sync/ wins.",
+        "focus": ["w1", "w2", "w3", "lock"],
+        "callouts": { "w1": "rev 1834: leads", "w2": "rev 1835: waits for 1834 to go", "w3": "rev 1836: waits for 1835" },
+        "badges": { "w1": "leader · 1834", "w2": "waiting · 1835", "w3": "waiting · 1836" },
+        "packets": [
+          { "path": ["w1", "lock"], "label": "PUT stock-sync/694d…7e05", "kind": "request", "info": "Worker 1 creates its key, attached to its own lease." },
+          { "path": ["lock", "w1"], "label": "rev 1834: you lead", "kind": "response", "info": "Created at revision 1834, the lowest under stock-sync/." },
+          { "path": ["w2", "lock"], "label": "PUT stock-sync/694d…7e0b", "kind": "request", "info": "Worker 2 creates its key, attached to its own lease." },
+          { "path": ["lock", "w2"], "label": "rev 1835: wait", "kind": "response", "info": "Created at 1835. It waits for key 1834 to be deleted." },
+          { "path": ["w3", "lock"], "label": "PUT stock-sync/694d…7e11", "kind": "request", "info": "Worker 3 does the same." },
+          { "path": ["lock", "w3"], "label": "rev 1836: wait", "kind": "response", "info": "Created at 1836. It waits for the key in front of it, 1835." }
+        ]
+      },
+      {
+        "title": "The leader's key goes; the next in line leads",
+        "subtitle": "Each waiter watches only the key in front of its own.",
+        "focus": ["w1", "w2", "w3", "lock"],
+        "callouts": { "w2": "watch fired: leads with 1835", "w3": "still waiting for 1835" },
+        "badges": { "w1": "stopped", "w2": "leader · 1835", "w3": "waiting · 1836" },
+        "packets": [
+          { "path": ["w1", "lock"], "label": "Resign: DELETE key", "kind": "request", "info": "Worker 1 is stopped for a deploy and deletes its key." },
+          { "path": ["lock", "w2"], "label": "1834 deleted: you lead", "kind": "response", "info": "The key worker 2 watched is gone, and its own is now the lowest." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "The pause",
+    "steps": [
+      {
+        "title": "Worker 1 freezes for 14 s on a 10 s lease",
+        "subtitle": "No renewal is sent, the lease expires and worker 2 takes over.",
+        "callouts": { "w1": "frozen, with a write ready to send", "w2": "leads: reads 40, sells 6, writes 34" },
+        "badges": { "w1": "GC pause · 14.2 s", "w2": "leader · 1835", "db": "MUG-01 = 34" },
+        "packets": [
+          { "path": ["lock", "w2"], "label": "1834 deleted: you lead", "kind": "response", "info": "Worker 1's key was deleted with its lease. Worker 2 leads." },
+          { "path": ["w2", "db"], "label": "MUG-01 qty = 34", "kind": "request", "info": "Six mugs are sold, so worker 2 sets MUG-01 to 34." },
+          { "path": ["db", "w2"], "label": "UPDATE 1", "kind": "response", "info": "The database stores 34." }
+        ]
+      },
+      {
+        "title": "It wakes, still sure it leads, and writes",
+        "subtitle": "A lease check before the write cannot help: the pause may come after it.",
+        "callouts": { "w1": "still sure it leads", "db": "accepts 39 over 34" },
+        "badges": { "w1": "thinks it leads", "w2": "leader · 1835", "db": "MUG-01 = 39" },
+        "packets": [
+          { "path": ["w1", "db"], "label": "MUG-01 qty = 39", "kind": "request", "info": "Worker 1 sends the write it had ready before the pause." },
+          { "path": ["db", "w1"], "label": "UPDATE 1", "kind": "response", "info": "One row changed. 34 is overwritten with 39, and no error is raised." },
+          { "path": ["w1", "lock"], "label": "LeaseKeepAlive", "kind": "request", "info": "Only then does worker 1 try to renew its lease, 14 seconds late." },
+          { "path": ["lock", "w1"], "label": "TTL 0", "kind": "error", "info": "There is no such lease any more. Worker 1 steps down, too late." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Fencing token",
+    "steps": [
+      {
+        "title": "Every write carries the lock's number",
+        "subtitle": "The database remembers the highest token it has accepted.",
+        "focus": ["w1", "w2", "db"],
+        "callouts": { "w1": "sends 1834 with every write", "db": "keeps the highest token it accepted" },
+        "badges": { "w1": "token 1834", "w2": "token 1835", "db": "fence 1835" },
+        "packets": [
+          { "path": ["w1", "db"], "label": "fence 1834 · qty = 40", "kind": "request", "info": "Worker 1 leads with token 1834 and sets MUG-01 to 40." },
+          { "path": ["db", "w1"], "label": "UPDATE 1 · COMMIT", "kind": "response", "info": "The fence moves to 1834 and the stock is written." },
+          { "path": ["w2", "db"], "label": "fence 1835 · qty = 34", "kind": "request", "info": "The lock moves to worker 2. Its token is the next number, 1835." },
+          { "path": ["db", "w2"], "label": "UPDATE 1 · COMMIT", "kind": "response", "info": "1835 is the highest token so far. Written, fence at 1835." }
+        ]
+      },
+      {
+        "title": "A lower token is refused",
+        "subtitle": "Worker 1 wakes from its pause, and its late write changes nothing.",
+        "focus": ["w1", "w2", "db"],
+        "callouts": { "db": "1834 < 1835: refused", "w1": "late write rolled back" },
+        "badges": { "w1": "thinks it leads", "w2": "leader · 1835", "db": "fence 1835 · MUG-01 = 34" },
+        "packets": [
+          { "path": ["w1", "db"], "label": "fence 1834 · qty = 39", "kind": "request", "drop": true, "info": "Worker 1 sends its late write with its old token, 1834." },
+          { "path": ["db", "w1"], "label": "UPDATE 0 · ROLLBACK", "kind": "error", "info": "1834 is lower than 1835. Nothing is written, and MUG-01 stays at 34." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Lease length",
+    "steps": [
+      {
+        "title": "A 2 s lease: a 2 s pause moves the lock",
+        "subtitle": "Failover is fast, but nothing had crashed.",
+        "focus": ["w1", "w2", "lock"],
+        "callouts": { "w1": "a routine pause, taken for a death", "lock": "lease ran out during the pause" },
+        "badges": { "w1": "GC pause · 2 s", "w2": "leader · 1835", "lock": "TTL 2 s · failovers 1" },
+        "packets": [
+          { "path": ["lock", "w2"], "label": "1834 deleted: you lead", "kind": "response", "info": "Two seconds without a renewal: the lease is over and worker 2 leads." },
+          { "path": ["w1", "lock"], "label": "campaign again", "kind": "request", "info": "Worker 1 wakes, finds its lease gone and asks for the lock again." },
+          { "path": ["lock", "w1"], "label": "rev 1837: wait", "kind": "response", "info": "It joins the back of the line. The lock moved for nothing." }
+        ]
+      },
+      {
+        "title": "A 20 s lease: a dead leader blocks for 20 s",
+        "subtitle": "Pauses do no harm, but every real failure waits out the whole lease.",
+        "down": ["w1"],
+        "callouts": { "lock": "must wait until the lease runs out", "db": "no stock writes for 20 s" },
+        "badges": { "w1": "crashed", "w2": "leader after 20 s", "lock": "TTL 20 s" },
+        "packets": [
+          { "path": ["lock", "w2"], "label": "1834 deleted: you lead", "kind": "response", "info": "Only 20 seconds after the crash does the lease run out and worker 2 lead." },
+          { "path": ["w2", "db"], "label": "MUG-01 qty = 34", "kind": "request", "info": "The first stock write since the crash." },
+          { "path": ["db", "w2"], "label": "UPDATE 1", "kind": "response", "info": "The shop's stock moves again, 20 seconds late." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Efficiency or correctness",
+    "steps": [
+      {
+        "title": "A reminder email: one Redis key is enough",
+        "subtitle": "If the lock fails, a customer gets two emails. Nothing is corrupted.",
+        "show": ["redis", "mail"],
+        "focus": ["w1", "w2", "redis", "mail"],
+        "callouts": { "redis": "first SET wins; the key ends by itself", "mail": "two holders: one email too many" },
+        "packets": [
+          { "path": ["w1", "redis"], "label": "SET … NX PX 30000", "kind": "request", "info": "Worker 1 sets lock:cart-reminders if it does not exist, for 30 s." },
+          { "path": ["redis", "w1"], "label": "OK", "kind": "response", "info": "The key was set. Worker 1 runs the job." },
+          { "path": ["w2", "redis"], "label": "SET … NX PX 30000", "kind": "request", "info": "Worker 2 sends the same SET a millisecond later." },
+          { "path": ["redis", "w2"], "label": "(nil)", "kind": "error", "info": "The key exists, so nothing is set. Worker 2 skips the job." },
+          { "path": ["w1", "mail"], "label": "send cart reminder", "kind": "request", "info": "One reminder goes to customer 318, not two." }
+        ]
+      },
+      {
+        "title": "Stock levels: a lock service and a token",
+        "subtitle": "Two holders here would corrupt data, so the storage checks every write.",
+        "focus": ["w1", "lock", "db"],
+        "callouts": { "lock": "correctness: lease plus token", "db": "checks the token on every write" },
+        "badges": { "w1": "leader · 1841", "db": "fence 1841" },
+        "packets": [
+          { "path": ["w1", "lock"], "label": "LeaseKeepAlive", "kind": "request", "info": "The stock worker keeps its lease alive in etcd, which runs consensus." },
+          { "path": ["lock", "w1"], "label": "TTL 10", "kind": "response", "info": "Renewed for 10 seconds." },
+          { "path": ["w1", "db"], "label": "fence 1841 · MUG-01", "kind": "request", "info": "Every stock write carries the fencing token." },
+          { "path": ["db", "w1"], "label": "UPDATE 1 · COMMIT", "kind": "response", "info": "The token is current, so the write is stored." }
+        ]
+      }
+    ]
+  }
+]

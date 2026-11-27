@@ -1,0 +1,1566 @@
+[
+  {
+    "id": "checkout-retry",
+    "part": "app",
+    "title": "The checkout: serializable, with a retry loop",
+    "summary": "The checkout code that books a delivery slot at SERIALIZABLE, and the loop that runs the whole transaction again when PostgreSQL answers 40001.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in customer 552's checkout"
+      },
+      {
+        "id": "orders",
+        "kind": "table",
+        "label": "PostgreSQL: orders in slot 88 (room for 5)",
+        "cols": [
+          "order",
+          "customer"
+        ]
+      },
+      {
+        "id": "txs",
+        "kind": "table",
+        "label": "Transactions in flight",
+        "cols": [
+          "transaction",
+          "state"
+        ]
+      }
+    ],
+    "code": {
+      "title": "checkout.js",
+      "lang": "ts",
+      "text": "async function inTransaction(work, tries = 5) {\n  for (let i = 1; ; i++) {\n    const c = await pool.connect()\n    try {\n      await c.query('BEGIN ISOLATION LEVEL SERIALIZABLE')\n      const result = await work(c)  // reads AND decisions\n      await c.query('COMMIT')\n      return result\n    } catch (err) {\n      await c.query('ROLLBACK')\n      if (err.code !== '40001' || i === tries) throw err\n      await sleep(Math.random() * 20 * i)  // spread the retries\n    } finally {\n      c.release()\n    }\n  }\n}\n\nfunction bookSlot(customer, slot) {\n  return inTransaction(async (c) => {\n    const booked = await value(c,\n      'SELECT count(*) FROM orders WHERE slot_id = $1',\n      slot)\n    const cap = await value(c,\n      'SELECT capacity FROM delivery_slots WHERE id = $1',\n      slot)\n    if (booked >= cap) return { full: true }\n    return insertOrder(c, { customer, slot_id: slot })\n  })\n}"
+    },
+    "steps": [
+      {
+        "title": "Two checkouts for the last place",
+        "text": "Slot 88 has room for 5 orders and holds 4. Customers 318 and 552 check out 32 ms apart. Each request calls `bookSlot(customer, 88)`, which runs inside `inTransaction`.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-i",
+              "text": "i",
+              "sub": "1"
+            }
+          ],
+          "orders": [
+            {
+              "id": "o6091",
+              "text": "6091",
+              "sub": "customer 204"
+            },
+            {
+              "id": "o6098",
+              "text": "6098",
+              "sub": "customer 117"
+            },
+            {
+              "id": "o6110",
+              "text": "6110",
+              "sub": "customer 940"
+            },
+            {
+              "id": "o6122",
+              "text": "6122",
+              "sub": "customer 63"
+            }
+          ],
+          "txs": [
+            {
+              "id": "t318",
+              "text": "318",
+              "sub": "try 1, running"
+            },
+            {
+              "id": "t552",
+              "text": "552",
+              "sub": "try 1, running"
+            }
+          ]
+        },
+        "hi": [
+          "t318",
+          "t552"
+        ],
+        "line": [
+          19,
+          20
+        ]
+      },
+      {
+        "title": "Begin at serializable",
+        "text": "Each try opens its own transaction at SERIALIZABLE. From now on PostgreSQL also tracks what each one reads, not only what it writes. Nobody waits because of it.",
+        "hi": [
+          "v-i"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Both count 4",
+        "text": "Both counts run before either insert has committed, so both see 4 orders. Both read the capacity, 5. The rule lives in a count, and no row says the slot is full.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-i",
+              "text": "i",
+              "sub": "1"
+            },
+            {
+              "id": "v-booked",
+              "text": "booked",
+              "sub": "4"
+            },
+            {
+              "id": "v-cap",
+              "text": "cap",
+              "sub": "5"
+            }
+          ]
+        },
+        "hi": [
+          "v-booked",
+          "orders"
+        ],
+        "line": [
+          21,
+          25
+        ]
+      },
+      {
+        "title": "Both insert, and nobody waits",
+        "text": "The check passes for both. Each inserts its own new row: order 6140 for 318, order 6141 for 552. Two different rows share no row lock, so neither waits.",
+        "set": {
+          "orders": [
+            {
+              "id": "o6091",
+              "text": "6091",
+              "sub": "customer 204"
+            },
+            {
+              "id": "o6098",
+              "text": "6098",
+              "sub": "customer 117"
+            },
+            {
+              "id": "o6110",
+              "text": "6110",
+              "sub": "customer 940"
+            },
+            {
+              "id": "o6122",
+              "text": "6122",
+              "sub": "customer 63"
+            },
+            {
+              "id": "o6140",
+              "text": "6140",
+              "sub": "customer 318, not committed"
+            },
+            {
+              "id": "o6141",
+              "text": "6141",
+              "sub": "customer 552, not committed"
+            }
+          ]
+        },
+        "hi": [
+          "o6140",
+          "o6141"
+        ],
+        "line": [
+          27,
+          28
+        ]
+      },
+      {
+        "title": "318 commits first",
+        "text": "Customer 318's `COMMIT` succeeds. Order 6140 is in, and slot 88 is full. Customer 552's transaction is still open, with its own insert.",
+        "set": {
+          "orders": [
+            {
+              "id": "o6091",
+              "text": "6091",
+              "sub": "customer 204"
+            },
+            {
+              "id": "o6098",
+              "text": "6098",
+              "sub": "customer 117"
+            },
+            {
+              "id": "o6110",
+              "text": "6110",
+              "sub": "customer 940"
+            },
+            {
+              "id": "o6122",
+              "text": "6122",
+              "sub": "customer 63"
+            },
+            {
+              "id": "o6140",
+              "text": "6140",
+              "sub": "customer 318"
+            },
+            {
+              "id": "o6141",
+              "text": "6141",
+              "sub": "customer 552, not committed"
+            }
+          ],
+          "txs": [
+            {
+              "id": "t318",
+              "text": "318",
+              "sub": "committed"
+            },
+            {
+              "id": "t552",
+              "text": "552",
+              "sub": "try 1, running"
+            }
+          ]
+        },
+        "hi": [
+          "o6140",
+          "t318"
+        ],
+        "line": 7
+      },
+      {
+        "title": "552's COMMIT fails with 40001",
+        "text": "Each count missed the other's insert, so no one-at-a-time order explains both. PostgreSQL rejects 552's `COMMIT` with SQLSTATE `40001`, and its order 6141 is gone.",
+        "set": {
+          "orders": [
+            {
+              "id": "o6091",
+              "text": "6091",
+              "sub": "customer 204"
+            },
+            {
+              "id": "o6098",
+              "text": "6098",
+              "sub": "customer 117"
+            },
+            {
+              "id": "o6110",
+              "text": "6110",
+              "sub": "customer 940"
+            },
+            {
+              "id": "o6122",
+              "text": "6122",
+              "sub": "customer 63"
+            },
+            {
+              "id": "o6140",
+              "text": "6140",
+              "sub": "customer 318"
+            }
+          ],
+          "txs": [
+            {
+              "id": "t318",
+              "text": "318",
+              "sub": "committed"
+            },
+            {
+              "id": "t552",
+              "text": "552",
+              "sub": "try 1: 40001, rolled back"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-i",
+              "text": "i",
+              "sub": "1"
+            },
+            {
+              "id": "v-booked",
+              "text": "booked",
+              "sub": "4"
+            },
+            {
+              "id": "v-cap",
+              "text": "cap",
+              "sub": "5"
+            },
+            {
+              "id": "v-err",
+              "text": "err.code",
+              "sub": "'40001'"
+            }
+          ]
+        },
+        "bad": [
+          "t552",
+          "v-err"
+        ],
+        "line": 7
+      },
+      {
+        "title": "The loop goes round again",
+        "text": "The catch block rolls back, sees code `40001` on try 1 of 5, and waits a few random milliseconds. Any other error is thrown straight away: only a serialization failure is worth a retry.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-i",
+              "text": "i",
+              "sub": "2"
+            }
+          ],
+          "txs": [
+            {
+              "id": "t318",
+              "text": "318",
+              "sub": "committed"
+            },
+            {
+              "id": "t552b",
+              "text": "552",
+              "sub": "try 2, running"
+            }
+          ]
+        },
+        "hi": [
+          "v-i",
+          "t552b"
+        ],
+        "line": [
+          10,
+          12
+        ]
+      },
+      {
+        "title": "Try 2 counts 5",
+        "text": "A new transaction gets a new snapshot, which includes 318's order. `booked` is 5 and `cap` is 5, so `bookSlot` returns `{ full: true }` without inserting anything.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-i",
+              "text": "i",
+              "sub": "2"
+            },
+            {
+              "id": "v-booked",
+              "text": "booked",
+              "sub": "5"
+            },
+            {
+              "id": "v-cap",
+              "text": "cap",
+              "sub": "5"
+            }
+          ]
+        },
+        "hi": [
+          "v-booked",
+          "o6140"
+        ],
+        "line": [
+          21,
+          27
+        ]
+      },
+      {
+        "title": "Customer 552 hears: slot full",
+        "text": "Try 2 commits with nothing written, and customer 552 is asked to pick another slot. The rule held, at the price of one wasted try.",
+        "set": {
+          "txs": [
+            {
+              "id": "t318",
+              "text": "318",
+              "sub": "committed"
+            },
+            {
+              "id": "t552b",
+              "text": "552",
+              "sub": "try 2: committed, full"
+            }
+          ]
+        },
+        "hi": [
+          "t552b"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "Why the whole function runs again",
+        "text": "The retry calls `work(c)` again, the reads and the decision included. Retrying only the `COMMIT`, or only the insert, would reuse the old count of 4 and overbook the slot.",
+        "hi": [
+          "v-booked"
+        ],
+        "line": 6
+      }
+    ]
+  },
+  {
+    "id": "build-mvcc-snapshot",
+    "part": "db",
+    "title": "Build it: a snapshot that decides what you see",
+    "summary": "Every row version carries the ids of the transactions that wrote and deleted it, and a snapshot of running transactions decides which versions a statement sees.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "orders: row versions on the page",
+        "cols": [
+          "order",
+          "xmin, xmax"
+        ]
+      },
+      {
+        "id": "clog",
+        "kind": "table",
+        "label": "Commit log (pg_xact): how each xid ended",
+        "cols": [
+          "xid",
+          "status"
+        ]
+      },
+      {
+        "id": "snap",
+        "kind": "vars",
+        "label": "The report statement's snapshot"
+      },
+      {
+        "id": "seen",
+        "kind": "list",
+        "label": "Row versions the statement sees"
+      }
+    ],
+    "code": {
+      "title": "snapshot.ts",
+      "lang": "ts",
+      "text": "type Snapshot = {\n  xmin: number    // lower xids: all finished\n  xmax: number    // this xid and higher: not finished then\n  xip: number[]   // running when the snapshot was taken\n}\n\nfunction takeSnapshot(): Snapshot {\n  const xmax = latestCompletedXid + 1\n  const xip = running.filter((x) => x < xmax)\n  return { xmin: Math.min(xmax, ...xip), xmax, xip }\n}\n\nfunction finishedBefore(xid: number, s: Snapshot) {\n  if (xid >= s.xmax) return false        // finished later\n  if (s.xip.includes(xid)) return false  // still running\n  return true\n}\n\n// for a reader that writes nothing itself\nfunction visible(row: Row, s: Snapshot) {\n  if (!finishedBefore(row.xmin, s)) return false\n  if (status(row.xmin) !== 'committed') return false\n  if (row.xmax === 0) return true          // never deleted\n  if (!finishedBefore(row.xmax, s)) return true\n  return status(row.xmax) !== 'committed'  // delete undone\n}"
+    },
+    "real": {
+      "label": "PostgreSQL docs: pg_current_snapshot()",
+      "url": "https://www.postgresql.org/docs/current/functions-info.html",
+      "text": "A snapshot is xmin:xmax:xip_list. xmax is one past the highest completed xid; xids from xmax up had not completed. An xid between them and not in xip_list had completed."
+    },
+    "steps": [
+      {
+        "title": "Every row version has two xids",
+        "text": "The `orders` page holds row versions. Each is stamped `xmin`, the transaction that wrote it, and `xmax`, the one that deleted or replaced it (0: never). The commit log says how each transaction ended.",
+        "set": {
+          "rows": [
+            {
+              "id": "r6102a",
+              "text": "6102 paid",
+              "sub": "xmin 850, xmax 904"
+            },
+            {
+              "id": "r6102b",
+              "text": "6102 delivered",
+              "sub": "xmin 904, xmax 0"
+            },
+            {
+              "id": "r6128",
+              "text": "6128",
+              "sub": "xmin 902, xmax 0"
+            },
+            {
+              "id": "r6129",
+              "text": "6129",
+              "sub": "xmin 880, xmax 0"
+            },
+            {
+              "id": "r6130",
+              "text": "6130",
+              "sub": "xmin 899, xmax 0"
+            },
+            {
+              "id": "r6131",
+              "text": "6131",
+              "sub": "xmin 905, xmax 0"
+            }
+          ],
+          "clog": [
+            {
+              "id": "c850",
+              "text": "850",
+              "sub": "committed"
+            },
+            {
+              "id": "c880",
+              "text": "880",
+              "sub": "committed"
+            },
+            {
+              "id": "c899",
+              "text": "899",
+              "sub": "committed"
+            },
+            {
+              "id": "c902",
+              "text": "902",
+              "sub": "aborted"
+            },
+            {
+              "id": "c903",
+              "text": "903",
+              "sub": "in progress"
+            },
+            {
+              "id": "c904",
+              "text": "904",
+              "sub": "committed"
+            },
+            {
+              "id": "c905",
+              "text": "905",
+              "sub": "in progress"
+            },
+            {
+              "id": "c906",
+              "text": "906",
+              "sub": "committed"
+            }
+          ],
+          "snap": [],
+          "seen": []
+        },
+        "hi": [
+          "rows",
+          "clog"
+        ]
+      },
+      {
+        "title": "The report takes a snapshot",
+        "text": "At 18:00 the report's first `SELECT` begins. The newest finished transaction is 906, so `xmax` is 907. 903 and 905 are still running, so they go in `xip`. `pg_current_snapshot()` would show `903:907:903,905`.",
+        "set": {
+          "snap": [
+            {
+              "id": "s-xmin",
+              "text": "xmin",
+              "sub": "903"
+            },
+            {
+              "id": "s-xmax",
+              "text": "xmax",
+              "sub": "907"
+            },
+            {
+              "id": "s-xip",
+              "text": "xip",
+              "sub": "[903, 905]"
+            }
+          ]
+        },
+        "hi": [
+          "s-xmax",
+          "s-xip",
+          "c903",
+          "c905"
+        ],
+        "line": [
+          7,
+          10
+        ]
+      },
+      {
+        "title": "6131 is on the page, yet hidden",
+        "text": "Checkout 905 has already inserted order 6131: its row is on the page. But 905 is in `xip`, so `finishedBefore` says no and the row is skipped. Uncommitted work is hidden by the snapshot, not kept somewhere else.",
+        "hi": [
+          "s-xip"
+        ],
+        "bad": [
+          "r6131"
+        ],
+        "line": 21
+      },
+      {
+        "title": "A rolled-back insert stays dead",
+        "text": "Order 6128 was written by 902, which finished before the snapshot. The commit log says aborted, so this version is never visible to anyone. VACUUM removes it later.",
+        "bad": [
+          "r6128",
+          "c902"
+        ],
+        "line": 22
+      },
+      {
+        "title": "An update leaves two versions",
+        "text": "Transaction 904 changed order 6102 from paid to delivered: it wrote a new version and set the old one's `xmax` to 904. 904 committed before the snapshot, so the old version is hidden and the new one is seen.",
+        "set": {
+          "seen": [
+            {
+              "id": "r6102b",
+              "text": "6102 delivered"
+            },
+            {
+              "id": "r6129",
+              "text": "6129"
+            },
+            {
+              "id": "r6130",
+              "text": "6130"
+            }
+          ]
+        },
+        "hi": [
+          "r6102b",
+          "c904"
+        ],
+        "bad": [
+          "r6102a"
+        ],
+        "line": [
+          23,
+          25
+        ]
+      },
+      {
+        "title": "905 commits: the log changes",
+        "text": "The checkout commits. PostgreSQL does not rewrite row 6131: it records 905 as committed in the commit log. Each reader decides again, with its own snapshot.",
+        "set": {
+          "clog": [
+            {
+              "id": "c850",
+              "text": "850",
+              "sub": "committed"
+            },
+            {
+              "id": "c880",
+              "text": "880",
+              "sub": "committed"
+            },
+            {
+              "id": "c899",
+              "text": "899",
+              "sub": "committed"
+            },
+            {
+              "id": "c902",
+              "text": "902",
+              "sub": "aborted"
+            },
+            {
+              "id": "c903",
+              "text": "903",
+              "sub": "in progress"
+            },
+            {
+              "id": "c904",
+              "text": "904",
+              "sub": "committed"
+            },
+            {
+              "id": "c905",
+              "text": "905",
+              "sub": "committed"
+            },
+            {
+              "id": "c906",
+              "text": "906",
+              "sub": "committed"
+            }
+          ]
+        },
+        "hi": [
+          "c905",
+          "r6131"
+        ]
+      },
+      {
+        "title": "Read committed: a new snapshot",
+        "text": "At read committed, the report's second `SELECT` takes a fresh snapshot: `903:907:903`. 905 is no longer running and it committed, so 6131 is seen now. The total and the list disagree: a phantom read.",
+        "set": {
+          "snap": [
+            {
+              "id": "s-xmin",
+              "text": "xmin",
+              "sub": "903"
+            },
+            {
+              "id": "s-xmax",
+              "text": "xmax",
+              "sub": "907"
+            },
+            {
+              "id": "s-xip",
+              "text": "xip",
+              "sub": "[903]"
+            }
+          ],
+          "seen": [
+            {
+              "id": "r6102b",
+              "text": "6102 delivered"
+            },
+            {
+              "id": "r6129",
+              "text": "6129"
+            },
+            {
+              "id": "r6130",
+              "text": "6130"
+            },
+            {
+              "id": "r6131",
+              "text": "6131"
+            }
+          ]
+        },
+        "hi": [
+          "r6131",
+          "s-xip"
+        ],
+        "line": [
+          7,
+          10
+        ]
+      },
+      {
+        "title": "Repeatable read keeps the first one",
+        "text": "At repeatable read, every statement reuses the first snapshot, `903:907:903,905`. For this transaction 905 is still running, whatever the commit log says, so 6131 stays hidden and both reads agree.",
+        "set": {
+          "snap": [
+            {
+              "id": "s-xmin",
+              "text": "xmin",
+              "sub": "903"
+            },
+            {
+              "id": "s-xmax",
+              "text": "xmax",
+              "sub": "907"
+            },
+            {
+              "id": "s-xip",
+              "text": "xip",
+              "sub": "[903, 905]"
+            }
+          ],
+          "seen": [
+            {
+              "id": "r6102b",
+              "text": "6102 delivered"
+            },
+            {
+              "id": "r6129",
+              "text": "6129"
+            },
+            {
+              "id": "r6130",
+              "text": "6130"
+            }
+          ]
+        },
+        "hi": [
+          "s-xip"
+        ],
+        "line": 15
+      },
+      {
+        "title": "Why readers never wait",
+        "text": "The check needs only two xids per row, the snapshot and the commit log. A reader takes no row locks, and a writer adds versions instead of overwriting. Old versions stay until VACUUM finds no snapshot that can see them.",
+        "hi": [
+          "rows"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "update-meets-update",
+    "part": "db",
+    "title": "Two writers, one row: wait, then re-check or fail",
+    "summary": "What an UPDATE does when another transaction changed its row first: it waits, then read committed checks the WHERE again and repeatable read gives up with 40001.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "orders: versions of row 6102",
+        "cols": [
+          "row version",
+          "xmin, xmax"
+        ]
+      },
+      {
+        "id": "run",
+        "kind": "list",
+        "label": "Transactions running"
+      },
+      {
+        "id": "wait",
+        "kind": "list",
+        "label": "Asleep until transaction 932 ends"
+      },
+      {
+        "id": "done",
+        "kind": "list",
+        "label": "Finished"
+      }
+    ],
+    "code": {
+      "title": "update, in short",
+      "lang": "ts",
+      "text": "// what UPDATE does with a row its snapshot sees\nfunction updateRow(tx: Tx, row: Row, change: Change) {\n  for (;;) {\n    const by = row.xmax              // who replaced it?\n    if (by === 0 || status(by) === 'aborted') break\n    if (status(by) === 'running') {\n      waitFor(by)                    // sleep until it ends\n      continue                       // then look again\n    }\n    // by committed after my snapshot was taken\n    if (tx.level !== 'read committed')\n      throw new SqlError('40001',\n        'could not serialize access due to concurrent update')\n    row = newestVersion(row)         // read committed:\n    if (!matchesWhere(row)) return 0 //   check WHERE again\n  }\n  writeNewVersion(tx, row, change)   // old xmax = tx.xid\n  return 1\n}"
+    },
+    "real": {
+      "label": "PostgreSQL docs: 13.2 Transaction Isolation",
+      "url": "https://www.postgresql.org/docs/current/transaction-iso.html",
+      "text": "At read committed a would-be updater waits for the first updater, then re-evaluates its WHERE clause on the updated version of the row. At repeatable read it is rolled back: could not serialize access due to concurrent update."
+    },
+    "steps": [
+      {
+        "title": "Three transactions, one order",
+        "text": "Order 6102 is `paid`. At 18:05 the customer cancels it (930, read committed), a support agent refunds it (931, repeatable read), and the courier app marks it delivered (932). Each one's snapshot shows the same version: `paid`.",
+        "set": {
+          "rows": [
+            {
+              "id": "v1",
+              "text": "6102 paid",
+              "sub": "xmin 880, xmax 0"
+            }
+          ],
+          "run": [
+            {
+              "id": "t930",
+              "text": "930 cancel",
+              "sub": "read committed"
+            },
+            {
+              "id": "t931",
+              "text": "931 refund",
+              "sub": "repeatable read"
+            },
+            {
+              "id": "t932",
+              "text": "932 courier",
+              "sub": "read committed"
+            }
+          ],
+          "wait": [],
+          "done": []
+        },
+        "hi": [
+          "v1"
+        ],
+        "line": 2
+      },
+      {
+        "title": "The courier writes first",
+        "text": "932's `UPDATE` finds `xmax` 0 on the row: nobody has replaced this version. It writes a new version, `delivered`, and stamps the old one with its own id. It has not committed yet.",
+        "set": {
+          "rows": [
+            {
+              "id": "v1",
+              "text": "6102 paid",
+              "sub": "xmin 880, xmax 932"
+            },
+            {
+              "id": "v2",
+              "text": "6102 delivered",
+              "sub": "xmin 932, xmax 0"
+            }
+          ]
+        },
+        "hi": [
+          "v2"
+        ],
+        "line": 17
+      },
+      {
+        "title": "930 and 931 find xmax 932, and wait",
+        "text": "Both other updates reach the version their snapshots see, the old one. It carries `xmax` 932, and 932 is still running: it may commit or roll back. Neither can know which, so both sleep until 932 ends. That wait is the row lock.",
+        "set": {
+          "run": [
+            {
+              "id": "t932",
+              "text": "932 courier",
+              "sub": "read committed"
+            }
+          ],
+          "wait": [
+            {
+              "id": "t930",
+              "text": "930 cancel",
+              "sub": "read committed"
+            },
+            {
+              "id": "t931",
+              "text": "931 refund",
+              "sub": "repeatable read"
+            }
+          ]
+        },
+        "hi": [
+          "v1"
+        ],
+        "line": [
+          6,
+          8
+        ]
+      },
+      {
+        "title": "The courier commits",
+        "text": "932 commits, and both sleepers wake and look again. Had it rolled back, `xmax` 932 would count for nothing and they could write to the old version. It committed, so the old version is dead. Here the two levels part ways.",
+        "set": {
+          "run": [],
+          "done": [
+            {
+              "id": "t932",
+              "text": "932 courier",
+              "sub": "committed"
+            }
+          ]
+        },
+        "hi": [
+          "t932"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Read committed: check the WHERE again",
+        "text": "930 moves to the newest version and checks its `WHERE status = 'paid'` again. The row says `delivered`, so it no longer matches: `UPDATE 0`, and no error. With only `WHERE id = 6102` it would match, and `cancelled` would be written over `delivered`.",
+        "set": {
+          "wait": [
+            {
+              "id": "t931",
+              "text": "931 refund",
+              "sub": "repeatable read"
+            }
+          ],
+          "done": [
+            {
+              "id": "t932",
+              "text": "932 courier",
+              "sub": "committed"
+            },
+            {
+              "id": "t930",
+              "text": "930 cancel",
+              "sub": "UPDATE 0"
+            }
+          ]
+        },
+        "hi": [
+          "v2",
+          "t930"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "Repeatable read: 40001",
+        "text": "931 may not move to a newer version: its snapshot is fixed, and that version is not in it. PostgreSQL rolls it back with SQLSTATE `40001`, `could not serialize access due to concurrent update`. A refund decided on `paid` is never written.",
+        "set": {
+          "wait": [],
+          "done": [
+            {
+              "id": "t932",
+              "text": "932 courier",
+              "sub": "committed"
+            },
+            {
+              "id": "t930",
+              "text": "930 cancel",
+              "sub": "UPDATE 0"
+            },
+            {
+              "id": "t931",
+              "text": "931 refund",
+              "sub": "40001, rolled back"
+            }
+          ]
+        },
+        "bad": [
+          "t931"
+        ],
+        "line": [
+          11,
+          13
+        ]
+      },
+      {
+        "title": "The app runs the refund again",
+        "text": "The checkout service catches `40001` and runs the whole transaction again, as 933. Its new snapshot is taken after the courier's commit, so its first `SELECT` shows `delivered`.",
+        "set": {
+          "run": [
+            {
+              "id": "t933",
+              "text": "933 refund, try 2",
+              "sub": "sees delivered"
+            }
+          ]
+        },
+        "hi": [
+          "t933",
+          "v2"
+        ]
+      },
+      {
+        "title": "This time the agent sees why",
+        "text": "The code that decided to refund runs again too, on fresh data. It finds the order delivered, writes nothing, and tells the agent. The error was the database saying: what you read is no longer true.",
+        "set": {
+          "run": [],
+          "done": [
+            {
+              "id": "t932",
+              "text": "932 courier",
+              "sub": "committed"
+            },
+            {
+              "id": "t930",
+              "text": "930 cancel",
+              "sub": "UPDATE 0"
+            },
+            {
+              "id": "t931",
+              "text": "931 refund",
+              "sub": "40001, rolled back"
+            },
+            {
+              "id": "t933",
+              "text": "933 refund, try 2",
+              "sub": "no refund"
+            }
+          ]
+        },
+        "hi": [
+          "t933"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "slot-row-lock",
+    "part": "app",
+    "title": "The checkout with a row lock: wait in line",
+    "summary": "Every checkout locks the slot's own row first, so checkouts for one slot take turns, and a lock held too long makes the others time out.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "lock",
+        "kind": "list",
+        "label": "Row lock on delivery_slots 88: the holder"
+      },
+      {
+        "id": "wait",
+        "kind": "list",
+        "label": "Waiting for that lock"
+      },
+      {
+        "id": "orders",
+        "kind": "meter",
+        "label": "Orders in slot 88 (room for 5)",
+        "max": 5,
+        "unit": "orders"
+      },
+      {
+        "id": "done",
+        "kind": "list",
+        "label": "Answered"
+      }
+    ],
+    "code": {
+      "title": "checkout.ts, with a lock",
+      "lang": "ts",
+      "text": "async function bookSlot(customer, slot) {\n  const c = await pool.connect()\n  try {\n    await c.query('BEGIN')              // read committed\n    await c.query(`SET LOCAL lock_timeout = '2s'`)\n    const cap = await value(c,\n      `SELECT capacity FROM delivery_slots\n        WHERE id = $1 FOR UPDATE`, slot) // waits here\n    const booked = await value(c,       // a new snapshot\n      'SELECT count(*) FROM orders WHERE slot_id = $1',\n      slot)\n    const order = booked < cap\n      ? await insertOrder(c, { customer, slot_id: slot })\n      : null\n    await c.query('COMMIT')             // lets the lock go\n    return order ?? { full: true }\n  } catch (err) {\n    await c.query('ROLLBACK')           // lets it go too\n    if (err.code === '55P03') return { busy: true }\n    throw err\n  } finally {\n    c.release()\n  }\n}"
+    },
+    "real": {
+      "label": "PostgreSQL docs: lock_timeout",
+      "url": "https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-LOCK-TIMEOUT",
+      "text": "lock_timeout aborts any statement that waits longer than this for a lock. The default, zero, disables it. The docs on explicit locking add that row-level locks block only writers and lockers of the same row, never plain reads."
+    },
+    "steps": [
+      {
+        "title": "318 locks the slot's row",
+        "text": "Slot 88 has room for 5 orders and holds 4. Customers 318 and 552 check out 32 ms apart, at read committed. 318's first statement locks slot 88's own row in `delivery_slots` with `FOR UPDATE`, and gets it at once.",
+        "set": {
+          "lock": [
+            {
+              "id": "c318",
+              "text": "customer 318",
+              "sub": "holds the lock"
+            }
+          ],
+          "wait": [],
+          "orders": 4,
+          "done": []
+        },
+        "hi": [
+          "c318"
+        ],
+        "line": [
+          6,
+          8
+        ]
+      },
+      {
+        "title": "552 asks for the same lock, and waits",
+        "text": "Customer 552's first statement wants the same row. PostgreSQL does not answer it: the query hangs until 318's transaction ends. 552 has not counted anything yet, and that is the point.",
+        "set": {
+          "wait": [
+            {
+              "id": "c552",
+              "text": "customer 552",
+              "sub": "waiting"
+            }
+          ]
+        },
+        "hi": [
+          "c552"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "318 counts 4 and inserts",
+        "text": "With the lock held, 318 counts 4 orders, sees room, and inserts order 6140. No other checkout for slot 88 can get between its count and its insert, because every one of them must pass the same row first.",
+        "set": {
+          "lock": [
+            {
+              "id": "c318",
+              "text": "customer 318",
+              "sub": "counted 4, inserted"
+            }
+          ]
+        },
+        "hi": [
+          "c318"
+        ],
+        "line": [
+          9,
+          14
+        ]
+      },
+      {
+        "title": "COMMIT lets the lock go",
+        "text": "318 commits. Order 6140 is in, the row lock is released, and 318 gets its `201`. Only now does 552's `SELECT ... FOR UPDATE` return, with the lock in its hands.",
+        "set": {
+          "lock": [
+            {
+              "id": "c552",
+              "text": "customer 552",
+              "sub": "holds the lock"
+            }
+          ],
+          "wait": [],
+          "orders": 5,
+          "done": [
+            {
+              "id": "c318",
+              "text": "customer 318",
+              "sub": "201 booked"
+            }
+          ]
+        },
+        "hi": [
+          "c552"
+        ],
+        "line": 15
+      },
+      {
+        "title": "552 counts with a new snapshot: 5",
+        "text": "552's count is a new statement, and at read committed every statement gets a fresh snapshot. It sees 318's order: 5 of 5. It inserts nothing, commits, and tells the customer `409`, slot full. No error and no retry.",
+        "set": {
+          "lock": [],
+          "done": [
+            {
+              "id": "c318",
+              "text": "customer 318",
+              "sub": "201 booked"
+            },
+            {
+              "id": "c552",
+              "text": "customer 552",
+              "sub": "409 slot full"
+            }
+          ]
+        },
+        "hi": [
+          "c552"
+        ],
+        "line": [
+          9,
+          16
+        ]
+      },
+      {
+        "title": "A holder that does not finish",
+        "text": "The support tool books by phone and takes the same lock, as it must. But it opens its transaction when the agent starts typing. For as long as the agent types, slot 88's row stays locked.",
+        "set": {
+          "lock": [
+            {
+              "id": "s1",
+              "text": "support tool",
+              "sub": "idle in transaction"
+            }
+          ]
+        },
+        "bad": [
+          "s1"
+        ]
+      },
+      {
+        "title": "Checkouts pile up behind it",
+        "text": "Customers 733 and 801 check out for slot 88. Both hang on their first statement, and each holds a database connection while it waits. A row lock costs nothing until someone keeps it.",
+        "set": {
+          "wait": [
+            {
+              "id": "c733",
+              "text": "customer 733",
+              "sub": "waiting 1.2 s"
+            },
+            {
+              "id": "c801",
+              "text": "customer 801",
+              "sub": "waiting 0.4 s"
+            }
+          ]
+        },
+        "hi": [
+          "c733",
+          "c801"
+        ],
+        "line": [
+          6,
+          8
+        ]
+      },
+      {
+        "title": "After 2 seconds: 55P03",
+        "text": "733 has waited 2 seconds, the `lock_timeout` the code set. PostgreSQL cancels the statement: `canceling statement due to lock timeout`, SQLSTATE `55P03`. The code rolls back and answers busy, try again, and gives its connection back.",
+        "set": {
+          "wait": [
+            {
+              "id": "c801",
+              "text": "customer 801",
+              "sub": "waiting 1.2 s"
+            }
+          ],
+          "done": [
+            {
+              "id": "c318",
+              "text": "customer 318",
+              "sub": "201 booked"
+            },
+            {
+              "id": "c552",
+              "text": "customer 552",
+              "sub": "409 slot full"
+            },
+            {
+              "id": "c733",
+              "text": "customer 733",
+              "sub": "55P03: busy"
+            }
+          ]
+        },
+        "bad": [
+          "c733"
+        ],
+        "line": [
+          18,
+          19
+        ]
+      },
+      {
+        "title": "The agent saves, and the line moves",
+        "text": "The support tool commits and 801 gets the lock. With the default `lock_timeout` of 0, 733 would have hung the whole time. Keep the locked part short: never wait for a person, or for another service, while holding it.",
+        "set": {
+          "lock": [
+            {
+              "id": "c801",
+              "text": "customer 801",
+              "sub": "holds the lock"
+            }
+          ],
+          "wait": [],
+          "done": [
+            {
+              "id": "c318",
+              "text": "customer 318",
+              "sub": "201 booked"
+            },
+            {
+              "id": "c552",
+              "text": "customer 552",
+              "sub": "409 slot full"
+            },
+            {
+              "id": "c733",
+              "text": "customer 733",
+              "sub": "55P03: busy"
+            },
+            {
+              "id": "s1",
+              "text": "support tool",
+              "sub": "committed"
+            }
+          ]
+        },
+        "hi": [
+          "c801"
+        ],
+        "line": 5
+      }
+    ]
+  },
+  {
+    "id": "postgres-ssi",
+    "part": "db",
+    "title": "Inside PostgreSQL: how SSI catches write skew",
+    "summary": "PostgreSQL flags what each serializable transaction read, draws an rw-conflict edge when another writes there, and dooms the pivot of two such edges.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "txs",
+        "kind": "table",
+        "label": "Serializable transactions",
+        "cols": [
+          "transaction",
+          "state"
+        ]
+      },
+      {
+        "id": "siread",
+        "kind": "table",
+        "label": "SIREAD locks: what each one read",
+        "cols": [
+          "target",
+          "held by"
+        ]
+      },
+      {
+        "id": "edges",
+        "kind": "list",
+        "label": "rw-conflicts: the reader must come first"
+      }
+    ],
+    "code": {
+      "title": "ssi, in short",
+      "lang": "ts",
+      "text": "// a read leaves a flag, not a lock anyone waits on\nfunction onRead(tx, target) {        // tuple, page or table\n  sireadLocks.add(target, tx)\n}\n\n// CheckForSerializableConflictIn: a write checks the flags\nfunction onWrite(writer, target) {\n  for (const reader of sireadLocks.holders(target)) {\n    if (reader !== writer && overlaps(reader, writer))\n      flagRWConflict(reader, writer)   // edge reader -> writer\n  }\n}\n\n// PreCommit_CheckForSerializationFailure, trimmed\nfunction preCommit(me) {\n  if (me.doomed) throw serializationFailure()   // 40001\n  for (const pivot of me.inConflicts) {      // pivot -> me\n    if (pivot.committed || pivot.doomed) continue\n    for (const tin of pivot.inConflicts) {   // tin -> pivot\n      if (tin === me || (!tin.committed && !tin.readOnly))\n        pivot.doomed = true   // it fails, so I can commit\n    }\n  }\n  me.prepared = true\n}"
+    },
+    "real": {
+      "label": "postgres: src/backend/storage/lmgr/predicate.c",
+      "url": "https://github.com/postgres/postgres/blob/master/src/backend/storage/lmgr/predicate.c",
+      "text": "CheckForSerializableConflictIn() checks a write against SIREAD locks and flags rw-conflicts. PreCommit_CheckForSerializationFailure() finds Tin -> Tpivot -> Tout as Tout commits, and dooms the pivot."
+    },
+    "steps": [
+      {
+        "title": "Two checkouts at SERIALIZABLE",
+        "text": "Customers 318 and 552 book the last place in slot 88, each in a SERIALIZABLE transaction: T318 and T552. `orders` has an index on `slot_id`. Neither will ever wait for the other.",
+        "set": {
+          "txs": [
+            {
+              "id": "t318",
+              "text": "T318",
+              "sub": "running"
+            },
+            {
+              "id": "t552",
+              "text": "T552",
+              "sub": "running"
+            }
+          ],
+          "siread": [],
+          "edges": []
+        },
+        "hi": [
+          "t318",
+          "t552"
+        ]
+      },
+      {
+        "title": "Each read leaves an SIREAD lock",
+        "text": "Both count the orders in slot 88 and read the slot's capacity. A B-tree search locks the index leaf pages it read, here page 17. These locks are flags in shared memory: nobody ever waits on them.",
+        "set": {
+          "siread": [
+            {
+              "id": "s318",
+              "text": "slot_id index, page 17",
+              "sub": "T318"
+            },
+            {
+              "id": "s318b",
+              "text": "delivery_slots row 88",
+              "sub": "T318"
+            },
+            {
+              "id": "s552",
+              "text": "slot_id index, page 17",
+              "sub": "T552"
+            },
+            {
+              "id": "s552b",
+              "text": "delivery_slots row 88",
+              "sub": "T552"
+            }
+          ]
+        },
+        "hi": [
+          "s318",
+          "s552"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "T318 inserts: edge T552 → T318",
+        "text": "T318 inserts order 6140, which adds an entry to page 17. The insert checks the page and finds T552's flag: T552 read what T318 now writes, so T552 must come first. That is an rw-conflict.",
+        "set": {
+          "edges": [
+            {
+              "id": "e1",
+              "text": "T552 → T318",
+              "sub": "552 read, 318 wrote"
+            }
+          ]
+        },
+        "hi": [
+          "e1",
+          "s552"
+        ],
+        "line": [
+          7,
+          10
+        ]
+      },
+      {
+        "title": "T552 inserts: edge T318 → T552",
+        "text": "T552 inserts order 6141 on the same page and finds T318's flag, so T318 must come first too. No one-at-a-time order fits both edges. Each transaction is a pivot: one edge in, one edge out.",
+        "set": {
+          "edges": [
+            {
+              "id": "e1",
+              "text": "T552 → T318",
+              "sub": "552 read, 318 wrote"
+            },
+            {
+              "id": "e2",
+              "text": "T318 → T552",
+              "sub": "318 read, 552 wrote"
+            }
+          ]
+        },
+        "hi": [
+          "e2",
+          "s318"
+        ],
+        "line": [
+          7,
+          10
+        ]
+      },
+      {
+        "title": "Nobody is cancelled yet",
+        "text": "Each new edge is checked at once, but an anomaly needs the out side to commit first. Neither has. The README says no transaction is cancelled until another one in the conflict has committed.",
+        "hi": [
+          "e1",
+          "e2"
+        ],
+        "line": 10
+      },
+      {
+        "title": "T318 asks to commit",
+        "text": "`preCommit(T318)` walks the edges into T318 and finds T552 → T318. T552 has not committed and is not doomed, so it may be a pivot. Next: the edges into T552.",
+        "hi": [
+          "e1",
+          "t552"
+        ],
+        "line": [
+          15,
+          18
+        ]
+      },
+      {
+        "title": "T552 is the pivot: doom it",
+        "text": "Into T552 runs T318 → T552, and T318 is the one committing. That is the dangerous structure Tin → Tpivot → Tout, with Tin and Tout both T318. T552 is marked doomed, and T318 commits.",
+        "set": {
+          "txs": [
+            {
+              "id": "t318",
+              "text": "T318",
+              "sub": "committed"
+            },
+            {
+              "id": "t552",
+              "text": "T552",
+              "sub": "doomed"
+            }
+          ]
+        },
+        "hi": [
+          "e2"
+        ],
+        "bad": [
+          "t552"
+        ],
+        "line": [
+          19,
+          21
+        ]
+      },
+      {
+        "title": "Why the pivot, not the committer",
+        "text": "The source gives the reason: the committing transaction has writes, so letting it commit makes progress. Cancel the far side instead, and its retry could fail again against the same transactions.",
+        "hi": [
+          "t318"
+        ],
+        "line": 21
+      },
+      {
+        "title": "T552's COMMIT fails: 40001",
+        "text": "T552 tries to commit and finds itself doomed: `40001`, `Canceled on identification as a pivot, during commit attempt`. Its insert, locks and edges are gone. Its retry will count 5 and find the slot full.",
+        "set": {
+          "txs": [
+            {
+              "id": "t318",
+              "text": "T318",
+              "sub": "committed"
+            },
+            {
+              "id": "t552",
+              "text": "T552",
+              "sub": "rolled back: 40001"
+            }
+          ],
+          "siread": [
+            {
+              "id": "s318",
+              "text": "slot_id index, page 17",
+              "sub": "T318"
+            },
+            {
+              "id": "s318b",
+              "text": "delivery_slots row 88",
+              "sub": "T318"
+            }
+          ],
+          "edges": []
+        },
+        "bad": [
+          "t552"
+        ],
+        "line": 16
+      },
+      {
+        "title": "Tuple, page or table",
+        "text": "Without the index, the count scans the table and locks all of `orders`, so every insert conflicts. Fine locks are also promoted: more than 2 locked tuples on one page become a page lock (`max_pred_locks_per_page`).",
+        "hi": [
+          "siread"
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,1733 @@
+[
+  {
+    "id": "orchestrator-run",
+    "part": "orch",
+    "title": "The orchestrator: run the steps, undo in reverse",
+    "summary": "The orchestrator's loop: call each step with a key, save its undo after every step, and run the undos newest first when a step says no.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "plan",
+        "kind": "list",
+        "label": "The plan: each step and its undo",
+        "arrows": true
+      },
+      {
+        "id": "undo",
+        "kind": "list",
+        "label": "Undo stack, saved in the sagas row",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "saga",
+        "kind": "vars",
+        "label": "sagas row 6117, and the current key"
+      },
+      {
+        "id": "svc",
+        "kind": "table",
+        "label": "What each service holds",
+        "cols": [
+          "service",
+          "state"
+        ]
+      }
+    ],
+    "code": {
+      "title": "orchestrator.ts",
+      "lang": "ts",
+      "text": "const plan = [\n  { name: 'reserve', call: stock.reserve,  undo: 'release' },\n  { name: 'charge',  call: payment.charge, undo: 'refund' },\n  { name: 'book',    call: shipping.book,  undo: 'cancel' },\n]\n\nasync function runSaga(saga) {\n  for (let i = saga.step; i < plan.length; i++) {\n    const { name, call, undo } = plan[i]\n    const key = `${saga.id}:${name}`      // e.g. 6117:charge\n    try {\n      const res = await retry(() => call(saga, key))\n      saga.undo.push({ name: undo, id: res.id })\n      saga.step = i + 1\n      await save(saga)       // progress and undo, durable\n    } catch (err) {\n      if (!isRefusal(err)) throw err  // unsure: resume later\n      return compensate(saga)\n    }\n  }\n  await save(saga, 'DONE')\n}\n\nasync function compensate(saga) {\n  await save(saga, 'COMPENSATING')\n  while (saga.undo.length > 0) {\n    const u = saga.undo[saga.undo.length - 1]  // newest first\n    const key = `${saga.id}:${u.name}`\n    await retryForever(() => undoers[u.name](u.id, key))\n    saga.undo.pop()\n    await save(saga)\n  }\n  await save(saga, 'COMPENSATED')\n}"
+    },
+    "steps": [
+      {
+        "title": "Order 6117 starts",
+        "text": "The order service hands order 6117 to the orchestrator: one 25.00 mug. Its row in `sagas` says RUNNING at step 0, and the undo stack is empty.",
+        "set": {
+          "plan": [
+            {
+              "id": "p-reserve",
+              "text": "reserve",
+              "sub": "undo: release"
+            },
+            {
+              "id": "p-charge",
+              "text": "charge",
+              "sub": "undo: refund"
+            },
+            {
+              "id": "p-book",
+              "text": "book",
+              "sub": "undo: cancel"
+            }
+          ],
+          "undo": [],
+          "saga": [
+            {
+              "id": "s-status",
+              "text": "status",
+              "sub": "RUNNING"
+            },
+            {
+              "id": "s-step",
+              "text": "step",
+              "sub": "0"
+            }
+          ],
+          "svc": [
+            {
+              "id": "stock",
+              "text": "stock",
+              "sub": "MUG-42: 3 on hand"
+            },
+            {
+              "id": "payment",
+              "text": "payment",
+              "sub": "no charge"
+            },
+            {
+              "id": "shipping",
+              "text": "shipping",
+              "sub": "no courier"
+            }
+          ]
+        },
+        "hi": [
+          "p-reserve",
+          "s-step"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "Step 1: reserve, with a key",
+        "text": "The key is `6117:reserve`. If the call times out, `retry` sends it again with the same key, so the stock service sets aside one mug, not two. It answers with reservation `r-881`.",
+        "set": {
+          "saga": [
+            {
+              "id": "s-status",
+              "text": "status",
+              "sub": "RUNNING"
+            },
+            {
+              "id": "s-step",
+              "text": "step",
+              "sub": "0"
+            },
+            {
+              "id": "s-key",
+              "text": "key",
+              "sub": "6117:reserve"
+            }
+          ],
+          "svc": [
+            {
+              "id": "stock",
+              "text": "stock",
+              "sub": "r-881: 1 mug reserved"
+            },
+            {
+              "id": "payment",
+              "text": "payment",
+              "sub": "no charge"
+            },
+            {
+              "id": "shipping",
+              "text": "shipping",
+              "sub": "no courier"
+            }
+          ]
+        },
+        "hi": [
+          "s-key",
+          "stock"
+        ],
+        "line": [
+          9,
+          12
+        ]
+      },
+      {
+        "title": "Save the undo before moving on",
+        "text": "The orchestrator pushes `release r-881` and saves step 1 in the same write. If it crashes now, it restarts from this row: at step 1, holding the undo it needs.",
+        "set": {
+          "undo": [
+            {
+              "id": "u1",
+              "text": "release r-881"
+            }
+          ],
+          "saga": [
+            {
+              "id": "s-status",
+              "text": "status",
+              "sub": "RUNNING"
+            },
+            {
+              "id": "s-step",
+              "text": "step",
+              "sub": "1"
+            },
+            {
+              "id": "s-key",
+              "text": "key",
+              "sub": "6117:reserve"
+            }
+          ]
+        },
+        "hi": [
+          "u1",
+          "s-step"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "Step 2: charge the card",
+        "text": "The key is `6117:charge`. The payment service charges 25.00 as `ch-5521`. The orchestrator pushes `refund ch-5521` and saves step 2. The order is half done, and anyone who looks can see it.",
+        "set": {
+          "undo": [
+            {
+              "id": "u1",
+              "text": "release r-881"
+            },
+            {
+              "id": "u2",
+              "text": "refund ch-5521"
+            }
+          ],
+          "saga": [
+            {
+              "id": "s-status",
+              "text": "status",
+              "sub": "RUNNING"
+            },
+            {
+              "id": "s-step",
+              "text": "step",
+              "sub": "2"
+            },
+            {
+              "id": "s-key",
+              "text": "key",
+              "sub": "6117:charge"
+            }
+          ],
+          "svc": [
+            {
+              "id": "stock",
+              "text": "stock",
+              "sub": "r-881: 1 mug reserved"
+            },
+            {
+              "id": "payment",
+              "text": "payment",
+              "sub": "ch-5521: 25.00 charged"
+            },
+            {
+              "id": "shipping",
+              "text": "shipping",
+              "sub": "no courier"
+            }
+          ]
+        },
+        "hi": [
+          "u2",
+          "payment",
+          "p-charge"
+        ],
+        "line": [
+          10,
+          15
+        ]
+      },
+      {
+        "title": "Step 3: shipping says no",
+        "text": "`shipping.book` answers `422`: no courier delivers to this address. That is a refusal, a clear business no, so retrying is pointless. A timeout would be different: the code throws and resumes later from the saved step.",
+        "set": {
+          "saga": [
+            {
+              "id": "s-status",
+              "text": "status",
+              "sub": "RUNNING"
+            },
+            {
+              "id": "s-step",
+              "text": "step",
+              "sub": "2"
+            },
+            {
+              "id": "s-key",
+              "text": "key",
+              "sub": "6117:book"
+            }
+          ]
+        },
+        "bad": [
+          "p-book"
+        ],
+        "line": [
+          17,
+          18
+        ]
+      },
+      {
+        "title": "Mark the row COMPENSATING",
+        "text": "Before undoing anything, the row says COMPENSATING. Support, or an orchestrator restarted after a crash, can read where order 6117 stands and carry on.",
+        "set": {
+          "saga": [
+            {
+              "id": "s-status",
+              "text": "status",
+              "sub": "COMPENSATING"
+            },
+            {
+              "id": "s-step",
+              "text": "step",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "s-status"
+        ],
+        "line": 25
+      },
+      {
+        "title": "Newest first: refund the charge",
+        "text": "The top of the stack is `refund ch-5521`, sent with the key `6117:refund`. `retryForever` keeps trying: an undo must succeed in the end, or the customer keeps paying.",
+        "set": {
+          "saga": [
+            {
+              "id": "s-status",
+              "text": "status",
+              "sub": "COMPENSATING"
+            },
+            {
+              "id": "s-step",
+              "text": "step",
+              "sub": "2"
+            },
+            {
+              "id": "s-key",
+              "text": "key",
+              "sub": "6117:refund"
+            }
+          ],
+          "svc": [
+            {
+              "id": "stock",
+              "text": "stock",
+              "sub": "r-881: 1 mug reserved"
+            },
+            {
+              "id": "payment",
+              "text": "payment",
+              "sub": "ch-5521: refunded"
+            },
+            {
+              "id": "shipping",
+              "text": "shipping",
+              "sub": "no courier"
+            }
+          ]
+        },
+        "hi": [
+          "u2",
+          "payment"
+        ],
+        "line": [
+          27,
+          29
+        ]
+      },
+      {
+        "title": "Pop, save, then release the mug",
+        "text": "The refund is popped and the row saved, so a crash cannot run it twice from here. Then `release r-881` runs with `6117:release`, and the mug is back on the shelf.",
+        "set": {
+          "undo": [],
+          "saga": [
+            {
+              "id": "s-status",
+              "text": "status",
+              "sub": "COMPENSATING"
+            },
+            {
+              "id": "s-step",
+              "text": "step",
+              "sub": "2"
+            },
+            {
+              "id": "s-key",
+              "text": "key",
+              "sub": "6117:release"
+            }
+          ],
+          "svc": [
+            {
+              "id": "stock",
+              "text": "stock",
+              "sub": "MUG-42: 3 on hand"
+            },
+            {
+              "id": "payment",
+              "text": "payment",
+              "sub": "ch-5521: refunded"
+            },
+            {
+              "id": "shipping",
+              "text": "shipping",
+              "sub": "no courier"
+            }
+          ]
+        },
+        "hi": [
+          "stock"
+        ],
+        "line": [
+          26,
+          30
+        ]
+      },
+      {
+        "title": "COMPENSATED",
+        "text": "The stack is empty, so the row says COMPENSATED and the order is cancelled. Every database is consistent again, though the customer sees both a charge and a refund.",
+        "set": {
+          "saga": [
+            {
+              "id": "s-status",
+              "text": "status",
+              "sub": "COMPENSATED"
+            },
+            {
+              "id": "s-step",
+              "text": "step",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "s-status"
+        ],
+        "line": 33
+      }
+    ]
+  },
+  {
+    "id": "two-phase-prepared",
+    "part": "stock",
+    "title": "Two-phase commit: prepared, then stuck",
+    "summary": "The road a saga does not take: every database prepares and keeps its locks, and when the coordinator dies after the votes, the mug's row stays locked until it is back.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "coord",
+        "kind": "table",
+        "label": "Coordinator: votes in memory, decision on disk",
+        "cols": [
+          "what",
+          "value"
+        ]
+      },
+      {
+        "id": "open",
+        "kind": "list",
+        "label": "Stock database: open in a session"
+      },
+      {
+        "id": "prep",
+        "kind": "list",
+        "label": "Stock database: prepared, on disk"
+      },
+      {
+        "id": "wait",
+        "kind": "list",
+        "label": "Waiting for the row lock on MUG-42"
+      }
+    ],
+    "code": {
+      "title": "coordinator.ts",
+      "lang": "ts",
+      "text": "// coordinator: one order, three databases\nasync function twoPhaseCommit(gid: string, dbs: Db[]) {\n  try {\n    for (const db of dbs) {            // phase 1\n      await db.query('BEGIN')\n      await db.work()                  // e.g. on_hand - 1\n      await db.query(`PREPARE TRANSACTION '${gid}'`)\n    }                                  // each one: a yes vote\n  } catch (err) {\n    await rollbackPrepared(gid, dbs)   // one no: undo all\n    throw err\n  }\n  await log.append({ gid, decision: 'commit' }) // to disk\n  await finish(gid, dbs)               // phase 2\n}\n\nasync function finish(gid: string, dbs: Db[]) {\n  for (const db of dbs)                // already done is fine\n    await retryForever(() => commitPrepared(db, gid))\n  await log.append({ gid, done: true })\n}\n\n// on restart: finish what the log says was decided\nasync function recover(dbs: Db[]) {\n  for (const gid of await log.decidedNotDone())\n    await finish(gid, dbs)\n  for (const gid of await preparedWithoutDecision(dbs))\n    await rollbackPrepared(gid, dbs)   // never decided\n}"
+    },
+    "real": {
+      "label": "PostgreSQL docs: PREPARE TRANSACTION",
+      "url": "https://www.postgresql.org/docs/current/sql-prepare-transaction.html",
+      "text": "After PREPARE TRANSACTION the transaction's state is fully stored on disk and it is no longer tied to the session. It keeps its locks. COMMIT PREPARED can come from any session. pg_prepared_xacts lists what is prepared."
+    },
+    "steps": [
+      {
+        "title": "One change in each database",
+        "text": "Put a 2PC coordinator where the orchestrator stands. For order 6117 it opens a transaction in each of the three databases. In stock it takes one mug off `on_hand`. That row is now locked, as in any open transaction.",
+        "set": {
+          "coord": [],
+          "open": [
+            {
+              "id": "g",
+              "text": "order-6117",
+              "sub": "holds MUG-42's row lock"
+            }
+          ],
+          "prep": [],
+          "wait": []
+        },
+        "hi": [
+          "g"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "Phase 1: PREPARE TRANSACTION",
+        "text": "The coordinator sends `PREPARE TRANSACTION 'order-6117'`. PostgreSQL writes the whole transaction to disk and lets the session go, but keeps the lock. That is a yes vote: a promise that it can commit, even after a crash.",
+        "set": {
+          "open": [],
+          "prep": [
+            {
+              "id": "g",
+              "text": "order-6117",
+              "sub": "on disk, keeps its lock"
+            }
+          ],
+          "coord": [
+            {
+              "id": "v-stock",
+              "text": "stock",
+              "sub": "yes"
+            }
+          ]
+        },
+        "hi": [
+          "g",
+          "v-stock"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "Three yes votes",
+        "text": "Payment and shipping prepare the same way and vote yes. From here no database may decide alone. Each promised to commit if told, so none may roll back. None has been told, so none may commit.",
+        "set": {
+          "coord": [
+            {
+              "id": "v-stock",
+              "text": "stock",
+              "sub": "yes"
+            },
+            {
+              "id": "v-pay",
+              "text": "payment",
+              "sub": "yes"
+            },
+            {
+              "id": "v-ship",
+              "text": "shipping",
+              "sub": "yes"
+            }
+          ]
+        },
+        "hi": [
+          "v-pay",
+          "v-ship"
+        ],
+        "line": [
+          4,
+          8
+        ]
+      },
+      {
+        "title": "The decision goes to disk first",
+        "text": "All voted yes, so the coordinator decides: commit. It writes that to its own log before it tells anyone. For a moment the answer for order 6117 exists in one place only, the coordinator's disk.",
+        "set": {
+          "coord": [
+            {
+              "id": "v-stock",
+              "text": "stock",
+              "sub": "yes"
+            },
+            {
+              "id": "v-pay",
+              "text": "payment",
+              "sub": "yes"
+            },
+            {
+              "id": "v-ship",
+              "text": "shipping",
+              "sub": "yes"
+            },
+            {
+              "id": "dec",
+              "text": "decision",
+              "sub": "commit, on disk"
+            }
+          ]
+        },
+        "hi": [
+          "dec"
+        ],
+        "line": 13
+      },
+      {
+        "title": "The coordinator dies before phase 2",
+        "text": "The coordinator's machine fails before one `COMMIT PREPARED` is sent. The votes it held in memory are gone. Its log is safe on disk, and nobody can read it. Three databases each hold a prepared transaction and wait.",
+        "set": {
+          "coord": [
+            {
+              "id": "dec",
+              "text": "decision",
+              "sub": "commit, on disk"
+            }
+          ]
+        },
+        "bad": [
+          "dec"
+        ]
+      },
+      {
+        "title": "The next buyer of a mug waits",
+        "text": "Order 6118 wants a mug too. Its `UPDATE` on `MUG-42` meets the row lock of a transaction that belongs to no session. `pg_prepared_xacts` shows it as `order-6117`. The stock service cannot end it without guessing the decision.",
+        "set": {
+          "wait": [
+            {
+              "id": "b6118",
+              "text": "order 6118",
+              "sub": "waiting"
+            }
+          ]
+        },
+        "hi": [
+          "b6118"
+        ]
+      },
+      {
+        "title": "Timeouts and a restart free nothing",
+        "text": "After 5 seconds 6118's `lock_timeout` cancels its statement, and order 6119 takes its place. Restarting the stock database does not help either: a prepared transaction is on disk, and comes back holding its lock.",
+        "set": {
+          "wait": [
+            {
+              "id": "b6119",
+              "text": "order 6119",
+              "sub": "waiting"
+            }
+          ]
+        },
+        "hi": [
+          "g"
+        ]
+      },
+      {
+        "title": "The coordinator is back, and reads its log",
+        "text": "`recover` finds `commit order-6117` in the log with no `done` after it. The decision was made, so it must be carried out. `finish` sends `COMMIT PREPARED 'order-6117'` to all three, and keeps trying until each one has done it.",
+        "set": {
+          "coord": [
+            {
+              "id": "dec",
+              "text": "decision",
+              "sub": "commit, sending now"
+            }
+          ]
+        },
+        "hi": [
+          "dec"
+        ],
+        "line": [
+          25,
+          26
+        ]
+      },
+      {
+        "title": "COMMIT PREPARED: the lock is gone",
+        "text": "The stock database commits the prepared transaction, from a new session, and the lock on `MUG-42` goes. Order 6119's update runs at last. Until then every buyer of that mug waited on one program. A saga never holds a lock between its steps.",
+        "set": {
+          "prep": [],
+          "wait": [],
+          "open": [
+            {
+              "id": "b6119",
+              "text": "order 6119",
+              "sub": "has the row lock now"
+            }
+          ],
+          "coord": [
+            {
+              "id": "dec",
+              "text": "decision",
+              "sub": "commit, done"
+            }
+          ]
+        },
+        "hi": [
+          "b6119"
+        ],
+        "line": [
+          18,
+          20
+        ]
+      }
+    ]
+  },
+  {
+    "id": "choreography-consumer",
+    "part": "bus",
+    "title": "The event bus: a saga step with nobody in charge",
+    "summary": "Choreography from the payment service's side: read an event, do the step, publish the result, commit the offset last, and what a crash in between costs.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "topic",
+        "kind": "list",
+        "label": "Kafka topic stock, partition 0",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "off",
+        "kind": "vars",
+        "label": "Consumer group payment-service"
+      },
+      {
+        "id": "work",
+        "kind": "list",
+        "label": "Payment service: handling now"
+      },
+      {
+        "id": "out",
+        "kind": "list",
+        "label": "Kafka topic payments: what it published"
+      }
+    ],
+    "code": {
+      "title": "payment-service/events.ts",
+      "lang": "ts",
+      "text": "// payment service: its whole part in the saga\nconst handlers = {\n  StockReserved: async (e) => {         // its step\n    const ch = await charge(e.order_id, `${e.order_id}:charge`)\n    await publish('payments', { type: 'PaymentCharged',\n      order_id: e.order_id, charge: ch.id })\n  },\n  CourierRefused: async (e) => {        // its undo\n    await refund(e.order_id, `${e.order_id}:refund`)\n    await publish('payments', { type: 'PaymentRefunded',\n      order_id: e.order_id })\n  },\n}\n\nconsumer.subscribe(['stock', 'shipments'])\nfor (;;) {\n  for (const rec of await consumer.poll()) {\n    const e = JSON.parse(rec.value)\n    await handlers[e.type]?.(e)         // do, then publish\n    // only now is this event done: move the offset\n    await consumer.commit(rec.topic, rec.partition,\n      rec.offset + 1)                   // next one to read\n  }\n}"
+    },
+    "real": {
+      "label": "Apache Kafka docs: Message Delivery Semantics",
+      "url": "https://kafka.apache.org/41/design/design/#message-delivery-semantics",
+      "text": "A consumer that reads, processes and only then saves its position gets at-least-once delivery: after a crash, messages may be processed again. The position is one integer per partition, the offset of the next message to consume."
+    },
+    "steps": [
+      {
+        "title": "An event is waiting in the topic",
+        "text": "Nobody calls the payment service. It reads the `stock` topic, where the stock service publishes what it did. Its consumer group has committed offset 42: everything before that is handled. `StockReserved` for order 6117 sits at 42.",
+        "set": {
+          "topic": [
+            {
+              "id": "e41",
+              "text": "StockReserved 6115",
+              "sub": "offset 41"
+            },
+            {
+              "id": "e42",
+              "text": "StockReserved 6117",
+              "sub": "offset 42"
+            }
+          ],
+          "off": [
+            {
+              "id": "committed",
+              "text": "committed offset",
+              "sub": "42"
+            },
+            {
+              "id": "lag",
+              "text": "lag",
+              "sub": "1 event"
+            }
+          ],
+          "work": [],
+          "out": [
+            {
+              "id": "p6115",
+              "text": "PaymentCharged 6115",
+              "sub": "ch-5507"
+            }
+          ]
+        },
+        "hi": [
+          "e42",
+          "committed"
+        ],
+        "line": [
+          15,
+          17
+        ]
+      },
+      {
+        "title": "Read it, and do the step",
+        "text": "`poll` hands over the event at offset 42. The handler for `StockReserved` charges 25.00 with the key `6117:charge`. Reading removes nothing: the event stays in the topic, and the committed offset has not moved.",
+        "set": {
+          "work": [
+            {
+              "id": "e42",
+              "text": "StockReserved 6117",
+              "sub": "charged: ch-5521"
+            }
+          ]
+        },
+        "hi": [
+          "e42"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Publish what happened",
+        "text": "The service publishes `PaymentCharged` to its own topic, `payments`. That event is the only signal the shipping service gets. Nobody tells shipping to act: it is subscribed, and decides by itself.",
+        "set": {
+          "out": [
+            {
+              "id": "p6115",
+              "text": "PaymentCharged 6115",
+              "sub": "ch-5507"
+            },
+            {
+              "id": "p6117",
+              "text": "PaymentCharged 6117",
+              "sub": "ch-5521"
+            }
+          ]
+        },
+        "hi": [
+          "p6117"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "Commit the offset last",
+        "text": "Only now does the consumer commit offset 43, the next event to read. If the process dies before this line, the group's position is still 42 and the event is read again. Do first, commit after: that is at least once.",
+        "set": {
+          "work": [],
+          "off": [
+            {
+              "id": "committed",
+              "text": "committed offset",
+              "sub": "43"
+            },
+            {
+              "id": "lag",
+              "text": "lag",
+              "sub": "0 events"
+            }
+          ]
+        },
+        "hi": [
+          "committed"
+        ],
+        "line": [
+          20,
+          22
+        ]
+      },
+      {
+        "title": "The undo is one more event",
+        "text": "Shipping finds no courier and publishes `CourierRefused` to `shipments`. The payment service is subscribed to that topic too. Its handler refunds with the key `6117:refund` and publishes `PaymentRefunded`, which the stock service is waiting for. Order 6118 lands at offset 43.",
+        "set": {
+          "topic": [
+            {
+              "id": "e41",
+              "text": "StockReserved 6115",
+              "sub": "offset 41"
+            },
+            {
+              "id": "e42",
+              "text": "StockReserved 6117",
+              "sub": "offset 42"
+            },
+            {
+              "id": "e43",
+              "text": "StockReserved 6118",
+              "sub": "offset 43"
+            }
+          ],
+          "off": [
+            {
+              "id": "committed",
+              "text": "committed offset",
+              "sub": "43"
+            },
+            {
+              "id": "lag",
+              "text": "lag",
+              "sub": "1 event"
+            }
+          ],
+          "work": [
+            {
+              "id": "cr",
+              "text": "CourierRefused 6117",
+              "sub": "from topic shipments"
+            }
+          ],
+          "out": [
+            {
+              "id": "p6115",
+              "text": "PaymentCharged 6115",
+              "sub": "ch-5507"
+            },
+            {
+              "id": "p6117",
+              "text": "PaymentCharged 6117",
+              "sub": "ch-5521"
+            },
+            {
+              "id": "r6117",
+              "text": "PaymentRefunded 6117",
+              "sub": "for ch-5521"
+            }
+          ]
+        },
+        "hi": [
+          "cr",
+          "r6117"
+        ],
+        "line": [
+          8,
+          11
+        ]
+      },
+      {
+        "title": "6118: charged, then the process dies",
+        "text": "The service reads `StockReserved` for order 6118 at offset 43 and charges the card as `ch-5530`. Then its pod is killed. Nothing was published and no offset was committed. The card is charged, and no other service knows.",
+        "set": {
+          "work": [
+            {
+              "id": "e43",
+              "text": "StockReserved 6118",
+              "sub": "charged, then crash"
+            }
+          ]
+        },
+        "bad": [
+          "e43"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Nobody notices: only the lag grows",
+        "text": "More orders reserve stock, at offsets 44 and 45. No orchestrator is counting seconds for 6118, so nothing times out. The order stays `PENDING`. The one sign is the group's lag: 3 events behind the end of the topic.",
+        "set": {
+          "topic": [
+            {
+              "id": "e41",
+              "text": "StockReserved 6115",
+              "sub": "offset 41"
+            },
+            {
+              "id": "e42",
+              "text": "StockReserved 6117",
+              "sub": "offset 42"
+            },
+            {
+              "id": "e43",
+              "text": "StockReserved 6118",
+              "sub": "offset 43"
+            },
+            {
+              "id": "e44",
+              "text": "StockReserved 6119",
+              "sub": "offset 44"
+            },
+            {
+              "id": "e45",
+              "text": "StockReserved 6121",
+              "sub": "offset 45"
+            }
+          ],
+          "work": [],
+          "off": [
+            {
+              "id": "committed",
+              "text": "committed offset",
+              "sub": "43"
+            },
+            {
+              "id": "lag",
+              "text": "lag",
+              "sub": "3 events"
+            }
+          ]
+        },
+        "bad": [
+          "lag"
+        ]
+      },
+      {
+        "title": "Restart: back to the committed offset",
+        "text": "A new pod starts and asks Kafka where the group stopped: offset 43. So it reads `StockReserved` for 6118 a second time. The event is still there, because reading never removed it.",
+        "set": {
+          "work": [
+            {
+              "id": "e43",
+              "text": "StockReserved 6118",
+              "sub": "second delivery"
+            }
+          ]
+        },
+        "hi": [
+          "committed",
+          "e43"
+        ],
+        "line": [
+          16,
+          18
+        ]
+      },
+      {
+        "title": "The same charge again, harmless",
+        "text": "The handler runs again with the same key, `6118:charge`. The payment service finds its row for 6118 already charged, returns the saved `ch-5530`, and takes no money. Then it publishes the `PaymentCharged` that the crash had swallowed.",
+        "set": {
+          "work": [
+            {
+              "id": "e43",
+              "text": "StockReserved 6118",
+              "sub": "same ch-5530"
+            }
+          ],
+          "out": [
+            {
+              "id": "p6115",
+              "text": "PaymentCharged 6115",
+              "sub": "ch-5507"
+            },
+            {
+              "id": "p6117",
+              "text": "PaymentCharged 6117",
+              "sub": "ch-5521"
+            },
+            {
+              "id": "r6117",
+              "text": "PaymentRefunded 6117",
+              "sub": "for ch-5521"
+            },
+            {
+              "id": "p6118",
+              "text": "PaymentCharged 6118",
+              "sub": "ch-5530"
+            }
+          ]
+        },
+        "hi": [
+          "p6118"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "Commit, and catch up",
+        "text": "Offset 44 is committed, and the consumer works through 6119 and 6121 the same way. The lag is 0 again. Every step of a choreographed saga needs this pair: a key that makes a repeat harmless, and an offset committed only after the work.",
+        "set": {
+          "work": [],
+          "out": [
+            {
+              "id": "p6115",
+              "text": "PaymentCharged 6115",
+              "sub": "ch-5507"
+            },
+            {
+              "id": "p6117",
+              "text": "PaymentCharged 6117",
+              "sub": "ch-5521"
+            },
+            {
+              "id": "r6117",
+              "text": "PaymentRefunded 6117",
+              "sub": "for ch-5521"
+            },
+            {
+              "id": "p6118",
+              "text": "PaymentCharged 6118",
+              "sub": "ch-5530"
+            },
+            {
+              "id": "p6119",
+              "text": "PaymentCharged 6119",
+              "sub": "ch-5531"
+            },
+            {
+              "id": "p6121",
+              "text": "PaymentCharged 6121",
+              "sub": "ch-5532"
+            }
+          ],
+          "off": [
+            {
+              "id": "committed",
+              "text": "committed offset",
+              "sub": "46"
+            },
+            {
+              "id": "lag",
+              "text": "lag",
+              "sub": "0 events"
+            }
+          ]
+        },
+        "hi": [
+          "committed"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-safe-step",
+    "part": "payment",
+    "title": "Build it: a step that is safe to retry and undo",
+    "summary": "The payment side of a saga: one row per saga makes a repeated charge or refund harmless, and stops a late charge from landing after its refund.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "inbox",
+        "kind": "list",
+        "label": "Requests, in the order they arrive",
+        "ends": [
+          "first",
+          "latest"
+        ]
+      },
+      {
+        "id": "pay",
+        "kind": "table",
+        "label": "payments table: one row per saga",
+        "cols": [
+          "saga",
+          "state"
+        ]
+      },
+      {
+        "id": "gw",
+        "kind": "table",
+        "label": "Card gateway: what it did, by key",
+        "cols": [
+          "key",
+          "result"
+        ]
+      }
+    ],
+    "code": {
+      "title": "payments.ts",
+      "lang": "ts",
+      "text": "// one row per saga: NEW, CHARGED or REFUNDED\nasync function charge(sagaId, card, amount) {\n  return tx(async (db) => {\n    await ensureRow(db, sagaId)            // NEW if missing\n    const row = await lockRow(db, sagaId)  // FOR UPDATE\n    if (row.state === 'CHARGED') return row      // a repeat\n    if (row.state === 'REFUNDED') throw refused('cancelled')\n    const key = `${sagaId}:charge`\n    row.chargeId = await gateway.charge(card, amount, key)\n    row.state = 'CHARGED'\n    return save(db, row)\n  })\n}\n\nasync function refund(sagaId) {\n  return tx(async (db) => {\n    await ensureRow(db, sagaId)\n    const row = await lockRow(db, sagaId)\n    if (row.state === 'REFUNDED') return row     // a repeat\n    if (row.state === 'CHARGED') {\n      await gateway.refund(row.chargeId, `${sagaId}:refund`)\n    }                       // NEW: nothing to give back\n    row.state = 'REFUNDED'  // and a late charge is refused\n    return save(db, row)\n  })\n}"
+    },
+    "steps": [
+      {
+        "title": "One row per saga",
+        "text": "Saga 6117 asks to charge 25.00. The payment service keeps one row per saga in `payments`, created by the first request that arrives. Every later request finds that row and locks it.",
+        "set": {
+          "inbox": [
+            {
+              "id": "in1",
+              "text": "charge 6117"
+            }
+          ],
+          "pay": [
+            {
+              "id": "p6117",
+              "text": "6117",
+              "sub": "NEW"
+            }
+          ],
+          "gw": []
+        },
+        "hi": [
+          "in1",
+          "p6117"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "Charge, with the gateway key",
+        "text": "The row says NEW, so the card is charged. The gateway gets a key too, `6117:charge`: if this service dies after the charge but before its commit, the retry gets back the same `ch-5521`, not a second charge.",
+        "set": {
+          "pay": [
+            {
+              "id": "p6117",
+              "text": "6117",
+              "sub": "CHARGED ch-5521"
+            }
+          ],
+          "gw": [
+            {
+              "id": "g1",
+              "text": "6117:charge",
+              "sub": "ch-5521, 25.00"
+            }
+          ]
+        },
+        "hi": [
+          "g1",
+          "p6117"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "A repeat charge does nothing",
+        "text": "The answer to the orchestrator was lost, so it sends the same charge again. The row says CHARGED, so the service returns the saved result. The card is charged once.",
+        "set": {
+          "inbox": [
+            {
+              "id": "in1",
+              "text": "charge 6117"
+            },
+            {
+              "id": "in2",
+              "text": "charge 6117",
+              "sub": "a repeat"
+            }
+          ]
+        },
+        "hi": [
+          "in2",
+          "p6117"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Refund: give the money back",
+        "text": "Shipping refused, so the orchestrator sends `refund`. The row says CHARGED: the gateway refunds `ch-5521` with the key `6117:refund`, and the row becomes REFUNDED.",
+        "set": {
+          "inbox": [
+            {
+              "id": "in1",
+              "text": "charge 6117"
+            },
+            {
+              "id": "in2",
+              "text": "charge 6117",
+              "sub": "a repeat"
+            },
+            {
+              "id": "in3",
+              "text": "refund 6117"
+            }
+          ],
+          "pay": [
+            {
+              "id": "p6117",
+              "text": "6117",
+              "sub": "REFUNDED"
+            }
+          ],
+          "gw": [
+            {
+              "id": "g1",
+              "text": "6117:charge",
+              "sub": "ch-5521, 25.00"
+            },
+            {
+              "id": "g2",
+              "text": "6117:refund",
+              "sub": "refund of ch-5521"
+            }
+          ]
+        },
+        "hi": [
+          "in3",
+          "g2"
+        ],
+        "line": [
+          20,
+          23
+        ]
+      },
+      {
+        "title": "A repeat refund does nothing",
+        "text": "The refund is retried, as every undo is until it succeeds. The row already says REFUNDED, so nothing is sent to the gateway twice.",
+        "set": {
+          "inbox": [
+            {
+              "id": "in1",
+              "text": "charge 6117"
+            },
+            {
+              "id": "in2",
+              "text": "charge 6117",
+              "sub": "a repeat"
+            },
+            {
+              "id": "in3",
+              "text": "refund 6117"
+            },
+            {
+              "id": "in4",
+              "text": "refund 6117",
+              "sub": "a repeat"
+            }
+          ]
+        },
+        "hi": [
+          "in4",
+          "p6117"
+        ],
+        "line": 19
+      },
+      {
+        "title": "Saga 6120: the charge is stuck",
+        "text": "Saga 6120's charge for 18.00 is delayed on the network. The saga's deadline passes with no answer, so it gives up and compensates: it sends `refund` for 6120. The refund overtakes the charge.",
+        "set": {
+          "inbox": [
+            {
+              "id": "in5",
+              "text": "refund 6120"
+            }
+          ]
+        },
+        "hi": [
+          "in5"
+        ]
+      },
+      {
+        "title": "A refund with nothing to refund",
+        "text": "The refund creates the row as NEW. There is no charge to give back, but the row becomes REFUNDED anyway. That marker is the whole trick.",
+        "set": {
+          "pay": [
+            {
+              "id": "p6117",
+              "text": "6117",
+              "sub": "REFUNDED"
+            },
+            {
+              "id": "p6120",
+              "text": "6120",
+              "sub": "REFUNDED, never charged"
+            }
+          ]
+        },
+        "hi": [
+          "p6120"
+        ],
+        "line": [
+          15,
+          23
+        ]
+      },
+      {
+        "title": "The late charge is refused",
+        "text": "Now the old charge arrives. It finds REFUNDED and is refused, so the card is never touched. Without the marker it would charge 18.00 for a cancelled order, and no undo would ever come.",
+        "set": {
+          "inbox": [
+            {
+              "id": "in5",
+              "text": "refund 6120"
+            },
+            {
+              "id": "in6",
+              "text": "charge 6120",
+              "sub": "late"
+            }
+          ]
+        },
+        "hi": [
+          "p6120"
+        ],
+        "bad": [
+          "in6"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Why one lock per saga",
+        "text": "A charge and a refund for the same saga lock the same row with `FOR UPDATE`, so they take turns. Whichever runs second sees what the first one did.",
+        "hi": [
+          "pay"
+        ],
+        "line": 5
+      }
+    ]
+  },
+  {
+    "id": "temporal-saga",
+    "part": "orch",
+    "title": "Inside Temporal: a saga in Go, undone by defer",
+    "summary": "Temporal's Go saga sample defers each undo once its step succeeds, and the event history lets the undos carry on after a worker restart.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "hist",
+        "kind": "list",
+        "label": "Event history, trimmed to activity results",
+        "ends": [
+          "first",
+          "latest"
+        ]
+      },
+      {
+        "id": "defers",
+        "kind": "list",
+        "label": "Deferred undos (Go runs the last one first)",
+        "ends": [
+          "deferred first",
+          "runs first"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables"
+      }
+    ],
+    "code": {
+      "title": "saga/workflow.go (trimmed)",
+      "lang": "go",
+      "text": "func TransferMoney(ctx workflow.Context,\n  d TransferDetails) (err error) {\n  // options: up to 3 attempts, 1 s and then 2 s apart\n  ctx = workflow.WithActivityOptions(ctx, options)\n\n  err = workflow.ExecuteActivity(ctx, Withdraw, d).\n    Get(ctx, nil)\n  if err != nil {\n    return err\n  }\n  defer func() {\n    if err != nil {\n      errC := workflow.ExecuteActivity(ctx,\n        WithdrawCompensation, d).Get(ctx, nil)\n      err = multierr.Append(err, errC)\n    }\n  }()\n\n  err = workflow.ExecuteActivity(ctx, Deposit, d).\n    Get(ctx, nil)\n  if err != nil {\n    return err\n  }\n  defer func() {\n    if err != nil {\n      errC := workflow.ExecuteActivity(ctx,\n        DepositCompensation, d).Get(ctx, nil)\n      err = multierr.Append(err, errC)\n    }\n  }()\n\n  err = workflow.ExecuteActivity(ctx, StepWithError, d).\n    Get(ctx, nil)\n  return err\n}"
+    },
+    "real": {
+      "label": "temporalio/samples-go: saga/workflow.go",
+      "url": "https://github.com/temporalio/samples-go/blob/main/saga/workflow.go",
+      "text": "TransferMoney runs Withdraw and Deposit and defers each compensation after its step succeeds. StepWithError always fails, so the defers run DepositCompensation, then WithdrawCompensation."
+    },
+    "steps": [
+      {
+        "title": "The workflow starts",
+        "text": "A client starts `TransferMoney`. The Temporal Service records `WorkflowExecutionStarted`, and a worker runs this Go function. Every activity in it gets the same options: at most 3 attempts, 1 s and then 2 s apart.",
+        "set": {
+          "hist": [
+            {
+              "id": "h0",
+              "text": "WorkflowExecutionStarted"
+            }
+          ],
+          "defers": [],
+          "vars": [
+            {
+              "id": "v-err",
+              "text": "err",
+              "sub": "nil"
+            }
+          ]
+        },
+        "hi": [
+          "h0"
+        ],
+        "line": [
+          1,
+          4
+        ]
+      },
+      {
+        "title": "Withdraw runs as an activity",
+        "text": "`ExecuteActivity` asks the service to schedule `Withdraw`, and an activity worker runs it. `Get` waits for the result, recorded as `ActivityTaskCompleted`. No error, so the code goes on.",
+        "set": {
+          "hist": [
+            {
+              "id": "h0",
+              "text": "WorkflowExecutionStarted"
+            },
+            {
+              "id": "h1",
+              "text": "ActivityTaskCompleted",
+              "sub": "Withdraw"
+            }
+          ]
+        },
+        "hi": [
+          "h1"
+        ],
+        "line": [
+          6,
+          10
+        ]
+      },
+      {
+        "title": "Defer its undo, only now",
+        "text": "Only after `Withdraw` succeeded does the code defer `WithdrawCompensation`. The deferred function runs when `TransferMoney` returns, and acts only if the named result `err` is set by then.",
+        "set": {
+          "defers": [
+            {
+              "id": "d1",
+              "text": "WithdrawCompensation"
+            }
+          ]
+        },
+        "hi": [
+          "d1"
+        ],
+        "line": [
+          11,
+          17
+        ]
+      },
+      {
+        "title": "Deposit, then its undo",
+        "text": "The same for `Deposit`: run it, then defer `DepositCompensation`. Go runs deferred calls last in, first out, so the undos already stand newest first.",
+        "set": {
+          "hist": [
+            {
+              "id": "h0",
+              "text": "WorkflowExecutionStarted"
+            },
+            {
+              "id": "h1",
+              "text": "ActivityTaskCompleted",
+              "sub": "Withdraw"
+            },
+            {
+              "id": "h2",
+              "text": "ActivityTaskCompleted",
+              "sub": "Deposit"
+            }
+          ],
+          "defers": [
+            {
+              "id": "d1",
+              "text": "WithdrawCompensation"
+            },
+            {
+              "id": "d2",
+              "text": "DepositCompensation"
+            }
+          ]
+        },
+        "hi": [
+          "h2",
+          "d2"
+        ],
+        "line": [
+          19,
+          30
+        ]
+      },
+      {
+        "title": "StepWithError fails 3 times",
+        "text": "`StepWithError` returns `some error` on every try. Temporal retries it after 1 s, then 2 s. Retries add no events: `ActivityTaskStarted` is written once, for the last attempt, then `ActivityTaskFailed`.",
+        "set": {
+          "hist": [
+            {
+              "id": "h0",
+              "text": "WorkflowExecutionStarted"
+            },
+            {
+              "id": "h1",
+              "text": "ActivityTaskCompleted",
+              "sub": "Withdraw"
+            },
+            {
+              "id": "h2",
+              "text": "ActivityTaskCompleted",
+              "sub": "Deposit"
+            },
+            {
+              "id": "h3",
+              "text": "ActivityTaskStarted",
+              "sub": "StepWithError, attempt 3"
+            },
+            {
+              "id": "h4",
+              "text": "ActivityTaskFailed",
+              "sub": "StepWithError"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-err",
+              "text": "err",
+              "sub": "some error"
+            },
+            {
+              "id": "v-att",
+              "text": "attempt",
+              "sub": "3 of 3"
+            }
+          ]
+        },
+        "bad": [
+          "h4",
+          "v-err"
+        ],
+        "line": [
+          32,
+          33
+        ]
+      },
+      {
+        "title": "Return: the newest undo runs",
+        "text": "`return err` sets the named result, then Go runs the deferred calls. The newest goes first: `err` is set, so it runs `DepositCompensation` as an activity, with the same retry options.",
+        "set": {
+          "hist": [
+            {
+              "id": "h0",
+              "text": "WorkflowExecutionStarted"
+            },
+            {
+              "id": "h1",
+              "text": "ActivityTaskCompleted",
+              "sub": "Withdraw"
+            },
+            {
+              "id": "h2",
+              "text": "ActivityTaskCompleted",
+              "sub": "Deposit"
+            },
+            {
+              "id": "h3",
+              "text": "ActivityTaskStarted",
+              "sub": "StepWithError, attempt 3"
+            },
+            {
+              "id": "h4",
+              "text": "ActivityTaskFailed",
+              "sub": "StepWithError"
+            },
+            {
+              "id": "h5",
+              "text": "ActivityTaskCompleted",
+              "sub": "DepositCompensation"
+            }
+          ],
+          "defers": [
+            {
+              "id": "d1",
+              "text": "WithdrawCompensation"
+            }
+          ]
+        },
+        "hi": [
+          "h5",
+          "d2"
+        ],
+        "line": [
+          24,
+          28
+        ]
+      },
+      {
+        "title": "Then WithdrawCompensation",
+        "text": "The older defer runs next and undoes `Withdraw`. `multierr.Append` keeps the original error and adds any error from an undo, so a failed undo is not hidden.",
+        "set": {
+          "hist": [
+            {
+              "id": "h0",
+              "text": "WorkflowExecutionStarted"
+            },
+            {
+              "id": "h1",
+              "text": "ActivityTaskCompleted",
+              "sub": "Withdraw"
+            },
+            {
+              "id": "h2",
+              "text": "ActivityTaskCompleted",
+              "sub": "Deposit"
+            },
+            {
+              "id": "h3",
+              "text": "ActivityTaskStarted",
+              "sub": "StepWithError, attempt 3"
+            },
+            {
+              "id": "h4",
+              "text": "ActivityTaskFailed",
+              "sub": "StepWithError"
+            },
+            {
+              "id": "h5",
+              "text": "ActivityTaskCompleted",
+              "sub": "DepositCompensation"
+            },
+            {
+              "id": "h6",
+              "text": "ActivityTaskCompleted",
+              "sub": "WithdrawCompensation"
+            }
+          ],
+          "defers": []
+        },
+        "hi": [
+          "h6",
+          "d1"
+        ],
+        "line": [
+          11,
+          15
+        ]
+      },
+      {
+        "title": "The workflow fails, fully undone",
+        "text": "`TransferMoney` returns the error, and the service records `WorkflowExecutionFailed`. Both steps that succeeded were undone, newest first, and the history shows each one.",
+        "set": {
+          "hist": [
+            {
+              "id": "h0",
+              "text": "WorkflowExecutionStarted"
+            },
+            {
+              "id": "h1",
+              "text": "ActivityTaskCompleted",
+              "sub": "Withdraw"
+            },
+            {
+              "id": "h2",
+              "text": "ActivityTaskCompleted",
+              "sub": "Deposit"
+            },
+            {
+              "id": "h3",
+              "text": "ActivityTaskStarted",
+              "sub": "StepWithError, attempt 3"
+            },
+            {
+              "id": "h4",
+              "text": "ActivityTaskFailed",
+              "sub": "StepWithError"
+            },
+            {
+              "id": "h5",
+              "text": "ActivityTaskCompleted",
+              "sub": "DepositCompensation"
+            },
+            {
+              "id": "h6",
+              "text": "ActivityTaskCompleted",
+              "sub": "WithdrawCompensation"
+            },
+            {
+              "id": "h7",
+              "text": "WorkflowExecutionFailed"
+            }
+          ]
+        },
+        "hi": [
+          "h7"
+        ],
+        "line": 34
+      },
+      {
+        "title": "A worker restart between undos",
+        "text": "The sample has a commented-out `workflow.Sleep` after `DepositCompensation`, so you can stop the worker there. A new worker replays the history: finished activities return their recorded results, the defers are rebuilt, and the last undo still runs.",
+        "hi": [
+          "h5",
+          "h6"
+        ]
+      }
+    ]
+  }
+]

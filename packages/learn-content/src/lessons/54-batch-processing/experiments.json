@@ -1,0 +1,212 @@
+[
+  {
+    "do": [
+      "Press play and watch one night run: nothing to change yet."
+    ],
+    "watch": [
+      "Job duration",
+      "Longest task",
+      "Tasks retried",
+      "Bytes scanned / query"
+    ],
+    "see": [
+      "The **SCHEDULER (AIRFLOW)** starts with the extract: blue packets copy the day's orders from the **ORDERS DB** to the **DATA LAKE**.",
+      "Then 12 map tasks go out to the four **SPARK WORKER** parts, four at a time, each reading its piece of the files.",
+      "8 reduce tasks follow, each fetching its share of the keys from the other workers.",
+      "Pink packets load the result into the **WAREHOUSE (CLICKHOUSE)**, and a green one refreshes the **SALES DASHBOARD**.",
+      "**Job duration** on the scheduler reads about 12 min, **Longest task** 2.4 min and **Tasks retried** 0.",
+      "On the warehouse, **Bytes scanned / query** is about 88 GB and **Query time** about 22 s."
+    ],
+    "why": "Each map task reads one piece of the files and writes (category, amount) pairs; the shuffle sends each category to one reduce task, which adds it up. With one task per worker at a time, 12 map tasks take three rounds of 2.4 min and 8 reduce tasks two rounds, so the job takes about 12 min. One second on the stage is one minute of the night.",
+    "wait": 30,
+    "idea": "Map, shuffle, reduce",
+    "expect": [
+      {
+        "stat": "Job duration",
+        "goes": "above",
+        "value": 10
+      },
+      {
+        "stat": "Job duration",
+        "goes": "below",
+        "value": 14
+      },
+      {
+        "stat": "Longest task",
+        "goes": "below",
+        "value": 3
+      },
+      {
+        "stat": "Tasks retried",
+        "goes": "zero"
+      },
+      {
+        "stat": "Bytes scanned / query",
+        "goes": "above",
+        "value": 80
+      },
+      {
+        "stat": "Query time",
+        "goes": "above",
+        "value": 18
+      }
+    ]
+  },
+  {
+    "do": [
+      "While a job runs, click **SPARK WORKER 2** and press **Simulate failure**."
+    ],
+    "watch": [
+      "Tasks retried",
+      "Nights missing",
+      "Job duration"
+    ],
+    "see": [
+      "Its running task is lost, and so is the map output on its disk.",
+      "The driver runs those map tasks again on the other three workers, and **Tasks retried** on the **SCHEDULER (AIRFLOW)** jumps by several, here about 7.",
+      "The night still finishes, and **Nights missing** on the warehouse stays at 0.",
+      "The next nights run on three workers: **Job duration** rises from about 12 min to about 17 min."
+    ],
+    "why": "A task is a pure function of its piece of input, so the driver can simply run it again elsewhere. Map output is kept on the disk of the worker that wrote it, so when that worker dies before the reduce tasks have fetched it, just those map tasks run again. The job as a whole never starts over.",
+    "then": "If the worker was idle at that moment, nothing is retried: it simply gets no more tasks.",
+    "wait": 45,
+    "idea": "Retrying a failed task",
+    "expect": [
+      {
+        "stat": "Tasks retried",
+        "goes": "up"
+      },
+      {
+        "stat": "Nights missing",
+        "goes": "zero"
+      },
+      {
+        "stat": "Job duration",
+        "goes": "up"
+      },
+      {
+        "stat": "Job duration",
+        "goes": "above",
+        "value": 15
+      }
+    ]
+  },
+  {
+    "do": [
+      "Bring **SPARK WORKER 2** back.",
+      "Turn on **Slow disk on worker 4**."
+    ],
+    "watch": [
+      "Longest task",
+      "Job duration",
+      "Speculative copies"
+    ],
+    "see": [
+      "Worker 4 still looks healthy, but every task it takes crawls.",
+      "**Longest task** climbs to about 14 min, and the job waits for it at the end of both stages.",
+      "**Job duration** climbs to about 27 min, more than double."
+    ],
+    "why": "A stage is only done when its last task is, and the next stage cannot start before. Three fast workers finish their share and sit idle while worker 4 is still on its first task, once in the map stage and once in the reduce stage.",
+    "then": "Now turn on **Speculative execution**: orange copies of the slow tasks start on other workers, **Speculative copies** climbs by about 2 a night, and **Job duration** falls back to about 17 min.",
+    "wait": 60,
+    "idea": "Stragglers and speculative execution",
+    "expect": [
+      {
+        "stat": "Longest task",
+        "goes": "above",
+        "value": 10
+      },
+      {
+        "stat": "Job duration",
+        "goes": "above",
+        "value": 22
+      },
+      {
+        "stat": "Speculative copies",
+        "goes": "stays"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Turn both off.",
+      "Set **Key spread** to **One hot key**: the kettle sale makes one product 70% of the night's order lines."
+    ],
+    "watch": [
+      "Longest task",
+      "Job duration"
+    ],
+    "see": [
+      "Reduce task 3, which holds the kettle, runs for about 11 min while the other reduce tasks finish in under a minute.",
+      "Their workers sit idle.",
+      "**Longest task** reads about 11.5 min and **Job duration** about 19 min."
+    ],
+    "why": "The job joins each order line with its product, and the shuffle sends every line with the same product id to the same reduce task, so all of the kettle lands on one task, and one worker. Adding workers cannot help, and neither can a speculative copy: the slowness is in the data, not the machine.",
+    "then": "Set **Key spread** to **Hot key, salted**: the kettle is split over all 8 reduce tasks, at the cost of a small extra step, and **Job duration** is back to about 13 min.",
+    "wait": 50,
+    "idea": "Data skew",
+    "expect": [
+      {
+        "stat": "Longest task",
+        "goes": "above",
+        "value": 9
+      },
+      {
+        "stat": "Job duration",
+        "goes": "above",
+        "value": 16
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Key spread** to **Even**.",
+      "Set **Lake file format** to **Columns (Parquet)**.",
+      "Turn on **Sales table partitioned by day**."
+    ],
+    "watch": [
+      "Read by last job",
+      "Job duration",
+      "Bytes scanned / query",
+      "Query time"
+    ],
+    "see": [
+      "On the **DATA LAKE**, **Read by last job** falls from 60 GB to 3 GB.",
+      "Map tasks get faster and **Job duration** falls to about 7 min.",
+      "On the warehouse, **Bytes scanned / query** falls from about 88 GB to 1.7 GB and **Query time** from about 22 s to under 0.5 s."
+    ],
+    "why": "The night is 15 GB as Parquet, compressed column by column, and the job reads only the 4 columns it uses. The warehouse already reads only 3 of the table's 20 columns; partitioned by day, the query now reads 7 days, not the whole year.",
+    "wait": 45,
+    "idea": "Columns and partitions",
+    "expect": [
+      {
+        "stat": "Read by last job",
+        "goes": "below",
+        "value": 5
+      },
+      {
+        "stat": "Job duration",
+        "goes": "below",
+        "value": 9
+      },
+      {
+        "stat": "Bytes scanned / query",
+        "goes": "down"
+      },
+      {
+        "stat": "Bytes scanned / query",
+        "goes": "below",
+        "value": 3
+      },
+      {
+        "stat": "Query time",
+        "goes": "down"
+      },
+      {
+        "stat": "Query time",
+        "goes": "below",
+        "value": 1
+      }
+    ]
+  }
+]

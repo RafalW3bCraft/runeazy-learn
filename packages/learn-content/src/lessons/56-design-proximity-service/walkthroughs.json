@@ -1,0 +1,426 @@
+[
+  {
+    "id": "one-search-in-soho",
+    "title": "One search in Soho, end to end",
+    "level": "associate",
+    "kind": "normal",
+    "summary": "Follow one search for cafés within 500 m of Soho from the phone to the answer, then one business update, through every part of the design.",
+    "overview": {
+      "text": "The Nearby app shows places around the person holding the phone. This example designs the service behind it the way you would in a design review: requirements and numbers first, then one search through every part, then one write.\n\nThe search is from 51.5136, -0.1365, in Soho, central London, with a radius of 500 m. The service uses geohash cells of 6 characters, a cache keyed by cell in Redis and a PostgreSQL read replica.",
+      "facts": [
+        ["Search", "500 m around 51.5136, -0.1365"],
+        ["Index", "geohash, 6 characters, cell and 8 neighbours"],
+        ["Cache", "Redis, one key per cell"],
+        ["Database", "PostgreSQL primary and a read replica"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Requirements: many reads, few writes",
+        "subtitle": "Write down what it must do, and how much",
+        "show": ["phones", "lb", "lbs1", "lbs2", "cache", "replica", "primary", "biz", "owners"],
+        "text": "**What must it do?** Given a point and a radius, return the 20 best places within it. Let a business add itself or change its details. Searches must answer in well under 100 ms; a change may take minutes to show.\n\n**How much?** Assume 100 million daily users with 5 searches each: about 5,800 searches a second, three times that at peak. 200 million places change about 100,000 times a day: one write a second.\n\nThat ratio shapes the design. The read path gets several identical services, a cache and replicas. The write path gets one small service and the primary database.",
+        "facts": [
+          ["Searches", "5,800 / s, peak about 17,000"],
+          ["Writes", "about 1 / s"],
+          ["Places", "200 million"],
+          ["Index data", "24 bytes a place: 4.8 GB"]
+        ],
+        "callouts": { "phones": "search: point and radius", "owners": "about 1 change a second" },
+        "artefact": {
+          "title": "design-notes.txt",
+          "text": "MUST   search(lat, lng, radius) -> 20 places, p99 under 100 ms\nMUST   add, move, edit a place\nOK     a change may take minutes to appear in search\n\nsearches  100 M users x 5 / day   = 5,800 / s, peak 17,000 / s\nwrites    100,000 / day           = about 1 / s\nindex     200 M x 24 B (id, lat, lng) = 4.8 GB"
+        }
+      },
+      {
+        "title": "The point becomes a cell: gcpvhc",
+        "subtitle": "12:00:03.120: the phone asks, the load balancer picks service 1",
+        "focus": ["phones", "lb", "lbs1"],
+        "text": "The phone sends its position and the radius to `api.example.com`. NGINX passes it to the next location service in turn, here service 1.\n\nThe service encodes the point as a geohash of **6 characters**: `gcpvhc`. In London that cell is about 760 m by 610 m, bigger than the 500 m radius. The precision is chosen from the radius: smaller cells would need more than one ring of neighbours, bigger ones would read many places for nothing.",
+        "facts": [
+          ["Point", "51.5136, -0.1365"],
+          ["Geohash", "gcpvhc"],
+          ["Cell in London", "about 760 m by 610 m"]
+        ],
+        "callouts": { "lbs1": "encode(51.5136, -0.1365, 6) = gcpvhc" },
+        "packets": [
+          { "path": ["phones", "lb"], "label": "GET /v1/search/nearby", "kind": "request", "info": "lat=51.5136&lng=-0.1365&radius=500" },
+          { "path": ["lb", "lbs1"], "label": "proxy_pass", "kind": "request", "info": "Round robin: this one goes to location service 1." }
+        ],
+        "artefact": {
+          "title": "The request",
+          "text": "GET /v1/search/nearby?lat=51.5136&lng=-0.1365&radius=500 HTTP/1.1\nHost: api.example.com\nUser-Agent: Nearby/5.2 (iPhone; iOS 18.1)"
+        }
+      },
+      {
+        "title": "Nine cells from Redis in one round trip",
+        "subtitle": "The searcher's cell and its 8 neighbours",
+        "focus": ["lbs1", "cache"],
+        "text": "The point is only 140 m from the north edge of its cell, and the circle reaches 500 m. A café just over that edge is in `gcpvhf`, which shares only `gcpvh` with `gcpvhc`. So the service always takes the cell **and its 8 neighbours**.\n\nIt asks Redis for all 9 keys with one `MGET`. Eight come back with their places, because central London is searched all day. One, `gcpvj4`, comes back nil: a business there changed a minute ago and its key was deleted.",
+        "facts": [
+          ["Cells", "gcpvhc and 8 neighbours"],
+          ["Redis", "8 hits, 1 miss"],
+          ["Round trips", "1 (MGET)"]
+        ],
+        "callouts": { "cache": "8 hits, gcpvj4 is nil" },
+        "badges": { "lbs1": "9 cells" },
+        "packets": [
+          { "path": ["lbs1", "cache"], "label": "MGET 9 keys", "kind": "request", "info": "geo:6:gcpvhc, geo:6:gcpvhf, geo:6:gcpvj4 and 6 more." },
+          { "path": ["cache", "lbs1"], "label": "8 hits, 1 nil", "kind": "response", "info": "The places of 8 cells; nothing for gcpvj4." }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.3.30",
+          "text": "10.0.3.30:6379> MGET geo:6:gcpvhc geo:6:gcpvhf geo:6:gcpvj4 ...\n1) \"[[48211,51.5131,-0.1390],[48302,51.5140,-0.1352],...]\"\n2) \"[[49120,51.5152,-0.1371],...]\"\n3) (nil)\n..."
+        }
+      },
+      {
+        "title": "The missed cell comes from the replica",
+        "subtitle": "One index range, then kept in Redis",
+        "focus": ["lbs1", "replica", "cache"],
+        "text": "A geohash prefix is a **range** of an ordinary B-tree on the `geohash` column: every place in `gcpvj4` sorts between `gcpvj4` and `gcpvj5`. So the missed cell is one short index scan on the **read replica**. The primary is never asked.\n\nThe service sets the cell in Redis on its way back, so the next search there is a hit. The 9 cells together hold **3,253 places**, about 2.3 km by 1.8 km of central London.",
+        "facts": [
+          ["Query", "geohash LIKE 'gcpvj4%'"],
+          ["Plan", "one Bitmap Index Scan, one range"],
+          ["Places in 9 cells", "3,253"]
+        ],
+        "callouts": { "replica": "a prefix is one b-tree range" },
+        "packets": [
+          { "path": ["lbs1", "replica"], "label": "SELECT cell gcpvj4", "kind": "retry", "info": "The missed cell's places are read from the replica." },
+          { "path": ["replica", "lbs1"], "label": "330 rows", "kind": "response", "info": "Every place whose geohash starts with gcpvj4." },
+          { "path": ["lbs1", "cache"], "label": "SET geo:6:gcpvj4", "kind": "internal", "info": "Kept for the next search in that cell." }
+        ],
+        "artefact": {
+          "title": "EXPLAIN ANALYZE on the replica",
+          "text": "SELECT id, name, lat, lng FROM places WHERE geohash LIKE 'gcpvj4%';\n\n Bitmap Heap Scan on places  (actual rows=330)\n   ->  Bitmap Index Scan on places_geohash_idx\n         Index Cond: geohash ~>=~ 'gcpvj4' AND geohash ~<~ 'gcpvj5'\n Execution Time: 4.812 ms"
+        }
+      },
+      {
+        "title": "The circle decides, then the nearest 20",
+        "subtitle": "3,253 places in the cells, 622 in the circle",
+        "focus": ["lbs1", "lb", "phones"],
+        "text": "Cells only narrow the search. The service works out the real distance from the point to each of the 3,253 places and keeps the **622** within 500 m. That takes about a millisecond in memory.\n\nIt sorts them by distance, or by a score that mixes distance with rating, and sends back the first 20. The café 200 m north, in `gcpvhf`, is on the list: searching only the own cell would have missed it. The whole search took 2.9 ms inside the service.",
+        "facts": [
+          ["Scanned", "3,253 places"],
+          ["Within 500 m", "622"],
+          ["Returned", "20"],
+          ["Time in service", "2.9 ms"]
+        ],
+        "callouts": { "phones": "20 places, nearest first" },
+        "packets": [
+          { "path": ["lbs1", "lb", "phones"], "label": "200 OK · 20 places", "kind": "response", "info": "The 20 nearest of 622 places within 500 m." }
+        ],
+        "artefact": {
+          "title": "The answer",
+          "text": "HTTP/1.1 200 OK\n{\n  \"radius_m\": 500, \"cells_searched\": 9, \"places_scanned\": 3253,\n  \"results_in_radius\": 622, \"returned\": 20, \"took_ms\": 2.9,\n  \"places\": [{\"id\": 48211, \"name\": \"Soho bakery\", \"m\": 40}, ...]\n}"
+        }
+      },
+      {
+        "title": "A bakery moves: the write path",
+        "subtitle": "Primary, replica, and one cache key dropped",
+        "focus": ["owners", "biz", "primary", "replica", "cache"],
+        "text": "The owner of the Soho bakery moves it two doors down. The **business service** writes the new point and its geohash to the **primary**. Streaming replication copies the change to the replica within a second.\n\nThen it **deletes** `geo:6:gcpvhc` from Redis. It does not rewrite the key: a rewrite racing with a search that is filling the same key could leave the old list behind. After the delete, the next search in that cell reads it fresh from the replica.",
+        "facts": [
+          ["Write", "UPDATE places, on the primary"],
+          ["Replication", "streaming, under a second"],
+          ["Cache", "DEL geo:6:gcpvhc"]
+        ],
+        "callouts": { "biz": "write, then delete the cell's key" },
+        "packets": [
+          { "path": ["owners", "biz"], "label": "PUT /v1/places/48211", "kind": "request", "info": "The bakery's new position." },
+          { "path": ["biz", "primary"], "label": "UPDATE places", "kind": "request", "info": "New lat, lng and geohash, in one transaction." },
+          { "path": ["primary", "replica"], "label": "WAL record", "kind": "internal", "info": "Streamed to the read replica." },
+          { "path": ["biz", "cache"], "label": "DEL geo:6:gcpvhc", "kind": "internal", "info": "The cached cell is dropped; it will be read fresh." }
+        ],
+        "artefact": {
+          "title": "business-service log",
+          "text": "12:00:05.410 PUT /v1/places/48211 200 18ms\n  lat=51.51318 lng=-0.13911 geohash=gcpvhcdw\n  redis DEL geo:6:gcpvhc -> (integer) 1"
+        }
+      },
+      {
+        "title": "The whole design on one page",
+        "subtitle": "Read path wide, write path narrow",
+        "text": "Searches pass through a load balancer to **stateless location services**, which add copies as traffic grows. Each turns a point into 9 cells, gets most of them from **Redis** and the rest from **read replicas**, then filters by real distance.\n\nWrites take a separate, small path: the **business service**, the **primary**, replication, and a cache delete. Because the two paths share nothing but the database, a burst of searches never slows a write, and a slow write never slows a search.",
+        "facts": [
+          ["Read path", "LB, location services, Redis, replicas"],
+          ["Write path", "business service, primary"],
+          ["Scales by", "more services, more replicas"]
+        ],
+        "callouts": { "lbs2": "add copies as searches grow", "replica": "add replicas as misses grow", "biz": "small: one write a second" }
+      }
+    ]
+  },
+  {
+    "id": "replica-down",
+    "title": "The read replica goes down",
+    "level": "associate",
+    "kind": "failure",
+    "summary": "The replica behind the cell cache dies at lunchtime: cached cells still answer, uncached ones fail, and every business update makes it worse.",
+    "overview": {
+      "text": "The design reads every missed cell from a single PostgreSQL read replica. At 12:30 on a weekday, the busiest hour for searches, its disk fails and it stops.\n\nThis example follows what users see. The answer depends on the cache: a cell that is in Redis is still served, and a cell that is not fails. And one part of the normal write path, deleting the cached cell, turns from a help into a harm.",
+      "facts": [
+        ["What fails", "the only read replica"],
+        ["When", "12:30, lunchtime peak"],
+        ["Cache hit rate before", "about 80%"],
+        ["Fix", "a second replica, and keep stale cells"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Before: most cells come from Redis",
+        "subtitle": "12:29: hit rate about 80%",
+        "show": ["phones", "lb", "lbs1", "lbs2", "cache", "replica", "primary", "biz", "owners"],
+        "text": "At lunchtime most searches are in the same few hundred central cells, so Redis answers about **80%** of cell lookups. The replica gets the rest: quiet suburbs, and cells whose key was just deleted by an update.\n\nEverything works, so the dependency is easy to forget. Every search with even one uncached cell needs the replica, and that is about one search in three.",
+        "facts": [
+          ["Cell lookups from Redis", "about 80%"],
+          ["Searches needing the replica", "about 1 in 3"],
+          ["Replicas", "1"]
+        ],
+        "callouts": { "cache": "80% of cells", "replica": "the rest, and the only copy" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1"], "label": "search, Soho", "kind": "request", "info": "A search in the centre." },
+          { "path": ["lbs1", "cache"], "label": "MGET 9 cells", "kind": "request", "info": "All 9 cells are cached." },
+          { "path": ["lbs1", "lb", "phones"], "label": "200 OK", "kind": "response", "info": "Answered without the database." }
+        ],
+        "artefact": {
+          "title": "redis-cli INFO stats",
+          "text": "keyspace_hits:1843021\nkeyspace_misses:452117\n# hit rate 80.3%"
+        }
+      },
+      {
+        "title": "The replica stops",
+        "subtitle": "12:30:07: connection refused",
+        "focus": ["lbs1", "lbs2", "replica"],
+        "down": ["replica"],
+        "text": "The replica's disk fails and PostgreSQL stops. The location services cannot reach it: every connection is refused.\n\nNothing in the search path needs the **primary**, and the services were never allowed to read from it, so there is no automatic second place to go. The question now is which searches need the replica.",
+        "facts": [
+          ["Replica", "down"],
+          ["Primary", "up, takes writes only"],
+          ["Fallback for reads", "none"]
+        ],
+        "callouts": { "replica": "down", "lbs1": "connection refused" },
+        "packets": [
+          { "path": ["lbs1", "replica"], "label": "SELECT cell gcpuzu", "kind": "error", "info": "The connection is refused.", "drop": true }
+        ],
+        "artefact": {
+          "title": "location service log",
+          "text": "level=error msg=\"search failed\" lat=51.4826 lng=-0.0077\n  err=\"dial tcp 10.0.4.21:5432: connect: connection refused\""
+        }
+      },
+      {
+        "title": "Cached cells still answer",
+        "subtitle": "Soho works; Greenwich fails",
+        "focus": ["phones", "lb", "lbs1", "lbs2", "cache"],
+        "text": "A search in Soho whose 9 cells are all in Redis is answered as before: users there notice nothing. A search in a quiet part of Greenwich needs a cell that is not cached, so it fails with **503**.\n\nThe cache hides the outage for busy places and exposes it for quiet ones. About one search in three now fails, and the users who hit it are the ones in the suburbs.",
+        "facts": [
+          ["All 9 cells cached", "200 OK"],
+          ["Any cell missing", "503"],
+          ["Searches failing", "about 1 in 3"]
+        ],
+        "callouts": { "cache": "still answers what it holds" },
+        "badges": { "phones": "1 in 3 fail" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1"], "label": "search, Soho", "kind": "request", "info": "Every cell is cached." },
+          { "path": ["lbs1", "lb", "phones"], "label": "200 OK", "kind": "response", "info": "Served from Redis." },
+          { "path": ["phones", "lb", "lbs2"], "label": "search, Greenwich", "kind": "request", "info": "One of its cells is not cached." },
+          { "path": ["lbs2", "lb", "phones"], "label": "503", "kind": "error", "info": "The missed cell cannot be read." }
+        ],
+        "artefact": {
+          "title": "nginx access log",
+          "text": "GET /v1/search/nearby?lat=51.5136&lng=-0.1365 200 0.003\nGET /v1/search/nearby?lat=51.4826&lng=-0.0077 503 0.004\nGET /v1/search/nearby?lat=51.5131&lng=-0.1302 200 0.003"
+        }
+      },
+      {
+        "title": "Every update deletes a working cell",
+        "subtitle": "The cache delete turns against you",
+        "focus": ["owners", "biz", "primary", "cache"],
+        "text": "Businesses keep editing. Each write still reaches the **primary**, and the business service still deletes the cell's key from Redis, as designed.\n\nBut now a deleted cell cannot be read back: the replica is down. A busy cell in Soho that was working a second ago starts to fail, all because a bakery changed its opening hours. Over the outage, the delete slowly removes the cache's protection, one cell at a time.",
+        "facts": [
+          ["Writes", "still succeed on the primary"],
+          ["Each write", "deletes one cached cell"],
+          ["That cell", "fails until the replica is back"]
+        ],
+        "callouts": { "biz": "DEL geo:6:gcpvhc, as designed", "cache": "one fewer working cell" },
+        "packets": [
+          { "path": ["owners", "biz", "primary"], "label": "PUT /v1/places/48211", "kind": "request", "info": "The bakery changes its hours." },
+          { "path": ["biz", "cache"], "label": "DEL geo:6:gcpvhc", "kind": "internal", "info": "A cell that was working is dropped." },
+          { "path": ["phones", "lb", "lbs1", "cache"], "label": "MGET: gcpvhc nil", "kind": "request", "info": "The next Soho search misses that cell." },
+          { "path": ["lbs1", "lb", "phones"], "label": "503", "kind": "error", "info": "And that search fails." }
+        ],
+        "artefact": {
+          "title": "business-service log",
+          "text": "12:34:12.006 PUT /v1/places/48211 200 21ms\n  redis DEL geo:6:gcpvhc -> (integer) 1\n12:34:12.390 location-service: search failed cell=gcpvhc\n  err=\"connection refused\""
+        }
+      },
+      {
+        "title": "The fix: two replicas, and stale over nothing",
+        "subtitle": "Remove the single point of failure, then soften the delete",
+        "focus": ["lbs1", "lbs2", "replica", "cache"],
+        "text": "First, **run two replicas** and let the services try the other on a refused connection. A replica costs little next to a lunchtime outage.\n\nSecond, a stale place is better than no place. Instead of deleting a cell on update, write a **short TTL** on it, or mark it stale and keep serving it until a fresh copy can be read. Users may see yesterday's opening hours for a minute; they will not see an error.",
+        "facts": [
+          ["Replicas", "2, each can serve every cell"],
+          ["On update", "expire soon, do not delete"],
+          ["Trade-off", "a minute of stale data, no errors"]
+        ],
+        "callouts": { "replica": "add a second replica", "cache": "keep stale cells, refresh later" },
+        "artefact": {
+          "title": "/etc/nearby/lbs.yaml  (after the incident)",
+          "text": "database:\n  replicas:\n    - postgres://lbs@10.0.4.21:5432/places\n    - postgres://lbs@10.0.4.22:5432/places\n  on_error: try_next\ncache:\n  on_update: expire_in_60s     # was: delete\n  serve_stale_on_db_error: true"
+        }
+      },
+      {
+        "title": "The replica returns, and misses fill",
+        "subtitle": "12:41: back online",
+        "text": "The replica is replaced and catches up from the primary's WAL. Missed cells are read again and set in Redis, and errors stop within seconds.\n\nThe post-mortem has two lines: a single replica was a single point of failure for every uncached search, and the delete-on-update rule made the outage spread into the busy cells. Neither was visible while everything worked.",
+        "facts": [
+          ["Outage", "11 minutes"],
+          ["Searches failed", "about 1 in 3, then more"],
+          ["Writes lost", "none"]
+        ],
+        "callouts": { "replica": "back: catching up from WAL", "phones": "errors stop" },
+        "packets": [
+          { "path": ["primary", "replica"], "label": "WAL catch-up", "kind": "internal", "info": "The replica replays what it missed." },
+          { "path": ["lbs2", "replica"], "label": "SELECT cell gcpuzu", "kind": "retry", "info": "The Greenwich cell is read again." },
+          { "path": ["lbs2", "cache"], "label": "SET geo:6:gcpuzu", "kind": "internal", "info": "And cached." }
+        ],
+        "artefact": {
+          "title": "postgresql log on the replica",
+          "text": "LOG:  entering standby mode\nLOG:  started streaming WAL from primary at 3/2A000000 on timeline 1\nLOG:  database system is ready to accept read-only connections"
+        }
+      }
+    ]
+  },
+  {
+    "id": "geohash-or-quadtree",
+    "title": "Geohash cells in Redis, or a quadtree in memory",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "The same search answered two ways: a fixed grid with a shared cache, or an adaptive tree inside every service. What each costs in work, memory, start-up and freshness.",
+    "overview": {
+      "text": "There are two classic ways to index places for a nearby search. A **geohash grid** gives every place a cell name; the cells live in Redis and the database, shared by every service. A **quadtree** adapts its cells to the density of places and lives in each service's own memory.\n\nThis example runs the same search, 500 m around Soho with 200,000 places in the city, through both, then weighs them.",
+      "facts": [
+        ["Search", "500 m around Soho"],
+        ["Places in the city", "200,000"],
+        ["Geohash", "6 characters, 9 cells, Redis"],
+        ["Quadtree", "at most 100 places a leaf"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two indexes for the same question",
+        "subtitle": "A fixed grid, or cells that follow the places",
+        "show": ["phones", "lb", "lbs1", "lbs2", "cache", "replica", "owners", "biz"],
+        "text": "With **geohash**, the grid is fixed: a cell of 6 characters is 760 m by 610 m in London, in Soho and in a park alike. The places of each cell sit in Redis and in an index on the replica.\n\nWith a **quadtree**, a square splits whenever it holds more than 100 places, so Soho gets cells about 100 m wide and the parks cells kilometres wide. The tree is built in each location service's memory.",
+        "facts": [
+          ["Geohash cell", "same size everywhere"],
+          ["Quadtree leaf", "at most 100 places"],
+          ["Where it lives", "Redis and replica, or service memory"]
+        ],
+        "callouts": { "cache": "geohash: shared cells", "lbs2": "quadtree: its own tree" }
+      },
+      {
+        "title": "Geohash: 9 cells, 3,253 places read",
+        "subtitle": "Simple, shared, and coarse in dense areas",
+        "focus": ["lbs1", "cache", "replica"],
+        "text": "The search takes its cell and 8 neighbours and reads **3,253 places** to find **622** within 500 m: about five read for every one kept, because the 9 cells cover 4.2 km² for a circle of 0.79 km².\n\nIn return it is simple. A cell name is just a string, any database can index it, and every service shares the same Redis. A new service starts at once, with nothing to build. It took 2.9 ms in the classroom.",
+        "facts": [
+          ["Cells", "9"],
+          ["Places read", "3,253 for 622 kept"],
+          ["Time in service", "2.9 ms"],
+          ["Start-up", "instant: nothing to build"]
+        ],
+        "callouts": { "lbs1": "9 cells, 3,253 places, 2.9 ms" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1"], "label": "search, Soho", "kind": "request", "info": "500 m around 51.5136, -0.1365." },
+          { "path": ["lbs1", "cache"], "label": "MGET 9 cells", "kind": "request", "info": "One round trip to Redis." },
+          { "path": ["lbs1", "lb", "phones"], "label": "200 OK · 2.9 ms", "kind": "response", "info": "622 in the circle, 20 returned." }
+        ],
+        "artefact": {
+          "title": "curl, index = geohash",
+          "text": "\"index\": \"geohash p6\", \"cells_searched\": 9,\n\"places_scanned\": 3253, \"results_in_radius\": 622, \"took_ms\": 2.9"
+        }
+      },
+      {
+        "title": "Quadtree: 42 leaves, 1,265 places read",
+        "subtitle": "Tighter, and no network hop at all",
+        "focus": ["phones", "lb", "lbs2"],
+        "text": "The same search walks the tree to the **42 leaves** that touch the square around its circle, and reads **1,265 places** to keep the same 622. Small leaves hug the circle closely in a dense area, so it reads about two for every one kept, not five.\n\nThere is no Redis and no replica on the path: the tree is in the service's memory. It took 1.6 ms, and the time hardly changes between Soho and the suburbs.",
+        "facts": [
+          ["Leaves", "42"],
+          ["Places read", "1,265 for 622 kept"],
+          ["Time in service", "1.6 ms"],
+          ["Network hops", "none after the load balancer"]
+        ],
+        "callouts": { "lbs2": "42 leaves, 1,265 places, 1.6 ms" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs2"], "label": "search, Soho", "kind": "request", "info": "The same 500 m search." },
+          { "path": ["lbs2", "lb", "phones"], "label": "200 OK · 1.6 ms", "kind": "response", "info": "Answered from the tree in memory." }
+        ],
+        "artefact": {
+          "title": "curl, index = quadtree",
+          "text": "\"index\": \"in-memory quadtree\", \"cells_searched\": 42,\n\"places_scanned\": 1265, \"results_in_radius\": 622, \"took_ms\": 1.6"
+        }
+      },
+      {
+        "title": "The quadtree's bill: memory and start-up",
+        "subtitle": "Every service holds the whole tree, and must build it first",
+        "focus": ["lbs1", "lbs2", "replica"],
+        "text": "Every location service holds the **whole** tree. For 200 million places at 24 bytes each that is about 4.8 GB of points, plus the nodes: fine for one server, but paid again by every copy.\n\nA new or restarted service must load every place from the replica and build its tree before the load balancer may send it anything. That takes minutes at full size, so autoscaling is slow, and a service cannot start at all while the replica is down.",
+        "facts": [
+          ["Memory per service", "about 4.8 GB of points, plus nodes"],
+          ["Build at start-up", "minutes at 200 M places"],
+          ["Needs at start-up", "a working replica"]
+        ],
+        "callouts": { "lbs1": "restarting: building tree", "replica": "SELECT id, lat, lng FROM places" },
+        "down": ["lbs1"],
+        "packets": [
+          { "path": ["replica", "lbs1"], "label": "every place", "kind": "internal", "info": "The full table is streamed to the starting service." },
+          { "path": ["phones", "lb", "lbs2"], "label": "search", "kind": "request", "info": "Meanwhile service 2 takes every search." }
+        ],
+        "artefact": {
+          "title": "location service 1, starting",
+          "text": "level=info msg=\"loading places from replica to build quadtree\"\nlevel=info msg=\"quadtree built, serving\" places=200000 leaves=4249"
+        }
+      },
+      {
+        "title": "Freshness: delete a cell, or wait for a rebuild",
+        "subtitle": "A geohash cache can be fixed one key at a time",
+        "focus": ["owners", "biz", "cache", "lbs1", "lbs2"],
+        "text": "With geohash, an update deletes one Redis key and the next search sees the change, within seconds. With an in-memory quadtree, the change waits for the next **rebuild**, which is often nightly because each rebuild reads every place. Changing a leaf in place is possible, but every service must do it, and splits and merges must be kept consistent.\n\nFor opening hours and new cafés, a day's delay is usually acceptable. For moving things, such as cars, it is not: those need a different design.",
+        "facts": [
+          ["Geohash update", "DEL one key: seconds"],
+          ["Quadtree update", "next rebuild: often nightly"],
+          ["Moving objects", "need neither of these"]
+        ],
+        "callouts": { "biz": "DEL geo:6:gcpvhc", "lbs2": "change waits for tonight's rebuild" },
+        "badges": { "lbs1": "12 places not in tree" },
+        "packets": [
+          { "path": ["owners", "biz"], "label": "PUT /v1/places/48211", "kind": "request", "info": "A bakery moves." },
+          { "path": ["biz", "cache"], "label": "DEL geo:6:gcpvhc", "kind": "internal", "info": "With geohash the change shows at the next search." }
+        ],
+        "artefact": {
+          "title": "crontab on each location service",
+          "text": "# rebuild the quadtree from the replica at 03:00, swap it in\n0 3 * * *  /opt/nearby/bin/lbs rebuild-index --swap"
+        }
+      },
+      {
+        "title": "Beyond one machine: shard by region",
+        "subtitle": "A search almost never crosses a continent",
+        "text": "Either index can outgrow one machine. Split it by **region**: one set of services, cache and replicas for Europe, one for North America, and so on, with the load balancer routing by the first characters of the searcher's geohash. A search near a border asks both.\n\nThe pick, then: geohash in Redis when places change often, services must start fast and the team wants plain parts. A quadtree in memory when the lowest latency matters, density varies widely and a nightly refresh is fine.",
+        "facts": [
+          ["Shard key", "region, from the geohash prefix"],
+          ["Choose geohash", "fresh data, fast start, simple"],
+          ["Choose quadtree", "lowest latency, uneven density"]
+        ],
+        "callouts": { "lb": "route by geohash prefix: gc = Europe", "cache": "one per region" },
+        "packets": [
+          { "path": ["phones", "lb", "lbs1"], "label": "search, gcpvhc", "kind": "request", "info": "A London search goes to the Europe shard." },
+          { "path": ["phones", "lb", "lbs2"], "label": "search, dr5ru7", "kind": "request", "info": "A New York search goes to the North America shard." }
+        ],
+        "artefact": {
+          "title": "/etc/nginx/conf.d/nearby.conf (sharded)",
+          "text": "map $arg_geohash $region {\n    ~^[gu]   europe;\n    ~^[9cdf] north_america;\n    default  rest;\n}\nlocation /v1/search/ { proxy_pass http://nearby_$region; }"
+        }
+      }
+    ]
+  }
+]

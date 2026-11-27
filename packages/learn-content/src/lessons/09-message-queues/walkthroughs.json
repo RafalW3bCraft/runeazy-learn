@@ -1,0 +1,2171 @@
+[
+  {
+    "id": "accept-now-work-later",
+    "title": "Answer the customer now, do the work later",
+    "summary": "Follow one order from checkout to a worker and see why the customer gets an answer in milliseconds.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "Some work is slow. Charging a card and sending a receipt takes the shop about **3 seconds**, and the customer should not stare at a spinner for that long.\n\nWith a **message queue** the web server writes down what needs doing, answers the customer at once, and a separate program called a **worker** does the slow part in the background. In this example you follow one order, message by message.",
+      "facts": [
+        [
+          "Queue",
+          "RabbitMQ"
+        ],
+        [
+          "Web server and worker",
+          "Node.js (amqplib library)"
+        ],
+        [
+          "Slow work per order",
+          "about 3 s"
+        ],
+        [
+          "Customer waits",
+          "about 15 ms"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Checkout has a slow part",
+        "subtitle": "Three seconds of work behind one button",
+        "show": [
+          "client",
+          "web"
+        ],
+        "callouts": {
+          "web": "doing it all here: a 3 s wait per order"
+        },
+        "text": "A customer on shop.example.com presses **Place order**. Behind that button the shop has to charge the card (about 2 s, because it talks to a bank) and send a receipt email (about 1 s).\n\nIf the web server did this work itself, the customer would wait **3 seconds** for every order. Worse, if the bank is slow or down, checkout is slow or down too.\n\nThe trick is to split the request in two: **accept** the order now, **do the work** a moment later.",
+        "facts": [
+          [
+            "Charge the card",
+            "about 2 s"
+          ],
+          [
+            "Send the receipt",
+            "about 1 s"
+          ],
+          [
+            "Done inside the request",
+            "the customer waits 3 s"
+          ]
+        ]
+      },
+      {
+        "title": "The web server leaves a note and answers at once",
+        "subtitle": "It puts a message on the queue, then replies 202 Accepted",
+        "show": [
+          "queue"
+        ],
+        "focus": [
+          "client",
+          "web",
+          "queue"
+        ],
+        "callouts": {
+          "web": "publishes the job, answers in 15 ms"
+        },
+        "text": "The web server does not do the slow work. It writes a small **message** that says what needs doing (order 1042, total $59.90) and **publishes** it to a queue named `orders` in RabbitMQ.\n\nRabbitMQ stores the message on disk and sends back a **confirm**. Only then does the web server answer the customer: `202 Accepted`, which means \"I have your order and I will work on it\".\n\nAll of this takes about 15 ms. The card has not been charged yet. A program that puts messages on a queue, like this web server, is called a **producer**.",
+        "facts": [
+          [
+            "Queue name",
+            "orders"
+          ],
+          [
+            "Message",
+            "{ orderId: 1042, total: 59.90 }"
+          ],
+          [
+            "Answer to the customer",
+            "202 Accepted, about 15 ms"
+          ],
+          [
+            "Card charged yet",
+            "no"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "web"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → web server: POST /orders (order 1042)"
+          },
+          {
+            "path": [
+              "web",
+              "queue"
+            ],
+            "label": "publish order 1042",
+            "kind": "request",
+            "info": "Web server → RabbitMQ: publish to the queue \"orders\""
+          },
+          {
+            "path": [
+              "queue",
+              "web"
+            ],
+            "label": "confirm",
+            "kind": "response",
+            "info": "RabbitMQ → web server: message stored (publisher confirm)"
+          },
+          {
+            "path": [
+              "web",
+              "client"
+            ],
+            "label": "202 Accepted",
+            "kind": "response",
+            "info": "Web server → customer: 202 Accepted"
+          }
+        ],
+        "artefact": {
+          "title": "web/orders.js (web server)",
+          "text": "// ch = await conn.createConfirmChannel()\napp.post('/orders', async (req, res) => {\n  const job = { orderId: req.body.orderId, total: req.body.total };\n  ch.sendToQueue('orders', Buffer.from(JSON.stringify(job)),\n    { persistent: true });      // keep it across a broker restart\n  await ch.waitForConfirms();    // RabbitMQ has stored it\n  res.status(202).json({ orderId: job.orderId, status: 'processing' });\n});"
+        }
+      },
+      {
+        "title": "The message waits in the queue",
+        "subtitle": "Nobody has to be listening yet",
+        "focus": [
+          "web",
+          "queue"
+        ],
+        "badges": {
+          "queue": "Ready 1 · Unacked 0"
+        },
+        "callouts": {
+          "queue": "order 1042: stored on disk, waiting"
+        },
+        "text": "The order now sits in RabbitMQ as one **ready** message: stored, waiting, not yet given to anyone.\n\nNotice that no worker is on stage. That is fine. The web server and the workers never talk to each other. They only talk to the queue. If every worker is busy, restarting or not even started, the message simply **waits**. This is what people mean by **decoupling**.\n\nThe command below asks RabbitMQ how the queue is doing. `messages_ready` is the waiting line. `messages_unacknowledged` is work handed to a worker but not finished. `consumers` is the number of workers connected.",
+        "facts": [
+          [
+            "Ready (waiting)",
+            "1"
+          ],
+          [
+            "Unacked (being worked on)",
+            "0"
+          ],
+          [
+            "Consumers (workers connected)",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "rabbitmqctl list_queues",
+          "text": "$ rabbitmqctl list_queues name messages_ready \\\n      messages_unacknowledged consumers\nListing queues for vhost / ...\nname    messages_ready  messages_unacknowledged  consumers\norders  1               0                        0"
+        }
+      },
+      {
+        "title": "A worker picks up the job",
+        "subtitle": "RabbitMQ delivers it and the slow work starts",
+        "show": [
+          "w1"
+        ],
+        "focus": [
+          "queue",
+          "w1"
+        ],
+        "badges": {
+          "queue": "Ready 0 · Unacked 1",
+          "w1": "working on order 1042"
+        },
+        "callouts": {
+          "w1": "takes one job, works on it for 3 s"
+        },
+        "text": "A **worker** is a small program whose only job is to take messages from the queue and do what they say. It is also called a **consumer**. Worker 1 connects to RabbitMQ and asks for messages from `orders`.\n\nRabbitMQ **delivers** order 1042 to it. The message is not deleted yet. It moves from *ready* to **unacked**: handed out, but not confirmed as done.\n\n`noAck: false` in the code means \"I will tell you when I have finished\". `prefetch(1)` means \"give me one message at a time\". The worker now spends 3 seconds charging the card and sending the receipt.",
+        "facts": [
+          [
+            "Ready",
+            "0"
+          ],
+          [
+            "Unacked",
+            "1 (order 1042, with worker 1)"
+          ],
+          [
+            "Work in progress",
+            "charge card, send receipt: 3 s"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1042",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1042"
+          }
+        ],
+        "artefact": {
+          "title": "worker/index.js (worker)",
+          "text": "await ch.prefetch(1);            // one unfinished message at a time\n\nch.consume('orders', async (msg) => {\n  const order = JSON.parse(msg.content.toString());\n  await chargeCard(order);       // slow: about 2 s\n  await sendReceipt(order);      // slow: about 1 s\n  ch.ack(msg);                   // done: RabbitMQ may delete it\n}, { noAck: false });"
+        }
+      },
+      {
+        "title": "Done: the worker confirms the job is finished",
+        "subtitle": "The confirmation is called an ack. Only now is the message deleted",
+        "focus": [
+          "queue",
+          "w1"
+        ],
+        "badges": {
+          "queue": "Ready 0 · Unacked 0",
+          "w1": "idle"
+        },
+        "callouts": {
+          "queue": "ack received: message deleted"
+        },
+        "text": "Three seconds later the card is charged and the receipt is sent. The worker sends an **ack** (short for acknowledgement) for the message: `ch.ack(msg)`.\n\nThe ack is the worker's signature: \"this job is finished, you can forget it\". RabbitMQ deletes the message. The queue is empty again and the worker is free for the next job.\n\nWhy wait until the end to ack? Because if the worker dies halfway, RabbitMQ still has the message and can give it to another worker. The example *A worker crashes in the middle of a job* shows exactly that.",
+        "facts": [
+          [
+            "Ready",
+            "0"
+          ],
+          [
+            "Unacked",
+            "0"
+          ],
+          [
+            "Order 1042",
+            "paid, receipt sent, 3 s after checkout"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 1 → RabbitMQ: ack, order 1042 is done"
+          }
+        ],
+        "artefact": {
+          "title": "rabbitmqctl list_queues",
+          "text": "$ rabbitmqctl list_queues name messages_ready \\\n      messages_unacknowledged consumers\nListing queues for vhost / ...\nname    messages_ready  messages_unacknowledged  consumers\norders  0               0                        1"
+        }
+      },
+      {
+        "title": "What the customer got, and what it costs",
+        "subtitle": "A fast answer now, the result a little later",
+        "callouts": {
+          "client": "has an answer long before the work is done"
+        },
+        "text": "Follow the next order, 1043, through the whole trip. The customer has an answer in **15 ms** instead of 3 s, and the slow work happens in the background.\n\n**The cost:** `202 Accepted` is a promise, not a result. The customer has been told \"received\", not \"paid\". If the card is declined 2 seconds later, the shop has to tell them another way: an email, or a status that the page checks. The design also has a new part to run and watch: the queue.\n\n**Use a queue when** the work is slow, may finish a little later, and must not be lost: payments, emails, invoices, image resizing. **Do not use one** when the customer needs the result on this page, like a search or a price.",
+        "facts": [
+          [
+            "Customer waits",
+            "15 ms instead of 3 s"
+          ],
+          [
+            "Result arrives",
+            "about 3 s later, by email"
+          ],
+          [
+            "New part to run",
+            "RabbitMQ"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "web"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → web server: POST /orders (order 1043)"
+          },
+          {
+            "path": [
+              "web",
+              "queue"
+            ],
+            "label": "publish order 1043",
+            "kind": "request",
+            "info": "Web server → RabbitMQ: publish to the queue \"orders\""
+          },
+          {
+            "path": [
+              "web",
+              "client"
+            ],
+            "label": "202 Accepted",
+            "kind": "response",
+            "info": "Web server → customer: 202 Accepted, 15 ms after the click"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1043",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1043"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 1 → RabbitMQ: ack, order 1043 is done (3 s later)"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "worker-crashes",
+    "title": "A worker crashes in the middle of a job",
+    "summary": "A worker dies after charging the card but before the ack. Nothing is lost, but one thing happens twice.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "Workers crash: a bug, a deploy, a machine that runs out of memory. The question is what happens to the job they were holding.\n\nIn this example worker 1 dies halfway through order 1042. You see how RabbitMQ finds out, how the job reaches another worker, and the price of that safety: the job can run **twice**. The last step shows the standard fix.",
+      "facts": [
+        [
+          "What fails",
+          "worker 1, halfway through order 1042"
+        ],
+        [
+          "How RabbitMQ finds out",
+          "the worker's connection closes"
+        ],
+        [
+          "Guarantee",
+          "at-least-once delivery"
+        ],
+        [
+          "Fix for doing it twice",
+          "an idempotency key"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Order 1042 is handed to worker 1",
+        "subtitle": "Delivered, but not yet confirmed as done",
+        "show": [
+          "web",
+          "queue",
+          "w1"
+        ],
+        "badges": {
+          "queue": "Ready 0 · Unacked 1"
+        },
+        "callouts": {
+          "queue": "keeps the message until worker 1 acks"
+        },
+        "text": "The web server has accepted order 1042 ($59.90) and published it to the `orders` queue. RabbitMQ delivers it to worker 1.\n\nFrom RabbitMQ's side the message is now **unacked**: handed to a worker that has not yet said \"done\". RabbitMQ keeps every unacked message, and remembers which connection is holding it.\n\nThe job has three parts, in this order: **charge the card**, **send the receipt**, then **ack**. Keep that order in mind.",
+        "facts": [
+          [
+            "Order",
+            "1042, total $59.90"
+          ],
+          [
+            "Ready",
+            "0"
+          ],
+          [
+            "Unacked",
+            "1, held by worker 1"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "web",
+              "queue"
+            ],
+            "label": "publish order 1042",
+            "kind": "request",
+            "info": "Web server → RabbitMQ: publish order 1042"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1042",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1042"
+          }
+        ],
+        "artefact": {
+          "title": "worker/index.js (worker)",
+          "text": "ch.consume('orders', async (msg) => {\n  const order = JSON.parse(msg.content.toString());\n  await chargeCard(order);     // 1. about 2 s\n  await sendReceipt(order);    // 2. about 1 s\n  ch.ack(msg);                 // 3. only now is the job done\n}, { noAck: false });"
+        }
+      },
+      {
+        "title": "Worker 1 charges the card",
+        "subtitle": "The first part of the job succeeds",
+        "show": [
+          "payments"
+        ],
+        "focus": [
+          "w1",
+          "payments"
+        ],
+        "badges": {
+          "w1": "charged, not acked"
+        },
+        "callouts": {
+          "payments": "charge 1 for order 1042: $59.90"
+        },
+        "text": "To charge the card, the worker calls the shop's **payments service**, which talks to the bank. Two seconds later the answer comes back: `201 Created`, charge `ch_8f3a`, $59.90.\n\nThe customer's money has moved. But look at what RabbitMQ knows: nothing. From the queue's point of view the message is still just *unacked*. The receipt has not been sent, and neither has the ack.\n\nThis gap, **work done but not yet acknowledged**, is where the trouble in this example comes from.",
+        "facts": [
+          [
+            "Card charged",
+            "yes, $59.90 (ch_8f3a)"
+          ],
+          [
+            "Receipt sent",
+            "not yet"
+          ],
+          [
+            "Ack sent",
+            "not yet"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "payments"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Worker 1 → payments: charge $59.90 for order 1042"
+          },
+          {
+            "path": [
+              "payments",
+              "w1"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Payments → worker 1: 201 Created, charge ch_8f3a"
+          }
+        ],
+        "artefact": {
+          "title": "worker 1 → payments service (HTTP)",
+          "text": "POST /charges HTTP/1.1\nHost: payments.internal:8080\nContent-Type: application/json\n\n{\"orderId\":1042,\"amount\":59.90,\"currency\":\"USD\"}\n\nHTTP/1.1 201 Created\n{\"chargeId\":\"ch_8f3a\",\"orderId\":1042,\"amount\":59.90}"
+        }
+      },
+      {
+        "title": "Worker 1 crashes before confirming the job",
+        "subtitle": "The process is killed and its connection closes",
+        "focus": [
+          "queue",
+          "w1"
+        ],
+        "down": [
+          "w1"
+        ],
+        "callouts": {
+          "w1": "killed before it could send the ack"
+        },
+        "text": "Before the receipt goes out, worker 1 runs out of memory and the operating system **kills the process**. No goodbye, no ack.\n\nWhen a process dies, the operating system closes its network connections. RabbitMQ sees the worker's TCP connection close and writes the line below to its log. That is how it finds out, within milliseconds.\n\nThere is **no timer on the job itself**. Had the whole machine lost power, nothing would have closed the connection, and RabbitMQ would only notice when the worker's **heartbeats** stop (60 s by default). A worker that hangs with its connection open keeps the message for up to 30 minutes.",
+        "facts": [
+          [
+            "Worker 1",
+            "killed (out of memory)"
+          ],
+          [
+            "RabbitMQ notices",
+            "at once: the connection closed"
+          ],
+          [
+            "If the machine vanishes",
+            "after missed heartbeats, 60 s"
+          ],
+          [
+            "If the worker hangs",
+            "up to 30 min (consumer_timeout)"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "connection closed",
+            "kind": "internal",
+            "info": "Worker 1's machine → RabbitMQ: TCP connection closed, the process died"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/rabbitmq/rabbit@mq1.log",
+          "text": "2026-11-13 12:00:07.412345+00:00 [warning] <0.812.0> closing AMQP\n    connection <0.812.0> (10.0.6.21:51234 -> 10.0.6.10:5672,\n    vhost: '/', user: 'shop'):\n    client unexpectedly closed TCP connection"
+        }
+      },
+      {
+        "title": "RabbitMQ gives the job to worker 2",
+        "subtitle": "The unconfirmed message goes back in the queue",
+        "show": [
+          "w2"
+        ],
+        "focus": [
+          "queue",
+          "w1",
+          "w2"
+        ],
+        "down": [
+          "w1"
+        ],
+        "badges": {
+          "queue": "Ready 0 · Unacked 1",
+          "w1": "down"
+        },
+        "callouts": {
+          "queue": "connection gone: hand the job to worker 2"
+        },
+        "text": "The connection that held order 1042 is gone, so RabbitMQ puts the message **back in the queue**. It is *ready* again.\n\nWorker 2 is connected and free, so RabbitMQ delivers the message to it straight away. This time the delivery carries a flag: `redelivered: true`. It means \"someone was given this before and never acked it\".\n\n**Nothing was lost.** Without the queue, order 1042 would have died with worker 1: a paid order with no receipt and no record that anything was left to do. And nobody had to notice the crash or press a button.",
+        "facts": [
+          [
+            "Order 1042",
+            "requeued, then delivered to worker 2"
+          ],
+          [
+            "Flag on the message",
+            "redelivered: true"
+          ],
+          [
+            "Time lost",
+            "a few milliseconds"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "w2"
+            ],
+            "label": "deliver 1042 (redelivered)",
+            "kind": "retry",
+            "info": "RabbitMQ → worker 2: order 1042 again, redelivered = true"
+          }
+        ],
+        "artefact": {
+          "title": "worker 2: msg.fields and msg.content",
+          "text": "{\n  deliveryTag: 1,\n  redelivered: true,      // given out before, never acked\n  routingKey: 'orders'\n}\n{ \"orderId\": 1042, \"total\": 59.90 }"
+        }
+      },
+      {
+        "title": "The card is charged a second time",
+        "subtitle": "Worker 2 cannot know how far worker 1 got",
+        "focus": [
+          "queue",
+          "w2",
+          "payments"
+        ],
+        "down": [
+          "w1"
+        ],
+        "badges": {
+          "w1": "down"
+        },
+        "callouts": {
+          "payments": "charge 2 for the same order: $59.90 again"
+        },
+        "text": "Worker 2 does what the message says, from the top: charge the card, send the receipt, ack. The payments service sees an ordinary new request and charges **another $59.90**.\n\nThe customer has now paid twice for one order.\n\nNobody did anything wrong here. RabbitMQ could not know whether worker 1 had finished 0% or 99% of the job, so it chose the safe side and delivered again. This promise is called **at-least-once delivery**: every message is handled at least once, and now and then **more than once**. Almost every queue works this way.",
+        "facts": [
+          [
+            "Charges for order 1042",
+            "2 (ch_8f3a and ch_91bc)"
+          ],
+          [
+            "Customer paid",
+            "$119.80 instead of $59.90"
+          ],
+          [
+            "Delivery guarantee",
+            "at least once"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "w2",
+              "payments"
+            ],
+            "label": "POST /charges",
+            "kind": "request",
+            "info": "Worker 2 → payments: charge $59.90 for order 1042, again"
+          },
+          {
+            "path": [
+              "payments",
+              "w2"
+            ],
+            "label": "201 Created (2nd charge)",
+            "kind": "response",
+            "info": "Payments → worker 2: 201 Created, a new charge ch_91bc"
+          },
+          {
+            "path": [
+              "w2",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 2 → RabbitMQ: ack, order 1042 is done"
+          }
+        ],
+        "artefact": {
+          "title": "payments service: GET /charges?orderId=1042",
+          "text": "[\n  { \"chargeId\": \"ch_8f3a\", \"orderId\": 1042, \"amount\": 59.90,\n    \"createdAt\": \"2026-11-13T12:00:06Z\" },\n  { \"chargeId\": \"ch_91bc\", \"orderId\": 1042, \"amount\": 59.90,\n    \"createdAt\": \"2026-11-13T12:00:09Z\" }\n]"
+        }
+      },
+      {
+        "title": "The fix: make the job safe to repeat",
+        "subtitle": "A unique key per order (an idempotency key)",
+        "badges": {
+          "w1": "restarted"
+        },
+        "callouts": {
+          "payments": "key order-1042 seen before: no new charge"
+        },
+        "text": "You cannot stop redelivery, so make running the job twice **harmless**. A job like that is called **idempotent**.\n\nThe worker sends a label with the charge that is the same on every attempt: `Idempotency-Key: order-1042`. The payments service remembers each key. The first call charges the card. A second call with the same key charges nothing and returns the **first** result. Replay the redelivery to see it.\n\n**Takeaway:** a queue with acks does not lose work, but it may repeat it, so every job must be safe to run twice. And a message that kills every worker that touches it would be redelivered forever, so queues set a delivery limit and move such a message to a **dead-letter queue** for a person to look at.",
+        "facts": [
+          [
+            "First call with the key",
+            "charges the card: 201, ch_8f3a"
+          ],
+          [
+            "Same key again",
+            "charges nothing: 200, ch_8f3a"
+          ],
+          [
+            "Customer paid",
+            "$59.90, once"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "w2"
+            ],
+            "label": "deliver 1042 (redelivered)",
+            "kind": "retry",
+            "info": "RabbitMQ → worker 2: order 1042 again, redelivered = true"
+          },
+          {
+            "path": [
+              "w2",
+              "payments"
+            ],
+            "label": "POST /charges + key",
+            "kind": "request",
+            "info": "Worker 2 → payments: charge, Idempotency-Key: order-1042"
+          },
+          {
+            "path": [
+              "payments",
+              "w2"
+            ],
+            "label": "200 OK (same charge)",
+            "kind": "response",
+            "info": "Payments → worker 2: already charged, returns ch_8f3a"
+          },
+          {
+            "path": [
+              "w2",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 2 → RabbitMQ: ack, order 1042 is done"
+          }
+        ],
+        "artefact": {
+          "title": "worker/charge.js (worker)",
+          "text": "await fetch('http://payments.internal:8080/charges', {\n  method: 'POST',\n  headers: {\n    'Content-Type': 'application/json',\n    'Idempotency-Key': `order-${order.orderId}`,  // same on every try\n  },\n  body: JSON.stringify({ orderId: order.orderId, amount: order.total }),\n});"
+        }
+      }
+    ]
+  },
+  {
+    "id": "flash-sale-backlog",
+    "title": "A flash sale: orders arrive faster than workers",
+    "summary": "Orders arrive 15 times faster than one worker can finish them. See what the queue does, and what the wait costs.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "At noon the shop starts a flash sale. For one minute, orders arrive at **5 per second**. One worker finishes one order every 3 seconds.\n\nWithout a queue most of those orders would fail. With a queue none do, but they wait. In this example you watch the line grow, see what the wait means for the customer at the back, and drain the line by adding workers.",
+      "facts": [
+        [
+          "Orders during the sale",
+          "5 per second for 60 s = 300"
+        ],
+        [
+          "One worker finishes",
+          "1 order every 3 s = 20 per minute"
+        ],
+        [
+          "Left in the queue after 60 s",
+          "280"
+        ],
+        [
+          "Fix",
+          "more workers on the same queue"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A quiet morning: one worker is enough",
+        "subtitle": "Orders arrive more slowly than they are finished",
+        "show": [
+          "client",
+          "web",
+          "queue",
+          "w1"
+        ],
+        "badges": {
+          "queue": "Ready 0"
+        },
+        "callouts": {
+          "w1": "idle two thirds of the time"
+        },
+        "text": "On a normal morning the shop gets about **1 order every 10 seconds**. Each order is 3 seconds of background work, so one worker is busy less than a third of the time.\n\nFollow one order: the web server publishes it and answers `202 Accepted`, RabbitMQ delivers it to worker 1, and 3 seconds later the worker acks.\n\nThe queue is almost always **empty**. That is what a healthy queue looks like: messages pass through, they do not pile up. The comparison that matters is always the same: how fast work **arrives** against how fast it is **finished**.",
+        "facts": [
+          [
+            "Arriving",
+            "6 orders per minute"
+          ],
+          [
+            "One worker can finish",
+            "20 per minute"
+          ],
+          [
+            "Messages waiting",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "web"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → web server: POST /orders"
+          },
+          {
+            "path": [
+              "web",
+              "queue"
+            ],
+            "label": "publish order 1100",
+            "kind": "request",
+            "info": "Web server → RabbitMQ: publish order 1100"
+          },
+          {
+            "path": [
+              "web",
+              "client"
+            ],
+            "label": "202 Accepted",
+            "kind": "response",
+            "info": "Web server → customer: 202 Accepted"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1100",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1100"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 1 → RabbitMQ: ack, order 1100 is done"
+          }
+        ]
+      },
+      {
+        "title": "12:00: the sale starts",
+        "subtitle": "Five orders a second reach the web server",
+        "focus": [
+          "client",
+          "web",
+          "queue"
+        ],
+        "badges": {
+          "queue": "Ready 14 and climbing"
+        },
+        "callouts": {
+          "web": "still answers every order in 15 ms"
+        },
+        "text": "At noon orders jump to **5 per second**. The web server's share of each order is tiny: publish one message, answer `202 Accepted`. That takes about 15 ms, so it keeps up easily and every customer gets a fast yes.\n\nBut one worker still finishes only one order every 3 seconds. In the time it handles one, 15 more arrive. They do not fail. They line up in the queue as **ready** messages.\n\nWithout a queue, the web server could only hand an order to a worker that is free. With the one worker busy, 14 of every 15 orders would have nowhere to go.",
+        "facts": [
+          [
+            "Arriving",
+            "5 per second"
+          ],
+          [
+            "Finished",
+            "1 every 3 s"
+          ],
+          [
+            "Website answer time",
+            "still about 15 ms"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "web",
+              "queue"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Order 1101 → web server → queue"
+          },
+          {
+            "path": [
+              "client",
+              "web",
+              "queue"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Order 1102 → web server → queue"
+          },
+          {
+            "path": [
+              "client",
+              "web",
+              "queue"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Order 1103 → web server → queue"
+          },
+          {
+            "path": [
+              "web",
+              "client"
+            ],
+            "label": "202 Accepted",
+            "kind": "response",
+            "info": "Web server → customers: 202 Accepted, about 15 ms each"
+          }
+        ]
+      },
+      {
+        "title": "The line grows, nothing is lost",
+        "subtitle": "After 60 seconds: 280 orders in the queue",
+        "focus": [
+          "queue",
+          "w1"
+        ],
+        "badges": {
+          "queue": "Ready 279 · Unacked 1",
+          "w1": "1 order every 3 s"
+        },
+        "callouts": {
+          "queue": "280 orders waiting, none lost"
+        },
+        "text": "Every second 5 messages go in and about a third of one comes out. When the 60 seconds of the sale are over, 300 orders have arrived and 20 are finished. **280 are still in the queue.**\n\nThe command shows how RabbitMQ counts them: 279 **ready** (waiting in line) and 1 **unacked** (the one worker 1 is working on right now).\n\nWorker 1 just takes the next one, and the next. It is not overloaded: it works at exactly its normal pace. The queue has turned a spike that would have broken the shop into **a waiting line**. This is called **buffering**.",
+        "facts": [
+          [
+            "Arrived in 60 s",
+            "300"
+          ],
+          [
+            "Finished in 60 s",
+            "20"
+          ],
+          [
+            "Ready",
+            "279"
+          ],
+          [
+            "Unacked",
+            "1"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1121",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1121"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 1 → RabbitMQ: ack, order 1121 is done"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1122",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1122"
+          }
+        ],
+        "artefact": {
+          "title": "rabbitmqctl list_queues",
+          "text": "$ rabbitmqctl list_queues name messages_ready \\\n      messages_unacknowledged consumers\nListing queues for vhost / ...\nname    messages_ready  messages_unacknowledged  consumers\norders  279             1                        1"
+        }
+      },
+      {
+        "title": "What the line costs the customer",
+        "subtitle": "The last order waits 14 minutes",
+        "badges": {
+          "queue": "Ready 277 · Unacked 1"
+        },
+        "callouts": {
+          "client": "saw \"order received\", then 14 minutes of nothing"
+        },
+        "text": "A backlog is not free. It is **delay**.\n\nThe sale is over, but 280 orders are in line and one worker clears 20 a minute. The customer who ordered last waits **14 minutes** before their card is charged and their receipt arrives. They saw \"order received\" in 15 ms, then nothing. Some will order again, or write to support.\n\nA queue cannot grow forever either. Messages take memory and disk on the broker, and when RabbitMQ runs low it **blocks publishers** until it recovers. Then the web server can no longer say yes quickly.\n\nSo watch the ready count. A number that keeps climbing means work arrives faster than it is finished: add workers, or slow the producers down (that is called **backpressure**).",
+        "facts": [
+          [
+            "Orders in line",
+            "280"
+          ],
+          [
+            "One worker clears",
+            "20 per minute"
+          ],
+          [
+            "Last customer waits",
+            "14 minutes"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 1 → RabbitMQ: ack, order 1122 is done"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1123",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1123"
+          }
+        ],
+        "artefact": {
+          "title": "worker 1 log",
+          "text": "12:01:03 [worker-1] order 1121 done in 3.0 s (waited 56 s in queue)\n12:01:06 [worker-1] order 1122 done in 3.0 s (waited 59 s in queue)\n12:01:09 [worker-1] order 1123 done in 3.0 s (waited 1 m 02 s in queue)\n...\n12:15:00 [worker-1] order 1400 done in 3.0 s (waited 13 m 57 s in queue)"
+        }
+      },
+      {
+        "title": "Add two workers to the same queue",
+        "subtitle": "Three workers share one line",
+        "show": [
+          "w2",
+          "w3"
+        ],
+        "focus": [
+          "queue",
+          "w1",
+          "w2",
+          "w3"
+        ],
+        "badges": {
+          "queue": "Ready 274 · Unacked 3",
+          "w2": "new",
+          "w3": "new"
+        },
+        "callouts": {
+          "queue": "each message goes to one free worker"
+        },
+        "text": "The fix is to finish work faster: start **two more workers**. They run the same code and connect to the same `orders` queue. Here that is one Kubernetes command, but any way of starting two more copies works. Nothing changes in the web server.\n\nRabbitMQ gives each ready message to **one** worker, taking turns between the workers that are free. Three workers finish **1 order per second** instead of one every 3 seconds.\n\nOne line of worker code makes this possible: `ch.prefetch(1)`, \"give me one message at a time\". Because of it the waiting messages are still in RabbitMQ, where a new worker can get them. Without it RabbitMQ would have pushed the whole backlog to worker 1 already, and workers 2 and 3 would find nothing left to take.",
+        "facts": [
+          [
+            "Workers",
+            "3"
+          ],
+          [
+            "Finished",
+            "1 order per second (60 per minute)"
+          ],
+          [
+            "Changes to the web server",
+            "none"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1124",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1124"
+          },
+          {
+            "path": [
+              "queue",
+              "w2"
+            ],
+            "label": "deliver order 1125",
+            "kind": "request",
+            "info": "RabbitMQ → worker 2: deliver order 1125"
+          },
+          {
+            "path": [
+              "queue",
+              "w3"
+            ],
+            "label": "deliver order 1126",
+            "kind": "request",
+            "info": "RabbitMQ → worker 3: deliver order 1126"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 1 → RabbitMQ: ack, order 1124 is done"
+          },
+          {
+            "path": [
+              "w2",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 2 → RabbitMQ: ack, order 1125 is done"
+          },
+          {
+            "path": [
+              "w3",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 3 → RabbitMQ: ack, order 1126 is done"
+          }
+        ],
+        "artefact": {
+          "title": "kubectl scale deployment order-worker --replicas=3",
+          "text": "$ kubectl scale deployment order-worker --replicas=3\ndeployment.apps/order-worker scaled\n\n$ rabbitmqctl list_queues name messages_ready \\\n      messages_unacknowledged consumers\nname    messages_ready  messages_unacknowledged  consumers\norders  274             3                        3"
+        }
+      },
+      {
+        "title": "The line drains in under five minutes",
+        "subtitle": "What a queue gives you, and what it costs",
+        "badges": {
+          "queue": "Ready 0 · Unacked 0"
+        },
+        "callouts": {
+          "queue": "empty again: the spike was absorbed"
+        },
+        "text": "With three workers, 60 orders a minute leave the queue and none arrive. The waiting orders are gone in **under 5 minutes** instead of 14. Then the ready count is back at 0 and the extra workers can be stopped.\n\n**What a queue gives you:** a spike becomes a waiting line instead of errors, the website stays fast while the slow work catches up, and you add capacity by adding workers.\n\n**What it costs:** work finishes later, not now. There is a new part to run and a number to watch (ready messages). And as the previous example showed, a job can run twice. If the result must be on the page the customer is looking at, a queue is the wrong tool.",
+        "facts": [
+          [
+            "With 1 worker",
+            "14 minutes to drain"
+          ],
+          [
+            "With 3 workers",
+            "under 5 minutes"
+          ],
+          [
+            "Number to watch",
+            "messages_ready"
+          ],
+          [
+            "Alert when",
+            "it keeps growing"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 1 → RabbitMQ: ack, order 1398 is done"
+          },
+          {
+            "path": [
+              "w2",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 2 → RabbitMQ: ack, order 1399 is done"
+          },
+          {
+            "path": [
+              "w3",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 3 → RabbitMQ: ack, order 1400 is done, the last one"
+          }
+        ],
+        "artefact": {
+          "title": "rabbitmqctl list_queues",
+          "text": "$ rabbitmqctl list_queues name messages_ready \\\n      messages_unacknowledged consumers\nListing queues for vhost / ...\nname    messages_ready  messages_unacknowledged  consumers\norders  0               0                        3"
+        }
+      }
+    ]
+  },
+  {
+    "id": "poison-message",
+    "title": "One bad message keeps crashing every worker",
+    "summary": "A message that no worker can process is redelivered without end, the workers spend their time crashing and restarting, and good orders pile up behind it.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "At-least-once delivery has a sharp edge. If a worker dies while holding a message, RabbitMQ gives the message to the next worker. That is the right thing to do, unless the **message itself** is what kills the worker. Then it kills the next one too, and the one after. Such a message is called a **poison message**.\n\nIn this example one malformed order takes three workers down in a loop while hundreds of good orders wait. You see what the operator sees, why adding workers does not help, and the standard fix: reject what you cannot process, limit deliveries, and park the failures in a **dead-letter queue**.",
+      "facts": [
+        [
+          "Queue",
+          "orders, a classic queue"
+        ],
+        [
+          "Poison message",
+          "order 1207, with total: null"
+        ],
+        [
+          "Redeliveries",
+          "unlimited on a classic queue"
+        ],
+        [
+          "Fix",
+          "reject, delivery limit, dead-letter queue"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A normal afternoon: three workers keep up",
+        "subtitle": "Orders pass through the queue in seconds",
+        "show": [
+          "client",
+          "web",
+          "queue",
+          "w1",
+          "w2",
+          "w3"
+        ],
+        "text": "The shop takes about **30 orders a minute**. Three workers share the `orders` queue. Each order is 3 seconds of work, so together they can finish 60 a minute. The queue is nearly always empty.\n\nEach worker takes one message at a time (`prefetch(1)`) and sends an **ack** when the job is done. If a worker dies first, RabbitMQ gives its message to another worker. The second example showed why that is valuable.\n\n`orders` is a **classic** queue, the original RabbitMQ queue type. Remember one property of it: a classic queue does not count how often it has handed a message out. It will redeliver the same message for as long as workers keep failing on it.",
+        "facts": [
+          [
+            "Arriving",
+            "30 orders per minute"
+          ],
+          [
+            "Three workers can finish",
+            "60 per minute"
+          ],
+          [
+            "Ready (waiting)",
+            "0"
+          ],
+          [
+            "Redelivery limit",
+            "none: it is a classic queue"
+          ]
+        ],
+        "badges": {
+          "queue": "Ready 0 · Unacked 2"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "web",
+              "queue"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → web server → queue: order 1206"
+          },
+          {
+            "path": [
+              "web",
+              "client"
+            ],
+            "label": "202 Accepted",
+            "kind": "response",
+            "info": "Web server → customer: 202 Accepted"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1206",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1206"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 1 → RabbitMQ: ack, order 1206 is done"
+          }
+        ],
+        "artefact": {
+          "title": "rabbitmqctl list_queues",
+          "text": "$ rabbitmqctl list_queues name type messages_ready \\\n      messages_unacknowledged consumers\nListing queues for vhost / ...\nname    type     messages_ready  messages_unacknowledged  consumers\norders  classic  0               2                        3"
+        },
+        "callouts": {
+          "queue": "classic queue: never counts deliveries"
+        }
+      },
+      {
+        "title": "Order 1207 arrives with no total",
+        "subtitle": "A message the worker code cannot handle",
+        "focus": [
+          "web",
+          "queue",
+          "w1"
+        ],
+        "down": [
+          "w1"
+        ],
+        "text": "A new release of the web server has a bug: for an order paid entirely with a voucher it publishes `\"total\": null`. Order 1207 is the first one. RabbitMQ stores it like any other message. A queue does not look inside messages.\n\nWorker 1 receives it and calls `order.total.toFixed(2)`. On `null` that throws a `TypeError`. Nothing in the worker catches it, so Node.js prints the error and **exits**. The worker never acks.\n\nRabbitMQ sees the connection close and puts order 1207 back in the queue, in its old place at the front. So far this is the crash from the second example. The difference is the cause. It was not bad luck on the worker. It was the message.",
+        "facts": [
+          [
+            "Message",
+            "{ orderId: 1207, total: null }"
+          ],
+          [
+            "Worker 1",
+            "TypeError, the process exits"
+          ],
+          [
+            "Ack sent",
+            "no"
+          ],
+          [
+            "Order 1207",
+            "back at the front of the queue"
+          ]
+        ],
+        "badges": {
+          "queue": "Ready 1 · Unacked 2"
+        },
+        "packets": [
+          {
+            "path": [
+              "web",
+              "queue"
+            ],
+            "label": "publish order 1207",
+            "kind": "request",
+            "info": "Web server → RabbitMQ: publish order 1207, total: null"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1207",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1207"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "connection closed",
+            "kind": "internal",
+            "info": "Worker 1 → RabbitMQ: TCP connection closed, the process exited"
+          }
+        ],
+        "artefact": {
+          "title": "worker 1: last lines of output",
+          "text": "/app/worker/charge.js:2\n  const amount = order.total.toFixed(2);\n                             ^\n\nTypeError: Cannot read properties of null (reading 'toFixed')\n    at chargeCard (/app/worker/charge.js:2:30)\n\nNode.js v24.11.0"
+        },
+        "callouts": {
+          "w1": "crashed on order 1207, no ack sent"
+        }
+      },
+      {
+        "title": "The same message kills worker 2, then worker 3",
+        "subtitle": "Redelivery turns one crash into a loop",
+        "focus": [
+          "queue",
+          "w1",
+          "w2",
+          "w3"
+        ],
+        "down": [
+          "w1",
+          "w2",
+          "w3"
+        ],
+        "text": "Worker 2 acks the job it was on and is given the next message. That is order 1207, now flagged `redelivered`. Worker 2 runs the same code on the same data and dies the same way. A few seconds later so does worker 3.\n\nKubernetes restarts each crashed worker, but it waits longer after every crash: 10 s, 20 s, 40 s, up to 5 minutes. This is the `CrashLoopBackOff` status. Whenever a worker comes back, order 1207 is at the front of the queue, waiting for it.\n\nGood orders are still accepted with `202` and still stored. But a worker now finishes one of them at best before it meets order 1207 again. One message has taken the whole worker pool out of service, and RabbitMQ will keep offering it **without end**.",
+        "facts": [
+          [
+            "Order 1207 delivered",
+            "3 times in 6 seconds"
+          ],
+          [
+            "Workers running",
+            "0 of 3"
+          ],
+          [
+            "Restart delay",
+            "10 s, 20 s, 40 s ... 5 min"
+          ],
+          [
+            "Good orders",
+            "accepted, not processed"
+          ]
+        ],
+        "badges": {
+          "queue": "Ready 9 and climbing",
+          "w1": "CrashLoopBackOff",
+          "w2": "crashed",
+          "w3": "crashed"
+        },
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "w2"
+            ],
+            "label": "deliver 1207 (redelivered)",
+            "kind": "retry",
+            "info": "RabbitMQ → worker 2: order 1207 again, redelivered = true"
+          },
+          {
+            "path": [
+              "w2",
+              "queue"
+            ],
+            "label": "connection closed",
+            "kind": "internal",
+            "info": "Worker 2 → RabbitMQ: TCP connection closed, the process exited"
+          },
+          {
+            "path": [
+              "queue",
+              "w3"
+            ],
+            "label": "deliver 1207 (redelivered)",
+            "kind": "retry",
+            "info": "RabbitMQ → worker 3: order 1207 again, redelivered = true"
+          },
+          {
+            "path": [
+              "w3",
+              "queue"
+            ],
+            "label": "connection closed",
+            "kind": "internal",
+            "info": "Worker 3 → RabbitMQ: TCP connection closed, the process exited"
+          }
+        ],
+        "artefact": {
+          "title": "worker 2: msg.fields and msg.content",
+          "text": "{\n  deliveryTag: 1,\n  redelivered: true,      // given out before, never acked\n  routingKey: 'orders'\n}\n{ \"orderId\": 1207, \"total\": null }"
+        },
+        "callouts": {
+          "queue": "hands order 1207 to the next worker, again"
+        }
+      },
+      {
+        "title": "What the operator sees, and why more workers fail",
+        "subtitle": "A growing queue and a pool that will not stay up",
+        "down": [
+          "w1",
+          "w2",
+          "w3"
+        ],
+        "text": "Ten minutes in, the alert on queue length fires: **290 orders ready**, and climbing by 30 a minute. Customers have their `202 Accepted`, but no cards are charged and no receipts go out.\n\nThe first instinct is the fix from the flash-sale example: add workers. It does nothing. Each new worker reaches the front of the queue, receives order 1207 and dies. More workers are only more victims. Restarting the pool changes nothing either, and purging the queue would delete 290 good orders to remove one bad one.\n\nThe clue is in the crash logs. Every crash, on every worker, names the same line of code, and the message in hand is always `redelivered`. One message, delivered again and again, is the whole incident.",
+        "facts": [
+          [
+            "Ready",
+            "290, plus 30 per minute"
+          ],
+          [
+            "Consumers",
+            "0, sometimes 1 for a moment"
+          ],
+          [
+            "Adding workers",
+            "they crash on the same message"
+          ],
+          [
+            "Purging the queue",
+            "would delete 290 good orders"
+          ]
+        ],
+        "badges": {
+          "queue": "Ready 290 · climbing",
+          "w1": "CrashLoopBackOff",
+          "w2": "CrashLoopBackOff",
+          "w3": "CrashLoopBackOff"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "web",
+              "queue"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → web server → queue: another good order joins the line"
+          },
+          {
+            "path": [
+              "web",
+              "client"
+            ],
+            "label": "202 Accepted",
+            "kind": "response",
+            "info": "Web server → customer: 202 Accepted"
+          },
+          {
+            "path": [
+              "client",
+              "web",
+              "queue"
+            ],
+            "label": "POST /orders",
+            "kind": "request",
+            "info": "Customer → web server → queue: and another"
+          }
+        ],
+        "artefact": {
+          "title": "ops terminal (trimmed)",
+          "text": "$ rabbitmqctl list_queues name messages_ready consumers\nname    messages_ready  consumers\norders  290             0\n$ kubectl get pods -l app=order-worker\nNAME                            READY   STATUS             RESTARTS\norder-worker-6d5f9c7b8d-4xkzp   0/1     CrashLoopBackOff   6 (41s ago)\norder-worker-6d5f9c7b8d-9hqvn   0/1     CrashLoopBackOff   6 (58s ago)\norder-worker-6d5f9c7b8d-tw2lc   0/1     CrashLoopBackOff   5 (2m7s ago)"
+        },
+        "callouts": {
+          "queue": "order 1207 is still first in line",
+          "client": "order accepted, then nothing happens"
+        }
+      },
+      {
+        "title": "Fix 1: the worker rejects what it cannot process",
+        "subtitle": "Catch the error, stay alive, hand the message back",
+        "focus": [
+          "queue",
+          "w1"
+        ],
+        "text": "Wrap the job in `try / catch`. When a message cannot be processed, the worker stays alive and sends RabbitMQ a **nack** (negative acknowledgement) with `requeue = false`: *I cannot do this one, and do not give it to anyone again*.\n\nWatch the last argument. In this library `requeue` defaults to `true`. A plain `ch.nack(msg)` puts the message straight back in the queue, and the loop continues. It only stops crashing the workers.\n\nOn its own this fix has a new problem. A message rejected without requeue is **discarded**. Order 1207 was a real order from a real customer. It must go somewhere a person can find it.",
+        "facts": [
+          [
+            "On an error",
+            "nack with requeue = false"
+          ],
+          [
+            "The worker",
+            "stays up and takes the next job"
+          ],
+          [
+            "ch.nack(msg) alone",
+            "requeues: the loop goes on"
+          ],
+          [
+            "Rejected message",
+            "discarded, unless step 6 is done"
+          ]
+        ],
+        "badges": {
+          "queue": "Ready 0 · Unacked 2",
+          "w1": "still running"
+        },
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1207",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1207"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "nack, requeue = false",
+            "kind": "error",
+            "info": "Worker 1 → RabbitMQ: cannot process order 1207, do not requeue"
+          }
+        ],
+        "artefact": {
+          "title": "worker/index.js (worker)",
+          "text": "ch.consume('orders', async (msg) => {\n  try {\n    const order = JSON.parse(msg.content.toString());\n    await handle(order);          // charge the card, send the receipt\n    ch.ack(msg);\n  } catch (err) {\n    console.error('order job failed', err);\n    ch.nack(msg, false, false);   // allUpTo = false, requeue = false\n  }\n}, { noAck: false });"
+        },
+        "callouts": {
+          "w1": "catches the error and stays alive"
+        }
+      },
+      {
+        "title": "Fix 2: a dead-letter queue and a delivery limit",
+        "subtitle": "Somewhere for bad messages to go, and a counter",
+        "show": [
+          "dlq"
+        ],
+        "focus": [
+          "queue",
+          "dlq"
+        ],
+        "text": "Give the queue a **dead-letter exchange**. RabbitMQ republishes every rejected message there in place of deleting it, and a second queue, `orders.dead`, collects them. That is the **dead-letter queue**.\n\nA `catch` cannot help when the process is killed outright, for example when it runs out of memory. Only the broker sees those failures, so let the broker count them. A **quorum queue** (the replicated queue type) counts deliveries that ended with the consumer failing. Past the limit it dead-letters the message. Classic queues have no such counter.\n\nTwo details. A queue's type is fixed when it is created, so `orders` has to be created again as a quorum queue. And since RabbitMQ 4.0 a quorum queue has a limit of 20 by default, but with no dead-letter exchange a message over the limit is silently dropped.",
+        "facts": [
+          [
+            "Dead-letter exchange",
+            "orders.dlx, feeds the queue orders.dead"
+          ],
+          [
+            "Delivery limit",
+            "3 (the default would be 20)"
+          ],
+          [
+            "Counted by",
+            "RabbitMQ, on quorum queues only"
+          ],
+          [
+            "Over the limit, no DLX",
+            "the message is dropped"
+          ]
+        ],
+        "badges": {
+          "queue": "quorum · limit 3",
+          "dlq": "queue orders.dead"
+        },
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "dlq"
+            ],
+            "label": "dead-letter order 1207",
+            "kind": "internal",
+            "info": "RabbitMQ: order 1207 moves from orders to orders.dead"
+          }
+        ],
+        "artefact": {
+          "title": "worker/setup.js (runs when a worker starts)",
+          "text": "await ch.assertExchange('orders.dlx', 'fanout', { durable: true });\nawait ch.assertQueue('orders.dead', { durable: true });\nawait ch.bindQueue('orders.dead', 'orders.dlx', '');\n\nawait ch.assertQueue('orders', { durable: true, arguments: {\n  'x-queue-type': 'quorum',                 // counts failed deliveries\n  'x-delivery-limit': 3,                    // then gives up on it\n  'x-dead-letter-exchange': 'orders.dlx',   // and sends it here\n} });"
+        },
+        "callouts": {
+          "dlq": "bad messages wait here for a person",
+          "queue": "counts failed deliveries per message"
+        }
+      },
+      {
+        "title": "Order 1207 again: parked at once, the line moves",
+        "subtitle": "And what the fix costs",
+        "text": "Run the afternoon again. Worker 1 receives order 1207, the `TypeError` is caught, and the worker nacks without requeue. RabbitMQ moves the message to `orders.dead`, and worker 1 takes the next order. **Nothing else waits.** Had the worker been killed outright each time, the delivery limit would have parked the message after a few attempts.\n\nAn alert on `orders.dead` tells a person within a minute. The message carries an `x-death` header that says which queue it came from and why (`rejected` or `delivery_limit`). Once the web server bug is fixed, order 1207 is corrected and published again.\n\nThe cost: a dead-letter queue is a promise that someone looks at it. Unwatched, it is a quiet place where orders are forgotten. And a count cannot tell a bad message from a bad minute. If the payments service is down for a moment, three quick failures would park every order. Failures that may pass need a **delay** between attempts, not only a limit.",
+        "facts": [
+          [
+            "Order 1207",
+            "in orders.dead after 1 delivery"
+          ],
+          [
+            "Other orders",
+            "not delayed"
+          ],
+          [
+            "Alert when",
+            "orders.dead is not empty"
+          ],
+          [
+            "Still to design",
+            "delayed retries for passing failures"
+          ]
+        ],
+        "badges": {
+          "queue": "Ready 0 · Unacked 2",
+          "dlq": "1 message: order 1207",
+          "w1": "working on order 1208"
+        },
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1207",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1207"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "nack, requeue = false",
+            "kind": "error",
+            "info": "Worker 1 → RabbitMQ: cannot process order 1207, do not requeue"
+          },
+          {
+            "path": [
+              "queue",
+              "dlq"
+            ],
+            "label": "dead-letter order 1207",
+            "kind": "internal",
+            "info": "RabbitMQ: order 1207 moves to orders.dead, reason: rejected"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1208",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1208, the next in line"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 1 → RabbitMQ: ack, order 1208 is done"
+          }
+        ],
+        "artefact": {
+          "title": "rabbitmqctl list_queues",
+          "text": "$ rabbitmqctl list_queues name type messages_ready \\\n      messages_unacknowledged consumers\nListing queues for vhost / ...\nname         type     messages_ready  messages_unacknowledged  consumers\norders       quorum   0               2                        3\norders.dead  classic  1               0                        0"
+        },
+        "callouts": {
+          "dlq": "order 1207 waits here for a person",
+          "w1": "still alive: takes the next order"
+        }
+      }
+    ]
+  },
+  {
+    "id": "done-twice",
+    "title": "A finished job is delivered again and done twice",
+    "summary": "A worker commits its work and dies before the ack arrives, so RabbitMQ hands the job to another worker, which takes the customer's money a second time.",
+    "level": "expert",
+    "kind": "failure",
+    "overview": {
+      "text": "A worker does two things at the end of a job: it saves the result in the database, and it acks the message in RabbitMQ. Those are two systems, and no single step can do both. A worker can always die in between.\n\nIn this example an order is paid from the customer's **store credit**, a balance kept in the shop's own database. Worker 1 takes the money, commits, and is killed before its ack leaves. You see why three obvious repairs lose orders or still charge twice, and the one that works: record the job's id **in the same database transaction** as the work.",
+      "facts": [
+        [
+          "The work",
+          "take $59.90 of store credit"
+        ],
+        [
+          "The gap",
+          "between COMMIT and ack"
+        ],
+        [
+          "RabbitMQ promises",
+          "at-least-once delivery"
+        ],
+        [
+          "Fix",
+          "job id and work in one transaction"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "An order paid from store credit",
+        "subtitle": "Commit in the database, then ack in RabbitMQ",
+        "show": [
+          "web",
+          "queue",
+          "w1",
+          "db"
+        ],
+        "text": "Order 1042 costs $59.90 and is paid with **store credit**: money the customer already holds as a balance at the shop, from a refund or a gift card. Customer 42 has $150.00.\n\nThe worker's job is a database **transaction**: a group of changes that is saved completely or not at all. It takes $59.90 off the balance, marks the order paid, and commits. Then it acks the message.\n\nThe second example made a card charge safe to repeat by giving the payments service a key to remember. Here there is no payments service. The work is the shop's own database write, so the worker itself has to make it safe. Note the order of the last two lines: **commit, then ack**.",
+        "facts": [
+          [
+            "Order 1042",
+            "$59.90, paid with store credit"
+          ],
+          [
+            "Credit of customer 42",
+            "$150.00"
+          ],
+          [
+            "Last two steps",
+            "COMMIT, then ack"
+          ]
+        ],
+        "badges": {
+          "db": "credit: $150.00",
+          "queue": "Ready 0 · Unacked 1"
+        },
+        "packets": [
+          {
+            "path": [
+              "web",
+              "queue"
+            ],
+            "label": "publish order 1042",
+            "kind": "request",
+            "info": "Web server → RabbitMQ: publish order 1042"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1042",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1042"
+          }
+        ],
+        "artefact": {
+          "title": "worker/index.js (worker)",
+          "text": "ch.consume('orders', async (msg) => {\n  const { orderId, userId, total } = JSON.parse(msg.content.toString());\n  await db.query('BEGIN');\n  await db.query(\n    'UPDATE accounts SET credit = credit - $1 WHERE user_id = $2',\n    [total, userId]);\n  await markPaid(db, orderId);   // UPDATE orders SET status = 'paid'\n  await db.query('COMMIT');      // 1. the money has moved\n  ch.ack(msg);                   // 2. RabbitMQ may forget the job\n}, { noAck: false });"
+        },
+        "callouts": {
+          "w1": "commit first, ack second"
+        }
+      },
+      {
+        "title": "Committed at 12:00:07, killed before the ack",
+        "subtitle": "The database says done, RabbitMQ never hears it",
+        "focus": [
+          "queue",
+          "w1",
+          "db"
+        ],
+        "down": [
+          "w1"
+        ],
+        "text": "Worker 1 commits. PostgreSQL has saved it: customer 42's credit is $90.10 and order 1042 is paid. The job is **finished**.\n\nFifteen milliseconds later, before `ch.ack(msg)` has been sent, the worker is killed. A deploy is replacing the old workers, and this one did not shut down in time. RabbitMQ sees its connection close.\n\nNow look at what each side knows. The database knows the work is done. RabbitMQ knows only that it handed out a message and never got an ack. It cannot tell *finished but not acked* from *never started*. So it does the safe thing for a queue that must not lose work: it puts order 1042 back in the queue.",
+        "facts": [
+          [
+            "12:00:07.380",
+            "COMMIT: the credit is $90.10"
+          ],
+          [
+            "12:00:07.395",
+            "worker 1 killed, no ack sent"
+          ],
+          [
+            "RabbitMQ sees",
+            "an unacked message, a closed connection"
+          ],
+          [
+            "Order 1042",
+            "requeued"
+          ]
+        ],
+        "badges": {
+          "db": "credit: $90.10",
+          "queue": "Ready 1 · Unacked 0",
+          "w1": "killed after COMMIT"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "BEGIN ... COMMIT",
+            "kind": "request",
+            "info": "Worker 1 → database: take $59.90 of credit, mark order 1042 paid"
+          },
+          {
+            "path": [
+              "db",
+              "w1"
+            ],
+            "label": "COMMIT",
+            "kind": "response",
+            "info": "Database → worker 1: committed, the credit is now $90.10"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "connection closed",
+            "kind": "internal",
+            "info": "Worker 1 → RabbitMQ: TCP connection closed, the ack was never sent"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/rabbitmq/rabbit@mq1.log",
+          "text": "2026-11-13 12:00:07.396120+00:00 [warning] <0.812.0> closing AMQP\n    connection <0.812.0> (10.0.6.21:51234 -> 10.0.6.10:5672,\n    vhost: '/', user: 'shop'):\n    client unexpectedly closed TCP connection"
+        },
+        "callouts": {
+          "db": "saved: the job is done",
+          "queue": "no ack: must assume it is not done"
+        }
+      },
+      {
+        "title": "Worker 2 takes the money a second time",
+        "subtitle": "The same message, the same code, a second commit",
+        "show": [
+          "w2"
+        ],
+        "focus": [
+          "queue",
+          "w2",
+          "db"
+        ],
+        "down": [
+          "w1"
+        ],
+        "text": "RabbitMQ delivers order 1042 to worker 2 with `redelivered: true`. Worker 2 runs the job from the top: take $59.90 off the balance, mark the order paid, commit, ack. Every statement succeeds.\n\nCustomer 42 now has **$30.20**. They bought one item for $59.90 and paid $119.80. The order row looks perfect: it was *paid* before and it is *paid* now.\n\nNo part misbehaved and nothing was logged as an error. `credit = credit - 59.90` is simply not safe to run twice. The customer finds out when their next purchase is refused for lack of credit.",
+        "facts": [
+          [
+            "Credit before / after",
+            "$90.10 / $30.20"
+          ],
+          [
+            "Taken for order 1042",
+            "$119.80: twice $59.90"
+          ],
+          [
+            "Errors logged",
+            "none"
+          ]
+        ],
+        "badges": {
+          "db": "credit: $30.20",
+          "queue": "Ready 0 · Unacked 0",
+          "w1": "down"
+        },
+        "packets": [
+          {
+            "path": [
+              "queue",
+              "w2"
+            ],
+            "label": "deliver 1042 (redelivered)",
+            "kind": "retry",
+            "info": "RabbitMQ → worker 2: order 1042 again, redelivered = true"
+          },
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "BEGIN ... COMMIT",
+            "kind": "request",
+            "info": "Worker 2 → database: take $59.90 of credit, mark order 1042 paid"
+          },
+          {
+            "path": [
+              "db",
+              "w2"
+            ],
+            "label": "COMMIT",
+            "kind": "response",
+            "info": "Database → worker 2: committed, the credit is now $30.20"
+          },
+          {
+            "path": [
+              "w2",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 2 → RabbitMQ: ack, order 1042 is done"
+          }
+        ],
+        "artefact": {
+          "title": "psql shop",
+          "text": "shop=# SELECT user_id, credit FROM accounts WHERE user_id = 42;\n user_id | credit\n---------+--------\n      42 |  30.20\n(1 row)"
+        },
+        "callouts": {
+          "w2": "cannot know worker 1 had finished",
+          "db": "$59.90 taken again: credit is $30.20"
+        }
+      },
+      {
+        "title": "Three repairs that do not work",
+        "subtitle": "Each one moves the gap or opens a new one",
+        "text": "**Ack first, then work.** Now a crash after the ack loses the job: RabbitMQ has forgotten it and the work never happened. The order is never paid and never shipped. This is *at-most-once* delivery, and it is worse.\n\n**Skip messages flagged `redelivered`.** The flag means *handed out before*, not *finished before*. Had worker 1 died one line earlier, skipping would drop an order nobody processed.\n\n**Look first: is the order already paid?** Better, but a check and a write are two steps. A worker that is slow, not dead, can lose its connection and keep running. RabbitMQ redelivers, and for a moment two workers hold the same job. Both look, both see *not paid*, both take the money.\n\nNo ordering of commit and ack closes the gap, because they live in two systems. **At-least-once is the best a queue can promise.** The repeat has to be made harmless where the work is done.",
+        "facts": [
+          [
+            "Ack before the work",
+            "a crash loses the job"
+          ],
+          [
+            "Skip redelivered",
+            "drops jobs that never ran"
+          ],
+          [
+            "Check, then write",
+            "two workers can both pass the check"
+          ]
+        ],
+        "badges": {
+          "w1": "slow, connection lost",
+          "w2": "has the redelivery",
+          "db": "order 1042: not paid"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "SELECT status, order 1042",
+            "kind": "request",
+            "info": "Worker 1 (slow, still running) → database: is order 1042 paid? No"
+          },
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "SELECT status, order 1042",
+            "kind": "request",
+            "info": "Worker 2 (redelivery) → database: is order 1042 paid? No"
+          },
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "UPDATE credit - 59.90",
+            "kind": "request",
+            "info": "Worker 1 → database: take $59.90"
+          },
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "UPDATE credit - 59.90",
+            "kind": "request",
+            "info": "Worker 2 → database: take $59.90 as well"
+          }
+        ],
+        "artefact": {
+          "title": "worker/index.js: the third repair",
+          "text": "// looks safe, is not: the check and the write are separate steps\nconst { rows } = await db.query(\n  'SELECT status FROM orders WHERE id = $1', [orderId]);\nif (rows[0].status === 'paid') return ch.ack(msg);   // seen before\nawait takeCredit(userId, total);     // two workers can both get here\nawait markPaid(orderId);\nch.ack(msg);"
+        },
+        "callouts": {
+          "db": "two workers, both told: not paid"
+        }
+      },
+      {
+        "title": "The fix: one transaction for the work and its id",
+        "subtitle": "A unique job id, saved together with the result",
+        "focus": [
+          "web",
+          "queue",
+          "w1",
+          "db"
+        ],
+        "text": "Give every job an id that is the same on every delivery. The web server sets it when it publishes: `messageId: 'order-1042'`. RabbitMQ carries it and does nothing with it.\n\nThe worker keeps a table, `processed_jobs`, whose primary key is that id. Inside the **same transaction** as the work, it first inserts the job's id. A primary key cannot hold the same value twice, so the database itself decides who was first. A second worker with the same id waits for the first to commit, and then its insert adds nothing.\n\nIf the insert adds a row, this is the first run: do the work, and commit both together. If it adds no row, the job was already done: skip the work, ack, and move on. The id and the work are saved as one, so there is no moment at which the work is saved and the id is not.",
+        "facts": [
+          [
+            "Job id",
+            "order-1042, set by the web server"
+          ],
+          [
+            "processed_jobs",
+            "primary key: job_id"
+          ],
+          [
+            "Insert adds 1 row",
+            "first run: do the work"
+          ],
+          [
+            "Insert adds 0 rows",
+            "done before: ack and skip"
+          ]
+        ],
+        "badges": {
+          "db": "credit: $90.10",
+          "w1": "first run"
+        },
+        "packets": [
+          {
+            "path": [
+              "web",
+              "queue"
+            ],
+            "label": "publish, id order-1042",
+            "kind": "request",
+            "info": "Web server → RabbitMQ: publish with messageId order-1042"
+          },
+          {
+            "path": [
+              "queue",
+              "w1"
+            ],
+            "label": "deliver order 1042",
+            "kind": "request",
+            "info": "RabbitMQ → worker 1: deliver order 1042"
+          },
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "INSERT job id + the work",
+            "kind": "request",
+            "info": "Worker 1 → database: record order-1042 and take $59.90, one transaction"
+          },
+          {
+            "path": [
+              "db",
+              "w1"
+            ],
+            "label": "INSERT 0 1 · COMMIT",
+            "kind": "response",
+            "info": "Database → worker 1: 1 row added, committed"
+          }
+        ],
+        "artefact": {
+          "title": "worker/index.js (worker)",
+          "text": "const jobId = msg.properties.messageId;         // 'order-1042'\nawait db.query('BEGIN');\nconst first = await db.query(\n  `INSERT INTO processed_jobs (job_id) VALUES ($1)\n   ON CONFLICT (job_id) DO NOTHING`, [jobId]);\nif (first.rowCount === 1) {                     // not seen before\n  await takeCreditAndMarkPaid(db, msg);         // same transaction\n}\nawait db.query('COMMIT');     // job id and work are saved together\nch.ack(msg);                  // a lost ack is now harmless"
+        },
+        "callouts": {
+          "db": "primary key on job_id: one winner only"
+        }
+      },
+      {
+        "title": "The same crash again: delivered twice, paid once",
+        "subtitle": "And what the fix costs",
+        "down": [
+          "w1"
+        ],
+        "text": "Replay it. Worker 1 inserts `order-1042`, takes $59.90, commits, and is killed before the ack. RabbitMQ redelivers to worker 2. Worker 2 tries to insert `order-1042`, the key already exists, and the insert adds 0 rows. It skips the work and acks. Customer 42 has **$90.10**.\n\nThe message was still delivered twice. Nothing can prevent that. What changed is that the second delivery has no effect. People call the result *exactly-once processing*. It is at-least-once delivery plus an idempotent consumer.\n\nThe cost: one more insert per job, and a table that grows until old ids are deleted. Keep them longer than a message can wait in the queue. And the guarantee stops at the edge of that database. A receipt email or a call to another service is not inside the transaction. Each needs a key of its own, like the `Idempotency-Key` in the second example.",
+        "facts": [
+          [
+            "Deliveries of order 1042",
+            "2"
+          ],
+          [
+            "Times the credit was taken",
+            "1"
+          ],
+          [
+            "Credit of customer 42",
+            "$90.10"
+          ],
+          [
+            "Not covered",
+            "emails, calls to other services"
+          ]
+        ],
+        "badges": {
+          "db": "credit: $90.10",
+          "w1": "killed after COMMIT",
+          "w2": "skipped the work",
+          "queue": "Ready 0 · Unacked 0"
+        },
+        "packets": [
+          {
+            "path": [
+              "w1",
+              "db"
+            ],
+            "label": "INSERT job id + the work",
+            "kind": "request",
+            "info": "Worker 1 → database: record order-1042 and take $59.90, committed"
+          },
+          {
+            "path": [
+              "w1",
+              "queue"
+            ],
+            "label": "connection closed",
+            "kind": "internal",
+            "info": "Worker 1 → RabbitMQ: TCP connection closed, the ack was never sent"
+          },
+          {
+            "path": [
+              "queue",
+              "w2"
+            ],
+            "label": "deliver 1042 (redelivered)",
+            "kind": "retry",
+            "info": "RabbitMQ → worker 2: order 1042 again, redelivered = true"
+          },
+          {
+            "path": [
+              "w2",
+              "db"
+            ],
+            "label": "INSERT job id order-1042",
+            "kind": "request",
+            "info": "Worker 2 → database: record order-1042, in a new transaction"
+          },
+          {
+            "path": [
+              "db",
+              "w2"
+            ],
+            "label": "INSERT 0 0",
+            "kind": "response",
+            "info": "Database → worker 2: 0 rows added, order-1042 is already recorded"
+          },
+          {
+            "path": [
+              "w2",
+              "queue"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Worker 2 → RabbitMQ: ack, nothing left to do for order 1042"
+          }
+        ],
+        "artefact": {
+          "title": "psql shop: worker 2's transaction, typed by hand",
+          "text": "shop=# BEGIN;\nBEGIN\nshop=*# INSERT INTO processed_jobs (job_id) VALUES ('order-1042')\nshop-*#   ON CONFLICT (job_id) DO NOTHING;\nINSERT 0 0\nshop=*# COMMIT;\nCOMMIT"
+        },
+        "callouts": {
+          "db": "order-1042 already recorded: 0 rows",
+          "w2": "nothing to do: acks"
+        }
+      }
+    ]
+  }
+]

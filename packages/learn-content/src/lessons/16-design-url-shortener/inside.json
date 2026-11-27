@@ -1,0 +1,1762 @@
+[
+  {
+    "id": "create-and-follow",
+    "part": "app1",
+    "title": "The app server: make a code, follow a click",
+    "summary": "Two handlers: one turns a counter into a short code and stores a row, the other answers a click from the cache or the database with a 302.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in the handler"
+      },
+      {
+        "id": "redis",
+        "kind": "table",
+        "label": "Redis: code to long URL",
+        "cols": [
+          "key",
+          "value"
+        ]
+      },
+      {
+        "id": "db",
+        "kind": "table",
+        "label": "PostgreSQL: links table",
+        "cols": [
+          "code",
+          "long_url"
+        ]
+      },
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "Click queue",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      }
+    ],
+    "code": {
+      "title": "links.ts",
+      "lang": "ts",
+      "text": "// POST /api/links   body: { url }\nasync function createLink(req, res) {\n  const { rows } = await db.query(\n    \"SELECT nextval('link_ids') AS id\")\n  const code = toBase62(Number(rows[0].id))\n  await db.query(\n    'INSERT INTO links (code, long_url) VALUES ($1, $2)',\n    [code, req.body.url])\n  res.status(201).json({ code })        // sho.example/2blNow\n}\n\n// GET /:code   a click on a short link\nasync function follow(req, res) {\n  const code = req.params.code\n  let url = await redis.get(`link:${code}`)\n  if (!url) {                               // miss\n    const { rows } = await db.query(\n      'SELECT long_url FROM links WHERE code = $1', [code])\n    if (rows.length === 0) return res.status(404).end()\n    url = rows[0].long_url\n    await redis.set(`link:${code}`, url, { EX: 86400 })\n  }\n  res.redirect(302, url)            // Location: the long URL\n  queue.publish('clicks', { code, at: Date.now() })\n}"
+    },
+    "steps": [
+      {
+        "title": "A marketer asks for a short link",
+        "text": "The shop posts its long winter sale URL to `POST /api/links`. The load balancer hands the request to an app server, which runs `createLink`.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-url",
+              "text": "req.body.url",
+              "sub": "shop.example.com/products/42?utm_campaign=winter"
+            }
+          ],
+          "redis": [],
+          "db": [
+            {
+              "id": "d-nov",
+              "text": "2blNov",
+              "sub": "bakery.example/menu"
+            }
+          ],
+          "queue": []
+        },
+        "hi": [
+          "v-url"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Take the next number",
+        "text": "`nextval('link_ids')` asks PostgreSQL for the next number from a counter: 2,000,000,124. A counter never hands out the same number twice, so no two links can share it.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-url",
+              "text": "req.body.url",
+              "sub": "shop.example.com/products/42?utm_campaign=winter"
+            },
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "2,000,000,124"
+            }
+          ]
+        },
+        "hi": [
+          "v-id"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Write it in base 62",
+        "text": "`toBase62` turns the number into `2blNow`: six characters from `0-9`, `a-z` and `A-Z`. The next view shows how.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-url",
+              "text": "req.body.url",
+              "sub": "shop.example.com/products/42?utm_campaign=winter"
+            },
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "2,000,000,124"
+            },
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNow"
+            }
+          ]
+        },
+        "hi": [
+          "v-code"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Store one row",
+        "text": "One `INSERT` puts the code and the long URL in the `links` table. That row is the only place the link is kept for good.",
+        "set": {
+          "db": [
+            {
+              "id": "d-nov",
+              "text": "2blNov",
+              "sub": "bakery.example/menu"
+            },
+            {
+              "id": "d-now",
+              "text": "2blNow",
+              "sub": "shop.example.com/products/42?utm_campaign=winter"
+            }
+          ]
+        },
+        "hi": [
+          "d-now"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "Answer 201 Created",
+        "text": "The marketer gets back `2blNow`, and prints `sho.example/2blNow` in the newsletter. Creating the link took two small queries.",
+        "hi": [
+          "v-code"
+        ],
+        "line": 9
+      },
+      {
+        "title": "A click: ask the cache first",
+        "text": "A customer opens the link: `GET /2blNow`. `follow` asks Redis for `link:2blNow`. The link is brand new, so Redis has nothing: a **miss**.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNow"
+            },
+            {
+              "id": "v-u",
+              "text": "url",
+              "sub": "nil"
+            }
+          ]
+        },
+        "bad": [
+          "v-u"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "Miss: read the row, fill the cache",
+        "text": "The app reads the row by `code`, which has an index, and copies the answer into Redis for a day: `EX 86400`. An unknown code would get `404` here instead.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNow"
+            },
+            {
+              "id": "v-u",
+              "text": "url",
+              "sub": "shop.example.com/products/42?utm_campaign=winter"
+            }
+          ],
+          "redis": [
+            {
+              "id": "r-now",
+              "text": "link:2blNow",
+              "sub": "shop.example.com/products/42?utm_campaign=winter, 1 day"
+            }
+          ]
+        },
+        "hi": [
+          "d-now",
+          "r-now"
+        ],
+        "line": [
+          16,
+          21
+        ]
+      },
+      {
+        "title": "Answer with a redirect",
+        "text": "No page is sent: just `302 Found` and a `Location` header with the long URL. The browser goes there at once. Only then is a click message dropped on the queue, so counting never slows the redirect.",
+        "set": {
+          "queue": [
+            {
+              "id": "q1",
+              "text": "2blNow",
+              "sub": "click 1"
+            }
+          ]
+        },
+        "hi": [
+          "q1"
+        ],
+        "line": [
+          23,
+          24
+        ]
+      },
+      {
+        "title": "The next click is a hit",
+        "text": "Twelve seconds later another customer clicks. `redis.get` finds the URL, the `if` block is skipped, and the same `302` goes back in about 2 ms instead of 31. The database is not asked.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNow"
+            },
+            {
+              "id": "v-u",
+              "text": "url",
+              "sub": "shop.example.com/products/42?utm_campaign=winter"
+            }
+          ],
+          "queue": [
+            {
+              "id": "q1",
+              "text": "2blNow",
+              "sub": "click 1"
+            },
+            {
+              "id": "q2",
+              "text": "2blNow",
+              "sub": "click 2"
+            }
+          ]
+        },
+        "hi": [
+          "r-now",
+          "q2"
+        ],
+        "line": 15
+      }
+    ]
+  },
+  {
+    "id": "click-with-a-part-down",
+    "part": "app1",
+    "title": "The app server: a click when a part is down",
+    "summary": "The click handler written for bad days: it carries on without the cache, and answers honestly when the database cannot be reached.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in follow"
+      },
+      {
+        "id": "redis",
+        "kind": "table",
+        "label": "Redis: code to long URL",
+        "cols": [
+          "key",
+          "value"
+        ]
+      },
+      {
+        "id": "db",
+        "kind": "table",
+        "label": "PostgreSQL: links table",
+        "cols": [
+          "code",
+          "long_url"
+        ]
+      },
+      {
+        "id": "dbload",
+        "kind": "meter",
+        "label": "Database reads a second (it manages 8)",
+        "max": 8,
+        "unit": "reads/s"
+      }
+    ],
+    "code": {
+      "title": "follow.ts",
+      "lang": "ts",
+      "text": "// GET /:code   the same handler, written for bad days\nasync function follow(req, res) {\n  const code = req.params.code\n  const key = `link:${code}`\n  let url = null\n  try {\n    url = await withTimeout(redis.get(key), 50)  // 50 ms\n  } catch (err) {\n    log.warn('cache down', err)       // carry on without it\n  }\n  if (!url) {\n    try {\n      url = await findInDb(code)      // null if no such row\n    } catch (err) {\n      res.set('Retry-After', '5')\n      return res.status(503).end()    // not 404: it may exist\n    }\n    if (!url) return res.status(404).end()\n    redis.set(key, url, { EX: 86400 })\n      .catch(() => {})                // best effort\n  }\n  res.redirect(302, url)\n  queue.publish('clicks', { code }).catch(() => {})\n}"
+    },
+    "steps": [
+      {
+        "title": "A normal click: Redis answers",
+        "text": "At 5 clicks a second, Redis answers 4 of every 5 in about 25 ms. `follow` only reaches PostgreSQL on a miss, so the database sees about 1 read a second.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNow"
+            },
+            {
+              "id": "v-url",
+              "text": "url",
+              "sub": "shop.example.com/products/42"
+            }
+          ],
+          "redis": [
+            {
+              "id": "r-now",
+              "text": "link:2blNow",
+              "sub": "shop.example.com/products/42"
+            }
+          ],
+          "db": [
+            {
+              "id": "d-now",
+              "text": "2blNow",
+              "sub": "shop.example.com/products/42"
+            },
+            {
+              "id": "d-nov",
+              "text": "2blNov",
+              "sub": "bakery.example/menu"
+            }
+          ],
+          "dbload": 1
+        },
+        "hi": [
+          "r-now"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Redis dies, and its memory with it",
+        "text": "The Redis process crashes. It was a pure cache with nothing saved to disk, so every entry is gone. The next click calls `redis.get` and no answer comes. After 50 ms `withTimeout` gives up and throws.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNow"
+            },
+            {
+              "id": "v-url",
+              "text": "url",
+              "sub": "null"
+            }
+          ],
+          "redis": []
+        },
+        "bad": [
+          "v-url"
+        ],
+        "line": [
+          6,
+          7
+        ]
+      },
+      {
+        "title": "Catch it, log it, carry on",
+        "text": "The `catch` writes one log line and does nothing else. `url` is still empty, so the click is handled like a miss. The cache holds copies only: losing it must not lose a click.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNow"
+            },
+            {
+              "id": "v-url",
+              "text": "url",
+              "sub": "null"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "warn: cache down"
+            }
+          ]
+        },
+        "hi": [
+          "v-log"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "The database has every link",
+        "text": "`findInDb` reads the row by its `code`. The link was never only in Redis: the `links` table is where it is kept for good. The customer gets the same `302` as always, in about 120 ms instead of 25.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNow"
+            },
+            {
+              "id": "v-url",
+              "text": "url",
+              "sub": "shop.example.com/products/42"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "warn: cache down"
+            }
+          ]
+        },
+        "hi": [
+          "d-now",
+          "v-url"
+        ],
+        "line": [
+          11,
+          13
+        ]
+      },
+      {
+        "title": "Every click is now a database read",
+        "text": "Refilling the cache fails too, and that error is dropped on purpose. So all 5 clicks a second read the database, not 1. It manages about 8. At 12 clicks a second it would fall behind, and clicks would start to fail.",
+        "set": {
+          "dbload": 5
+        },
+        "hi": [
+          "dbload"
+        ],
+        "line": [
+          19,
+          20
+        ]
+      },
+      {
+        "title": "Redis is back, and empty",
+        "text": "A new Redis starts with nothing. The first click on each link misses, reads the database once and fills the cache for a day. As the popular links return, database reads fall back to about 1 a second.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNow"
+            },
+            {
+              "id": "v-url",
+              "text": "url",
+              "sub": "shop.example.com/products/42"
+            }
+          ],
+          "redis": [
+            {
+              "id": "r-now",
+              "text": "link:2blNow",
+              "sub": "shop.example.com/products/42"
+            }
+          ],
+          "dbload": 1
+        },
+        "hi": [
+          "r-now"
+        ],
+        "line": 19
+      },
+      {
+        "title": "Now PostgreSQL stops answering",
+        "text": "Later the database goes down. A click on `2blNow` never notices: Redis has the URL, the `if` block is skipped and the `302` goes out. Popular links keep working for as long as their cache entries live.",
+        "set": {
+          "dbload": 0
+        },
+        "hi": [
+          "r-now"
+        ],
+        "bad": [
+          "d-now",
+          "d-nov"
+        ],
+        "line": 7
+      },
+      {
+        "title": "A rarely clicked link gets 503",
+        "text": "`2blNov` is not in the cache, so the app must ask the database, and `findInDb` throws. The answer is `503` with `Retry-After: 5`: come back soon. Not `404`, which would say the link does not exist. New links cannot be created either.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNov"
+            },
+            {
+              "id": "v-url",
+              "text": "url",
+              "sub": "null"
+            },
+            {
+              "id": "v-ans",
+              "text": "answer",
+              "sub": "503, Retry-After: 5"
+            }
+          ]
+        },
+        "bad": [
+          "d-nov",
+          "v-ans"
+        ],
+        "line": [
+          13,
+          16
+        ]
+      },
+      {
+        "title": "The database returns; the cache fills",
+        "text": "With PostgreSQL back, the same click finds its row and is cached. Two outages, two results: without the cache the service was slow, without the database it was broken. So the database is the part that gets a replica (see Replication).",
+        "set": {
+          "vars": [
+            {
+              "id": "v-code",
+              "text": "code",
+              "sub": "2blNov"
+            },
+            {
+              "id": "v-url",
+              "text": "url",
+              "sub": "bakery.example/menu"
+            },
+            {
+              "id": "v-ans",
+              "text": "answer",
+              "sub": "302 Found"
+            }
+          ],
+          "redis": [
+            {
+              "id": "r-now",
+              "text": "link:2blNow",
+              "sub": "shop.example.com/products/42"
+            },
+            {
+              "id": "r-nov",
+              "text": "link:2blNov",
+              "sub": "bakery.example/menu"
+            }
+          ],
+          "dbload": 1
+        },
+        "hi": [
+          "d-nov",
+          "r-nov"
+        ],
+        "line": [
+          19,
+          22
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-base62",
+    "part": "app1",
+    "title": "Build it: base 62 codes from a counter",
+    "summary": "Divide by 62 again and again, and each remainder picks one character: the classic way to turn an id into a short code and back.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables"
+      },
+      {
+        "id": "code",
+        "kind": "list",
+        "label": "code, built from the right"
+      },
+      {
+        "id": "alpha",
+        "kind": "table",
+        "label": "ALPHABET: the digits used",
+        "cols": [
+          "digit",
+          "char"
+        ]
+      }
+    ],
+    "code": {
+      "title": "base62.ts",
+      "lang": "ts",
+      "text": "const ALPHABET = '0123456789' +\n  'abcdefghijklmnopqrstuvwxyz' +\n  'ABCDEFGHIJKLMNOPQRSTUVWXYZ'          // 62 characters\n\nfunction toBase62(n: number): string {\n  if (n === 0) return '0'\n  let code = ''\n  while (n > 0) {\n    const digit = n % 62                // 0 to 61\n    code = ALPHABET[digit] + code       // add on the left\n    n = Math.floor(n / 62)\n  }\n  return code\n}\n\nfunction fromBase62(code: string): number {\n  let n = 0\n  for (const ch of code) {\n    n = n * 62 + ALPHABET.indexOf(ch)\n  }\n  return n\n}"
+    },
+    "steps": [
+      {
+        "title": "Start with the number",
+        "text": "The counter gave 2,000,000,124. Base 62 counts with 62 symbols: `0-9` are 0 to 9, `a-z` are 10 to 35, and `A-Z` are 36 to 61.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "2,000,000,124"
+            }
+          ],
+          "code": [],
+          "alpha": []
+        },
+        "hi": [
+          "v-n"
+        ],
+        "line": [
+          5,
+          7
+        ]
+      },
+      {
+        "title": "The last digit: 32 is w",
+        "text": "2,000,000,124 % 62 = 32, and `ALPHABET[32]` is `w`. That is the last character of the code. Then n is divided by 62, rounded down: 32,258,066.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "32,258,066"
+            },
+            {
+              "id": "v-d",
+              "text": "digit",
+              "sub": "32"
+            }
+          ],
+          "code": [
+            {
+              "id": "d-w",
+              "text": "w",
+              "sub": "32"
+            }
+          ],
+          "alpha": [
+            {
+              "id": "d-w",
+              "text": "32",
+              "sub": "w"
+            }
+          ]
+        },
+        "hi": [
+          "d-w"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "24 is o",
+        "text": "32,258,066 % 62 = 24, which is `o`. It goes on the left of what is there. n becomes 520,291.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "520,291"
+            },
+            {
+              "id": "v-d",
+              "text": "digit",
+              "sub": "24"
+            }
+          ],
+          "code": [
+            {
+              "id": "d-o",
+              "text": "o",
+              "sub": "24"
+            },
+            {
+              "id": "d-w",
+              "text": "w",
+              "sub": "32"
+            }
+          ],
+          "alpha": [
+            {
+              "id": "d-w",
+              "text": "32",
+              "sub": "w"
+            },
+            {
+              "id": "d-o",
+              "text": "24",
+              "sub": "o"
+            }
+          ]
+        },
+        "hi": [
+          "d-o"
+        ],
+        "line": 10
+      },
+      {
+        "title": "49 is N",
+        "text": "520,291 % 62 = 49. After 10 digits and 26 small letters, 49 lands on capital `N`. n becomes 8,391.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "8,391"
+            },
+            {
+              "id": "v-d",
+              "text": "digit",
+              "sub": "49"
+            }
+          ],
+          "code": [
+            {
+              "id": "d-N",
+              "text": "N",
+              "sub": "49"
+            },
+            {
+              "id": "d-o",
+              "text": "o",
+              "sub": "24"
+            },
+            {
+              "id": "d-w",
+              "text": "w",
+              "sub": "32"
+            }
+          ],
+          "alpha": [
+            {
+              "id": "d-w",
+              "text": "32",
+              "sub": "w"
+            },
+            {
+              "id": "d-o",
+              "text": "24",
+              "sub": "o"
+            },
+            {
+              "id": "d-N",
+              "text": "49",
+              "sub": "N"
+            }
+          ]
+        },
+        "hi": [
+          "d-N"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "21 is l, then 11 is b",
+        "text": "8,391 % 62 = 21, which is `l`, and n becomes 135. Then 135 % 62 = 11, which is `b`, and n becomes 2.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "2"
+            },
+            {
+              "id": "v-d",
+              "text": "digit",
+              "sub": "11"
+            }
+          ],
+          "code": [
+            {
+              "id": "d-b",
+              "text": "b",
+              "sub": "11"
+            },
+            {
+              "id": "d-l",
+              "text": "l",
+              "sub": "21"
+            },
+            {
+              "id": "d-N",
+              "text": "N",
+              "sub": "49"
+            },
+            {
+              "id": "d-o",
+              "text": "o",
+              "sub": "24"
+            },
+            {
+              "id": "d-w",
+              "text": "w",
+              "sub": "32"
+            }
+          ],
+          "alpha": [
+            {
+              "id": "d-w",
+              "text": "32",
+              "sub": "w"
+            },
+            {
+              "id": "d-o",
+              "text": "24",
+              "sub": "o"
+            },
+            {
+              "id": "d-N",
+              "text": "49",
+              "sub": "N"
+            },
+            {
+              "id": "d-l",
+              "text": "21",
+              "sub": "l"
+            },
+            {
+              "id": "d-b",
+              "text": "11",
+              "sub": "b"
+            }
+          ]
+        },
+        "hi": [
+          "d-l",
+          "d-b"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "2 is 2, and n reaches 0",
+        "text": "2 % 62 = 2, the character `2`, and n becomes 0. The loop stops and returns `2blNow`. Each step was one division, so a code takes a handful of them.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "0"
+            },
+            {
+              "id": "v-d",
+              "text": "digit",
+              "sub": "2"
+            }
+          ],
+          "code": [
+            {
+              "id": "d-2",
+              "text": "2",
+              "sub": "2"
+            },
+            {
+              "id": "d-b",
+              "text": "b",
+              "sub": "11"
+            },
+            {
+              "id": "d-l",
+              "text": "l",
+              "sub": "21"
+            },
+            {
+              "id": "d-N",
+              "text": "N",
+              "sub": "49"
+            },
+            {
+              "id": "d-o",
+              "text": "o",
+              "sub": "24"
+            },
+            {
+              "id": "d-w",
+              "text": "w",
+              "sub": "32"
+            }
+          ],
+          "alpha": [
+            {
+              "id": "d-w",
+              "text": "32",
+              "sub": "w"
+            },
+            {
+              "id": "d-o",
+              "text": "24",
+              "sub": "o"
+            },
+            {
+              "id": "d-N",
+              "text": "49",
+              "sub": "N"
+            },
+            {
+              "id": "d-l",
+              "text": "21",
+              "sub": "l"
+            },
+            {
+              "id": "d-b",
+              "text": "11",
+              "sub": "b"
+            },
+            {
+              "id": "d-2",
+              "text": "2",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "d-2"
+        ],
+        "line": [
+          8,
+          13
+        ]
+      },
+      {
+        "title": "And back again",
+        "text": "`fromBase62` reads left to right: times 62, plus the next digit. 2, then 135, 8,391, 520,291, 32,258,066 and 2,000,000,124. The code and the number are the same thing written two ways.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-n",
+              "text": "n",
+              "sub": "2,000,000,124"
+            }
+          ]
+        },
+        "hi": [
+          "v-n"
+        ],
+        "line": [
+          16,
+          21
+        ]
+      },
+      {
+        "title": "Six characters: 56.8 billion codes",
+        "text": "62^6 is 56,800,235,584, so six characters cover every id below that. The id 56,800,235,584 itself is `1000000`, the first 7-character code, just as 999 + 1 is 1000.",
+        "hi": [
+          "d-w",
+          "d-o",
+          "d-N",
+          "d-l",
+          "d-b",
+          "d-2"
+        ]
+      },
+      {
+        "title": "Why 62 and not 64",
+        "text": "Standard base 64 adds `+` and `/`, and `/` already splits a URL path. Base64url uses `-` and `_` instead, but letters and digits alone are safe anywhere and easy to read out.",
+        "hi": [
+          "alpha"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      }
+    ]
+  },
+  {
+    "id": "click-worker-batches",
+    "part": "queue",
+    "title": "The click queue: a worker counts in batches",
+    "summary": "The worker behind the queue folds many click messages into one write per link, and when it stops or crashes the counts are late but no click is lost.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "ready",
+        "kind": "list",
+        "label": "Queue clicks: ready",
+        "ends": [
+          "next out",
+          "newest"
+        ]
+      },
+      {
+        "id": "unacked",
+        "kind": "list",
+        "label": "Unacked: held by the worker"
+      },
+      {
+        "id": "tally",
+        "kind": "table",
+        "label": "Worker memory: tally of this batch",
+        "cols": [
+          "code",
+          "clicks"
+        ]
+      },
+      {
+        "id": "counts",
+        "kind": "table",
+        "label": "PostgreSQL: link_clicks table",
+        "cols": [
+          "code",
+          "clicks"
+        ]
+      }
+    ],
+    "code": {
+      "title": "click-worker.ts",
+      "lang": "ts",
+      "text": "await ch.prefetch(4)               // at most 4 unacked\nlet batch = []\n\nch.consume('clicks', (msg) => {\n  batch.push(msg)\n  if (batch.length === 4) flush()  // a full batch\n}, { noAck: false })               // we ack ourselves\n\nasync function flush() {\n  const msgs = batch\n  batch = []\n  const tally = new Map()          // code -> clicks\n  for (const m of msgs) {\n    const { code } = JSON.parse(m.content.toString())\n    tally.set(code, (tally.get(code) ?? 0) + 1)\n  }\n  await db.query('BEGIN')\n  for (const [code, n] of tally) {\n    await db.query(\n      'INSERT INTO link_clicks VALUES ($1, $2)' +\n      ' ON CONFLICT (code) DO UPDATE SET' +\n      ' clicks = link_clicks.clicks + $2', [code, n])\n  }\n  await db.query('COMMIT')\n  for (const m of msgs) ch.ack(m)  // now RabbitMQ deletes\n}"
+    },
+    "real": {
+      "label": "RabbitMQ docs: consumer acknowledgements",
+      "url": "https://www.rabbitmq.com/docs/confirms",
+      "text": "A delivery that was not acked is automatically requeued when its channel or connection closes, to its original position if possible, and is marked as a redelivery. Prefetch caps the unacked deliveries on a channel. Consumers must be ready for repeats."
+    },
+    "steps": [
+      {
+        "title": "Clicks wait in the queue",
+        "text": "Each redirect left one small message here: `{ code }`. The app answered long ago. A separate worker reads the queue, and `prefetch(4)` tells RabbitMQ to give it at most 4 messages it has not acked.",
+        "set": {
+          "ready": [
+            {
+              "id": "m1",
+              "text": "2blNow",
+              "sub": "click 1"
+            },
+            {
+              "id": "m2",
+              "text": "2blNow",
+              "sub": "click 2"
+            },
+            {
+              "id": "m3",
+              "text": "2blNov",
+              "sub": "click 3"
+            },
+            {
+              "id": "m4",
+              "text": "2blNow",
+              "sub": "click 4"
+            },
+            {
+              "id": "m5",
+              "text": "2blNow",
+              "sub": "click 5"
+            },
+            {
+              "id": "m6",
+              "text": "2blNov",
+              "sub": "click 6"
+            }
+          ],
+          "unacked": [],
+          "tally": [],
+          "counts": [
+            {
+              "id": "c-now",
+              "text": "2blNow",
+              "sub": "41"
+            },
+            {
+              "id": "c-nov",
+              "text": "2blNov",
+              "sub": "7"
+            }
+          ]
+        },
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "RabbitMQ delivers the four oldest",
+        "text": "Four messages move to the worker. RabbitMQ does not delete them. It keeps them as **unacked**, in case this worker never finishes. Here a batch is 4. A real worker would take a few hundred.",
+        "set": {
+          "ready": [
+            {
+              "id": "m5",
+              "text": "2blNow",
+              "sub": "click 5"
+            },
+            {
+              "id": "m6",
+              "text": "2blNov",
+              "sub": "click 6"
+            }
+          ],
+          "unacked": [
+            {
+              "id": "m1",
+              "text": "2blNow",
+              "sub": "click 1"
+            },
+            {
+              "id": "m2",
+              "text": "2blNow",
+              "sub": "click 2"
+            },
+            {
+              "id": "m3",
+              "text": "2blNov",
+              "sub": "click 3"
+            },
+            {
+              "id": "m4",
+              "text": "2blNow",
+              "sub": "click 4"
+            }
+          ]
+        },
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "Count the batch in memory",
+        "text": "The worker does not write once per click. It first folds the batch into a small map: 3 clicks on `2blNow`, 1 on `2blNov`.",
+        "set": {
+          "tally": [
+            {
+              "id": "t-now",
+              "text": "2blNow",
+              "sub": "3"
+            },
+            {
+              "id": "t-nov",
+              "text": "2blNov",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "m1",
+          "m2",
+          "m4",
+          "t-now"
+        ],
+        "line": [
+          12,
+          16
+        ]
+      },
+      {
+        "title": "One write per link, one transaction",
+        "text": "Four clicks became two statements, committed together. At 1,160 clicks a second, most of them on a few popular links, batching turns a thousand tiny writes a second into a few larger ones.",
+        "set": {
+          "counts": [
+            {
+              "id": "c-now",
+              "text": "2blNow",
+              "sub": "44"
+            },
+            {
+              "id": "c-nov",
+              "text": "2blNov",
+              "sub": "8"
+            }
+          ]
+        },
+        "hi": [
+          "c-now",
+          "c-nov"
+        ],
+        "line": [
+          17,
+          24
+        ]
+      },
+      {
+        "title": "Ack last: now they are deleted",
+        "text": "Only after `COMMIT` does the worker ack. RabbitMQ deletes the four for good and may send the next batch. The order matters: count first, then ack.",
+        "set": {
+          "unacked": [],
+          "tally": []
+        },
+        "line": 25
+      },
+      {
+        "title": "The worker stops; redirects do not",
+        "text": "The worker is taken down for a deploy. Clicks keep coming, and every one is still redirected in a few milliseconds: the app only appends to the queue. The counts on the dashboard stand still, and the queue grows.",
+        "set": {
+          "ready": [
+            {
+              "id": "m5",
+              "text": "2blNow",
+              "sub": "click 5"
+            },
+            {
+              "id": "m6",
+              "text": "2blNov",
+              "sub": "click 6"
+            },
+            {
+              "id": "m7",
+              "text": "2blNow",
+              "sub": "click 7"
+            },
+            {
+              "id": "m8",
+              "text": "2blNov",
+              "sub": "click 8"
+            },
+            {
+              "id": "m9",
+              "text": "2blNow",
+              "sub": "click 9"
+            },
+            {
+              "id": "m10",
+              "text": "2blNow",
+              "sub": "click 10"
+            },
+            {
+              "id": "m11",
+              "text": "2blNov",
+              "sub": "click 11"
+            }
+          ]
+        },
+        "hi": [
+          "ready"
+        ]
+      },
+      {
+        "title": "Back up: the next four",
+        "text": "The worker starts again and RabbitMQ delivers the four oldest waiting messages. Nothing was lost while it was away. The counts are late, and that is all.",
+        "set": {
+          "ready": [
+            {
+              "id": "m9",
+              "text": "2blNow",
+              "sub": "click 9"
+            },
+            {
+              "id": "m10",
+              "text": "2blNow",
+              "sub": "click 10"
+            },
+            {
+              "id": "m11",
+              "text": "2blNov",
+              "sub": "click 11"
+            }
+          ],
+          "unacked": [
+            {
+              "id": "m5",
+              "text": "2blNow",
+              "sub": "click 5"
+            },
+            {
+              "id": "m6",
+              "text": "2blNov",
+              "sub": "click 6"
+            },
+            {
+              "id": "m7",
+              "text": "2blNow",
+              "sub": "click 7"
+            },
+            {
+              "id": "m8",
+              "text": "2blNov",
+              "sub": "click 8"
+            }
+          ],
+          "tally": [
+            {
+              "id": "t-now",
+              "text": "2blNow",
+              "sub": "2"
+            },
+            {
+              "id": "t-nov",
+              "text": "2blNov",
+              "sub": "2"
+            }
+          ]
+        },
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "A crash before COMMIT",
+        "text": "This time the worker dies right after `BEGIN`. PostgreSQL rolls the open transaction back by itself, so no click of this batch was counted. The tally in memory is gone, and the 4 messages were never acked.",
+        "set": {
+          "tally": []
+        },
+        "bad": [
+          "m5",
+          "m6",
+          "m7",
+          "m8"
+        ],
+        "line": [
+          17,
+          19
+        ]
+      },
+      {
+        "title": "RabbitMQ puts them back in line",
+        "text": "The dead worker's connection closes. RabbitMQ requeues every delivery it had not acked, back in its old place where it can, and marks each as a redelivery. Until a message is acked, RabbitMQ keeps it.",
+        "set": {
+          "ready": [
+            {
+              "id": "m5",
+              "text": "2blNow",
+              "sub": "click 5"
+            },
+            {
+              "id": "m6",
+              "text": "2blNov",
+              "sub": "click 6"
+            },
+            {
+              "id": "m7",
+              "text": "2blNow",
+              "sub": "click 7"
+            },
+            {
+              "id": "m8",
+              "text": "2blNov",
+              "sub": "click 8"
+            },
+            {
+              "id": "m9",
+              "text": "2blNow",
+              "sub": "click 9"
+            },
+            {
+              "id": "m10",
+              "text": "2blNow",
+              "sub": "click 10"
+            },
+            {
+              "id": "m11",
+              "text": "2blNov",
+              "sub": "click 11"
+            }
+          ],
+          "unacked": []
+        }
+      },
+      {
+        "title": "At least once, so sometimes twice",
+        "text": "A new worker takes the four and commits their counts. Look at this moment: counted, not yet acked. A crash here would requeue them, and they would be counted twice. For clicks a rare extra is fine. For money, store each message id and skip repeats.",
+        "set": {
+          "ready": [
+            {
+              "id": "m9",
+              "text": "2blNow",
+              "sub": "click 9"
+            },
+            {
+              "id": "m10",
+              "text": "2blNow",
+              "sub": "click 10"
+            },
+            {
+              "id": "m11",
+              "text": "2blNov",
+              "sub": "click 11"
+            }
+          ],
+          "unacked": [
+            {
+              "id": "m5",
+              "text": "2blNow",
+              "sub": "click 5"
+            },
+            {
+              "id": "m6",
+              "text": "2blNov",
+              "sub": "click 6"
+            },
+            {
+              "id": "m7",
+              "text": "2blNow",
+              "sub": "click 7"
+            },
+            {
+              "id": "m8",
+              "text": "2blNov",
+              "sub": "click 8"
+            }
+          ],
+          "counts": [
+            {
+              "id": "c-now",
+              "text": "2blNow",
+              "sub": "46"
+            },
+            {
+              "id": "c-nov",
+              "text": "2blNov",
+              "sub": "10"
+            }
+          ]
+        },
+        "hi": [
+          "c-now",
+          "c-nov"
+        ],
+        "line": [
+          24,
+          25
+        ]
+      }
+    ]
+  },
+  {
+    "id": "postgres-sequence",
+    "part": "db",
+    "title": "Inside PostgreSQL: where the next number comes from",
+    "summary": "A PostgreSQL sequence logs 32 numbers ahead so most calls write nothing to the WAL, and it never takes a number back: codes stay unique but get gaps.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Sequence link_ids: its one row"
+      },
+      {
+        "id": "wal",
+        "kind": "list",
+        "label": "WAL records for link_ids",
+        "ends": [
+          "older",
+          "newer"
+        ]
+      },
+      {
+        "id": "links",
+        "kind": "table",
+        "label": "Codes handed out",
+        "cols": [
+          "code",
+          "id"
+        ]
+      }
+    ],
+    "code": {
+      "title": "nextval, in short",
+      "lang": "ts",
+      "text": "// one row per sequence: last_value, log_cnt, is_called\nfunction nextval(seq) {\n  if (seq.log_cnt === 0 || firstSinceCheckpoint(seq)) {\n    wal.write(seq, seq.last_value + 1 + 32)  // SEQ_LOG_VALS\n    seq.log_cnt = 33\n  }\n  seq.last_value += 1\n  seq.log_cnt -= 1\n  return seq.last_value   // never handed back, even on abort\n}\n\n// crash recovery replays the last WAL record\nfunction redo(seq, record) {\n  seq.last_value = record.last_value   // the logged-ahead value\n  seq.log_cnt = 0\n}"
+    },
+    "real": {
+      "label": "postgres/src/backend/commands/sequence.c",
+      "url": "https://github.com/postgres/postgres/blob/master/src/backend/commands/sequence.c",
+      "text": "SEQ_LOG_VALS is 32. nextval_internal() logs the state as it will be 32 fetches later, so most calls write no WAL, and a crash can skip up to that many values. The docs add that nextval is never rolled back."
+    },
+    "steps": [
+      {
+        "title": "One row holds the counter",
+        "text": "`link_ids` is a sequence: a tiny relation with one row. `last_value` is 2,000,000,123. `log_cnt` is 0: no numbers have been logged ahead.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-last",
+              "text": "last_value",
+              "sub": "2,000,000,123"
+            },
+            {
+              "id": "v-cnt",
+              "text": "log_cnt",
+              "sub": "0"
+            }
+          ],
+          "wal": [],
+          "links": []
+        },
+        "hi": [
+          "v-last"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Log 32 numbers ahead",
+        "text": "`nextval` finds `log_cnt` at 0, so it writes one WAL record, but not for the number it hands out. The record says 2,000,000,156: 32 numbers further on.",
+        "set": {
+          "wal": [
+            {
+              "id": "w1",
+              "text": "last_value 2,000,000,156",
+              "sub": "logged ahead"
+            }
+          ]
+        },
+        "hi": [
+          "w1"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Hand out 2,000,000,124",
+        "text": "The row now says 2,000,000,124, with 32 numbers covered by the record. The app turns it into `2blNow`.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-last",
+              "text": "last_value",
+              "sub": "2,000,000,124"
+            },
+            {
+              "id": "v-cnt",
+              "text": "log_cnt",
+              "sub": "32"
+            }
+          ],
+          "links": [
+            {
+              "id": "l-now",
+              "text": "2blNow",
+              "sub": "id 2,000,000,124"
+            }
+          ]
+        },
+        "hi": [
+          "l-now",
+          "v-cnt"
+        ],
+        "line": [
+          7,
+          9
+        ]
+      },
+      {
+        "title": "The next calls write no WAL",
+        "text": "Six more links get 125 to 130. Each call only changes the row in memory and counts `log_cnt` down. That saves a WAL write on almost every new link.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-last",
+              "text": "last_value",
+              "sub": "2,000,000,130"
+            },
+            {
+              "id": "v-cnt",
+              "text": "log_cnt",
+              "sub": "26"
+            }
+          ],
+          "links": [
+            {
+              "id": "l-now",
+              "text": "2blNow",
+              "sub": "id 2,000,000,124"
+            },
+            {
+              "id": "l-mid",
+              "text": "2blNox to 2blNoC",
+              "sub": "ids 125 to 130"
+            }
+          ]
+        },
+        "hi": [
+          "l-mid",
+          "v-cnt"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "A failed insert leaves a gap",
+        "text": "The next request takes 131, then its `INSERT` fails and the transaction rolls back. The number is not given back. The docs say why: so that transactions using one sequence never wait for each other.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-last",
+              "text": "last_value",
+              "sub": "2,000,000,131"
+            },
+            {
+              "id": "v-cnt",
+              "text": "log_cnt",
+              "sub": "25"
+            }
+          ]
+        },
+        "bad": [
+          "v-last"
+        ],
+        "line": 9
+      },
+      {
+        "title": "The next link gets 132",
+        "text": "The next link becomes `2blNoE`, and `2blNoD` is never used. A short code only has to be unique, so the gap costs nothing.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-last",
+              "text": "last_value",
+              "sub": "2,000,000,132"
+            },
+            {
+              "id": "v-cnt",
+              "text": "log_cnt",
+              "sub": "24"
+            }
+          ],
+          "links": [
+            {
+              "id": "l-now",
+              "text": "2blNow",
+              "sub": "id 2,000,000,124"
+            },
+            {
+              "id": "l-mid",
+              "text": "2blNox to 2blNoC",
+              "sub": "ids 125 to 130"
+            },
+            {
+              "id": "l-E",
+              "text": "2blNoE",
+              "sub": "id 2,000,000,132"
+            }
+          ]
+        },
+        "hi": [
+          "l-E"
+        ],
+        "line": 9
+      },
+      {
+        "title": "The server crashes",
+        "text": "The row in memory is lost. On restart PostgreSQL replays the WAL and finds the record: `last_value` 2,000,000,156. It cannot know that only 132 was reached.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-last",
+              "text": "last_value",
+              "sub": "2,000,000,156"
+            },
+            {
+              "id": "v-cnt",
+              "text": "log_cnt",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "w1",
+          "v-last"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "After the restart: 157",
+        "text": "The next `nextval` logs ahead again, to 2,000,000,189, and returns 2,000,000,157: `2blNp3`. The 24 numbers from 133 to 156 are skipped, never repeated.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-last",
+              "text": "last_value",
+              "sub": "2,000,000,157"
+            },
+            {
+              "id": "v-cnt",
+              "text": "log_cnt",
+              "sub": "32"
+            }
+          ],
+          "wal": [
+            {
+              "id": "w1",
+              "text": "last_value 2,000,000,156",
+              "sub": "logged ahead"
+            },
+            {
+              "id": "w2",
+              "text": "last_value 2,000,000,189",
+              "sub": "logged ahead"
+            }
+          ],
+          "links": [
+            {
+              "id": "l-now",
+              "text": "2blNow",
+              "sub": "id 2,000,000,124"
+            },
+            {
+              "id": "l-mid",
+              "text": "2blNox to 2blNoC",
+              "sub": "ids 125 to 130"
+            },
+            {
+              "id": "l-E",
+              "text": "2blNoE",
+              "sub": "id 2,000,000,132"
+            },
+            {
+              "id": "l-p3",
+              "text": "2blNp3",
+              "sub": "id 2,000,000,157"
+            }
+          ]
+        },
+        "hi": [
+          "l-p3",
+          "w2"
+        ],
+        "line": [
+          3,
+          9
+        ]
+      },
+      {
+        "title": "Unique, not gapless",
+        "text": "The docs are plain: sequences cannot give gapless numbers. For short codes that is fine. For invoice numbers that must have no holes, a sequence is the wrong tool.",
+        "hi": [
+          "l-E",
+          "l-p3"
+        ]
+      }
+    ]
+  }
+]

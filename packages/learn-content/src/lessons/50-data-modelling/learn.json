@@ -1,0 +1,248 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Normalised: each fact once, joined on read",
+        "subtitle": "The order page is put together from four tables every time.",
+        "focus": ["shoppers", "app", "pg"],
+        "callouts": { "pg": "customers, orders, order_items, products" },
+        "badges": { "app": "4 tables · 71 rows" },
+        "packets": [
+          { "path": ["shoppers", "app"], "label": "GET /account/orders", "kind": "request", "info": "Customer 318 opens Your orders: the last 10 orders, three lines each." },
+          { "path": ["app", "pg"], "label": "SELECT … 3 JOINs", "kind": "request", "info": "One statement joins orders, order_items, products and customers." },
+          { "path": ["pg", "app"], "label": "30 lines", "kind": "response", "info": "PostgreSQL found 71 rows through indexes and joined them into 30 lines." },
+          { "path": ["app", "shoppers"], "label": "200 · 14 ms", "kind": "response", "info": "The page is shown, with every product's current name." }
+        ]
+      },
+      {
+        "title": "Denormalised: stored the way it is read",
+        "subtitle": "One read answers the page, and a rename now has copies to fix.",
+        "callouts": { "cass": "one partition per customer", "updater": "rewrites every copy of the name" },
+        "badges": { "app": "1 table · 30 rows" },
+        "packets": [
+          { "path": ["shoppers", "app", "cass"], "label": "orders of 318", "kind": "request", "info": "The same page, read as one partition of a table keyed by customer." },
+          { "path": ["cass", "app", "shoppers"], "label": "200 · 2 ms", "kind": "response", "info": "Thirty rows in order, product names already on them." },
+          { "path": ["merchant", "app", "pg"], "label": "rename product 42", "kind": "request", "info": "Staff fix a product name: one UPDATE in the source of truth." },
+          { "path": ["pg", "kafka", "updater"], "label": "product.renamed 42", "kind": "internal", "info": "The change goes out as an event to the copy updater." },
+          { "path": ["updater", "cass"], "label": "1,000 copies", "kind": "internal", "info": "Every order line holding product 42 gets the new name." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Access patterns first",
+    "steps": [
+      {
+        "title": "List the questions before the tables",
+        "subtitle": "The busiest question here: a customer's last 10 orders.",
+        "focus": ["shoppers", "merchant", "app"],
+        "callouts": { "shoppers": "orders of one customer, newest first", "merchant": "rename a product, now and then" },
+        "badges": { "shoppers": "5 views / s", "merchant": "6 renames / min" },
+        "packets": [
+          { "path": ["shoppers", "app"], "label": "orders of customer 318", "kind": "request", "info": "Read pattern: by customer, newest first, 10 at a time. Thousands a second." },
+          { "path": ["merchant", "app"], "label": "rename product 42", "kind": "request", "info": "Write pattern: one product by id. A few a minute." }
+        ]
+      },
+      {
+        "title": "Each store fits some questions",
+        "subtitle": "A model built for one question may not answer another at all.",
+        "callouts": { "pg": "any question, with joins", "cass": "only questions its key fits" },
+        "packets": [
+          { "path": ["app", "cass"], "label": "orders of 318", "kind": "request", "info": "Fits the key of orders_by_customer: one partition." },
+          { "path": ["app", "pg"], "label": "orders this week, by country", "kind": "request", "info": "A question nobody planned for: only the relational model can answer it as is." },
+          { "path": ["pg", "app"], "label": "GROUP BY country", "kind": "response", "info": "PostgreSQL joins and groups whatever is asked, at a price." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Entities and relationships",
+    "steps": [
+      {
+        "title": "One customer, many orders",
+        "subtitle": "One-to-many: each order row carries its customer_id.",
+        "focus": ["app", "pg"],
+        "callouts": { "pg": "orders.customer_id = 318 on 10 rows" },
+        "badges": { "pg": "customers 1 : N orders" },
+        "packets": [
+          { "path": ["app", "pg"], "label": "orders WHERE customer 318", "kind": "request", "info": "The many side holds the key of the one side." },
+          { "path": ["pg", "app"], "label": "10 orders", "kind": "response", "info": "Ten order rows, each pointing at customer 318." }
+        ]
+      },
+      {
+        "title": "Orders and products: many-to-many",
+        "subtitle": "A table in between, order_items, holds one row per line.",
+        "focus": ["app", "pg"],
+        "callouts": { "pg": "order_items: (order_id, product_id, qty)" },
+        "badges": { "pg": "orders N : M products" },
+        "packets": [
+          { "path": ["app", "pg"], "label": "lines of order 7731", "kind": "request", "info": "Order 7731 holds products 42 and 43; product 42 is in 1,000 orders." },
+          { "path": ["pg", "app"], "label": "2 lines", "kind": "response", "info": "Each line names one order and one product, plus the quantity and price paid." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Normal forms",
+    "steps": [
+      {
+        "title": "Each fact stored once",
+        "subtitle": "The product's name lives with the product, not on every line.",
+        "focus": ["merchant", "app", "pg"],
+        "callouts": { "pg": "products.name: one row per product" },
+        "packets": [
+          { "path": ["merchant", "app"], "label": "rename product 42", "kind": "request", "info": "Stonware mug becomes Stoneware mug, blue." },
+          { "path": ["app", "pg"], "label": "UPDATE products … id 42", "kind": "request", "info": "One row changes. Every order that holds product 42 sees it through the join." },
+          { "path": ["pg", "app", "merchant"], "label": "UPDATE 1", "kind": "response", "info": "Done. There is no other copy that could disagree." }
+        ]
+      },
+      {
+        "title": "Nothing to keep in step",
+        "subtitle": "The next page view reads the new name straight away.",
+        "focus": ["shoppers", "app", "pg"],
+        "badges": { "updater": "0 copies to update" },
+        "packets": [
+          { "path": ["shoppers", "app", "pg"], "label": "orders of 318", "kind": "request", "info": "The page joins products by id as always." },
+          { "path": ["pg", "app", "shoppers"], "label": "Stoneware mug, blue", "kind": "response", "info": "The new name, on every order, at once." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Joins and their cost",
+    "steps": [
+      {
+        "title": "71 rows for one page",
+        "subtitle": "1 customer, 10 orders, 30 lines, 30 products: all index lookups.",
+        "focus": ["app", "pg"],
+        "callouts": { "pg": "nested loop: an index lookup per row" },
+        "badges": { "pg": "CPU 60%" },
+        "packets": [
+          { "path": ["app", "pg"], "label": "SELECT … 3 JOINs", "kind": "request", "info": "One statement, but four tables to walk." },
+          { "path": ["pg", "app"], "label": "30 lines · 4.8 ms", "kind": "response", "info": "Cheap once. Now multiply it by every page view." }
+        ]
+      },
+      {
+        "title": "At scale the joins are the work",
+        "subtitle": "Twice the views and PostgreSQL runs out of CPU.",
+        "focus": ["shoppers", "app", "pg"],
+        "callouts": { "pg": "joins are most of its work" },
+        "badges": { "pg": "CPU 100%", "app": "pages slow, some fail" },
+        "packets": [
+          { "path": ["shoppers", "app", "pg"], "label": "orders of 318", "kind": "request", "info": "A sale doubles the page views." },
+          { "path": ["shoppers", "app", "pg"], "label": "orders of 907", "kind": "request", "info": "Every view repeats the same four-table join." },
+          { "path": ["pg", "app", "shoppers"], "label": "504 timeout", "kind": "error", "info": "The queue of joins grows faster than it drains." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Denormalisation",
+    "steps": [
+      {
+        "title": "Copy the name onto each line",
+        "subtitle": "The page is stored already joined: one read, no join.",
+        "focus": ["shoppers", "app", "cass"],
+        "callouts": { "cass": "product_name copied on every line" },
+        "badges": { "app": "1 table · 30 rows" },
+        "packets": [
+          { "path": ["shoppers", "app", "cass"], "label": "orders of 318", "kind": "request", "info": "One partition read, rows already in the page's order." },
+          { "path": ["cass", "app", "shoppers"], "label": "200 · 2.4 ms", "kind": "response", "info": "No join, so the cost does not grow with the number of tables." }
+        ]
+      },
+      {
+        "title": "Some copies are facts, some are not",
+        "subtitle": "The price paid must never change. The product's name should.",
+        "focus": ["pg", "cass"],
+        "callouts": { "pg": "price_cents on the line: a fact", "cass": "product_name: a copy for speed" },
+        "packets": [
+          { "path": ["app", "pg"], "label": "UPDATE price of 42", "kind": "request", "info": "A new price applies to new orders only. Old lines keep what was paid." },
+          { "path": ["app", "pg"], "label": "UPDATE name of 42", "kind": "request", "info": "A new name should reach every copy, or pages disagree with the catalogue." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Embedding or referencing",
+    "steps": [
+      {
+        "title": "An order embeds its lines",
+        "subtitle": "Read together, written together: one document.",
+        "focus": ["shoppers", "app", "mongo"],
+        "callouts": { "mongo": "items: [ {product_id, name, qty} ]" },
+        "badges": { "app": "10 documents" },
+        "packets": [
+          { "path": ["shoppers", "app", "mongo"], "label": "find customer 318", "kind": "request", "info": "One index on {customer_id, placed_at} finds the 10 documents." },
+          { "path": ["mongo", "app", "shoppers"], "label": "10 orders, lines inside", "kind": "response", "info": "Each document carries its own lines: nothing else to fetch." }
+        ]
+      },
+      {
+        "title": "Shared or growing data is referenced",
+        "subtitle": "Reviews grow without end; a document holds at most 16 MB.",
+        "focus": ["app", "mongo"],
+        "callouts": { "mongo": "product_id only: reviews live elsewhere" },
+        "packets": [
+          { "path": ["app", "mongo"], "label": "find order 7731", "kind": "request", "info": "The order holds product 42 by id, plus a copy of its name." },
+          { "path": ["app", "mongo"], "label": "find reviews of 42", "kind": "request", "info": "Reviews are their own documents, referenced by product id." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Keeping copies in step",
+    "steps": [
+      {
+        "title": "One rename, 5,000 writes",
+        "subtitle": "Write fan-out: every order holding the product gets a write.",
+        "callouts": { "updater": "1,500 copies a second", "cass": "stale until rewritten" },
+        "badges": { "cass": "5,000 stale copies" },
+        "packets": [
+          { "path": ["merchant", "app", "pg"], "label": "rename product 42", "kind": "request", "info": "One row in the source of truth." },
+          { "path": ["pg", "kafka", "updater"], "label": "product.renamed 42", "kind": "internal", "info": "CDC turns the committed change into an event." },
+          { "path": ["updater", "cass"], "label": "batch 1 of 20", "kind": "internal", "info": "250 copies rewritten." },
+          { "path": ["updater", "cass"], "label": "batch 2 of 20", "kind": "internal", "info": "The rest follow over the next few seconds." }
+        ]
+      },
+      {
+        "title": "A missed copy stays wrong",
+        "subtitle": "With the updater down, the source and its copies disagree.",
+        "down": ["updater"],
+        "callouts": { "kafka": "events wait for a reader", "mongo": "old name in 1,000 documents" },
+        "badges": { "app": "old names on pages" },
+        "packets": [
+          { "path": ["pg", "kafka"], "label": "product.renamed 43", "kind": "internal", "info": "The rename is committed and the event is published." },
+          { "path": ["kafka", "updater"], "label": "product.renamed 43", "kind": "error", "drop": true, "info": "Nobody reads it. Every copy of the name stays as it was." },
+          { "path": ["shoppers", "app", "mongo"], "label": "orders of 318", "kind": "request", "info": "Pages stay fast, and show the old name." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Partition and sort keys",
+    "steps": [
+      {
+        "title": "Key by customer, sort by time",
+        "subtitle": "The partition key picks the rows, the sort key orders them.",
+        "focus": ["app", "cass"],
+        "callouts": { "cass": "PRIMARY KEY ((customer_id), placed_at)" },
+        "badges": { "cass": "1 partition read" },
+        "packets": [
+          { "path": ["app", "cass"], "label": "WHERE customer_id = 318", "kind": "request", "info": "The partition key is hashed to find the replicas that hold customer 318." },
+          { "path": ["cass", "app"], "label": "30 rows, newest first", "kind": "response", "info": "The rows sit together on disk, already sorted by placed_at." }
+        ]
+      },
+      {
+        "title": "Key by order id: the question misses",
+        "subtitle": "Asked by customer, the table must scan every partition.",
+        "focus": ["shoppers", "app", "cass"],
+        "callouts": { "cass": "ALLOW FILTERING: 120,000 rows read" },
+        "badges": { "cass": "CPU 100%" },
+        "packets": [
+          { "path": ["shoppers", "app", "cass"], "label": "orders of 318", "kind": "request", "info": "The table is keyed by order_id; customer_id is just a column." },
+          { "path": ["cass", "app", "shoppers"], "label": "ReadTimeout", "kind": "error", "info": "Every partition is read to find ten orders, and the read times out." }
+        ]
+      }
+    ]
+  }
+]

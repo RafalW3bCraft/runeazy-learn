@@ -1,0 +1,410 @@
+[
+  {
+    "id": "one-night",
+    "title": "One night, from orders to the morning report",
+    "summary": "Follow the night of 16 November through Airflow, the data lake, twelve map tasks, the shuffle, eight reduce tasks and the warehouse, to the buyers' dashboard at 08:00.",
+    "level": "associate",
+    "kind": "normal",
+    "overview": {
+      "text": "On 16 November the shop took 30 million order lines. The buyers want to see them at 08:00 on the 17th, next to the six days before, by category.\n\nYou follow the nightly run that makes that happen. Nothing goes wrong tonight: the point is to see each step, what it reads and writes, and why the report never touches the production database.",
+      "facts": [
+        ["Night", "2026-11-16, run at 02:00 on the 17th"],
+        ["Input", "30 million order lines, 60 GB as CSV"],
+        ["Engine", "Spark, 4 workers, 12 map and 8 reduce tasks"],
+        ["Warehouse", "ClickHouse table analytics.sales"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "02:00: Airflow starts the night",
+        "subtitle": "The DAG nightly_sales runs once per day of data",
+        "show": ["sched", "pg", "lake"],
+        "focus": ["sched", "pg"],
+        "text": "At 02:00 the Airflow scheduler creates a **DAG run** for the data interval of 16 November. Its tasks run in order: `extract_orders`, `transform_sales`, `load_warehouse`, `refresh_report`. Each starts only when the one before has succeeded.\n\nThe run is named after its date, `scheduled__2026-11-16T02:00:00+00:00`, and every task gets that date as `{{ ds }}`. That is what makes the night repeatable: running it again next week for the same date reads and writes the same day.",
+        "facts": [
+          ["Schedule", "0 2 * * * (02:00 daily)"],
+          ["Tasks", "4, each after the last"],
+          ["Retries", "2 per task, 3 minutes apart"]
+        ],
+        "callouts": { "sched": "one run per date, the date passed to every task" },
+        "packets": [
+          { "path": ["sched", "pg"], "label": "extract_orders 2026-11-16", "kind": "request", "info": "Airflow runs the first task of the night." }
+        ],
+        "artefact": {
+          "title": "/opt/airflow/dags/nightly_sales.py (trimmed)",
+          "text": "with DAG(dag_id=\"nightly_sales\", schedule=\"0 2 * * *\",\n         start_date=datetime(2026, 11, 1), catchup=True,\n         default_args={\"retries\": 2,\n                       \"retry_delay\": timedelta(minutes=3)}):\n    extract >> transform >> load >> refresh"
+        }
+      },
+      {
+        "title": "Extract: one day of orders lands in the lake",
+        "subtitle": "Read from a replica, written as files under dt=2026-11-16",
+        "focus": ["pg", "lake"],
+        "text": "The extract reads only the rows created on the 16th, and it reads them from a **read replica** of the orders database, so checkout's primary is not slowed. It writes them to the data lake as twelve files in a folder named for the day.\n\nThe raw files are kept. If a bug is found in the transform next month, the night can be computed again from exactly the same input, without asking the production database for it again. Writing into a folder per date also means a re-run overwrites its own folder and nothing else.",
+        "facts": [
+          ["Source", "orders-db-replica (10.0.2.21)"],
+          ["Rows", "30 million order lines"],
+          ["Written", "12 files, 60 GB as CSV"]
+        ],
+        "callouts": { "lake": "kept: any night can be computed again", "pg": "the replica, not checkout's primary" },
+        "packets": [
+          { "path": ["pg", "lake"], "label": "part-00000.csv", "kind": "internal", "info": "The first of twelve files for the night." },
+          { "path": ["pg", "lake"], "label": "part-00011.csv", "kind": "internal", "info": "The last one: the day's orders are all in the lake." }
+        ],
+        "artefact": {
+          "title": "mc ls lake/raw/orders/dt=2026-11-16/",
+          "text": "[2026-11-17 02:01:58 UTC] 5.0GiB STANDARD part-00000.csv\n[2026-11-17 02:01:58 UTC] 5.0GiB STANDARD part-00001.csv\n...\n[2026-11-17 02:02:01 UTC] 5.0GiB STANDARD part-00011.csv\n[2026-11-17 02:02:01 UTC]     0B STANDARD _SUCCESS"
+        }
+      },
+      {
+        "title": "Map: twelve pieces, four at a time",
+        "subtitle": "Each worker reads one piece and keeps its output on local disk",
+        "show": ["w1", "w2", "w3", "w4"],
+        "focus": ["sched", "lake", "w1", "w2", "w3", "w4"],
+        "text": "Airflow starts the Spark job. The driver splits the night's files into 12 **partitions** of 5 GB and creates one map task for each. Four workers, one task each at a time, so the map stage runs in three rounds of about 2.4 minutes.\n\nA map task reads its piece, keeps the columns the report needs, and writes pairs keyed by product id to its own worker's disk, already split into 8 shares by a hash of the key. Nothing is sent over the network yet.",
+        "facts": [
+          ["Map tasks", "12, one per 5 GB piece"],
+          ["At a time", "4, one per worker"],
+          ["Each takes", "about 2.4 minutes"]
+        ],
+        "callouts": { "sched": "12 tasks, handed out as workers free up", "w1": "map 0: piece 0, 5 GB" },
+        "badges": { "w1": "map 0", "w2": "map 1", "w3": "map 2", "w4": "map 3" },
+        "packets": [
+          { "path": ["sched", "w1"], "label": "map task 0", "kind": "request", "info": "The driver hands worker 1 its first task." },
+          { "path": ["lake", "w1"], "label": "piece 0, 5 GB", "kind": "internal", "info": "Worker 1 reads the first piece of the night's files." },
+          { "path": ["sched", "w4"], "label": "map task 3", "kind": "request", "info": "Worker 4 gets the fourth piece at the same moment." },
+          { "path": ["lake", "w4"], "label": "piece 3, 5 GB", "kind": "internal", "info": "All four read at once." }
+        ],
+        "artefact": {
+          "title": "Spark driver log",
+          "text": "INFO TaskSetManager: Starting task 0.0 in stage 0.0 (TID 0)\n     (10.0.3.11, executor 1, partition 0, PROCESS_LOCAL, 7820 bytes)\nINFO TaskSetManager: Starting task 3.0 in stage 0.0 (TID 3)\n     (10.0.3.14, executor 4, partition 3, PROCESS_LOCAL, 7820 bytes)\nINFO TaskSetManager: Finished task 0.0 in stage 0.0 (TID 0)\n     in 144000 ms on 10.0.3.11 (executor 1) (1/12)"
+        }
+      },
+      {
+        "title": "Shuffle and reduce: each key to one task",
+        "subtitle": "8 reduce tasks fetch their share from every worker",
+        "focus": ["w1", "w2", "w3", "w4"],
+        "text": "When the last map task is done, the reduce stage starts. Reduce task 5 is responsible for every key whose hash lands in share 5. It fetches share 5 from the disk of every worker that ran a map task: that is the **shuffle**, the only time the night's data crosses the network between workers.\n\nEach reduce task then joins its lines with their products and sums the amounts by category. Two rounds of four tasks, about 2.3 minutes each. The whole Spark job takes about 12 minutes.",
+        "facts": [
+          ["Reduce tasks", "8 (spark.sql.shuffle.partitions)"],
+          ["Shuffle", "each task fetches from all workers"],
+          ["Job duration", "about 12 minutes"]
+        ],
+        "callouts": { "w3": "reduce 5: share 5 from every worker" },
+        "packets": [
+          { "path": ["w1", "w2", "w3"], "label": "share 5 of map 0", "kind": "internal", "info": "Worker 1's share 5 goes to reduce task 5 on worker 3." },
+          { "path": ["w4", "w3"], "label": "share 5 of map 3", "kind": "internal", "info": "So does worker 4's." },
+          { "path": ["w3", "w2"], "label": "share 2 of map 2", "kind": "internal", "info": "Meanwhile worker 3's own share 2 goes to another task." }
+        ],
+        "artefact": {
+          "title": "Spark driver log",
+          "text": "INFO DAGScheduler: ShuffleMapStage 0 (save at daily_sales.py:41)\n     finished in 432.0 s\nINFO DAGScheduler: Submitting ResultStage 1, which has no missing parents\nINFO TaskSetManager: Starting task 5.0 in stage 1.0 (TID 17)\n     (10.0.3.13, executor 3, partition 5, NODE_LOCAL, 7820 bytes)\nINFO DAGScheduler: Job 0 finished: save at daily_sales.py:41, took 708.0 s"
+        }
+      },
+      {
+        "title": "Load: replace the day's partition",
+        "subtitle": "Staging first, then one atomic swap",
+        "show": ["wh"],
+        "focus": ["w1", "w2", "w3", "w4", "wh"],
+        "text": "The job's result is written to a staging table, and one statement swaps it into the sales table as the partition for 16 November. ClickHouse makes the swap atomic: a query sees the old partition or the new one, never half of each.\n\n**Replace** is the word that matters. If the night runs again, it replaces the same partition with the same numbers. An `INSERT INTO sales` would add the day a second time, and every chart would show double sales for the 16th.",
+        "facts": [
+          ["Statement", "ALTER TABLE ... REPLACE PARTITION"],
+          ["Partition", "2026-11-16"],
+          ["Running it twice", "same rows, nothing doubled"]
+        ],
+        "callouts": { "wh": "swap in the day: safe to run again" },
+        "packets": [
+          { "path": ["w2", "wh"], "label": "staging rows", "kind": "request", "info": "The result goes to analytics.sales_staging." },
+          { "path": ["w4", "wh"], "label": "staging rows", "kind": "request", "info": "Every reduce task writes its part." }
+        ],
+        "artefact": {
+          "title": "sql/replace_partition.sql",
+          "text": "INSERT INTO analytics.sales_staging\nSELECT * FROM s3('http://lake:9000/staging/daily_sales/dt=2026-11-16/*',\n                 'Parquet');\n\nALTER TABLE analytics.sales\n    REPLACE PARTITION '2026-11-16' FROM analytics.sales_staging;"
+        }
+      },
+      {
+        "title": "08:00: the buyers open the report",
+        "subtitle": "One query, 7 days, a few columns",
+        "show": ["dash"],
+        "text": "At 08:00 the buyers open the Grafana dashboard. Its panel runs one query: sales by category for the last 7 days. The warehouse reads only the `day`, `category` and `amount` columns, and with the table partitioned by day, only 7 partitions of 365.\n\nThe same question asked of the production PostgreSQL would scan every column of 11 billion rows for minutes, and slow checkout while doing it. That separation, small queries on one system and big reads on another, is why the whole night exists.",
+        "facts": [
+          ["Query", "sum(amount) by category, 7 days"],
+          ["Read", "1.7 GB of a 2 TB table"],
+          ["Answer", "in under half a second"]
+        ],
+        "callouts": { "dash": "sales by category, last 7 days", "wh": "7 partitions, 3 columns" },
+        "packets": [
+          { "path": ["dash", "wh"], "label": "SELECT ... last 7 days", "kind": "request", "info": "The dashboard panel's query." },
+          { "path": ["wh", "dash"], "label": "5 rows, 0.47 s", "kind": "response", "info": "Yesterday is in the chart." }
+        ],
+        "artefact": {
+          "title": "clickhouse-client",
+          "text": "SELECT category, sum(amount) FROM analytics.sales\nWHERE day >= today() - 7 GROUP BY category\n\n5 rows in set. Elapsed: 0.470 sec. Processed 210.00 million rows,\n1.68 GB (446.81 million rows/s., 3.57 GB/s.)"
+        }
+      }
+    ]
+  },
+  {
+    "id": "missed-night",
+    "title": "The database is down: a missed night",
+    "summary": "The orders database is down at 02:00 on 7 November. Airflow retries, gives up, and the report shows a hole, which a safe backfill fills and an unsafe one would double.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "A planned failover of the orders database overruns. At 02:00 on 7 November the replica the extract reads from refuses connections for 20 minutes.\n\nYou follow what the pipeline does about it: the retries, the failed run, the nights that carry on around the gap, and the backfill a few hours later. The question that decides whether the backfill is safe is the one the load step was written to answer: what happens when the same night runs twice?",
+      "facts": [
+        ["Night", "2026-11-06, run at 02:00 on the 7th"],
+        ["Outage", "orders-db-replica, about 20 minutes"],
+        ["Retries", "2, 3 minutes apart"],
+        ["Fix", "a backfill, made safe by REPLACE PARTITION"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Extract fails, and fails again",
+        "subtitle": "02:00, 02:03, 02:06: connection refused three times",
+        "show": ["sched", "pg", "lake"],
+        "focus": ["sched", "pg"],
+        "down": ["pg"],
+        "text": "The extract task tries to connect to the replica and is refused. Airflow does not give up at once: the task has `retries=2` with a `retry_delay` of 3 minutes, so it is marked **up for retry** and runs again at 02:03, then at 02:06.\n\nRetries cover the common case, a blip of a few seconds or a minute. They do not cover an outage longer than all the retries put together. After the third failure the task is marked **failed**, and the tasks after it in the DAG never start: transform and load would have nothing to work on.",
+        "facts": [
+          ["Attempts", "3 (1 + 2 retries)"],
+          ["Spread", "02:00 to 02:06"],
+          ["Downstream tasks", "upstream_failed, never started"]
+        ],
+        "callouts": { "pg": "refusing connections until 02:20", "sched": "up for retry, then failed" },
+        "packets": [
+          { "path": ["sched", "pg"], "label": "extract, try 1", "kind": "request", "drop": true, "info": "Connection refused." },
+          { "path": ["sched", "pg"], "label": "extract, try 2", "kind": "retry", "drop": true, "info": "Three minutes later: refused again." },
+          { "path": ["sched", "pg"], "label": "extract, try 3", "kind": "retry", "drop": true, "info": "The last retry fails too." }
+        ],
+        "artefact": {
+          "title": "Airflow task log, extract_orders",
+          "text": "[2026-11-07, 02:00:03 UTC] ERROR - Task failed with exception:\n  connection to server at \"orders-db-replica\" (10.0.2.21), port 5432\n  failed: Connection refused\n[2026-11-07, 02:00:03 UTC] INFO - Marking task as UP_FOR_RETRY.\n[2026-11-07, 02:06:04 UTC] INFO - Marking task as FAILED.\n  dag_id=nightly_sales, task_id=extract_orders"
+        }
+      },
+      {
+        "title": "The run fails, and the next nights go on",
+        "subtitle": "Each night is its own run: one failure does not stop the next",
+        "show": ["w1", "w2", "w3", "w4", "wh", "dash"],
+        "text": "The run for 6 November is marked failed and an alert goes out. The database is back at 02:20, but nothing runs the night again by itself: Airflow's next run is the one for 7 November, at 02:00 on the 8th, and it succeeds, as do the ones after it.\n\nThis is a good property. Nights are independent, each reading its own day, so one bad night does not block the others. But it leaves a **hole**: the warehouse has no partition for 6 November.",
+        "facts": [
+          ["2026-11-06", "failed"],
+          ["2026-11-07, 2026-11-08", "success"],
+          ["Partition 2026-11-06", "missing"]
+        ],
+        "callouts": { "sched": "6 Nov failed; 7 and 8 Nov fine", "wh": "no partition for 2026-11-06" },
+        "packets": [
+          { "path": ["sched", "pg"], "label": "extract 2026-11-07", "kind": "request", "info": "The next night runs normally." },
+          { "path": ["w1", "wh"], "label": "totals 2026-11-07", "kind": "request", "info": "Its partition is loaded." }
+        ],
+        "artefact": {
+          "title": "airflow dags list-runs -d nightly_sales",
+          "text": "run_id                                | state\n======================================+========\nscheduled__2026-11-08T02:00:00+00:00 | success\nscheduled__2026-11-07T02:00:00+00:00 | success\nscheduled__2026-11-06T02:00:00+00:00 | failed\nscheduled__2026-11-05T02:00:00+00:00 | success"
+        }
+      },
+      {
+        "title": "A hole in the report",
+        "subtitle": "No error on the dashboard: just a day that looks like no sales",
+        "focus": ["wh", "dash"],
+        "text": "The dashboard does not show an error. It shows Thursday with zero sales, which a buyer might believe. A missing partition looks like a quiet day.\n\nThat is why the pipeline should watch **completeness**, not only success: one partition per day, with a row count near the usual. Facebook's warehouse paper describes the same need: tracking when each data set was published so that its readers can be warned when it is late.",
+        "facts": [
+          ["Days in the last 7", "6 of 7"],
+          ["Shown for 2026-11-06", "0.00, no error"],
+          ["Check to add", "one partition per day"]
+        ],
+        "callouts": { "dash": "Thursday: 0.00, looks like a quiet day" },
+        "badges": { "wh": "6 of 7 days" },
+        "packets": [
+          { "path": ["dash", "wh"], "label": "SELECT ... last 7 days", "kind": "request", "info": "The usual morning query." },
+          { "path": ["wh", "dash"], "label": "6 days of data", "kind": "response", "info": "Nothing for 6 November, and nothing says so." }
+        ],
+        "artefact": {
+          "title": "clickhouse-client: which days are there?",
+          "text": "SELECT day, count() FROM analytics.sales\nWHERE day >= '2026-11-04' GROUP BY day ORDER BY day\n\n2026-11-04   29871204\n2026-11-05   30112877\n2026-11-07   30420118\n2026-11-08   29988340"
+        }
+      },
+      {
+        "title": "The unsafe re-run: INSERT twice",
+        "subtitle": "If the load appends, running a night again counts it twice",
+        "focus": ["w1", "w2", "wh"],
+        "text": "Suppose the load were a plain `INSERT INTO analytics.sales`. Re-running the 6th would be fine once. But re-runs happen more than once: a backfill over a range that includes good nights, a task retried after it had already written half its rows, a colleague clearing the run again to be sure.\n\nEach time, the day's rows are appended once more, and the report quietly shows double or triple sales. A step that is safe to run twice is called **idempotent**, and a batch pipeline must be built from such steps, because it will be re-run.",
+        "facts": [
+          ["Load as INSERT INTO", "each run adds the day again"],
+          ["Ran twice", "2026-11-05 shows 60 million rows"],
+          ["Why it happens", "retries, backfills, clears"]
+        ],
+        "callouts": { "wh": "INSERT INTO: the 5th is now there twice" },
+        "badges": { "wh": "2026-11-05: 2x rows" },
+        "packets": [
+          { "path": ["w1", "wh"], "label": "INSERT 2026-11-05", "kind": "request", "info": "A backfill over 5 to 6 November inserts the 5th again." },
+          { "path": ["w2", "wh"], "label": "INSERT 2026-11-05", "kind": "error", "info": "The rows are appended: the 5th is now counted twice." }
+        ],
+        "artefact": {
+          "title": "What an appending load does on a re-run",
+          "text": "SELECT day, count() FROM analytics.sales\nWHERE day = '2026-11-05' GROUP BY day\n\n2026-11-05   60225754      -- 30112877 twice"
+        }
+      },
+      {
+        "title": "The safe re-run: replace the partition",
+        "subtitle": "Same date in, same partition out, however often it runs",
+        "focus": ["wh"],
+        "text": "This pipeline's load writes to a staging table and then runs `REPLACE PARTITION` for its own date. Running it once or five times leaves exactly one copy of the day. The extract does the same in the lake: it overwrites the folder `dt=2026-11-06/`.\n\nThe rule is simple: every step writes only the slice for its own date, and **replaces** that slice whole. Then a re-run, a retry or a backfill can never double anything, and nobody has to check which nights were already done before running a range.",
+        "facts": [
+          ["Lake", "overwrite dt=2026-11-06/"],
+          ["Warehouse", "REPLACE PARTITION '2026-11-06'"],
+          ["Ran twice", "30 million rows, once"]
+        ],
+        "callouts": { "wh": "one copy of each day, however many runs" },
+        "packets": [
+          { "path": ["w3", "wh"], "label": "REPLACE 2026-11-05", "kind": "request", "info": "Re-running a good night swaps in the same rows: nothing changes." }
+        ],
+        "artefact": {
+          "title": "sql/replace_partition.sql",
+          "text": "-- {{ ds }} is the run's date, e.g. 2026-11-06\nTRUNCATE TABLE analytics.sales_staging;\nINSERT INTO analytics.sales_staging SELECT ... ;\nALTER TABLE analytics.sales\n    REPLACE PARTITION '{{ ds }}' FROM analytics.sales_staging;"
+        }
+      },
+      {
+        "title": "Backfill: fill the hole",
+        "subtitle": "One command runs the failed night again for its own date",
+        "text": "With the database back, one command runs the DAG again for the missing date. Airflow creates a **backfill** run for 6 November, which extracts that day, runs the Spark job on it and replaces its partition. Within twenty minutes the report shows Thursday's real sales.\n\nBecause every step is idempotent, the range can be generous: `--rerun-failed-tasks` over the whole month re-runs only what failed, and even re-running a good night would change nothing. The same command is how a fixed bug in the transform is applied to past nights.",
+        "facts": [
+          ["Command", "airflow dags backfill"],
+          ["Runs", "the failed night only"],
+          ["Report", "complete again, 7 of 7 days"]
+        ],
+        "callouts": { "sched": "backfill__2026-11-06", "dash": "Thursday shows its real sales" },
+        "packets": [
+          { "path": ["sched", "pg"], "label": "extract 2026-11-06", "kind": "retry", "info": "The backfill's extract, for the missed date." },
+          { "path": ["pg", "lake"], "label": "dt=2026-11-06", "kind": "internal", "info": "The day's files land in their own folder." },
+          { "path": ["w2", "wh"], "label": "REPLACE 2026-11-06", "kind": "request", "info": "The hole is filled." },
+          { "path": ["wh", "dash"], "label": "7 of 7 days", "kind": "response", "info": "The report is complete again." }
+        ],
+        "artefact": {
+          "title": "airflow dags backfill",
+          "text": "$ airflow dags backfill nightly_sales -s 2026-11-01 -e 2026-11-08 \\\n    --rerun-failed-tasks\nINFO - Creating DagRun backfill__2026-11-06T02:00:00+00:00\nINFO - [backfill progress] | finished run 1 of 1 | tasks waiting: 0\n       | succeeded: 4 | running: 0 | failed: 0\nINFO - Backfill done for DAG <DAG: nightly_sales>. Exiting."
+        }
+      }
+    ]
+  },
+  {
+    "id": "hot-key-night",
+    "title": "Black Friday: one hot product holds up the night",
+    "summary": "A kettle on sale is 70% of the night's order lines. One reduce task gets all of it, and neither more workers nor speculative copies help, until the key is salted.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "On Black Friday the shop sells a kettle at half price, and it outsells everything else together: 70% of the night's 30 million order lines are product 4417.\n\nThe nightly job, which usually takes 12 minutes, takes 19. You will see where the time goes, why the usual fixes for a slow job do nothing here, and what salting the key costs on every other night.",
+      "facts": [
+        ["Hot key", "product 4417, a kettle"],
+        ["Share of lines", "70%"],
+        ["Job duration", "12 min usually, 19 min that night"],
+        ["Fix", "salting the key, 8 ways"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The map stage is normal",
+        "subtitle": "12 pieces of equal size: map tasks do not care about keys",
+        "show": ["sched", "lake", "w1", "w2", "w3", "w4"],
+        "focus": ["lake", "w1", "w2", "w3", "w4"],
+        "text": "The files are cut by size, not by key, so the 12 map tasks are as even as ever: 2.4 minutes each, three rounds, 7.2 minutes. Each map task reads its piece and writes its lines, keyed by product id, into 8 shares by a hash of the key.\n\nThe trouble is already written to disk. In every map task's output, share 3 holds about 70% of the lines, because that is where `hash(4417) % 8` sends the kettle.",
+        "facts": [
+          ["Map stage", "7.2 minutes, as usual"],
+          ["Share 3 of each output", "about 70% of its lines"],
+          ["hash(4417) % 8", "3"]
+        ],
+        "callouts": { "w1": "share 3: 70% of this map output" },
+        "packets": [
+          { "path": ["lake", "w1"], "label": "piece 0, 5 GB", "kind": "internal", "info": "A map task reads its piece as usual." },
+          { "path": ["lake", "w3"], "label": "piece 2, 5 GB", "kind": "internal", "info": "Every piece is full of kettles." }
+        ],
+        "artefact": {
+          "title": "Spark UI, stage 0 summary",
+          "text": "Metric           Min       Median    Max\nDuration         2.4 min   2.4 min   2.4 min\nShuffle Write    410 MB    412 MB    415 MB"
+        }
+      },
+      {
+        "title": "One reduce task gets the kettle",
+        "subtitle": "21 million lines to one task, 1.3 million to each other",
+        "show": ["wh"],
+        "focus": ["w1", "w2", "w3", "w4"],
+        "text": "Reduce task 3 fetches share 3 from every worker: 21 million lines. The other seven get about 1.3 million each and finish in under a minute. Their workers then sit idle while task 3 runs for 11 minutes.\n\nThis is **data skew**. The work was split evenly by size in the map stage and unevenly by key in the reduce stage, because a key must go to exactly one reduce task. The job ends at 19 minutes, and the Spark UI shows the signature: a maximum task time far above the median.",
+        "facts": [
+          ["Reduce task 3", "21 million lines, 11.2 minutes"],
+          ["The other 7", "about 1.3 million, 0.7 minutes"],
+          ["Job duration", "19 minutes"]
+        ],
+        "callouts": { "w4": "reduce 3: the whole kettle, 11 min" },
+        "badges": { "w1": "idle", "w2": "idle", "w3": "idle", "w4": "reduce 3" },
+        "packets": [
+          { "path": ["w1", "w2", "w3", "w4"], "label": "share 3: kettles", "kind": "internal", "info": "Every worker's share 3 goes to reduce task 3." },
+          { "path": ["w3", "w4"], "label": "share 3: kettles", "kind": "internal", "info": "Most of the night's data lands on one worker." }
+        ],
+        "artefact": {
+          "title": "Spark UI, stage 1 summary",
+          "text": "Metric           Min       Median    Max\nDuration         0.7 min   0.7 min   11.2 min\nShuffle Read     105 MB    106 MB    2.9 GB"
+        }
+      },
+      {
+        "title": "More workers, or copies, do not help",
+        "subtitle": "The slow part is one key, and a key cannot be split by adding machines",
+        "focus": ["sched", "w1", "w2", "w3", "w4"],
+        "text": "The usual fixes for a slow job do nothing. Doubling the workers makes the small reduce tasks finish sooner, but task 3 still has 21 million lines and one worker. Turning on **speculative execution** starts a copy of task 3 on another worker, which fetches the same 21 million lines and is exactly as slow, while using a second machine.\n\nSpeculation fixes slow machines. Skew is slow data. To spread the kettle, the key itself must change.",
+        "facts": [
+          ["8 workers instead of 4", "job about the same"],
+          ["Speculative copy of task 3", "also 11.2 minutes"],
+          ["What must change", "the key"]
+        ],
+        "callouts": { "sched": "copy of task 3: just as slow", "w4": "original: still 11 min" },
+        "packets": [
+          { "path": ["sched", "w1"], "label": "reduce 3, copy", "kind": "retry", "info": "A speculative copy starts on worker 1." },
+          { "path": ["w2", "w1"], "label": "share 3 again", "kind": "internal", "info": "It fetches the same 21 million lines, and is just as slow." }
+        ],
+        "artefact": {
+          "title": "Spark driver log",
+          "text": "WARN TaskSetManager: Marking task 3 in stage 1.0 (on 10.0.3.14)\n     as speculatable because it ran more than 63000 ms\nINFO TaskSetManager: Launching speculative task 3.1 in stage 1.0\n     on 10.0.3.11\nINFO TaskSetManager: Killing attempt 1 for task 3.1 in stage 1.0\n     on 10.0.3.11 as the attempt 0 succeeded on 10.0.3.14"
+        }
+      },
+      {
+        "title": "Salt the key",
+        "subtitle": "product 4417 becomes eight keys, 4417#0 to 4417#7",
+        "focus": ["w1", "w2", "w3", "w4"],
+        "text": "Salting adds a random number from 0 to 7 to every order line, and joins on (product_id, salt) instead of product_id. The kettle is now eight keys that hash to eight different reduce tasks.\n\nFor the join to still work, the small side must match: every product row is copied eight times, once with each salt. A kettle line salted 5 meets the kettle's row salted 5, exactly once, so every total comes out the same as before.",
+        "facts": [
+          ["Salts", "8, one per reduce task"],
+          ["Lines per reduce task", "about 3.75 million each"],
+          ["Product rows", "copied 8 times"]
+        ],
+        "callouts": { "w2": "4417#2: an eighth of the kettle" },
+        "badges": { "w1": "4417#0", "w2": "4417#2", "w3": "4417#5", "w4": "4417#7" },
+        "packets": [
+          { "path": ["w1", "w2"], "label": "4417, salt 2", "kind": "internal", "info": "Kettle lines salted 2 go to one task." },
+          { "path": ["w1", "w2", "w3", "w4"], "label": "4417, salt 7", "kind": "internal", "info": "Lines salted 7 go to another." }
+        ],
+        "artefact": {
+          "title": "daily_sales.py, salted",
+          "text": "lines = lines.withColumn(\"salt\", (F.rand(seed=7) * 8).cast(\"int\"))\nsalts = spark.range(8).withColumnRenamed(\"id\", \"salt\")\nproducts = products.crossJoin(salts)\njoined = lines.join(products, [\"product_id\", \"salt\"])"
+        }
+      },
+      {
+        "title": "13 minutes, and the price",
+        "subtitle": "Faster on Black Friday, a little slower on every other night",
+        "text": "With the kettle spread over all 8 reduce tasks, every worker stays busy and the job takes about 13 minutes instead of 19.\n\nIt is not free. The product table is 8 times bigger and there is one more small step, so on an ordinary night with even keys the salted job takes 13 minutes instead of 12. Teams salt the keys they know are hot, or let the engine find skew: Spark's adaptive execution splits skewed join partitions by itself, and Hive's `hive.groupby.skewindata` does a two-step aggregation for a skewed group-by.",
+        "facts": [
+          ["Black Friday", "19 min to 13 min"],
+          ["Ordinary night", "12 min to 13 min"],
+          ["Built-in", "spark.sql.adaptive.skewJoin.enabled"]
+        ],
+        "callouts": { "sched": "job: 13 minutes", "wh": "same totals as before" },
+        "packets": [
+          { "path": ["w1", "wh"], "label": "Kitchen 2,184,630.55", "kind": "request", "info": "The same totals as the unsalted job." },
+          { "path": ["w4", "wh"], "label": "Garden 171,912.35", "kind": "request", "info": "Every reduce task finished at about the same time." }
+        ],
+        "artefact": {
+          "title": "Spark UI, stage 1 summary, salted",
+          "text": "Metric           Min       Median    Max\nDuration         2.2 min   2.3 min   2.4 min\nShuffle Read     402 MB    410 MB    421 MB"
+        }
+      }
+    ]
+  }
+]

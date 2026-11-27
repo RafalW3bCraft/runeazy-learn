@@ -1,0 +1,1421 @@
+[
+  {
+    "id": "cache-aside",
+    "part": "app",
+    "title": "The app server: read through the cache",
+    "summary": "The code in the app that asks the cache first, goes to the database on a miss, and keeps the cache fresh.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in getProduct"
+      },
+      {
+        "id": "redis",
+        "kind": "table",
+        "label": "Redis: what the cache holds",
+        "cols": [
+          "key",
+          "value"
+        ]
+      },
+      {
+        "id": "db",
+        "kind": "table",
+        "label": "PostgreSQL: products table",
+        "cols": [
+          "id",
+          "row"
+        ]
+      }
+    ],
+    "code": {
+      "title": "product.ts",
+      "lang": "ts",
+      "text": "async function getProduct(id) {\n  const key = `product:${id}`\n  const hit = await redis.get(key)\n  if (hit) return JSON.parse(hit)   // hit: done\n\n  const row = await db.query(\n    'SELECT * FROM products WHERE id = $1', [id])\n  await redis.set(key, JSON.stringify(row), 'EX', 300)\n  return row                        // miss: slower\n}\n\nasync function updateProduct(id, fields) {\n  await db.update('products', id, fields)\n  await redis.del(`product:${id}`)  // next read refills it\n}"
+    },
+    "real": {
+      "label": "Redis docs: the SET command",
+      "url": "https://redis.io/docs/latest/commands/set/",
+      "text": "SET with the EX option stores a key that Redis deletes by itself after that many seconds."
+    },
+    "steps": [
+      {
+        "title": "A request for product 42",
+        "text": "A shopper opens product 42. The app calls `getProduct(42)`. The cache holds product 7 only.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "42"
+            }
+          ],
+          "redis": [
+            {
+              "id": "r7",
+              "text": "product:7",
+              "sub": "{\"name\":\"Mug\"}"
+            }
+          ],
+          "db": [
+            {
+              "id": "d7",
+              "text": "7",
+              "sub": "Mug, $9"
+            },
+            {
+              "id": "d42",
+              "text": "42",
+              "sub": "Desk lamp, $25"
+            }
+          ]
+        },
+        "hi": [
+          "v-id"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Make the cache key",
+        "text": "Every product gets one key in the cache, made the same way each time: `product:` and the id.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "42"
+            },
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "product:42"
+            }
+          ]
+        },
+        "hi": [
+          "v-key"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Ask the cache first",
+        "text": "The app sends `GET product:42` to Redis. The key is not there, so Redis answers nil. That is a **miss**.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "42"
+            },
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "product:42"
+            },
+            {
+              "id": "v-hit",
+              "text": "hit",
+              "sub": "nil"
+            }
+          ]
+        },
+        "bad": [
+          "v-hit"
+        ],
+        "line": 3,
+        "flow": [
+          {
+            "from": "vars",
+            "to": "redis",
+            "label": "GET product:42",
+            "kind": "ask"
+          },
+          {
+            "from": "redis",
+            "to": "vars",
+            "label": "nil",
+            "kind": "answer"
+          }
+        ]
+      },
+      {
+        "title": "Miss: read the database",
+        "text": "On a miss the app does the slow work it would have done with no cache: one query to PostgreSQL.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "42"
+            },
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "product:42"
+            },
+            {
+              "id": "v-hit",
+              "text": "hit",
+              "sub": "nil"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "Desk lamp, $25"
+            }
+          ]
+        },
+        "hi": [
+          "d42",
+          "v-row"
+        ],
+        "line": [
+          6,
+          7
+        ],
+        "flow": [
+          {
+            "from": "vars",
+            "to": "db",
+            "label": "SELECT id = 42",
+            "kind": "ask"
+          },
+          {
+            "from": "db",
+            "to": "vars",
+            "label": "Desk lamp, $25",
+            "kind": "answer"
+          }
+        ]
+      },
+      {
+        "title": "Fill the cache, with an expiry",
+        "text": "The app copies the row into Redis. `EX 300` tells Redis to delete it by itself after 300 seconds, so a stale copy cannot live for ever.",
+        "set": {
+          "redis": [
+            {
+              "id": "r7",
+              "text": "product:7",
+              "sub": "{\"name\":\"Mug\"}"
+            },
+            {
+              "id": "r42",
+              "text": "product:42",
+              "sub": "{\"name\":\"Desk lamp\"} ttl 300"
+            }
+          ]
+        },
+        "hi": [
+          "r42"
+        ],
+        "line": 8,
+        "flow": [
+          {
+            "from": "vars",
+            "to": "redis",
+            "label": "SET product:42 EX 300",
+            "kind": "ask"
+          }
+        ]
+      },
+      {
+        "title": "Answer the shopper",
+        "text": "The row goes back to the shopper. This first visit was slow: one trip to the cache and one to the database.",
+        "hi": [
+          "v-row"
+        ],
+        "line": 9
+      },
+      {
+        "title": "The next request is a hit",
+        "text": "Another shopper opens product 42. `GET product:42` finds the copy, and the app answers straight away. The database is not asked.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "42"
+            },
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "product:42"
+            },
+            {
+              "id": "v-hit",
+              "text": "hit",
+              "sub": "{\"name\":\"Desk lamp\"}"
+            }
+          ]
+        },
+        "hi": [
+          "r42",
+          "v-hit"
+        ],
+        "line": [
+          3,
+          4
+        ],
+        "flow": [
+          {
+            "from": "vars",
+            "to": "redis",
+            "label": "GET product:42",
+            "kind": "ask"
+          },
+          {
+            "from": "redis",
+            "to": "vars",
+            "label": "{\"name\":\"Desk lamp\"}",
+            "kind": "answer"
+          }
+        ]
+      },
+      {
+        "title": "A change deletes the copy",
+        "text": "The price changes to $22. The app writes the database, then deletes the key. The next read misses and refills the cache with the new price.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "42"
+            }
+          ],
+          "db": [
+            {
+              "id": "d7",
+              "text": "7",
+              "sub": "Mug, $9"
+            },
+            {
+              "id": "d42",
+              "text": "42",
+              "sub": "Desk lamp, $22"
+            }
+          ],
+          "redis": [
+            {
+              "id": "r7",
+              "text": "product:7",
+              "sub": "{\"name\":\"Mug\"}"
+            }
+          ]
+        },
+        "hi": [
+          "d42"
+        ],
+        "line": [
+          13,
+          14
+        ],
+        "flow": [
+          {
+            "from": "vars",
+            "to": "db",
+            "label": "UPDATE id = 42",
+            "kind": "ask"
+          },
+          {
+            "from": "vars",
+            "to": "redis",
+            "label": "DEL product:42",
+            "kind": "ask"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-lru",
+    "part": "cache",
+    "title": "Build it: an exact LRU cache",
+    "summary": "The classic interview answer: a hash map to find a key, and a linked list to keep keys in the order they were used.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "map",
+        "kind": "table",
+        "label": "Hash map: key to list node",
+        "cols": [
+          "key",
+          "value"
+        ]
+      },
+      {
+        "id": "list",
+        "kind": "list",
+        "label": "Doubly linked list: order of use",
+        "ends": [
+          "most recent",
+          "least recent"
+        ],
+        "arrows": "both"
+      },
+      {
+        "id": "size",
+        "kind": "meter",
+        "label": "Entries",
+        "max": 3
+      }
+    ],
+    "code": {
+      "title": "lru.ts",
+      "lang": "ts",
+      "text": "class LRUCache {\n  map = new Map<string, Node>()\n  list = new DoublyLinkedList()  // front: most recent\n  constructor(private capacity: number) {}\n\n  get(key: string) {\n    const node = this.map.get(key)\n    if (!node) return undefined\n    this.list.moveToFront(node)    // used just now\n    return node.value\n  }\n\n  put(key: string, value: string) {\n    let node = this.map.get(key)\n    if (node) {                      // already there\n      node.value = value\n      this.list.moveToFront(node)\n      return\n    }\n    if (this.map.size === this.capacity) {\n      const old = this.list.popBack() // least recent\n      this.map.delete(old.key)\n    }\n    node = this.list.pushFront(key, value)\n    this.map.set(key, node)\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "An empty cache for 3 entries",
+        "text": "Two structures work together. The map finds a key in one step. The list keeps every key in the order it was last used.",
+        "set": {
+          "map": [],
+          "list": [],
+          "size": 0
+        },
+        "line": [
+          1,
+          4
+        ]
+      },
+      {
+        "title": "Put a, b and c",
+        "text": "Each `put` adds a node at the front of the list and points the map at it. The newest key is always at the front.",
+        "set": {
+          "map": [
+            {
+              "id": "a",
+              "text": "a",
+              "sub": "node a"
+            },
+            {
+              "id": "b",
+              "text": "b",
+              "sub": "node b"
+            },
+            {
+              "id": "c",
+              "text": "c",
+              "sub": "node c"
+            }
+          ],
+          "list": [
+            {
+              "id": "c",
+              "text": "c",
+              "sub": "3"
+            },
+            {
+              "id": "b",
+              "text": "b",
+              "sub": "2"
+            },
+            {
+              "id": "a",
+              "text": "a",
+              "sub": "1"
+            }
+          ],
+          "size": 3
+        },
+        "hi": [
+          "c"
+        ],
+        "line": [
+          24,
+          25
+        ]
+      },
+      {
+        "title": "Get a: find it in the map",
+        "text": "`get('a')` looks in the map and finds a's node at once. No walk through the list is needed.",
+        "hi": [
+          "a"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Move a to the front",
+        "text": "a was just used, so its node is unhooked and put back at the front. With links both ways, that is a few pointer changes, whatever the size.",
+        "set": {
+          "list": [
+            {
+              "id": "a",
+              "text": "a",
+              "sub": "1"
+            },
+            {
+              "id": "c",
+              "text": "c",
+              "sub": "3"
+            },
+            {
+              "id": "b",
+              "text": "b",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "a"
+        ],
+        "line": 9
+      },
+      {
+        "title": "Put d: the cache is full",
+        "text": "3 of 3 entries are used. Something must go. The least recently used key is always the last node: b.",
+        "bad": [
+          "b"
+        ],
+        "line": 20
+      },
+      {
+        "title": "Drop b from both",
+        "text": "`popBack()` removes the last node, and its key is deleted from the map too. The two structures must always agree.",
+        "set": {
+          "map": [
+            {
+              "id": "a",
+              "text": "a",
+              "sub": "node a"
+            },
+            {
+              "id": "c",
+              "text": "c",
+              "sub": "node c"
+            }
+          ],
+          "list": [
+            {
+              "id": "a",
+              "text": "a",
+              "sub": "1"
+            },
+            {
+              "id": "c",
+              "text": "c",
+              "sub": "3"
+            }
+          ],
+          "size": 2
+        },
+        "line": [
+          21,
+          22
+        ]
+      },
+      {
+        "title": "Add d at the front",
+        "text": "d goes in like any new key: a node at the front, and a map entry pointing to it.",
+        "set": {
+          "map": [
+            {
+              "id": "a",
+              "text": "a",
+              "sub": "node a"
+            },
+            {
+              "id": "c",
+              "text": "c",
+              "sub": "node c"
+            },
+            {
+              "id": "d",
+              "text": "d",
+              "sub": "node d"
+            }
+          ],
+          "list": [
+            {
+              "id": "d",
+              "text": "d",
+              "sub": "4"
+            },
+            {
+              "id": "a",
+              "text": "a",
+              "sub": "1"
+            },
+            {
+              "id": "c",
+              "text": "c",
+              "sub": "3"
+            }
+          ],
+          "size": 3
+        },
+        "hi": [
+          "d"
+        ],
+        "line": [
+          24,
+          25
+        ]
+      },
+      {
+        "title": "Why it needs both",
+        "text": "The map alone cannot tell which key is oldest. The list alone needs a slow walk to find a key. Together, `get` and `put` each take the same few steps however big the cache is: O(1).",
+        "hi": [
+          "a",
+          "c",
+          "d"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-write-back",
+    "part": "app",
+    "title": "Build it: write-through and write-back",
+    "summary": "Write-through saves to the database before it answers; write-back answers from the cache and saves later, so a crash loses whatever was still waiting.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "cache",
+        "kind": "table",
+        "label": "Redis: values",
+        "cols": [
+          "key",
+          "value"
+        ]
+      },
+      {
+        "id": "dirty",
+        "kind": "list",
+        "label": "Redis set dirty: keys not saved yet"
+      },
+      {
+        "id": "db",
+        "kind": "table",
+        "label": "PostgreSQL: what is on disk",
+        "cols": [
+          "key",
+          "value"
+        ]
+      },
+      {
+        "id": "unsaved",
+        "kind": "meter",
+        "label": "Changes the database has not seen",
+        "max": 250
+      }
+    ],
+    "code": {
+      "title": "save.ts",
+      "lang": "ts",
+      "text": "// write-through: database first, then the cache\nasync function saveThrough(key, value) {\n  await db.save(key, value)          // wait for the disk\n  await redis.set(key, value)\n}                                    // both agree: answer\n\n// write-back: cache now, database later\nasync function saveBack(key, value) {\n  await redis.set(key, value)\n  await redis.sadd('dirty', key)     // mark: not saved yet\n}                                    // answer: nothing on disk\n\nsetInterval(async () => {            // the flush, every 5 s\n  const keys = await redis.spop('dirty', 100)\n  for (const key of keys ?? []) {\n    try {\n      await db.save(key, await redis.get(key)) // newest value\n    } catch {\n      await redis.sadd('dirty', key) // try again next time\n    }\n  }\n}, 5000)"
+    },
+    "steps": [
+      {
+        "title": "Write-through: the database first",
+        "text": "The shop admin sets product 42's price to $22. `saveThrough` writes PostgreSQL first and waits until the row is on disk. That takes a few milliseconds.",
+        "set": {
+          "cache": [],
+          "dirty": [],
+          "db": [
+            {
+              "id": "p42",
+              "text": "product:42",
+              "sub": "$22"
+            }
+          ],
+          "unsaved": 0
+        },
+        "hi": [
+          "p42"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Then the cache, then the answer",
+        "text": "Now the same value goes into Redis, and only then does the admin see \"saved\". The two stores agree before anyone is told. The price of that safety: every write waits for the disk.",
+        "set": {
+          "cache": [
+            {
+              "id": "p42",
+              "text": "product:42",
+              "sub": "$22"
+            }
+          ]
+        },
+        "hi": [
+          "p42"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "Write-back: answer from the cache",
+        "text": "A shopper opens product 42 and its view counter goes up. `saveBack` writes Redis and adds the key to a set called `dirty`. The app answers in under a millisecond. PostgreSQL has heard nothing.",
+        "set": {
+          "cache": [
+            {
+              "id": "p42",
+              "text": "product:42",
+              "sub": "$22"
+            },
+            {
+              "id": "v42",
+              "text": "views:42",
+              "sub": "1"
+            }
+          ],
+          "dirty": [
+            {
+              "id": "v42",
+              "text": "views:42"
+            }
+          ],
+          "unsaved": 1
+        },
+        "hi": [
+          "v42"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "200 more views, still one mark",
+        "text": "The page is popular: 200 more views in 4 seconds. Each one overwrites the value in Redis. A set holds a key once, so `dirty` still has one entry, and 201 changes are waiting.",
+        "set": {
+          "cache": [
+            {
+              "id": "p42",
+              "text": "product:42",
+              "sub": "$22"
+            },
+            {
+              "id": "v42",
+              "text": "views:42",
+              "sub": "201"
+            }
+          ],
+          "unsaved": 201
+        },
+        "hi": [
+          "v42"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "Every 5 seconds: take the marks",
+        "text": "The flush runs. `SPOP dirty 100` removes up to 100 keys from the set and returns them. A view that arrives from now on marks the key dirty again, so nothing that comes later is missed.",
+        "set": {
+          "dirty": []
+        },
+        "line": 14
+      },
+      {
+        "title": "One database write for 201 changes",
+        "text": "For each key the flush reads the value as it is now, 201, and saves that. PostgreSQL did one write instead of 201. This is where write-back gets its speed, and why it suits counters.",
+        "set": {
+          "db": [
+            {
+              "id": "p42",
+              "text": "product:42",
+              "sub": "$22"
+            },
+            {
+              "id": "v42",
+              "text": "views:42",
+              "sub": "201"
+            }
+          ],
+          "unsaved": 0
+        },
+        "hi": [
+          "v42"
+        ],
+        "line": 17
+      },
+      {
+        "title": "59 more views arrive",
+        "text": "Views keep coming. Three seconds after the flush the counter in Redis reads 260. The database still says 201, and the key is marked dirty again.",
+        "set": {
+          "cache": [
+            {
+              "id": "p42",
+              "text": "product:42",
+              "sub": "$22"
+            },
+            {
+              "id": "v42",
+              "text": "views:42",
+              "sub": "260"
+            }
+          ],
+          "dirty": [
+            {
+              "id": "v42",
+              "text": "views:42"
+            }
+          ],
+          "unsaved": 59
+        },
+        "hi": [
+          "v42"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "Redis crashes and restarts empty",
+        "text": "The Redis process dies. This one keeps nothing on disk, so it comes back with no keys: no values and no `dirty` set. Every shopper got an answer and no error was logged. 59 views now exist nowhere.",
+        "set": {
+          "cache": [],
+          "dirty": []
+        },
+        "hi": [
+          "cache",
+          "dirty"
+        ],
+        "line": 11
+      },
+      {
+        "title": "The price survives, the views do not",
+        "text": "The next reads miss and refill the cache from PostgreSQL. The price is $22, safe, because write-through saved it before answering. The counter restarts from what the database knows: 201, not 260.",
+        "set": {
+          "cache": [
+            {
+              "id": "p42",
+              "text": "product:42",
+              "sub": "$22"
+            },
+            {
+              "id": "v42",
+              "text": "views:42",
+              "sub": "201"
+            }
+          ]
+        },
+        "hi": [
+          "p42",
+          "v42"
+        ]
+      },
+      {
+        "title": "Pick one per kind of data",
+        "text": "Write-back fits data that changes very often and can lose a few seconds: counters, last-seen times. For prices, stock and orders, write the database before you answer. The tank shows what a crash would cost at any moment.",
+        "hi": [
+          "unsaved"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "redis-eviction",
+    "part": "cache",
+    "title": "Inside Redis: making room when memory is full",
+    "summary": "Redis does not keep a list like the one you would write. It samples a few keys and evicts the one idle the longest.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "mem",
+        "kind": "meter",
+        "label": "Memory used (maxmemory 100mb)",
+        "max": 100,
+        "unit": "MB"
+      },
+      {
+        "id": "keys",
+        "kind": "table",
+        "label": "Keys, and seconds since each was last used",
+        "cols": [
+          "key",
+          "idle"
+        ]
+      },
+      {
+        "id": "sample",
+        "kind": "list",
+        "label": "Random sample (maxmemory-samples 5)"
+      },
+      {
+        "id": "pool",
+        "kind": "list",
+        "label": "Eviction pool: best candidates kept, up to 16",
+        "ends": [
+          "idle least",
+          "idle most"
+        ]
+      }
+    ],
+    "code": {
+      "title": "eviction, in short",
+      "lang": "ts",
+      "text": "function beforeWrite() {\n  while (usedMemory() > maxmemory) {\n    const sample = randomKeys(5)  // maxmemory-samples\n    for (const key of sample) {\n      pool.insert(key, idleTime(key)) // sorted, keeps 16\n    }\n    const victim = pool.popMostIdle()\n    deleteKey(victim)\n  }\n  // there is room now: run the write\n}"
+    },
+    "real": {
+      "label": "redis/src/evict.c",
+      "url": "https://github.com/redis/redis/blob/unstable/src/evict.c",
+      "text": "performEvictions() frees memory before a write. evictionPoolPopulate() samples maxmemory-samples keys into a pool of 16 (EVPOOL_SIZE), sorted with the longest idle on the right."
+    },
+    "steps": [
+      {
+        "title": "Memory is full",
+        "text": "This Redis runs with `maxmemory 100mb` and `maxmemory-policy allkeys-lru`. It is at its limit. Each key remembers when it was last used.",
+        "set": {
+          "mem": 100,
+          "keys": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "4 s"
+            },
+            {
+              "id": "k2",
+              "text": "product:42",
+              "sub": "1 s"
+            },
+            {
+              "id": "k3",
+              "text": "cart:ana",
+              "sub": "610 s"
+            },
+            {
+              "id": "k4",
+              "text": "product:13",
+              "sub": "95 s"
+            },
+            {
+              "id": "k5",
+              "text": "session:91",
+              "sub": "2,400 s"
+            },
+            {
+              "id": "k6",
+              "text": "product:88",
+              "sub": "30 s"
+            },
+            {
+              "id": "k7",
+              "text": "cart:li",
+              "sub": "15 s"
+            },
+            {
+              "id": "k8",
+              "text": "session:12",
+              "sub": "300 s"
+            }
+          ],
+          "sample": [],
+          "pool": []
+        },
+        "line": 1
+      },
+      {
+        "title": "A write arrives",
+        "text": "A client sends `SET product:99`. Before running any command that adds data, Redis checks memory. It is over the limit, so it must free some first.",
+        "hi": [
+          "mem"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Pick 5 keys at random",
+        "text": "Finding the true oldest key would mean tracking all of them in order. Redis instead picks a few at random: 5, set by `maxmemory-samples`.",
+        "set": {
+          "sample": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "4 s"
+            },
+            {
+              "id": "k3",
+              "text": "cart:ana",
+              "sub": "610 s"
+            },
+            {
+              "id": "k4",
+              "text": "product:13",
+              "sub": "95 s"
+            },
+            {
+              "id": "k7",
+              "text": "cart:li",
+              "sub": "15 s"
+            },
+            {
+              "id": "k8",
+              "text": "session:12",
+              "sub": "300 s"
+            }
+          ]
+        },
+        "hi": [
+          "k1",
+          "k3",
+          "k4",
+          "k7",
+          "k8"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Rank them in the pool",
+        "text": "Each sampled key goes into the eviction pool, sorted by idle time. The pool keeps up to 16 good candidates between rounds, so a key idle for long is not forgotten.",
+        "set": {
+          "pool": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "4 s"
+            },
+            {
+              "id": "k7",
+              "text": "cart:li",
+              "sub": "15 s"
+            },
+            {
+              "id": "k4",
+              "text": "product:13",
+              "sub": "95 s"
+            },
+            {
+              "id": "k8",
+              "text": "session:12",
+              "sub": "300 s"
+            },
+            {
+              "id": "k3",
+              "text": "cart:ana",
+              "sub": "610 s"
+            }
+          ]
+        },
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "Evict the one idle longest",
+        "text": "The key on the right of the pool has gone unused the longest: `cart:ana`, 610 seconds. It is the one to go.",
+        "bad": [
+          "k3"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Delete it and check again",
+        "text": "Redis deletes the key and frees its memory. Now usage is under the limit, so the loop stops.",
+        "set": {
+          "mem": 97,
+          "keys": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "4 s"
+            },
+            {
+              "id": "k2",
+              "text": "product:42",
+              "sub": "1 s"
+            },
+            {
+              "id": "k4",
+              "text": "product:13",
+              "sub": "95 s"
+            },
+            {
+              "id": "k5",
+              "text": "session:91",
+              "sub": "2,400 s"
+            },
+            {
+              "id": "k6",
+              "text": "product:88",
+              "sub": "30 s"
+            },
+            {
+              "id": "k7",
+              "text": "cart:li",
+              "sub": "15 s"
+            },
+            {
+              "id": "k8",
+              "text": "session:12",
+              "sub": "300 s"
+            }
+          ],
+          "sample": [],
+          "pool": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "4 s"
+            },
+            {
+              "id": "k7",
+              "text": "cart:li",
+              "sub": "15 s"
+            },
+            {
+              "id": "k4",
+              "text": "product:13",
+              "sub": "95 s"
+            },
+            {
+              "id": "k8",
+              "text": "session:12",
+              "sub": "300 s"
+            }
+          ]
+        },
+        "line": 8
+      },
+      {
+        "title": "Run the write",
+        "text": "With room again, Redis runs `SET product:99`. The new key starts with an idle time of 0.",
+        "set": {
+          "mem": 99,
+          "keys": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "4 s"
+            },
+            {
+              "id": "k2",
+              "text": "product:42",
+              "sub": "1 s"
+            },
+            {
+              "id": "k4",
+              "text": "product:13",
+              "sub": "95 s"
+            },
+            {
+              "id": "k5",
+              "text": "session:91",
+              "sub": "2,400 s"
+            },
+            {
+              "id": "k6",
+              "text": "product:88",
+              "sub": "30 s"
+            },
+            {
+              "id": "k7",
+              "text": "cart:li",
+              "sub": "15 s"
+            },
+            {
+              "id": "k8",
+              "text": "session:12",
+              "sub": "300 s"
+            },
+            {
+              "id": "k9",
+              "text": "product:99",
+              "sub": "0 s"
+            }
+          ]
+        },
+        "hi": [
+          "k9"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Close to LRU, for less memory",
+        "text": "`session:91` was idle longest of all, but it was not in the sample, so it stayed. That is the trade: Redis avoids a list through every key, and its docs say 10 samples come very close to true LRU, for a little more CPU.",
+        "hi": [
+          "k5"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "redis-expire",
+    "part": "cache",
+    "title": "Inside Redis: how expired keys really leave",
+    "summary": "Redis sets no timer per key: an expired key is deleted when someone asks for it, or when a background cycle that walks the keys with a TTL comes across it.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "keys",
+        "kind": "table",
+        "label": "Keyspace: every key",
+        "cols": [
+          "key",
+          "value"
+        ]
+      },
+      {
+        "id": "expires",
+        "kind": "table",
+        "label": "expires: keys with a TTL, and when it ends",
+        "cols": [
+          "key",
+          "ends at"
+        ]
+      },
+      {
+        "id": "scan",
+        "kind": "list",
+        "label": "Active cycle: keys checked this round"
+      },
+      {
+        "id": "mem",
+        "kind": "meter",
+        "label": "Memory used",
+        "max": 100,
+        "unit": "MB"
+      }
+    ],
+    "code": {
+      "title": "expiry, in short",
+      "lang": "ts",
+      "text": "// 1. lazy: on every lookup of a key\nfunction lookupKey(key) {\n  const kv = db.keys.get(key)\n  if (kv && expireIfNeeded(kv)) return null\n  return kv\n}\n\nfunction expireIfNeeded(kv) {\n  if (kv.expire === -1 || now() <= kv.expire) return false\n  deleteExpiredKeyAndPropagate(kv)  // DEL goes to replicas\n  return true\n}\n\n// 2. active: in the background, hz times a second\nfunction activeExpireCycle() {\n  const start = now()\n  let repeat\n  do {\n    let sampled = 0, expired = 0\n    while (sampled < 20 && !scanDone()) { // keys per loop\n      const kv = db.expires.scanNext()    // from the cursor\n      sampled++\n      if (now() > kv.expire) {\n        deleteExpiredKeyAndPropagate(kv)\n        expired++\n      }\n    }\n    repeat = !scanDone() && expired * 100 / sampled > 10\n    if (now() - start > timeLimit) break  // 25% of a period\n  } while (repeat)\n}"
+    },
+    "real": {
+      "label": "redis/src/expire.c",
+      "url": "https://github.com/redis/redis/blob/unstable/src/expire.c",
+      "text": "activeExpireCycle() scans db->expires from a saved cursor, 20 keys per loop, and repeats while more than 10% of them had expired, within 25% of each hz period. The lazy check is expireIfNeeded() in db.c."
+    },
+    "steps": [
+      {
+        "title": "A key with a TTL is listed twice",
+        "text": "Every key is in the main table. A key that has a TTL is also listed in `expires`, with the exact time it ends. `config:shop` has no TTL, so it is only in the first.",
+        "set": {
+          "keys": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "Mug"
+            },
+            {
+              "id": "k2",
+              "text": "product:42",
+              "sub": "Desk lamp"
+            },
+            {
+              "id": "k3",
+              "text": "session:91",
+              "sub": "ana"
+            },
+            {
+              "id": "k5",
+              "text": "session:12",
+              "sub": "li"
+            },
+            {
+              "id": "k7",
+              "text": "config:shop",
+              "sub": "open"
+            }
+          ],
+          "expires": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "12:09:10"
+            },
+            {
+              "id": "k2",
+              "text": "product:42",
+              "sub": "12:04:00"
+            },
+            {
+              "id": "k3",
+              "text": "session:91",
+              "sub": "12:01:30"
+            },
+            {
+              "id": "k5",
+              "text": "session:12",
+              "sub": "12:03:15"
+            }
+          ],
+          "scan": [],
+          "mem": 80
+        },
+        "hi": [
+          "k7"
+        ]
+      },
+      {
+        "title": "12:05:00: three keys are past their time",
+        "text": "It is 12:05:00. `product:42`, `session:91` and `session:12` have expired. Nothing happened at that moment: Redis sets no timer per key. All three still sit in memory.",
+        "bad": [
+          "k2",
+          "k3",
+          "k5"
+        ]
+      },
+      {
+        "title": "A read finds one: the lazy way",
+        "text": "A client sends `GET product:42`. Every lookup checks the key's time first. It is past, so Redis deletes the key on the spot and answers nil, as if it had never been there.",
+        "set": {
+          "keys": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "Mug"
+            },
+            {
+              "id": "k3",
+              "text": "session:91",
+              "sub": "ana"
+            },
+            {
+              "id": "k5",
+              "text": "session:12",
+              "sub": "li"
+            },
+            {
+              "id": "k7",
+              "text": "config:shop",
+              "sub": "open"
+            }
+          ],
+          "expires": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "12:09:10"
+            },
+            {
+              "id": "k3",
+              "text": "session:91",
+              "sub": "12:01:30"
+            },
+            {
+              "id": "k5",
+              "text": "session:12",
+              "sub": "12:03:15"
+            }
+          ],
+          "mem": 79
+        },
+        "line": [
+          8,
+          11
+        ]
+      },
+      {
+        "title": "Keys that nobody reads again",
+        "text": "`session:91` belongs to a customer who left. No one will ever ask for it, so the lazy way would keep it for ever. Redis also has to go looking, and it does: 10 times a second by default (`hz 10`).",
+        "hi": [
+          "k3",
+          "k5"
+        ],
+        "line": 15
+      },
+      {
+        "title": "The active cycle walks only expires",
+        "text": "The cycle never looks through all keys. It walks `expires`, starting where it stopped last time, and checks up to 20 keys per round. This Redis has only 3 keys with a TTL left, so one round sees them all.",
+        "set": {
+          "scan": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "12:09:10"
+            },
+            {
+              "id": "k3",
+              "text": "session:91",
+              "sub": "12:01:30"
+            },
+            {
+              "id": "k5",
+              "text": "session:12",
+              "sub": "12:03:15"
+            }
+          ]
+        },
+        "hi": [
+          "k1",
+          "k3",
+          "k5"
+        ],
+        "line": [
+          20,
+          22
+        ]
+      },
+      {
+        "title": "Compare each with the clock",
+        "text": "For each key the test is the same as on a read: is now past its time? `session:91` and `session:12` fail it. `product:7` has four minutes left.",
+        "bad": [
+          "k3",
+          "k5"
+        ],
+        "line": 23
+      },
+      {
+        "title": "Delete them, and tell the replicas",
+        "text": "Both keys are deleted and their memory is freed. For each one Redis also sends a `DEL` to its replicas and its append-only file, so every copy drops the key at the same point.",
+        "set": {
+          "keys": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "Mug"
+            },
+            {
+              "id": "k7",
+              "text": "config:shop",
+              "sub": "open"
+            }
+          ],
+          "expires": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "12:09:10"
+            }
+          ],
+          "scan": [
+            {
+              "id": "k1",
+              "text": "product:7",
+              "sub": "12:09:10"
+            }
+          ],
+          "mem": 77
+        },
+        "line": [
+          24,
+          25
+        ]
+      },
+      {
+        "title": "More than 10% expired? Go again",
+        "text": "2 of the 3 checked keys were dead: 67%. Over 10%, Redis expects more of them, and on a large keyspace it starts the next round of 20 at once. Here the walk reached the end, so it stops.",
+        "set": {
+          "scan": []
+        },
+        "line": 28
+      },
+      {
+        "title": "A time limit keeps clients served",
+        "text": "The cycle has a budget so that clients are not kept waiting: at most 25% of the time between two runs, which is 25 ms out of each 100 ms at `hz 10`. Then it stops and resumes from the same place next time.",
+        "hi": [
+          "scan"
+        ],
+        "line": 29
+      },
+      {
+        "title": "What you can rely on",
+        "text": "A read never returns an expired key: the lazy check sees to that. Memory is another matter. Dead keys can stay a while, and Redis only tries to keep them under about 10% of the keys with a TTL.",
+        "hi": [
+          "mem"
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,838 @@
+[
+  {
+    "id": "baseline",
+    "title": "A week of orders at 8x",
+    "summary": "Fixing how refunds are counted: a new Flink job replays 7 days of orders at 8x live speed and catches up in 24 hours.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "Fixing how refunds are counted: a new Flink job replays 7 days of orders at 8x live speed and catches up in 24 hours. In the Kappa approach the input stays in Kafka, a new job replays it from the earliest offset into a new table, and readers switch when it has caught up.",
+      "facts": [
+        [
+          "History",
+          "7 days"
+        ],
+        [
+          "Replay speed",
+          "8x"
+        ],
+        [
+          "Catch-up",
+          "24 h"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Orders into a kept log",
+        "subtitle": "7 days retained.",
+        "show": [
+          "orders",
+          "kafka"
+        ],
+        "focus": [
+          "orders",
+          "kafka"
+        ],
+        "text": "The **orders service** writes every order event to the **orders** topic. The topic keeps 7 days of events (retention.ms), so any job can read that history again from the earliest offset. That retained log is what makes Kappa possible: it is the input to every recomputation.",
+        "callouts": {
+          "kafka": "7 days"
+        },
+        "facts": [
+          [
+            "History",
+            "7 days"
+          ],
+          [
+            "Hours of traffic",
+            "168"
+          ]
+        ],
+        "artefact": {
+          "title": "Topic",
+          "text": "kafka-configs.sh --alter --entity-type topics \\\n  --entity-name orders \\\n  --add-config retention.ms=604800000"
+        },
+        "packets": [
+          {
+            "path": [
+              "orders",
+              "kafka"
+            ],
+            "label": "order",
+            "kind": "request",
+            "info": "A new order event."
+          },
+          {
+            "path": [
+              "kafka",
+              "orders"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Appended to the log."
+          }
+        ]
+      },
+      {
+        "title": "v1 serves, v2 starts",
+        "subtitle": "Same code shape, new logic.",
+        "show": [
+          "live",
+          "replay",
+          "serving"
+        ],
+        "focus": [
+          "kafka",
+          "live",
+          "replay"
+        ],
+        "text": "**Flink job v1** keeps revenue_v1 current from the head of the topic. The fixed logic is deployed as **Flink job v2**, a separate job with its own consumer group that starts from the **earliest** offset and writes **revenue_v2**. Nothing about v1 changes while v2 runs.",
+        "callouts": {
+          "replay": "earliest"
+        },
+        "facts": [
+          [
+            "Readers",
+            "still on v1"
+          ],
+          [
+            "New table",
+            "revenue_v2"
+          ]
+        ],
+        "artefact": {
+          "title": "Flink source, Java",
+          "text": "KafkaSource<Order> src = KafkaSource.<Order>builder()\n    .setTopics(\"orders\")\n    .setGroupId(\"revenue-v2\")\n    .setStartingOffsets(OffsetsInitializer.earliest())\n    .setValueOnlyDeserializer(new OrderSchema())\n    .build();\n// sink: JDBC upsert into revenue_v2"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "live"
+            ],
+            "label": "new",
+            "kind": "request",
+            "info": "v1 reads the head."
+          },
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "day 1",
+            "kind": "request",
+            "info": "v2 reads from the start."
+          }
+        ]
+      },
+      {
+        "title": "Racing live traffic",
+        "subtitle": "24 hours to catch up.",
+        "show": [],
+        "focus": [
+          "replay",
+          "serving"
+        ],
+        "text": "v2 starts **168** hours of traffic behind and replays at **8x** live speed. Orders keep arriving at 1x, so it gains 7 hours every hour and reaches the head after 168 / 7 = **24** hours. Until then revenue_v2 is incomplete and nobody reads it.",
+        "callouts": {
+          "replay": "24 h"
+        },
+        "facts": [
+          [
+            "Behind at start",
+            "168 h"
+          ],
+          [
+            "Catch-up",
+            "24 h"
+          ]
+        ],
+        "artefact": {
+          "title": "Consumer lag",
+          "text": "kafka-consumer-groups.sh --describe --group revenue-v2\n# LAG falls by about 7 hours of traffic per hour"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "8x",
+            "kind": "request",
+            "info": "Replaying history."
+          },
+          {
+            "path": [
+              "replay",
+              "serving"
+            ],
+            "label": "revenue_v2",
+            "kind": "internal",
+            "info": "Upserts into the new table."
+          }
+        ]
+      },
+      {
+        "title": "Switch and retire",
+        "subtitle": "One view, one job again.",
+        "show": [
+          "dashboard"
+        ],
+        "focus": [
+          "dashboard",
+          "serving",
+          "live"
+        ],
+        "text": "Once v2’s lag is near zero and its totals have been compared with v1 for shops where the old logic was right, the **revenue** view is pointed at revenue_v2. The **dashboard** reads the new numbers on its next query. Then v1 is cancelled and revenue_v1 dropped.",
+        "callouts": {
+          "dashboard": "on v2"
+        },
+        "facts": [
+          [
+            "Switch",
+            "one view"
+          ],
+          [
+            "Old job",
+            "cancelled"
+          ]
+        ],
+        "artefact": {
+          "title": "Serving DB, SQL",
+          "text": "-- after v2 has caught up and been checked\nCREATE OR REPLACE VIEW revenue AS\n  SELECT shop_id, total FROM revenue_v2;\n-- then: flink cancel <v1 job id>\nDROP TABLE revenue_v1;"
+        },
+        "packets": [
+          {
+            "path": [
+              "dashboard",
+              "serving"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Reads the revenue view."
+          },
+          {
+            "path": [
+              "serving",
+              "dashboard"
+            ],
+            "label": "v2 rows",
+            "kind": "response",
+            "info": "The corrected totals."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Keep the log, replay, switch.",
+        "text": "One codebase did the recomputation. The topic kept 7 days, v2 replayed them at 8x and caught up in **24** hours while v1 kept serving, and readers moved with one view change. Lambda would have needed a separate Spark job with the same fix, and two outputs to reconcile.",
+        "callouts": {
+          "replay": "24 h"
+        },
+        "facts": [
+          [
+            "Catch-up",
+            "24 h"
+          ],
+          [
+            "Code paths",
+            "1"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "orders",
+              "kafka"
+            ],
+            "label": "order",
+            "kind": "request",
+            "info": "The next order."
+          },
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "head",
+            "kind": "request",
+            "info": "v2 now reads live."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "slow",
+    "title": "The same week at 2x",
+    "summary": "The replay job gets too few task slots and runs at 2x live: the same week now takes 168 hours to catch up.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The replay job gets too few task slots and runs at 2x live: the same week now takes 168 hours to catch up. In the Kappa approach the input stays in Kafka, a new job replays it from the earliest offset into a new table, and readers switch when it has caught up.",
+      "facts": [
+        [
+          "History",
+          "7 days"
+        ],
+        [
+          "Replay speed",
+          "2x"
+        ],
+        [
+          "Catch-up",
+          "168 h"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Orders into a kept log",
+        "subtitle": "7 days retained.",
+        "show": [
+          "orders",
+          "kafka"
+        ],
+        "focus": [
+          "orders",
+          "kafka"
+        ],
+        "text": "The **orders service** writes every order event to the **orders** topic. The topic keeps 7 days of events (retention.ms), so any job can read that history again from the earliest offset. That retained log is what makes Kappa possible: it is the input to every recomputation.",
+        "callouts": {
+          "kafka": "7 days"
+        },
+        "facts": [
+          [
+            "History",
+            "7 days"
+          ],
+          [
+            "Hours of traffic",
+            "168"
+          ]
+        ],
+        "artefact": {
+          "title": "Topic",
+          "text": "kafka-configs.sh --alter --entity-type topics \\\n  --entity-name orders \\\n  --add-config retention.ms=604800000"
+        },
+        "packets": [
+          {
+            "path": [
+              "orders",
+              "kafka"
+            ],
+            "label": "order",
+            "kind": "request",
+            "info": "A new order event."
+          },
+          {
+            "path": [
+              "kafka",
+              "orders"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Appended to the log."
+          }
+        ]
+      },
+      {
+        "title": "v1 serves, v2 starts",
+        "subtitle": "Same code shape, new logic.",
+        "show": [
+          "live",
+          "replay",
+          "serving"
+        ],
+        "focus": [
+          "kafka",
+          "live",
+          "replay"
+        ],
+        "text": "**Flink job v1** keeps revenue_v1 current from the head of the topic. The fixed logic is deployed as **Flink job v2**, a separate job with its own consumer group that starts from the **earliest** offset and writes **revenue_v2**. Nothing about v1 changes while v2 runs.",
+        "callouts": {
+          "replay": "earliest"
+        },
+        "facts": [
+          [
+            "Readers",
+            "still on v1"
+          ],
+          [
+            "New table",
+            "revenue_v2"
+          ]
+        ],
+        "artefact": {
+          "title": "Flink source, Java",
+          "text": "KafkaSource<Order> src = KafkaSource.<Order>builder()\n    .setTopics(\"orders\")\n    .setGroupId(\"revenue-v2\")\n    .setStartingOffsets(OffsetsInitializer.earliest())\n    .setValueOnlyDeserializer(new OrderSchema())\n    .build();\n// sink: JDBC upsert into revenue_v2"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "live"
+            ],
+            "label": "new",
+            "kind": "request",
+            "info": "v1 reads the head."
+          },
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "day 1",
+            "kind": "request",
+            "info": "v2 reads from the start."
+          }
+        ]
+      },
+      {
+        "title": "Racing live traffic",
+        "subtitle": "168 hours to catch up.",
+        "show": [],
+        "focus": [
+          "replay",
+          "serving"
+        ],
+        "text": "v2 starts **168** hours of traffic behind and replays at **2x** live speed. Orders keep arriving at 1x, so it gains 1 hours every hour and reaches the head after 168 / 1 = **168** hours. Until then revenue_v2 is incomplete and nobody reads it.",
+        "callouts": {
+          "replay": "168 h"
+        },
+        "facts": [
+          [
+            "Behind at start",
+            "168 h"
+          ],
+          [
+            "Catch-up",
+            "168 h"
+          ]
+        ],
+        "artefact": {
+          "title": "Consumer lag",
+          "text": "kafka-consumer-groups.sh --describe --group revenue-v2\n# LAG falls by about 1 hours of traffic per hour"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "2x",
+            "kind": "request",
+            "info": "Replaying history."
+          },
+          {
+            "path": [
+              "replay",
+              "serving"
+            ],
+            "label": "revenue_v2",
+            "kind": "internal",
+            "info": "Upserts into the new table."
+          }
+        ]
+      },
+      {
+        "title": "Switch and retire",
+        "subtitle": "One view, one job again.",
+        "show": [
+          "dashboard"
+        ],
+        "focus": [
+          "dashboard",
+          "serving",
+          "live"
+        ],
+        "text": "Once v2’s lag is near zero and its totals have been compared with v1 for shops where the old logic was right, the **revenue** view is pointed at revenue_v2. The **dashboard** reads the new numbers on its next query. Then v1 is cancelled and revenue_v1 dropped.",
+        "callouts": {
+          "dashboard": "on v2"
+        },
+        "facts": [
+          [
+            "Switch",
+            "one view"
+          ],
+          [
+            "Old job",
+            "cancelled"
+          ]
+        ],
+        "artefact": {
+          "title": "Serving DB, SQL",
+          "text": "-- after v2 has caught up and been checked\nCREATE OR REPLACE VIEW revenue AS\n  SELECT shop_id, total FROM revenue_v2;\n-- then: flink cancel <v1 job id>\nDROP TABLE revenue_v1;"
+        },
+        "packets": [
+          {
+            "path": [
+              "dashboard",
+              "serving"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Reads the revenue view."
+          },
+          {
+            "path": [
+              "serving",
+              "dashboard"
+            ],
+            "label": "v2 rows",
+            "kind": "response",
+            "info": "The corrected totals."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Keep the log, replay, switch.",
+        "text": "One codebase did the recomputation. The topic kept 7 days, v2 replayed them at 2x and caught up in **168** hours while v1 kept serving, and readers moved with one view change. Lambda would have needed a separate Spark job with the same fix, and two outputs to reconcile.",
+        "callouts": {
+          "replay": "168 h"
+        },
+        "facts": [
+          [
+            "Catch-up",
+            "168 h"
+          ],
+          [
+            "Code paths",
+            "1"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "orders",
+              "kafka"
+            ],
+            "label": "order",
+            "kind": "request",
+            "info": "The next order."
+          },
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "head",
+            "kind": "request",
+            "info": "v2 now reads live."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "month",
+    "title": "A month of history",
+    "summary": "A bug that has run for weeks needs 30 days of history: at 8x the replay takes 103 hours, and the topic must have kept them.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "A bug that has run for weeks needs 30 days of history: at 8x the replay takes 103 hours, and the topic must have kept them. In the Kappa approach the input stays in Kafka, a new job replays it from the earliest offset into a new table, and readers switch when it has caught up.",
+      "facts": [
+        [
+          "History",
+          "30 days"
+        ],
+        [
+          "Replay speed",
+          "8x"
+        ],
+        [
+          "Catch-up",
+          "103 h"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Orders into a kept log",
+        "subtitle": "30 days retained.",
+        "show": [
+          "orders",
+          "kafka"
+        ],
+        "focus": [
+          "orders",
+          "kafka"
+        ],
+        "text": "The **orders service** writes every order event to the **orders** topic. The topic keeps 30 days of events (retention.ms), so any job can read that history again from the earliest offset. That retained log is what makes Kappa possible: it is the input to every recomputation.",
+        "callouts": {
+          "kafka": "30 days"
+        },
+        "facts": [
+          [
+            "History",
+            "30 days"
+          ],
+          [
+            "Hours of traffic",
+            "720"
+          ]
+        ],
+        "artefact": {
+          "title": "Topic",
+          "text": "kafka-configs.sh --alter --entity-type topics \\\n  --entity-name orders \\\n  --add-config retention.ms=2592000000"
+        },
+        "packets": [
+          {
+            "path": [
+              "orders",
+              "kafka"
+            ],
+            "label": "order",
+            "kind": "request",
+            "info": "A new order event."
+          },
+          {
+            "path": [
+              "kafka",
+              "orders"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Appended to the log."
+          }
+        ]
+      },
+      {
+        "title": "v1 serves, v2 starts",
+        "subtitle": "Same code shape, new logic.",
+        "show": [
+          "live",
+          "replay",
+          "serving"
+        ],
+        "focus": [
+          "kafka",
+          "live",
+          "replay"
+        ],
+        "text": "**Flink job v1** keeps revenue_v1 current from the head of the topic. The fixed logic is deployed as **Flink job v2**, a separate job with its own consumer group that starts from the **earliest** offset and writes **revenue_v2**. Nothing about v1 changes while v2 runs.",
+        "callouts": {
+          "replay": "earliest"
+        },
+        "facts": [
+          [
+            "Readers",
+            "still on v1"
+          ],
+          [
+            "New table",
+            "revenue_v2"
+          ]
+        ],
+        "artefact": {
+          "title": "Flink source, Java",
+          "text": "KafkaSource<Order> src = KafkaSource.<Order>builder()\n    .setTopics(\"orders\")\n    .setGroupId(\"revenue-v2\")\n    .setStartingOffsets(OffsetsInitializer.earliest())\n    .setValueOnlyDeserializer(new OrderSchema())\n    .build();\n// sink: JDBC upsert into revenue_v2"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "live"
+            ],
+            "label": "new",
+            "kind": "request",
+            "info": "v1 reads the head."
+          },
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "day 1",
+            "kind": "request",
+            "info": "v2 reads from the start."
+          }
+        ]
+      },
+      {
+        "title": "Racing live traffic",
+        "subtitle": "103 hours to catch up.",
+        "show": [],
+        "focus": [
+          "replay",
+          "serving"
+        ],
+        "text": "v2 starts **720** hours of traffic behind and replays at **8x** live speed. Orders keep arriving at 1x, so it gains 7 hours every hour and reaches the head after 720 / 7 = **103** hours. Until then revenue_v2 is incomplete and nobody reads it.",
+        "callouts": {
+          "replay": "103 h"
+        },
+        "facts": [
+          [
+            "Behind at start",
+            "720 h"
+          ],
+          [
+            "Catch-up",
+            "103 h"
+          ]
+        ],
+        "artefact": {
+          "title": "Consumer lag",
+          "text": "kafka-consumer-groups.sh --describe --group revenue-v2\n# LAG falls by about 7 hours of traffic per hour"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "8x",
+            "kind": "request",
+            "info": "Replaying history."
+          },
+          {
+            "path": [
+              "replay",
+              "serving"
+            ],
+            "label": "revenue_v2",
+            "kind": "internal",
+            "info": "Upserts into the new table."
+          }
+        ]
+      },
+      {
+        "title": "Switch and retire",
+        "subtitle": "One view, one job again.",
+        "show": [
+          "dashboard"
+        ],
+        "focus": [
+          "dashboard",
+          "serving",
+          "live"
+        ],
+        "text": "Once v2’s lag is near zero and its totals have been compared with v1 for shops where the old logic was right, the **revenue** view is pointed at revenue_v2. The **dashboard** reads the new numbers on its next query. Then v1 is cancelled and revenue_v1 dropped.",
+        "callouts": {
+          "dashboard": "on v2"
+        },
+        "facts": [
+          [
+            "Switch",
+            "one view"
+          ],
+          [
+            "Old job",
+            "cancelled"
+          ]
+        ],
+        "artefact": {
+          "title": "Serving DB, SQL",
+          "text": "-- after v2 has caught up and been checked\nCREATE OR REPLACE VIEW revenue AS\n  SELECT shop_id, total FROM revenue_v2;\n-- then: flink cancel <v1 job id>\nDROP TABLE revenue_v1;"
+        },
+        "packets": [
+          {
+            "path": [
+              "dashboard",
+              "serving"
+            ],
+            "label": "SELECT",
+            "kind": "request",
+            "info": "Reads the revenue view."
+          },
+          {
+            "path": [
+              "serving",
+              "dashboard"
+            ],
+            "label": "v2 rows",
+            "kind": "response",
+            "info": "The corrected totals."
+          }
+        ]
+      },
+      {
+        "title": "Retention had to be there first",
+        "subtitle": "You cannot replay deleted segments.",
+        "show": [],
+        "focus": [
+          "kafka",
+          "replay"
+        ],
+        "text": "With Kafka’s default retention of 7 days this fix would have been impossible: the oldest 23 days were deleted. This topic keeps 30 days, with tiered storage moving older segments to object storage so the brokers’ disks stay small. The cost is time: **103** hours of replay, and enough partitions to run v2 with eight times v1’s parallelism.",
+        "callouts": {
+          "kafka": "30 days"
+        },
+        "facts": [
+          [
+            "Default retention",
+            "7 days"
+          ],
+          [
+            "Needed",
+            "30 days"
+          ]
+        ],
+        "artefact": {
+          "title": "Topic",
+          "text": "remote.storage.enable=true\nretention.ms=2592000000\nlocal.retention.ms=86400000"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "day 1",
+            "kind": "request",
+            "info": "Fetched from tiered storage."
+          },
+          {
+            "path": [
+              "replay",
+              "serving"
+            ],
+            "label": "revenue_v2",
+            "kind": "internal",
+            "info": "Rebuilt from 30 days."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Keep the log, replay, switch.",
+        "text": "One codebase did the recomputation. The topic kept 30 days, v2 replayed them at 8x and caught up in **103** hours while v1 kept serving, and readers moved with one view change. Lambda would have needed a separate Spark job with the same fix, and two outputs to reconcile.",
+        "callouts": {
+          "replay": "103 h"
+        },
+        "facts": [
+          [
+            "Catch-up",
+            "103 h"
+          ],
+          [
+            "Code paths",
+            "1"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "orders",
+              "kafka"
+            ],
+            "label": "order",
+            "kind": "request",
+            "info": "The next order."
+          },
+          {
+            "path": [
+              "kafka",
+              "replay"
+            ],
+            "label": "head",
+            "kind": "request",
+            "info": "v2 now reads live."
+          }
+        ]
+      }
+    ]
+  }
+]

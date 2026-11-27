@@ -1,0 +1,99 @@
+[
+  {
+    "do": ["Press play: nothing to change yet. Product 42's page expires 6 s after you start, and every 15 s after it is rebuilt."],
+    "watch": ["Duplicate queries / min", "Peak in flight", "Query time", "Slow pages / min"],
+    "see": [
+      "Watch the **DATABASE**: in the second after an expiry, orange query packets pour in from all three app servers.",
+      "**Duplicate queries / min** climbs: the same query for product 42, sent again and again.",
+      "**Peak in flight** jumps far above the 2 or 3 of a quiet moment, and **Query time** rises past 1 s.",
+      "**Slow pages / min** on **SHOPPERS** climbs: those shoppers waited for the database."
+    ],
+    "why": "Every request that misses sends its own query, and the database shares its two cores between all of them. So each copy runs slower, product 42 stays missing for longer, and more copies pile up behind it. Between expiries the cache answers almost everything and the database is quiet.",
+    "wait": 30,
+    "idea": "The stampede",
+    "expect": [
+      { "stat": "Duplicate queries / min", "goes": "above", "value": 3 },
+      { "stat": "Peak in flight", "goes": "above", "value": 4 },
+      { "stat": "Slow pages / min", "goes": "above", "value": 5 }
+    ]
+  },
+  {
+    "do": ["Set **Rebuild on expiry** to **Lock: one rebuild**."],
+    "watch": ["Duplicate queries / min", "Peak in flight", "Slow pages / min"],
+    "see": [
+      "From the next expiry on, the first miss takes `lock:product:42` and only it queries; the others wait for it.",
+      "Within 40 s **Duplicate queries / min** falls to 0 and **Peak in flight** stays below 6.",
+      "**Slow pages / min** does not fall to 0: the requests that wait for the one rebuild are still slow."
+    ],
+    "why": "`SET lock:product:42 NX` succeeds for exactly one request in the whole shop, whichever app server it is on. The database sees one query per expiry instead of dozens. The lock fixes the database's load, not the wait: everyone else still waits the 1.2 s the rebuild takes.",
+    "then": "Then try **Single-flight per server**: duplicates come back, but only one or two per expiry, one for each other app server. Single-flight only coalesces inside one process.",
+    "wait": 40,
+    "idea": "Lock or lease",
+    "expect": [
+      { "stat": "Duplicate queries / min", "goes": "down" },
+      { "stat": "Duplicate queries / min", "goes": "zero" },
+      { "stat": "Peak in flight", "goes": "below", "value": 6 },
+      { "stat": "Slow pages / min", "goes": "above", "value": 3 }
+    ]
+  },
+  {
+    "do": ["Set **Rebuild on expiry** to **Serve stale, refresh behind**."],
+    "watch": ["Served stale / s", "Cache hit rate", "Slow pages / min"],
+    "see": [
+      "At each expiry shoppers get the old page at once, and one request rebuilds it in the background.",
+      "**Served stale / s** rises above 0 and **Cache hit rate** goes above 95%.",
+      "**Slow pages / min** falls to 0."
+    ],
+    "why": "Pages are kept in Redis for longer than they are fresh. An expired one is still there, so it can be served while one request, holding the lock, rebuilds it. Nobody waits for the database; the price is a page up to one rebuild old.",
+    "then": "Then try **Early refresh (XFetch)**: one read refreshes product 42 a few seconds before it expires, so it hardly ever expires at all.",
+    "wait": 40,
+    "idea": "Stale while revalidate",
+    "expect": [
+      { "stat": "Slow pages / min", "goes": "zero" },
+      { "stat": "Served stale / s", "goes": "above", "value": 0.3 },
+      { "stat": "Cache hit rate", "goes": "above", "value": 95 },
+      { "stat": "Duplicate queries / min", "goes": "zero" }
+    ]
+  },
+  {
+    "do": [
+      "Keep stale serving on.",
+      "Turn on **Flash sale on product 42**: traffic doubles and four fifths of it is the kettle."
+    ],
+    "watch": ["CPU", "Errors / min"],
+    "see": [
+      "Every read of the kettle lands on **REDIS 2**: its **CPU** goes past 140% while **REDIS 1** and **REDIS 3** idle.",
+      "Reads time out: **Errors / min** jumps past 200."
+    ],
+    "why": "Redis puts each key on one node, by a hash of its name. However many nodes the cluster has, one key's reads all go to one of them, so a single hot key can overload a node that is part of a half-empty cluster.",
+    "then": "Set **Hot key handling** to **3 copies (#1 to #3)**: each node gets a third of the kettle and none passes 100%. **Plus 2 s in app memory** takes most reads off Redis altogether.",
+    "wait": 20,
+    "idea": "Hot keys",
+    "expect": [
+      { "stat": "CPU", "node": "r2", "goes": "above", "value": 140 },
+      { "stat": "Errors / min", "goes": "up" },
+      { "stat": "Errors / min", "goes": "above", "value": 200 }
+    ]
+  },
+  {
+    "do": [
+      "Turn the sale off, and set **Rebuild on expiry** to **Lock: one rebuild**.",
+      "Change **Cache key version** to **v2**, like a deploy that renames every key."
+    ],
+    "watch": ["Slow pages / min", "Cache hit rate", "Key version"],
+    "see": [
+      "The cache is empty for the new version: every page misses at once.",
+      "Even with a lock, that is one query per page, queuing for the database.",
+      "**Slow pages / min** shoots up and **Cache hit rate** drops below 90%."
+    ],
+    "why": "A lock stops many queries for one key, not one query for each of many keys. A cold cache asks the database for the whole catalogue at once, and its two connections per app server queue them, so shoppers wait.",
+    "then": "Now turn on **Warm up a new version first** and set the version to **v3**: the app loads the pages into v3 in the background, three at a time, most popular first, and **Key version** on **APP SERVER 1** switches only when it is full. Shoppers see nothing.",
+    "wait": 20,
+    "idea": "Cold cache and warming",
+    "expect": [
+      { "stat": "Slow pages / min", "goes": "up" },
+      { "stat": "Slow pages / min", "goes": "above", "value": 10 },
+      { "stat": "Cache hit rate", "goes": "below", "value": 90 }
+    ]
+  }
+]

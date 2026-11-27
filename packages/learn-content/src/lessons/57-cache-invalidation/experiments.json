@@ -1,0 +1,87 @@
+[
+  {
+    "do": ["Press play and watch the shop run at the defaults: nothing to change yet."],
+    "watch": ["Hit rate", "Stale reads", "Stale sets"],
+    "see": [
+      "Read requests reach the **APP SERVER** and most come back green from the **CACHE (REDIS)**.",
+      "Pink price changes go from the **SHOP ADMIN** to the **PRODUCTS DB**, and a pink DEL follows each one to the cache.",
+      "**Hit rate** settles near 80%, **Stale reads** stays at 0% and **Stale sets** at 0."
+    ],
+    "why": "Each change is followed by a delete, so the next read of that product misses, reads the new row and fills the cache with it. Every fill here reads the row and writes the cache in one instant, so no change can slip in between: the cache is never wrong for longer than the moment between the COMMIT and the DEL.",
+    "wait": 20,
+    "idea": "Delete, don't update",
+    "expect": [
+      { "stat": "Hit rate", "goes": "above", "value": 60 },
+      { "stat": "Stale reads", "goes": "below", "value": 1 },
+      { "stat": "Stale sets", "goes": "zero" }
+    ]
+  },
+  {
+    "do": ["Turn on **Slow requests**."],
+    "watch": ["Stale sets", "Stale keys now", "Longest stale"],
+    "see": [
+      "Now 6 fills in 10 pause for 4 s between reading the row and writing it into the cache.",
+      "Within 40 s **Stale sets** on the app climbs, and purple stale answers appear.",
+      "**Stale keys now** and **Longest stale** show a key holding an old price for 20 s or more, until it is changed again."
+    ],
+    "why": "A paused reader read the old row before a change, and writes it after the change's delete. The delete is already done, so nothing removes the old price: the key stays wrong until the next change to that product deletes it again. There is no TTL yet to cap it.",
+    "then": "Set **When a price changes** to **Update the cache** for a while: stale sets still happen, now also from two updates of one product landing out of order. Set it back to **Delete the key**.",
+    "wait": 40,
+    "idea": "The stale-set race",
+    "expect": [
+      { "stat": "Stale sets", "goes": "up" }
+    ]
+  },
+  {
+    "do": ["Set **TTL** to 10 s."],
+    "watch": ["Longest stale", "Hit rate", "Database reads / s"],
+    "see": [
+      "**Longest stale** now stays under 15 s, the 10 s TTL plus the 4 s pause: every key, stale or not, is dropped 10 s after it was set and read again.",
+      "The cost shows at once: **Hit rate** falls from about 90% to under 75%.",
+      "**Database reads / s** about doubles."
+    ],
+    "why": "A TTL does not know which keys are wrong, so it drops all of them on a timer. That caps how long a mistake can last, whatever caused it, but every popular product now misses once every 10 s, and each miss is a read of MySQL.",
+    "wait": 20,
+    "idea": "TTL as a safety net",
+    "expect": [
+      { "stat": "Longest stale", "goes": "below", "value": 15 },
+      { "stat": "Hit rate", "goes": "below", "value": 78 }
+    ]
+  },
+  {
+    "do": ["Turn on **Lease: fill only if unchanged**."],
+    "watch": ["Fills refused", "Stale sets"],
+    "see": [
+      "Red refused fills appear, and **Fills refused** climbs.",
+      "**Stale sets** stops climbing: a late fill whose key was deleted after the miss is refused."
+    ],
+    "why": "On a miss the cache hands out a token, and a delete of that key voids it. A paused reader comes back with a void token, so its old price is refused and the next read fills the new one. The pauses still happen; they just can no longer write.",
+    "then": "Refused fills cost one more miss each, which is cheap next to an old price that stays.",
+    "wait": 30,
+    "idea": "Leases",
+    "expect": [
+      { "stat": "Fills refused", "goes": "up" },
+      { "stat": "Stale sets", "goes": "stays" }
+    ]
+  },
+  {
+    "do": [
+      "Turn on **Price script writes to the DB**.",
+      "Set **Invalidate from** to **Binlog (CDC)**."
+    ],
+    "watch": ["Lost invalidations", "Binlog lag"],
+    "see": [
+      "The **PRICE SCRIPT** changes prices straight in MySQL, past the app, and with app code in charge **Lost invalidations** climbs: nothing deletes those keys.",
+      "With the binlog, blue change events flow from the database through **CDC (DEBEZIUM)**, **KAFKA** and the **INVALIDATOR**.",
+      "**Lost invalidations** stops climbing, and **Binlog lag** stays under 1 s."
+    ],
+    "why": "App code can only delete what it changed itself. The binlog holds every committed change, whoever made it, in commit order, so the invalidator sees the script's changes too. The price is a short lag between the COMMIT and the delete.",
+    "then": "Click **CDC (DEBEZIUM)** and press **Simulate failure**: **Binlog lag** grows while it is down, and when it is back it catches up from where it stopped, so no change is lost.",
+    "wait": 30,
+    "idea": "Invalidation from the change log",
+    "expect": [
+      { "stat": "Lost invalidations", "goes": "stays" },
+      { "stat": "Binlog lag", "goes": "below", "value": 1 }
+    ]
+  }
+]

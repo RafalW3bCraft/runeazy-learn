@@ -1,0 +1,1446 @@
+[
+  {
+    "id": "sign-in-then-token",
+    "title": "Sign in once, then a token on every call",
+    "level": "professional",
+    "kind": "normal",
+    "summary": "Follow Ana from a 401 to her order: she signs in at Keycloak with OAuth and PKCE, the gateway checks her signed token without a lookup, and the order API checks the order is hers.",
+    "overview": {
+      "text": "At 12:00 on 13 November Ana opens the shop's phone app to look at order 1001. The app is not signed in yet.\n\nYou follow that one request to its answer: why the first try gets a `401`, how the app signs Ana in at Keycloak without ever seeing her password, what is inside the token it gets back, how Envoy checks that token without asking anyone, and the second check, the one only the order API can make.",
+      "facts": [
+        [
+          "Auth server",
+          "Keycloak at id.example.com, realm shop"
+        ],
+        [
+          "Sign-in",
+          "OAuth 2.0 authorization code + PKCE"
+        ],
+        [
+          "Access token",
+          "a signed JWT, valid 5 minutes"
+        ],
+        [
+          "Checks",
+          "gateway: who is it · order API: is it theirs"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Two questions: who are you, and may you?",
+        "subtitle": "12:00:00: the app asks for an order before signing in",
+        "show": [
+          "app",
+          "gateway",
+          "orders"
+        ],
+        "focus": [
+          "app",
+          "gateway"
+        ],
+        "text": "Every request raises two questions. **Authentication**: who is calling? **Authorisation**: may this caller do this, to this object? This first request fails the first question, so the gateway refuses it with `401`.\n\nThe status codes keep the two apart. `401 Unauthorized` means \"I do not know who you are\": no token, an expired one, or a forged one. `403 Forbidden` means \"I know who you are, and the answer is no\". Despite its name, `401` is about authentication.\n\nThe gateway can answer the first question for every service at once. It cannot answer the second, because it does not know who owns order 1001. Keep that in mind until step 6.",
+        "facts": [
+          [
+            "401 Unauthorized",
+            "who are you? no valid token"
+          ],
+          [
+            "403 Forbidden",
+            "known caller, not allowed"
+          ],
+          [
+            "Who checks the token",
+            "the API gateway (Envoy)"
+          ],
+          [
+            "Who checks the order",
+            "the order API"
+          ]
+        ],
+        "callouts": {
+          "gateway": "no token: 401, nothing goes further",
+          "orders": "never sees the request"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "GET /v1/orders/1001",
+            "kind": "request",
+            "info": "App → gateway: GET /v1/orders/1001, with no Authorization header"
+          },
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "401 Jwt is missing",
+            "kind": "error",
+            "info": "Gateway → app: 401 Unauthorized. No token, so it is not passed on"
+          }
+        ],
+        "artefact": {
+          "title": "curl -i https://shop.example.com/v1/orders/1001   (trimmed)",
+          "text": "HTTP/1.1 401 Unauthorized\ncontent-length: 14\ncontent-type: text/plain\n\nJwt is missing"
+        }
+      },
+      {
+        "title": "The app sends Ana to the auth server",
+        "subtitle": "OAuth 2.0 authorization code flow, with PKCE",
+        "show": [
+          "auth"
+        ],
+        "focus": [
+          "app",
+          "auth"
+        ],
+        "text": "The app does not ask for Ana's password. It opens Keycloak's sign-in page in the phone's browser, and Ana signs in there. This is the OAuth 2.0 **authorization code** flow (RFC 6749): the app only ever receives a short-lived code at its own `redirect_uri`.\n\nA phone app cannot keep a client secret: anything inside it can be pulled out. So before it starts, the app makes a random `code_verifier` and keeps it. It sends only its SHA-256 hash, the `code_challenge`, with `code_challenge_method=S256`. This is **PKCE** (RFC 7636).\n\nThe `state` value is random too. The app checks that the same value comes back, so a sign-in nobody started is ignored.",
+        "facts": [
+          [
+            "response_type",
+            "code"
+          ],
+          [
+            "code_challenge",
+            "SHA-256 of the verifier, base64url"
+          ],
+          [
+            "code_verifier",
+            "kept on the phone, 43 to 128 chars"
+          ],
+          [
+            "Ana's password",
+            "typed into Keycloak, never the app"
+          ]
+        ],
+        "callouts": {
+          "app": "keeps the verifier, sends its hash",
+          "auth": "shows the sign-in page"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "auth"
+            ],
+            "label": "GET …/auth?response_type=code",
+            "kind": "request",
+            "info": "App → Keycloak: open the sign-in page, with client_id, redirect_uri, state and code_challenge"
+          },
+          {
+            "path": [
+              "auth",
+              "app"
+            ],
+            "label": "302 → redirect_uri?code=…",
+            "kind": "response",
+            "info": "Keycloak → app: Ana signed in. A one-time code, sent to the app's redirect_uri"
+          }
+        ],
+        "artefact": {
+          "title": "The sign-in request the app opens   (one URL, split up)",
+          "text": "https://id.example.com/realms/shop/protocol/openid-connect/auth\n    ?response_type=code\n    &client_id=shop-app\n    &redirect_uri=com.example.shop%3A%2Foauth2redirect\n    &scope=openid%20orders\n    &state=af0ifjsldkj\n    &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\n    &code_challenge_method=S256"
+        }
+      },
+      {
+        "title": "Swap the code, and prove it with the verifier",
+        "subtitle": "12:00:09: one POST to the token endpoint",
+        "focus": [
+          "app",
+          "auth"
+        ],
+        "text": "The app sends the code to Keycloak's token endpoint with `grant_type=authorization_code` and the `code_verifier` it kept. Keycloak hashes the verifier and compares it with the challenge from the step before. They match, so the code was redeemed by the app that asked for it. A code works once and only for a short time.\n\nThe answer holds two tokens. The **access token** goes with every API call and lives `300` seconds, Keycloak's default. The **refresh token** stays on the phone and is only ever sent back to Keycloak, to get a new access token.\n\nAnyone who steals the code on its way to the app gets nothing: without the verifier, Keycloak refuses to swap it.",
+        "facts": [
+          [
+            "grant_type",
+            "authorization_code"
+          ],
+          [
+            "Access token",
+            "expires_in 300 s"
+          ],
+          [
+            "Refresh token",
+            "refresh_expires_in 1800 s"
+          ],
+          [
+            "A stolen code alone",
+            "refused: no verifier"
+          ]
+        ],
+        "callouts": {
+          "auth": "hash of the verifier = the challenge",
+          "app": "gets an access and a refresh token"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "auth"
+            ],
+            "label": "POST /token + code_verifier",
+            "kind": "request",
+            "info": "App → Keycloak: swap the code for tokens, proving it with the code_verifier"
+          },
+          {
+            "path": [
+              "auth",
+              "app"
+            ],
+            "label": "200 access + refresh token",
+            "kind": "response",
+            "info": "Keycloak → app: an access token for 300 s and a refresh token"
+          }
+        ],
+        "artefact": {
+          "title": "Keycloak's answer to POST …/openid-connect/token   (trimmed)",
+          "text": "HTTP/1.1 200 OK\nContent-Type: application/json\nCache-Control: no-store\n\n{\"access_token\": \"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJ...\",\n \"expires_in\": 300,\n \"refresh_token\": \"eyJhbGciOi...\",\n \"refresh_expires_in\": 1800,\n \"token_type\": \"Bearer\", \"scope\": \"openid orders\"}"
+        }
+      },
+      {
+        "title": "What the access token says",
+        "subtitle": "A JWT: header, payload and signature",
+        "focus": [
+          "app",
+          "auth"
+        ],
+        "text": "The access token is a **JSON Web Token**: three base64url parts joined by dots. The header names the algorithm, the payload holds the **claims**, and the signature covers both. Keycloak signs with its private key using `RS256`. Anyone with the matching public key can check the signature. Nobody can change a single claim without breaking it.\n\nThe claims are defined in RFC 7519. `iss` says who issued it, `sub` who it is about (Ana's id in Keycloak), `aud` which API it is meant for, and `iat` and `exp` when it was issued and when it stops being valid, in seconds since 1970.\n\nThe payload is encoded, not encrypted. Anyone holding the token can read it, so it carries ids, never secrets.",
+        "facts": [
+          [
+            "iss",
+            "https://id.example.com/realms/shop"
+          ],
+          [
+            "sub",
+            "Ana's user id in Keycloak"
+          ],
+          [
+            "aud",
+            "orders-api"
+          ],
+          [
+            "exp",
+            "12:05:09, 300 s after iat"
+          ]
+        ],
+        "callouts": {
+          "auth": "signs with its private key (RS256)",
+          "app": "can read the token, cannot change it"
+        },
+        "badges": {
+          "app": "token valid to 12:05:09"
+        },
+        "artefact": {
+          "title": "The access token, decoded   (trimmed)",
+          "text": "header   {\"alg\": \"RS256\", \"typ\": \"JWT\", \"kid\": \"tT3hV0q6mJ8Hc1Xk2bQyR9wZ\"}\npayload  {\"iss\": \"https://id.example.com/realms/shop\",\n          \"sub\": \"5e0f1c2a-7d3b-4b8e-9a61-2f4c8d7e1b90\",\n          \"aud\": \"orders-api\",\n          \"iat\": 1794571209,\n          \"exp\": 1794571509,\n          \"scope\": \"openid orders\"}\nsignature  (256 bytes, made with Keycloak's private key)"
+        }
+      },
+      {
+        "title": "The gateway checks it without asking anyone",
+        "subtitle": "12:00:10: signature, iss, aud and exp, done locally",
+        "focus": [
+          "app",
+          "gateway",
+          "orders"
+        ],
+        "text": "The app sends the request again, now with `Authorization: Bearer` and the token. Envoy's `jwt_authn` filter checks it **by itself**: the signature against Keycloak's public key, then `iss`, `aud` and `exp`. Nothing is sent to Keycloak.\n\nEnvoy fetched Keycloak's public keys once, from the realm's JWKS address, and keeps them for 300 seconds. So the check costs a little CPU and no network call. That is the whole appeal of a signed token: **no lookup per request**.\n\nThe token is good, so Envoy passes the request on to the order API, and puts the checked claims in a header, `x-jwt-payload`, so the service knows who is asking.",
+        "facts": [
+          [
+            "Checked",
+            "signature, iss, aud, exp"
+          ],
+          [
+            "Calls to Keycloak",
+            "0 per request"
+          ],
+          [
+            "Public keys cached",
+            "300 s (cache_duration)"
+          ],
+          [
+            "Passed on",
+            "claims in x-jwt-payload"
+          ]
+        ],
+        "callouts": {
+          "gateway": "token valid: no lookup needed",
+          "orders": "gets Ana's sub in a header"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "GET /v1/orders/1001 + Bearer",
+            "kind": "request",
+            "info": "App → gateway: GET /v1/orders/1001 with Authorization: Bearer and the access token"
+          },
+          {
+            "path": [
+              "gateway",
+              "orders"
+            ],
+            "label": "GET /v1/orders/1001",
+            "kind": "request",
+            "info": "Gateway → order API: token checked, passed on with the claims in x-jwt-payload"
+          }
+        ],
+        "artefact": {
+          "title": "envoy.yaml   (the jwt_authn filter, trimmed)",
+          "text": "providers:\n  keycloak:\n    issuer: https://id.example.com/realms/shop\n    audiences: [orders-api]\n    forward_payload_header: x-jwt-payload\n    remote_jwks:\n      http_uri:\n        uri: https://id.example.com/realms/shop/protocol/openid-connect/certs\n        cluster: keycloak\n        timeout: 1s\n      cache_duration: 300s"
+        }
+      },
+      {
+        "title": "The order API checks that order 1001 is Ana's",
+        "subtitle": "Authorisation: this caller, this object",
+        "show": [
+          "db"
+        ],
+        "focus": [
+          "orders",
+          "db"
+        ],
+        "text": "The token says the caller is Ana. It says nothing about order 1001. So the order API reads the order and compares its `customer_id` with the token's `sub`. They match: `200 OK`, with the order.\n\nThis is **object-level authorisation**, and only the service that owns the data can do it. The gateway has no idea who owns which order, and neither does Keycloak. If the handler leaves this out, any signed-in customer can read any order by changing the number, which is the next example.\n\nAn order that does not exist gets `404`. An order that exists but is someone else's gets `403`, or `404` if you would rather not confirm it exists.",
+        "facts": [
+          [
+            "Token says",
+            "caller is Ana"
+          ],
+          [
+            "Order 1001 says",
+            "customer_id is Ana's id"
+          ],
+          [
+            "Same?",
+            "yes: 200 OK"
+          ],
+          [
+            "Not hers",
+            "403 (or 404)"
+          ]
+        ],
+        "callouts": {
+          "orders": "owner of 1001 = caller? yes",
+          "db": "customer_id on every order row"
+        },
+        "packets": [
+          {
+            "path": [
+              "orders",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 1001",
+            "kind": "request",
+            "info": "Order API → database: read order 1001, including its customer_id"
+          },
+          {
+            "path": [
+              "db",
+              "orders"
+            ],
+            "label": "1 row · customer_id = Ana",
+            "kind": "response",
+            "info": "Database → order API: order 1001, which belongs to Ana"
+          },
+          {
+            "path": [
+              "orders",
+              "gateway"
+            ],
+            "label": "200 OK · order 1001",
+            "kind": "response",
+            "info": "Order API → gateway: 200 OK, the caller owns the order"
+          },
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "200 OK · order 1001",
+            "kind": "response",
+            "info": "Gateway → app: 200 OK, Ana's order"
+          }
+        ],
+        "artefact": {
+          "title": "orders.js   (the handler)",
+          "text": "app.get('/v1/orders/:id', async (req, res) => {\n  const caller = req.claims.sub        // from x-jwt-payload\n  const order = await findOrder(req.params.id)\n  if (!order) return res.status(404).end()\n  if (order.customer_id !== caller) return res.status(403).end()\n  res.json(order)\n})"
+        }
+      },
+      {
+        "title": "The website does the same with a session",
+        "subtitle": "A random id in a cookie, looked up on every request",
+        "show": [
+          "browser",
+          "sessions"
+        ],
+        "text": "The shop's website signs people in the older way: a **server-side session**. At sign-in the server makes a long random id, stores it in Redis with the customer's id, and sends it in a cookie marked `HttpOnly` (page scripts cannot read it), `Secure` (HTTPS only) and `SameSite=Lax`.\n\nThe id means nothing by itself, so **every request costs a lookup**. In return, signing someone out is one `DEL`: their next request finds nothing and gets `401`.\n\nThat is the trade in one picture. The token saves the lookup but cannot be taken back before its `exp`. The session can be ended at once but needs the store on every request. The last example of this topic is about choosing between them.",
+        "facts": [
+          [
+            "Cookie",
+            "__Host-sid, HttpOnly, Secure"
+          ],
+          [
+            "Per request",
+            "1 lookup in Redis"
+          ],
+          [
+            "Sign out",
+            "delete the entry: works at once"
+          ],
+          [
+            "JWT",
+            "0 lookups, valid until exp"
+          ]
+        ],
+        "callouts": {
+          "sessions": "sid → customer, looked up every time",
+          "gateway": "app: checks a token · web: passes the cookie",
+          "browser": "sends the cookie on every request"
+        },
+        "packets": [
+          {
+            "path": [
+              "browser",
+              "gateway"
+            ],
+            "label": "GET /v1/orders/1001 + cookie",
+            "kind": "request",
+            "info": "Browser → gateway: GET /v1/orders/1001 with Cookie: __Host-sid=…"
+          },
+          {
+            "path": [
+              "gateway",
+              "orders"
+            ],
+            "label": "GET /v1/orders/1001",
+            "kind": "request",
+            "info": "Gateway → order API: passed on with the cookie"
+          },
+          {
+            "path": [
+              "orders",
+              "sessions"
+            ],
+            "label": "GET sess:Q2hhcmxp…",
+            "kind": "request",
+            "info": "Order API → Redis: who does this session id belong to?"
+          },
+          {
+            "path": [
+              "sessions",
+              "orders"
+            ],
+            "label": "Ana's customer id",
+            "kind": "response",
+            "info": "Redis → order API: the session belongs to Ana"
+          },
+          {
+            "path": [
+              "orders",
+              "gateway"
+            ],
+            "label": "200 OK · order 1001",
+            "kind": "response",
+            "info": "Order API → gateway: 200 OK, Ana owns order 1001"
+          },
+          {
+            "path": [
+              "gateway",
+              "browser"
+            ],
+            "label": "200 OK · order 1001",
+            "kind": "response",
+            "info": "Gateway → browser: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "At sign-in, and on every request after it",
+          "text": "Set-Cookie: __Host-sid=Q2hhcmxpZS1zZXNzaW9uLWlkLTQ3; Path=/; Secure;\n    HttpOnly; SameSite=Lax\n\nredis> GET sess:Q2hhcmxpZS1zZXNzaW9uLWlkLTQ3\n\"{\\\"customer\\\":\\\"5e0f1c2a-7d3b-4b8e-9a61-2f4c8d7e1b90\\\"}\"\nredis> DEL sess:Q2hhcmxpZS1zZXNzaW9uLWlkLTQ3      # signs Ana out\n(integer) 1"
+        }
+      }
+    ]
+  },
+  {
+    "id": "change-the-id",
+    "title": "Change one number, read another's order",
+    "level": "professional",
+    "kind": "failure",
+    "summary": "A signed-in customer changes /v1/orders/1002 to /v1/orders/1001 and gets someone else's order, because the API checked who he was and never whose order it was. Then a loop reads them all.",
+    "overview": {
+      "text": "Version 1 of the order API was built on a sensible-looking rule: the gateway checks every token, so every request that reaches the service is from a signed-in customer. The handler looked the order up by its id and returned it.\n\nOn 13 November Ben, a real customer with a real account, changes one digit in a URL. Follow what he sees, why every check passed, how the shop found out, and the fix: a check on the object, in every handler that takes an id.",
+      "facts": [
+        [
+          "Endpoint",
+          "GET /v1/orders/{id}"
+        ],
+        [
+          "Order ids",
+          "numbers counting up from 1"
+        ],
+        [
+          "v1 checked",
+          "the token only"
+        ],
+        [
+          "Name of the bug",
+          "API1:2023, broken object level authorization"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Ben opens his own order",
+        "subtitle": "20:14: everything works as designed",
+        "show": [
+          "app",
+          "gateway",
+          "orders",
+          "db"
+        ],
+        "focus": [
+          "app",
+          "gateway",
+          "orders"
+        ],
+        "text": "Ben opens his order, 1002, in the app. The app sends his access token, Envoy checks the signature, `iss`, `aud` and `exp`, and the order API answers with the order. This is the path the team tested, and it works.\n\nLook at the handler below. It finds the order by the id in the path, and that is all. The team's reasoning was that the gateway already refuses anyone who is not signed in, so the service can trust what arrives.\n\nThat reasoning is right about **who** is calling. It says nothing about **which order** that caller may see.",
+        "facts": [
+          [
+            "Caller",
+            "Ben, signed in, valid token"
+          ],
+          [
+            "Asked for",
+            "order 1002, his own"
+          ],
+          [
+            "Answer",
+            "200 OK"
+          ],
+          [
+            "Handler checks",
+            "that the order exists"
+          ]
+        ],
+        "callouts": {
+          "gateway": "token valid: passes it on",
+          "orders": "finds the order by id, nothing more"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "GET /v1/orders/1002",
+            "kind": "request",
+            "info": "Ben's app → gateway: GET /v1/orders/1002 with his access token"
+          },
+          {
+            "path": [
+              "gateway",
+              "orders"
+            ],
+            "label": "GET /v1/orders/1002",
+            "kind": "request",
+            "info": "Gateway → order API: the token is valid, passed on"
+          },
+          {
+            "path": [
+              "orders",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 1002",
+            "kind": "request",
+            "info": "Order API → database: read order 1002"
+          },
+          {
+            "path": [
+              "db",
+              "orders"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "Database → order API: order 1002"
+          },
+          {
+            "path": [
+              "orders",
+              "gateway"
+            ],
+            "label": "200 OK · order 1002",
+            "kind": "response",
+            "info": "Order API → gateway: 200 OK"
+          },
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "200 OK · order 1002",
+            "kind": "response",
+            "info": "Gateway → Ben's app: his order"
+          }
+        ],
+        "artefact": {
+          "title": "orders.js   (version 1)",
+          "text": "// the gateway has checked the token, so the caller is a customer\napp.get('/v1/orders/:id', async (req, res) => {\n  const order = await findOrder(req.params.id)\n  if (!order) return res.status(404).end()\n  res.json(order)\n})"
+        }
+      },
+      {
+        "title": "He changes 1002 to 1001",
+        "subtitle": "20:16: the same token, from a laptop",
+        "show": [
+          "attacker"
+        ],
+        "focus": [
+          "attacker",
+          "gateway"
+        ],
+        "text": "Ben is curious. He points his phone at a debugging proxy on his laptop, which shows him the app's requests, token and all. It is his own token, given to him honestly. He copies it into `curl` and asks for order **1001** instead of 1002.\n\nThe answer is `200 OK` with Ana's order: her name, her address, what she bought. Ben has not broken any encryption or stolen anything. He changed one number in a request he was allowed to make.\n\nThis is **broken object level authorization**, the first item of the OWASP API Security Top 10 (2023 edition): the API takes an object id from the caller and never checks that the caller may use that object.",
+        "facts": [
+          [
+            "Token",
+            "Ben's own, valid"
+          ],
+          [
+            "Asked for",
+            "order 1001, Ana's"
+          ],
+          [
+            "Answer",
+            "200 OK, with her address"
+          ],
+          [
+            "Tools needed",
+            "a proxy and curl"
+          ]
+        ],
+        "callouts": {
+          "attacker": "Ben's own token, Ana's order id"
+        },
+        "badges": {
+          "attacker": "Ben, signed in"
+        },
+        "packets": [
+          {
+            "path": [
+              "attacker",
+              "gateway"
+            ],
+            "label": "GET /v1/orders/1001",
+            "kind": "request",
+            "info": "Ben's laptop → gateway: GET /v1/orders/1001 with Ben's valid token"
+          },
+          {
+            "path": [
+              "gateway",
+              "orders"
+            ],
+            "label": "GET /v1/orders/1001",
+            "kind": "request",
+            "info": "Gateway → order API: the token is valid, passed on"
+          },
+          {
+            "path": [
+              "orders",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 1001",
+            "kind": "request",
+            "info": "Order API → database: read order 1001"
+          },
+          {
+            "path": [
+              "db",
+              "orders"
+            ],
+            "label": "1 row · Ana's order",
+            "kind": "response",
+            "info": "Database → order API: order 1001, which belongs to Ana"
+          },
+          {
+            "path": [
+              "orders",
+              "gateway"
+            ],
+            "label": "200 OK · order 1001",
+            "kind": "response",
+            "info": "Order API → gateway: 200 OK. It never compared the owner with the caller"
+          },
+          {
+            "path": [
+              "gateway",
+              "attacker"
+            ],
+            "label": "200 OK · Ana's address",
+            "kind": "response",
+            "info": "Gateway → Ben's laptop: Ana's order"
+          }
+        ],
+        "artefact": {
+          "title": "Ben's laptop",
+          "text": "$ curl -s -H \"Authorization: Bearer $TOKEN\" \\\n    https://shop.example.com/v1/orders/1001\n{\"id\": 1001, \"customer_id\": \"5e0f1c2a-7d3b-4b8e-9a61-2f4c8d7e1b90\",\n \"name\": \"Ana Lima\", \"ship_to\": \"12 Example Road, Springfield\",\n \"items\": [{\"sku\": \"MUG-01\", \"qty\": 1}], \"total\": 2500}"
+        }
+      },
+      {
+        "title": "Every check that existed passed",
+        "subtitle": "The gateway did its job. Nobody did the other one",
+        "focus": [
+          "gateway",
+          "orders"
+        ],
+        "text": "Read the gateway's log line for that request. A valid token, a `200`, an upstream that answered in 8 ms. To Envoy this request looks exactly like Ben reading his own order, and it should: Envoy was asked \"is this a real customer?\" and the answer was yes.\n\nThe question \"may this customer read order 1001?\" was never asked anywhere. No error, no warning, no alarm. The order API's own log says `200` too.\n\nThis is why the bug is so common. Authentication is one shared piece of code, written once and tested hard. Authorisation is a line in every handler that takes an id, and it is easy to forget one.",
+        "facts": [
+          [
+            "Token check",
+            "passed: Ben is Ben"
+          ],
+          [
+            "Owner check",
+            "none"
+          ],
+          [
+            "Errors logged",
+            "0"
+          ],
+          [
+            "Alarms",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "gateway": "Ben's token is valid: 200",
+          "orders": "never asked: is 1001 Ben's?"
+        },
+        "badges": {
+          "gateway": "token valid · 200",
+          "orders": "no owner check"
+        },
+        "artefact": {
+          "title": "Envoy access log   (default format)",
+          "text": "[2026-11-13T20:16:41.208Z] \"GET /v1/orders/1001 HTTP/1.1\" 200 - 0 186 9 8\n    \"198.51.100.77\" \"curl/8.5.0\" \"6b3c2f0e-41a7-4d0a-9c52-7e1f0b8d2a64\"\n    \"shop.example.com\" \"10.0.2.21:3000\""
+        }
+      },
+      {
+        "title": "A loop reads the whole table",
+        "subtitle": "20:31: every id from 1 to 9000, one request each",
+        "focus": [
+          "attacker",
+          "gateway",
+          "orders"
+        ],
+        "text": "Order ids are numbers that count up, so Ben does not need to guess. A four-line loop asks for every id from 1 to 9000, ten a second.\n\nHis access token expires every 5 minutes, but that does not stop him: the script swaps his refresh token for a new one, exactly as the app does. Fifteen minutes later he has **8,412 orders** in a folder: every customer's name, address and purchases. The other 588 ids were never used and came back `404`.\n\nThe gateway's rate limit allowed 20 requests a second per customer. Ten a second was well under it. A rate limit slows a loop like this down. It does not stop it.",
+        "facts": [
+          [
+            "Ids tried",
+            "1 to 9000"
+          ],
+          [
+            "Orders read",
+            "8,412 (588 × 404)"
+          ],
+          [
+            "Time taken",
+            "15 minutes at 10 a second"
+          ],
+          [
+            "Refused",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "attacker": "one valid token, every order id",
+          "gateway": "under the rate limit: all let through"
+        },
+        "badges": {
+          "attacker": "8,412 orders read"
+        },
+        "packets": [
+          {
+            "path": [
+              "attacker",
+              "gateway"
+            ],
+            "label": "GET /v1/orders/3117",
+            "kind": "request",
+            "info": "Ben's script → gateway: the next id in the loop"
+          },
+          {
+            "path": [
+              "gateway",
+              "orders"
+            ],
+            "label": "GET /v1/orders/3117",
+            "kind": "request",
+            "info": "Gateway → order API: valid token, passed on"
+          },
+          {
+            "path": [
+              "orders",
+              "gateway"
+            ],
+            "label": "200 OK · order 3117",
+            "kind": "response",
+            "info": "Order API → gateway: 200 OK, another customer's order"
+          },
+          {
+            "path": [
+              "gateway",
+              "attacker"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Gateway → Ben's script: saved to a file, and on to the next id"
+          }
+        ],
+        "artefact": {
+          "title": "Ben's terminal   (the token refresh left out)",
+          "text": "$ for id in $(seq 1 9000); do\n>   curl -s -H \"Authorization: Bearer $(cat token)\" \\\n>     https://shop.example.com/v1/orders/$id > orders/$id.json\n>   sleep 0.1\n> done"
+        }
+      },
+      {
+        "title": "Found by counting orders per customer",
+        "subtitle": "The next morning: one sub, 8,412 different orders",
+        "focus": [
+          "gateway",
+          "orders"
+        ],
+        "text": "No customer complained, and nothing failed. The shop finds it the next morning in a query it runs over a day of API logs: how many different orders did each caller read?\n\nA normal customer reads a handful of their own orders. One `sub` read 8,412 different ones in 15 minutes. The log has the `sub` of every request, because the gateway checked the token, so the shop knows exactly who it was and exactly what was read.\n\nThat is a reportable data breach in most countries: thousands of customers' names and addresses read by someone else. The handler is fixed the same morning. The next step shows how.",
+        "facts": [
+          [
+            "Found by",
+            "a query over the API logs"
+          ],
+          [
+            "Found after",
+            "about 12 hours"
+          ],
+          [
+            "Normal customer",
+            "under 20 orders a day"
+          ],
+          [
+            "Ben's sub",
+            "8,412 orders"
+          ]
+        ],
+        "callouts": {
+          "orders": "logged every read, checked none"
+        },
+        "artefact": {
+          "title": "psql logs",
+          "text": "logs=> SELECT sub, count(DISTINCT order_id) AS orders\nlogs->   FROM api_requests\nlogs->  WHERE path LIKE '/v1/orders/%' AND day = '2026-11-13'\nlogs->  GROUP BY sub ORDER BY orders DESC LIMIT 3;\n                 sub                  | orders\n--------------------------------------+--------\n a9d2e7b4-3c1f-4e6a-8b05-6d7f9c3e2a18 |   8412\n 0c41d8e2-95b7-4f3a-8e26-1d9a7c5b3f04 |     14\n 7b2e9f13-6a0d-4c85-b1f4-3e8d2a6c9071 |     11"
+        }
+      },
+      {
+        "title": "The fix: check the owner of every object",
+        "subtitle": "In the handler, and in a test that fails without it",
+        "focus": [
+          "orders",
+          "db"
+        ],
+        "text": "The order API now compares the order's `customer_id` with the `sub` from the checked token, and refuses with `403` when they differ. Some teams answer `404` instead, so that a caller cannot even learn which ids exist.\n\nThe check goes in **every** handler that takes an id: orders, invoices, addresses, returns. OWASP's advice is the same: use the caller from the session or token, check every object access against it, and write tests for it. The shop adds one test per endpoint that signs in as Ben and asks for Ana's things.\n\nRandom ids such as UUIDs make guessing much harder, and the shop uses them for new tables. They are not the fix: an id that leaks in a link or a log still works without the check.",
+        "facts": [
+          [
+            "Compares",
+            "order.customer_id with token sub"
+          ],
+          [
+            "Other's order",
+            "403 (or 404)"
+          ],
+          [
+            "Where",
+            "every handler that takes an id"
+          ],
+          [
+            "Guarded by",
+            "a test per endpoint"
+          ]
+        ],
+        "callouts": {
+          "orders": "owner = caller, or 403",
+          "db": "customer_id decides, not the URL"
+        },
+        "artefact": {
+          "title": "orders.js   (version 2)",
+          "text": "app.get('/v1/orders/:id', async (req, res) => {\n  const order = await findOrder(req.params.id)\n  if (!order) return res.status(404).end()\n  // the caller comes from the checked token, never from the request\n  if (order.customer_id !== req.claims.sub) return res.status(403).end()\n  res.json(order)\n})"
+        }
+      },
+      {
+        "title": "The same request, refused",
+        "subtitle": "Authentication tells you who. Each object needs its own check",
+        "text": "Ben's request for order 1001 goes the same way as before. The gateway checks his token and passes it on, because his token is fine. The order API reads the order, sees it belongs to Ana, and answers `403`.\n\nThe gateway did not change and did not need to. **Authentication** is checked once, at the front door. **Authorisation** is checked by the service that owns the object, on every request, because that is the only place that knows who owns what.\n\nThe Try it section has a switch for exactly this check. Turn it off and watch the gateway see nothing wrong.",
+        "facts": [
+          [
+            "Gateway",
+            "unchanged: token valid"
+          ],
+          [
+            "Order API",
+            "403: not the owner"
+          ],
+          [
+            "Not a fix alone",
+            "random ids, rate limits"
+          ],
+          [
+            "The fix",
+            "an owner check per object"
+          ]
+        ],
+        "callouts": {
+          "orders": "order 1001 is Ana's: 403",
+          "attacker": "valid token, refused anyway"
+        },
+        "packets": [
+          {
+            "path": [
+              "attacker",
+              "gateway"
+            ],
+            "label": "GET /v1/orders/1001",
+            "kind": "request",
+            "info": "Ben's laptop → gateway: GET /v1/orders/1001 with his valid token"
+          },
+          {
+            "path": [
+              "gateway",
+              "orders"
+            ],
+            "label": "GET /v1/orders/1001",
+            "kind": "request",
+            "info": "Gateway → order API: the token is valid, passed on"
+          },
+          {
+            "path": [
+              "orders",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 1001",
+            "kind": "request",
+            "info": "Order API → database: read order 1001"
+          },
+          {
+            "path": [
+              "db",
+              "orders"
+            ],
+            "label": "1 row · Ana's order",
+            "kind": "response",
+            "info": "Database → order API: order 1001, owned by Ana"
+          },
+          {
+            "path": [
+              "orders",
+              "gateway"
+            ],
+            "label": "403 Forbidden",
+            "kind": "error",
+            "info": "Order API → gateway: 403, the caller is not the owner"
+          },
+          {
+            "path": [
+              "gateway",
+              "attacker"
+            ],
+            "label": "403 Forbidden",
+            "kind": "error",
+            "info": "Gateway → Ben's laptop: 403 Forbidden"
+          }
+        ],
+        "artefact": {
+          "title": "curl -i -H \"Authorization: Bearer $TOKEN\" …/v1/orders/1001",
+          "text": "HTTP/1.1 403 Forbidden\ncontent-length: 0\nx-envoy-upstream-service-time: 7"
+        }
+      }
+    ]
+  },
+  {
+    "id": "stolen-token-lifetime",
+    "title": "A stolen token outlives its session",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "A token with a 12-hour lifetime is stolen. Support signs the customer out, and the gateway keeps saying yes. See the two ways to close that window, and what each one costs.",
+    "overview": {
+      "text": "In the spring the team raised the shop's access token lifetime in Keycloak from 5 minutes to 12 hours. Phones on bad networks failed fewer refreshes, and Keycloak had less to do.\n\nOn 13 November a token is stolen. Follow what signing the customer out does and does not do, then the two ways teams shorten the damage: short tokens with refresh tokens, and a lookup on every request. Each has a price.",
+      "facts": [
+        [
+          "Access token lifetime",
+          "12 hours (Keycloak default: 5 min)"
+        ],
+        [
+          "Stolen",
+          "09:10"
+        ],
+        [
+          "Customer signed out",
+          "09:40"
+        ],
+        [
+          "Token still accepted until",
+          "21:10"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Twelve-hour tokens, to save refreshes",
+        "subtitle": "Last spring: one setting in the shop realm",
+        "show": [
+          "app",
+          "gateway",
+          "auth",
+          "orders",
+          "db"
+        ],
+        "focus": [
+          "app",
+          "auth"
+        ],
+        "text": "With 5-minute tokens, an app that is used all evening swaps its refresh token for a new access token every 5 minutes. On a train, some of those swaps failed, and customers saw \"please sign in again\". So the team set the realm's **access token lifespan** to 43,200 seconds: 12 hours.\n\nIt worked. Refreshes almost disappeared, and so did the complaints. Keycloak's load at the evening peak fell from about 100 refreshes a second to under 1.\n\nWhat nobody wrote down: an access token is checked by its signature and its `exp`, and nothing else. Whatever happens to the customer's account, a token signed at 09:10 is accepted until 21:10.",
+        "facts": [
+          [
+            "Before",
+            "300 s (Keycloak's default)"
+          ],
+          [
+            "After",
+            "43,200 s: 12 hours"
+          ],
+          [
+            "Refreshes at peak",
+            "about 100 a second → under 1"
+          ],
+          [
+            "Token valid",
+            "until its exp, whatever happens"
+          ]
+        ],
+        "callouts": {
+          "auth": "signs tokens that live 12 hours",
+          "app": "almost never needs to refresh"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "auth"
+            ],
+            "label": "refresh, every 12 hours",
+            "kind": "request",
+            "info": "App → Keycloak: swap the refresh token for a new access token, now twice a day"
+          },
+          {
+            "path": [
+              "auth",
+              "app"
+            ],
+            "label": "200 · expires_in 43200",
+            "kind": "response",
+            "info": "Keycloak → app: a new access token that lives 12 hours"
+          }
+        ],
+        "artefact": {
+          "title": "kcadm.sh get realms/shop --fields accessTokenLifespan",
+          "text": "{\n  \"accessTokenLifespan\" : 43200\n}"
+        }
+      },
+      {
+        "title": "Malware copies Ana's access token",
+        "subtitle": "09:10: a bearer token works for whoever holds it",
+        "show": [
+          "attacker"
+        ],
+        "focus": [
+          "attacker",
+          "gateway",
+          "orders"
+        ],
+        "text": "Malware on Ana's phone reads the shop app's storage and sends her access token to its owner. The token is a **bearer token**: whoever presents it is treated as Ana. No password, no device check.\n\nThe attacker calls the API with it at once. Envoy checks the signature, `iss`, `aud` and `exp`. All good: this is a real token, signed by Keycloak, for this API, and it is valid until 21:10.\n\nThe order API sees Ana's `sub`, and the orders asked for are Ana's. Every check, including the owner check, says yes. They are right to: the token is Ana's.",
+        "facts": [
+          [
+            "Token",
+            "Ana's, signed by Keycloak"
+          ],
+          [
+            "iat",
+            "09:10"
+          ],
+          [
+            "exp",
+            "21:10"
+          ],
+          [
+            "Attacker can",
+            "read and change Ana's orders"
+          ]
+        ],
+        "callouts": {
+          "attacker": "presents Ana's token: is Ana",
+          "gateway": "valid signature, aud, exp: 200"
+        },
+        "packets": [
+          {
+            "path": [
+              "attacker",
+              "gateway"
+            ],
+            "label": "GET /v1/orders + Ana's token",
+            "kind": "request",
+            "info": "Attacker → gateway: GET /v1/orders with Ana's stolen access token"
+          },
+          {
+            "path": [
+              "gateway",
+              "orders"
+            ],
+            "label": "GET /v1/orders",
+            "kind": "request",
+            "info": "Gateway → order API: the token is valid, passed on"
+          },
+          {
+            "path": [
+              "orders",
+              "db"
+            ],
+            "label": "SELECT … customer = Ana",
+            "kind": "request",
+            "info": "Order API → database: Ana's orders"
+          },
+          {
+            "path": [
+              "db",
+              "orders"
+            ],
+            "label": "Ana's orders",
+            "kind": "response",
+            "info": "Database → order API: Ana's orders"
+          },
+          {
+            "path": [
+              "orders",
+              "gateway"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Order API → gateway: 200 OK"
+          },
+          {
+            "path": [
+              "gateway",
+              "attacker"
+            ],
+            "label": "200 OK · Ana's orders",
+            "kind": "response",
+            "info": "Gateway → attacker: Ana's orders and address"
+          }
+        ],
+        "artefact": {
+          "title": "The stolen token's payload   (trimmed)",
+          "text": "{\"iss\": \"https://id.example.com/realms/shop\",\n \"sub\": \"5e0f1c2a-7d3b-4b8e-9a61-2f4c8d7e1b90\",\n \"aud\": \"orders-api\",\n \"iat\": 1794561000,      // 13 Nov 2026 09:10 UTC\n \"exp\": 1794604200}      // 13 Nov 2026 21:10 UTC"
+        }
+      },
+      {
+        "title": "Ana calls support, and support signs her out",
+        "subtitle": "09:40: Keycloak ends every session she has",
+        "focus": [
+          "app",
+          "auth"
+        ],
+        "text": "Ana sees an address change she did not make and calls support. The agent ends all of her sessions in Keycloak with one call to the admin API. Keycloak deletes her sessions, and with them every refresh token she had.\n\nThat works where Keycloak is asked. Ana's own app tries to refresh and is refused with `invalid_grant`, so she signs in again with a new password.\n\nThe agent tells Ana she is safe. It is not true yet. Signing out ended her **sessions**. It did not touch the **access tokens** already handed out, because those are checked by their signature, and the signature is still perfect.",
+        "facts": [
+          [
+            "Admin call",
+            "POST …/users/{id}/logout"
+          ],
+          [
+            "Ended",
+            "Ana's sessions and refresh tokens"
+          ],
+          [
+            "Not ended",
+            "access tokens already issued"
+          ],
+          [
+            "Ana's app",
+            "refresh refused: signs in again"
+          ]
+        ],
+        "callouts": {
+          "auth": "Ana's sessions: gone",
+          "app": "refresh refused: invalid_grant"
+        },
+        "badges": {
+          "auth": "Ana: signed out 09:40"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "auth"
+            ],
+            "label": "POST /token refresh_token",
+            "kind": "request",
+            "info": "Ana's app → Keycloak: swap my refresh token for a new access token"
+          },
+          {
+            "path": [
+              "auth",
+              "app"
+            ],
+            "label": "400 invalid_grant",
+            "kind": "error",
+            "info": "Keycloak → Ana's app: 400, the session behind that refresh token is gone"
+          }
+        ],
+        "artefact": {
+          "title": "What the support tool sends to Keycloak's admin API",
+          "text": "POST /admin/realms/shop/users/5e0f1c2a-7d3b-4b8e-9a61-2f4c8d7e1b90/logout\nHost: id.example.com\nAuthorization: Bearer eyJhbGciOi...   (the support tool's own token)\n\nHTTP/1.1 204 No Content"
+        }
+      },
+      {
+        "title": "The gateway still says yes, until 21:10",
+        "subtitle": "Nothing in the token has changed",
+        "focus": [
+          "attacker",
+          "gateway"
+        ],
+        "text": "At 09:41 the attacker sends the next request with the same token. Envoy checks it exactly as before, against the same public key, and lets it through. Nobody told Envoy about the sign-out, and with signed tokens nobody can: there is no list to check.\n\nThe attacker has **11 and a half more hours**. The first refusal comes at 21:10, when `exp` passes, and it is a `401` for an expired token, not for a revoked one.\n\nThe same gap opens when an employee is fired. Disabling the account stops new sign-ins and refreshes. Tokens already in their browser work until they expire.",
+        "facts": [
+          [
+            "09:41 to 21:09",
+            "200 OK, every request"
+          ],
+          [
+            "21:10",
+            "401: Jwt is expired"
+          ],
+          [
+            "Window after sign-out",
+            "11 h 30 min"
+          ],
+          [
+            "Same for",
+            "a fired employee's tokens"
+          ]
+        ],
+        "callouts": {
+          "gateway": "signature still good: 200",
+          "auth": "knows Ana signed out, is never asked"
+        },
+        "badges": {
+          "auth": "Ana: signed out 09:40",
+          "attacker": "token valid to 21:10"
+        },
+        "packets": [
+          {
+            "path": [
+              "attacker",
+              "gateway"
+            ],
+            "label": "GET /v1/orders + Ana's token",
+            "kind": "request",
+            "info": "Attacker → gateway: the same stolen token, after Ana was signed out"
+          },
+          {
+            "path": [
+              "gateway",
+              "orders"
+            ],
+            "label": "GET /v1/orders",
+            "kind": "request",
+            "info": "Gateway → order API: signature, aud and exp are still fine"
+          },
+          {
+            "path": [
+              "orders",
+              "gateway"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Order API → gateway: 200 OK, Ana's orders"
+          },
+          {
+            "path": [
+              "gateway",
+              "attacker"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Gateway → attacker: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "Envoy access log   (trimmed)",
+          "text": "[2026-11-13T09:41:07.554Z] \"GET /v1/orders HTTP/1.1\" 200 ...\n[2026-11-13T21:09:58.019Z] \"GET /v1/orders HTTP/1.1\" 200 ...\n[2026-11-13T21:10:02.301Z] \"GET /v1/orders HTTP/1.1\" 401 ..."
+        }
+      },
+      {
+        "title": "Choice one: short access tokens",
+        "subtitle": "Back to 5 minutes, and let the refresh token do the asking",
+        "focus": [
+          "app",
+          "auth"
+        ],
+        "text": "Set the lifespan back to 300 seconds. A stolen access token is then good for at most 5 minutes after the theft. Every 5 minutes the app must present its refresh token to Keycloak, and **that** call is where revocation bites: after Ana's sign-out, the refresh is refused.\n\nThe cost comes back with it. At the evening peak about 30,000 customers are signed in, so Keycloak handles about 100 refreshes a second. The app must also handle a failed refresh on a bad network, by retrying before it gives up and asks the customer to sign in.\n\nThe gateway keeps its best property: still no lookup per request.",
+        "facts": [
+          [
+            "Window after a theft",
+            "at most 5 minutes"
+          ],
+          [
+            "Refreshes at peak",
+            "30,000 ÷ 300 s = 100 a second"
+          ],
+          [
+            "Lookups per request",
+            "0"
+          ],
+          [
+            "Revocation happens at",
+            "the next refresh"
+          ]
+        ],
+        "callouts": {
+          "auth": "every refresh: is the session alive?",
+          "app": "refreshes every 5 minutes"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "auth"
+            ],
+            "label": "grant_type=refresh_token",
+            "kind": "request",
+            "info": "App → Keycloak: the access token has expired, here is my refresh token"
+          },
+          {
+            "path": [
+              "auth",
+              "app"
+            ],
+            "label": "200 · expires_in 300",
+            "kind": "response",
+            "info": "Keycloak → app: the session is alive, a new 5-minute access token"
+          }
+        ],
+        "artefact": {
+          "title": "The refresh, every 5 minutes   (POST …/openid-connect/token)",
+          "text": "POST /realms/shop/protocol/openid-connect/token HTTP/1.1\nHost: id.example.com\nContent-Type: application/x-www-form-urlencoded\n\ngrant_type=refresh_token&client_id=shop-app&refresh_token=eyJhbGciOi..."
+        }
+      },
+      {
+        "title": "Choice two: ask the auth server every time",
+        "subtitle": "Token introspection: revoked means refused at once",
+        "focus": [
+          "attacker",
+          "gateway",
+          "auth"
+        ],
+        "text": "The gateway can ask Keycloak about every token instead. **Token introspection** (RFC 7662) sends the token to the auth server, which answers `active: true` with the claims, or `active: false`. One minute after Ana is signed out, her stolen token gets `active: false` and the attacker a `401`.\n\nThat is a server-side session again, with its price. At 2,000 requests a second the gateway makes 2,000 introspection calls a second, each adding a few milliseconds. And Keycloak is now in the path of every request: when it is down, the whole API is down.\n\nCaching each answer for 30 seconds cuts the load, and brings back a 30-second window.",
+        "facts": [
+          [
+            "Window after sign-out",
+            "0, or the cache time"
+          ],
+          [
+            "Lookups per request",
+            "1"
+          ],
+          [
+            "Keycloak load",
+            "2,000 calls a second"
+          ],
+          [
+            "Keycloak down",
+            "every request refused"
+          ]
+        ],
+        "callouts": {
+          "gateway": "asks about every single token",
+          "auth": "Ana signed out: active false"
+        },
+        "packets": [
+          {
+            "path": [
+              "attacker",
+              "gateway"
+            ],
+            "label": "GET /v1/orders + Ana's token",
+            "kind": "request",
+            "info": "Attacker → gateway: the stolen token, after Ana was signed out"
+          },
+          {
+            "path": [
+              "gateway",
+              "auth"
+            ],
+            "label": "POST …/token/introspect",
+            "kind": "request",
+            "info": "Gateway → Keycloak: is this token still active?"
+          },
+          {
+            "path": [
+              "auth",
+              "gateway"
+            ],
+            "label": "{\"active\": false}",
+            "kind": "response",
+            "info": "Keycloak → gateway: no, its session was ended at 09:40"
+          },
+          {
+            "path": [
+              "gateway",
+              "attacker"
+            ],
+            "label": "401 Unauthorized",
+            "kind": "error",
+            "info": "Gateway → attacker: 401, the token is no longer active"
+          }
+        ],
+        "artefact": {
+          "title": "Introspection: what the gateway sends, and the answer",
+          "text": "POST /realms/shop/protocol/openid-connect/token/introspect HTTP/1.1\nHost: id.example.com\nAuthorization: Basic Z2F0ZXdheTo...   (the gateway's own client)\nContent-Type: application/x-www-form-urlencoded\n\ntoken=eyJhbGciOiJSUzI1NiIs...\n\nHTTP/1.1 200 OK\n{\"active\": false}"
+        }
+      },
+      {
+        "title": "Pick the window each route can live with",
+        "subtitle": "Most calls: short tokens. A few calls: a lookup",
+        "text": "No setting removes the trade. A token checked by its signature costs no lookup and cannot be taken back. A lookup can refuse at once, and makes the auth server a part of every request.\n\nMost teams mix the two. Ordinary reads use 5 to 15 minute access tokens and refresh tokens. A few dangerous calls, such as changing the email address or the delivery address, also look the session up. For emergencies some gateways keep a short **deny list** of revoked token ids (the `jti` claim). It stays small, because an entry can be dropped once that token's `exp` has passed.\n\nThe shop went back to 5 minutes. Ana's next stolen token, if there is one, works for 5 minutes at most.",
+        "facts": [
+          [
+            "Reading orders",
+            "5-minute JWT, no lookup"
+          ],
+          [
+            "Changing an address",
+            "JWT plus a session lookup"
+          ],
+          [
+            "Emergency",
+            "deny list of jti until exp"
+          ],
+          [
+            "12-hour tokens",
+            "back to 5 minutes"
+          ]
+        ],
+        "callouts": {
+          "gateway": "most routes: signature only",
+          "auth": "short tokens, refusals at refresh",
+          "attacker": "a stolen token: 5 minutes at most"
+        },
+        "artefact": {
+          "title": "The shop's rules, written down",
+          "text": "route                       token check            worst window\nGET  /v1/orders/{id}        signature, aud, exp    5 min\nPOST /v1/orders             signature, aud, exp    5 min\nPUT  /v1/account/address    signature + lookup     0\nPUT  /v1/account/email      signature + lookup     0\nall routes, emergency       deny list of jti       until exp"
+        }
+      }
+    ]
+  }
+]

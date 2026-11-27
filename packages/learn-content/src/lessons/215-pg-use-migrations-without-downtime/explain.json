@@ -1,0 +1,865 @@
+[
+  {
+    "kind": "storyboard",
+    "title": "One ALTER TABLE stalls every query",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "app",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            100,
+            300
+          ],
+          "small": [
+            50,
+            280
+          ],
+          "detail": "10 queries/s"
+        },
+        {
+          "id": "deploy",
+          "label": "Deploy job",
+          "shape": "service",
+          "at": [
+            100,
+            80
+          ],
+          "small": [
+            50,
+            70
+          ],
+          "detail": "migration"
+        },
+        {
+          "id": "report",
+          "label": "Report",
+          "shape": "service",
+          "at": [
+            640,
+            80
+          ],
+          "small": [
+            320,
+            70
+          ],
+          "detail": "30 s transaction"
+        },
+        {
+          "id": "pg",
+          "label": "orders table",
+          "shape": "database",
+          "at": [
+            400,
+            200
+          ],
+          "small": [
+            200,
+            180
+          ],
+          "detail": "lock queue"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "A long reader",
+        "say": "At 0 s the report opens a transaction and reads orders. It holds ACCESS SHARE until it commits at 30 s.",
+        "moves": [
+          {
+            "from": "report",
+            "to": "pg",
+            "label": "SELECT",
+            "tone": "work"
+          }
+        ],
+        "states": {
+          "pg": {
+            "text": "ACCESS SHARE held",
+            "tone": "work"
+          }
+        }
+      },
+      {
+        "title": "ALTER waits",
+        "say": "At 5 s the deploy runs ALTER TABLE orders ADD COLUMN. It needs ACCESS EXCLUSIVE, which conflicts with the report, so it waits in the lock queue.",
+        "moves": [
+          {
+            "from": "deploy",
+            "to": "pg",
+            "label": "ALTER TABLE",
+            "tone": "slow"
+          }
+        ],
+        "states": {
+          "deploy": {
+            "text": "waiting",
+            "tone": "slow"
+          }
+        }
+      },
+      {
+        "title": "Everyone queues behind it",
+        "say": "The next SELECT would be compatible with the report, but it conflicts with the waiting ALTER, so it queues behind it. So does every query after it.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "pg",
+            "label": "SELECT",
+            "tone": "bad"
+          }
+        ],
+        "states": {
+          "app": {
+            "text": "stalled",
+            "tone": "bad"
+          }
+        },
+        "result": {
+          "label": "Queued at 30 s",
+          "value": "250"
+        }
+      },
+      {
+        "title": "An outage",
+        "say": "Until the report commits at 30 s, 250 queries wait, the oldest for 25 s. The ALTER itself then takes milliseconds.",
+        "states": {
+          "pg": {
+            "text": "ALTER done",
+            "tone": "ok"
+          }
+        },
+        "result": {
+          "label": "Stalled queries",
+          "value": "250"
+        }
+      }
+    ],
+    "idea": "overview"
+  },
+  {
+    "idea": "the-lock-queue",
+    "kind": "grid",
+    "title": "Table lock conflicts (row: requested, column: held)",
+    "setup": {
+      "cols": [
+        "ACCESS SHARE",
+        "ROW EXCL",
+        "SHARE UPD EXCL",
+        "SHARE",
+        "ACCESS EXCL"
+      ],
+      "rows": [
+        "SELECT",
+        "UPDATE",
+        "CIC",
+        "CREATE INDEX",
+        "ALTER"
+      ],
+      "rowHeading": "Requested"
+    },
+    "steps": [
+      {
+        "say": "A SELECT takes ACCESS SHARE. It waits only for ACCESS EXCLUSIVE, the lock ALTER TABLE needs.",
+        "cells": [
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            "",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "Reads wait for one mode only"
+      },
+      {
+        "say": "An UPDATE takes ROW EXCLUSIVE. It also waits for SHARE, the lock a plain CREATE INDEX holds for its whole build.",
+        "cells": [
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            "",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "Writes wait for CREATE INDEX"
+      },
+      {
+        "say": "CREATE INDEX CONCURRENTLY and VALIDATE CONSTRAINT take SHARE UPDATE EXCLUSIVE: no conflict with reads or writes.",
+        "cells": [
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            "",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "Designed for live tables"
+      },
+      {
+        "say": "ACCESS EXCLUSIVE conflicts with everything, and a waiting request blocks every later request it conflicts with. That queue is what turns a 30 s report into a 25 s outage.",
+        "cells": [
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "ok",
+              "tone": "ok"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            },
+            {
+              "t": "waits",
+              "tone": "bad"
+            }
+          ]
+        ],
+        "note": "The queue is the danger"
+      }
+    ]
+  },
+  {
+    "kind": "storyboard",
+    "title": "Fail fast, try again",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "app",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            100,
+            300
+          ],
+          "small": [
+            50,
+            280
+          ],
+          "detail": "10 queries/s"
+        },
+        {
+          "id": "deploy",
+          "label": "Deploy job",
+          "shape": "service",
+          "at": [
+            100,
+            80
+          ],
+          "small": [
+            50,
+            70
+          ],
+          "detail": "migration"
+        },
+        {
+          "id": "report",
+          "label": "Report",
+          "shape": "service",
+          "at": [
+            640,
+            80
+          ],
+          "small": [
+            320,
+            70
+          ],
+          "detail": "30 s transaction"
+        },
+        {
+          "id": "pg",
+          "label": "orders table",
+          "shape": "database",
+          "at": [
+            400,
+            200
+          ],
+          "small": [
+            200,
+            180
+          ],
+          "detail": "lock queue"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Set a budget",
+        "say": "SET lock_timeout = '2s' before the ALTER. If it cannot get its lock within 2 s, the statement is cancelled.",
+        "states": {
+          "deploy": {
+            "text": "lock_timeout 2s",
+            "tone": "work"
+          }
+        }
+      },
+      {
+        "title": "Attempt 1",
+        "say": "The ALTER queues behind the report; the API queues behind the ALTER for 2 s. Then: ERROR: canceling statement due to lock timeout.",
+        "moves": [
+          {
+            "from": "deploy",
+            "to": "pg",
+            "label": "ALTER",
+            "tone": "slow"
+          },
+          {
+            "from": "pg",
+            "to": "deploy",
+            "label": "lock timeout",
+            "tone": "bad"
+          }
+        ],
+        "states": {
+          "app": {
+            "text": "queued 2 s",
+            "tone": "slow"
+          }
+        }
+      },
+      {
+        "title": "Queue drains",
+        "say": "With the ALTER gone, the queued queries run at once. The deploy job waits 5 s and tries again.",
+        "states": {
+          "app": {
+            "text": "flowing",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "Attempt 5 succeeds",
+        "say": "The report commits at 30 s; attempt 5 at 33 s gets the lock at once. 80 queries waited, none longer than 2 s.",
+        "moves": [
+          {
+            "from": "deploy",
+            "to": "pg",
+            "label": "ALTER",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Worst wait",
+          "value": "2 s"
+        }
+      }
+    ],
+    "idea": "lock-timeout-and-retries"
+  },
+  {
+    "idea": "create-index-concurrently",
+    "kind": "grid",
+    "title": "Sixty seconds of the API under each migration",
+    "setup": {
+      "cols": [
+        "Stalled",
+        "Worst wait",
+        "Done at"
+      ],
+      "rows": [
+        "No timeout",
+        "lock_timeout 2s",
+        "CREATE INDEX",
+        "CONCURRENTLY"
+      ],
+      "rowHeading": "Migration",
+      "layout": "comparison"
+    },
+    "steps": [
+      {
+        "say": "ALTER with no timeout behind a 30 s report: 250 queries stalled, up to 25 s.",
+        "cells": [
+          [
+            "250",
+            "25 s",
+            "30 s"
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "The outage"
+      },
+      {
+        "say": "The same ALTER with lock_timeout 2s: short stalls, 5 attempts, done at 33 s.",
+        "cells": [
+          [
+            "250",
+            "25 s",
+            "30 s"
+          ],
+          [
+            "80",
+            "2 s",
+            "33 s"
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "Bounded stalls"
+      },
+      {
+        "say": "A plain CREATE INDEX does not wait for the report (SHARE is compatible with ACCESS SHARE) but blocks every UPDATE for its 20 s build: 100 stalled writes.",
+        "cells": [
+          [
+            "250",
+            "25 s",
+            "30 s"
+          ],
+          [
+            "80",
+            "2 s",
+            "33 s"
+          ],
+          [
+            "100",
+            "19.9 s",
+            "25 s"
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "Writes blocked"
+      },
+      {
+        "say": "CREATE INDEX CONCURRENTLY blocks nothing. It scans twice and waits for older transactions, so it finishes later, at 45 s.",
+        "cells": [
+          [
+            "250",
+            "25 s",
+            "30 s"
+          ],
+          [
+            "80",
+            "2 s",
+            "33 s"
+          ],
+          [
+            "100",
+            "19.9 s",
+            "25 s"
+          ],
+          [
+            "0",
+            "0 s",
+            "45 s"
+          ]
+        ],
+        "note": "Slower, invisible"
+      }
+    ]
+  },
+  {
+    "kind": "storyboard",
+    "title": "Change a column without a long lock",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "app",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            100,
+            300
+          ],
+          "small": [
+            50,
+            280
+          ],
+          "detail": "10 queries/s"
+        },
+        {
+          "id": "deploy",
+          "label": "Deploy job",
+          "shape": "service",
+          "at": [
+            100,
+            80
+          ],
+          "small": [
+            50,
+            70
+          ],
+          "detail": "migration"
+        },
+        {
+          "id": "pg",
+          "label": "orders table",
+          "shape": "database",
+          "at": [
+            400,
+            200
+          ],
+          "small": [
+            200,
+            180
+          ],
+          "detail": "lock queue"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Expand",
+        "say": "Add the new column as nullable (or with a constant default, metadata-only since PostgreSQL 11). The lock is ACCESS EXCLUSIVE but held for milliseconds, with lock_timeout set.",
+        "moves": [
+          {
+            "from": "deploy",
+            "to": "pg",
+            "label": "ADD COLUMN",
+            "tone": "work"
+          }
+        ],
+        "states": {
+          "pg": {
+            "text": "old + new column",
+            "tone": "work"
+          }
+        }
+      },
+      {
+        "title": "Dual write, backfill",
+        "say": "Deploy code that writes both columns, then backfill old rows in batches of a few thousand, each its own short transaction.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "pg",
+            "label": "UPDATE batch",
+            "tone": "work"
+          }
+        ],
+        "states": {
+          "app": {
+            "text": "writes both",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "Constrain without scanning under lock",
+        "say": "ADD CONSTRAINT ... CHECK (col IS NOT NULL) NOT VALID is instant; VALIDATE CONSTRAINT scans under SHARE UPDATE EXCLUSIVE, so reads and writes continue.",
+        "states": {
+          "pg": {
+            "text": "VALIDATE",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "Contract",
+        "say": "Once every reader uses the new column, a later deploy drops the old one. Each step is backward compatible with the code running beside it.",
+        "moves": [
+          {
+            "from": "deploy",
+            "to": "pg",
+            "label": "DROP COLUMN",
+            "tone": "work"
+          }
+        ],
+        "result": {
+          "label": "Long locks",
+          "value": "none"
+        }
+      }
+    ],
+    "idea": "expand-and-contract"
+  }
+]

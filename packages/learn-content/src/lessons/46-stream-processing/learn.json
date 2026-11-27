@@ -1,0 +1,233 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Ad views flow in and never stop",
+        "subtitle": "Every view of a sponsored product becomes one record in Kafka.",
+        "focus": ["phones", "collector", "events", "job"],
+        "callouts": { "events": "keeps views in arrival order" },
+        "packets": [
+          { "path": ["phones", "collector"], "label": "POST /v1/views", "kind": "request", "info": "A customer scrolls past a sponsored mug: one view of ad 7." },
+          { "path": ["collector", "events"], "label": "produce ad-views", "kind": "request", "info": "The collector writes the view to the topic ad-views." },
+          { "path": ["events", "job"], "label": "ad 7 · 12:01:58.120", "kind": "request", "info": "The Flink job reads it while the stream keeps flowing." }
+        ]
+      },
+      {
+        "title": "The job answers while the stream flows",
+        "subtitle": "A count per ad per minute reaches billing soon after the minute ends.",
+        "focus": ["job", "counts", "billing"],
+        "callouts": { "job": "ad 7, minute 12:01: 1,840 views" },
+        "badges": { "billing": "12:01 · ad 7 · 1,840" },
+        "packets": [
+          { "path": ["job", "counts"], "label": "ad 7 · 12:01 · 1,840", "kind": "response", "info": "Minute 12:01 is over: ad 7 was seen 1,840 times." },
+          { "path": ["counts", "billing"], "label": "ad 7 · 12:01 · 1,840", "kind": "response", "info": "Billing reads the count. No day of events is loaded first." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Event time and processing time",
+    "steps": [
+      {
+        "title": "Every view carries two times",
+        "subtitle": "The phone stamps it at 12:01:58.120. The job handles it at 12:01:58.6.",
+        "focus": ["phones", "collector", "events", "job"],
+        "callouts": { "phones": "event time: stamped by its own clock", "job": "processing time: 12:01:58.6" },
+        "packets": [
+          { "path": ["phones", "collector", "events"], "label": "viewed_at 12:01:58.120", "kind": "request", "info": "Event time: when the view happened, stamped by the phone." },
+          { "path": ["events", "job"], "label": "ad 7 · 12:01:58.120", "kind": "request", "info": "Processing time: the job handles it about half a second later." }
+        ]
+      },
+      {
+        "title": "Count by when it happened",
+        "subtitle": "A view sent late still lands in 12:01, so the counts come out the same.",
+        "focus": ["phones", "collector", "events", "job"],
+        "callouts": { "phones": "was offline, sends at 12:02:05", "job": "by event time: 12:01, not 12:02" },
+        "packets": [
+          { "path": ["phones", "collector", "events"], "label": "viewed_at 12:01:44", "kind": "retry", "info": "A phone that was offline sends a view from 12:01:44 at 12:02:05." },
+          { "path": ["events", "job"], "label": "ad 7 · 12:01:44", "kind": "request", "info": "The job counts it in minute 12:01, where it happened." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Tumbling window",
+    "steps": [
+      {
+        "title": "Each view belongs to exactly one minute",
+        "subtitle": "Windows sit back to back: 12:01, then 12:02, no gap and no overlap.",
+        "focus": ["events", "job"],
+        "callouts": { "job": "state: one running count per ad and window" },
+        "badges": { "job": "12:01: 1,840 · 12:02: 1" },
+        "packets": [
+          { "path": ["events", "job"], "label": "ad 7 · 12:01:58.120", "kind": "request", "info": "Window 12:01 for ad 7 goes from 1,838 to 1,839." },
+          { "path": ["events", "job"], "label": "ad 7 · 12:01:59.900", "kind": "request", "info": "Still minute 12:01: the count is now 1,840." },
+          { "path": ["events", "job"], "label": "ad 7 · 12:02:00.300", "kind": "request", "info": "Less than half a second later, but this view starts window 12:02." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Watermark",
+    "steps": [
+      {
+        "title": "The watermark trails the newest view by 10 s",
+        "subtitle": "At 12:02:05 window 12:01 is still open: stragglers may yet arrive.",
+        "focus": ["events", "job", "counts"],
+        "badges": { "job": "watermark 12:01:54.999" },
+        "callouts": { "job": "window 12:01: open, 1,839 so far" },
+        "packets": [
+          { "path": ["events", "job"], "label": "ad 3 · 12:02:05.000", "kind": "request", "info": "The newest view is stamped 12:02:05, so the watermark is 10 s behind it." },
+          { "path": ["events", "job"], "label": "ad 7 · 12:01:57.300", "kind": "request", "info": "A straggler from 12:01 arrives in time and is counted: 1,840." }
+        ]
+      },
+      {
+        "title": "It passes the end of 12:01: the window fires",
+        "subtitle": "No older views are expected, so the count for the minute is written.",
+        "focus": ["events", "job", "counts"],
+        "badges": { "job": "watermark 12:01:59.999" },
+        "callouts": { "job": "watermark passed 12:01:59.999: fire", "counts": "one record per ad per minute" },
+        "packets": [
+          { "path": ["events", "job"], "label": "ad 3 · 12:02:10.000", "kind": "request", "info": "A view stamped 12:02:10 moves the watermark to 12:01:59.999." },
+          { "path": ["job", "counts"], "label": "ad 7 · 12:01 · 1,840", "kind": "response", "info": "Window 12:01 fires: ad 7 had 1,840 views in that minute." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Late events",
+    "steps": [
+      {
+        "title": "Too late: the window has already fired",
+        "subtitle": "Flink drops the view by default. No error, it is simply not counted.",
+        "focus": ["phones", "collector", "events", "job"],
+        "badges": { "job": "late: 6 dropped" },
+        "callouts": { "phones": "6 views kept offline, sent late", "job": "window 12:01 is gone: dropped" },
+        "packets": [
+          { "path": ["phones", "collector", "events"], "label": "6 views from 12:01", "kind": "retry", "info": "A phone comes out of a tunnel at 12:03:21 with six views from 12:01." },
+          { "path": ["events", "job"], "label": "ad 7 · 12:01:44", "kind": "error", "drop": true, "info": "The watermark passed 12:01 long ago. The view is dropped." }
+        ]
+      },
+      {
+        "title": "Allowed lateness fires the window again",
+        "subtitle": "The window is kept open longer and writes a corrected count.",
+        "focus": ["events", "job", "counts"],
+        "callouts": { "job": "fires 12:01 again with the late views", "counts": "a corrected count for the same minute" },
+        "packets": [
+          { "path": ["events", "job"], "label": "ad 7 · 12:01:44", "kind": "request", "info": "With allowedLateness the window is still there, so the view counts." },
+          { "path": ["job", "counts"], "label": "ad 7 · 12:01 · 1,846", "kind": "response", "info": "Window 12:01 fires again: 1,840 plus the six late views." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Checkpoint",
+    "steps": [
+      {
+        "title": "State and offsets, saved together",
+        "subtitle": "Checkpoint 41 is one snapshot: the counts, and how far Kafka was read.",
+        "show": ["ckpt"],
+        "focus": ["events", "job", "ckpt"],
+        "callouts": { "ckpt": "checkpoint 41: one consistent snapshot" },
+        "packets": [
+          { "path": ["job", "ckpt"], "label": "checkpoint 41", "kind": "internal", "info": "At 12:02:00 the job saves its open counts and its Kafka offsets." },
+          { "path": ["ckpt", "job"], "label": "stored", "kind": "response", "info": "The snapshot is stored. Checkpoint 41 is complete." }
+        ]
+      },
+      {
+        "title": "The job crashes and its memory is gone",
+        "subtitle": "The views wait in Kafka. Nothing is lost.",
+        "focus": ["events", "job", "ckpt"],
+        "down": ["job"],
+        "badges": { "job": "RESTARTING", "events": "lag growing" },
+        "callouts": { "events": "views pile up: nothing is lost" },
+        "packets": [
+          { "path": ["events", "job"], "label": "ad 7 · 12:03:40", "kind": "error", "drop": true, "info": "Nothing is reading at 12:03:40. The view stays in the topic." }
+        ]
+      },
+      {
+        "title": "Restore checkpoint 41 and read again",
+        "subtitle": "Counts and offsets go back together, so each view counts exactly once.",
+        "focus": ["events", "job", "ckpt"],
+        "badges": { "job": "replaying from 12:02:00" },
+        "callouts": { "job": "state and offsets back at 12:02:00" },
+        "packets": [
+          { "path": ["ckpt", "job"], "label": "restore checkpoint 41", "kind": "response", "info": "The job loads the counts and offsets it saved at 12:02:00." },
+          { "path": ["events", "job"], "label": "seek, read from 12:02:00", "kind": "retry", "info": "It reads the views since then a second time, into the restored counts." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Exactly once at the output",
+    "steps": [
+      {
+        "title": "The replay writes minute 12:02 again",
+        "subtitle": "Without a transaction, billing reads the same count twice.",
+        "focus": ["job", "counts", "billing"],
+        "badges": { "billing": "12:02 · ad 7 · 3,824" },
+        "callouts": { "billing": "INSERT again: minute 12:02 doubled" },
+        "packets": [
+          { "path": ["job", "counts"], "label": "ad 7 · 12:02 · 1,912", "kind": "response", "info": "Before the crash: window 12:02 fires, ad 7 had 1,912 views." },
+          { "path": ["counts", "billing"], "label": "INSERT 12:02 · 1,912", "kind": "request", "info": "Billing inserts a row for ad 7, minute 12:02." },
+          { "path": ["job", "counts"], "label": "ad 7 · 12:02 · 1,912", "kind": "retry", "info": "After the crash the replay fires window 12:02 a second time." },
+          { "path": ["counts", "billing"], "label": "INSERT 12:02 · 1,912", "kind": "error", "info": "A second row for the same minute. The brand is billed twice." }
+        ]
+      },
+      {
+        "title": "Commit the output with the checkpoint",
+        "subtitle": "Billing sees only committed counts, one checkpoint interval late.",
+        "show": ["ckpt"],
+        "focus": ["job", "counts", "billing", "ckpt"],
+        "badges": { "billing": "12:02 · ad 7 · 1,912" },
+        "callouts": { "counts": "uncommitted until checkpoint 42 is done", "billing": "read_committed: sees it once" },
+        "packets": [
+          { "path": ["job", "counts"], "label": "12:02 · 1,912 (in txn)", "kind": "request", "info": "The count is written inside an open Kafka transaction." },
+          { "path": ["job", "ckpt"], "label": "checkpoint 42", "kind": "internal", "info": "The next checkpoint includes the pending transaction." },
+          { "path": ["job", "counts"], "label": "commit transaction", "kind": "internal", "info": "Checkpoint 42 is complete, so the job commits the transaction." },
+          { "path": ["counts", "billing"], "label": "12:02 · 1,912 (committed)", "kind": "response", "info": "Only now can billing read it. A crash before this would have undone it." }
+        ]
+      },
+      {
+        "title": "Or make a repeat harmless: upsert",
+        "subtitle": "Keyed by ad and minute, the second copy overwrites the same row.",
+        "focus": ["job", "counts", "billing"],
+        "badges": { "billing": "12:02 · ad 7 · 1,912" },
+        "callouts": { "counts": "may hold 12:02 twice", "billing": "second copy overwrites: one row" },
+        "packets": [
+          { "path": ["job", "counts", "billing"], "label": "12:02 · 1,912", "kind": "response", "info": "Minute 12:02 is upserted as one row for ad 7." },
+          { "path": ["job", "counts", "billing"], "label": "12:02 · 1,912 (replayed)", "kind": "retry", "info": "The replayed count replaces that row. It does not add to it." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "What it does not cover",
+    "steps": [
+      {
+        "title": "An email is not rolled back",
+        "subtitle": "The replay passes the budget again, and the brand gets the email twice.",
+        "show": ["email"],
+        "focus": ["job", "email"],
+        "badges": { "email": "2 emails to brand 7" },
+        "callouts": { "job": "replay: the budget is passed again", "email": "the same email, sent twice" },
+        "packets": [
+          { "path": ["job", "email"], "label": "POST budget spent · ad 7", "kind": "request", "info": "At 12:03:20 the job tells a brand that ad 7 has spent its daily budget." },
+          { "path": ["job", "email"], "label": "POST budget spent · ad 7", "kind": "retry", "info": "After the crash the replay makes the same call again, at 12:04:52." }
+        ]
+      },
+      {
+        "title": "Give the call its own idempotency key",
+        "subtitle": "Made from the data, the key is the same in the replay.",
+        "focus": ["job", "email"],
+        "badges": { "email": "1 email to brand 7" },
+        "callouts": { "job": "same decision, same key", "email": "key seen before: not sent again" },
+        "packets": [
+          { "path": ["job", "email"], "label": "POST + key budget-7-…", "kind": "retry", "info": "The replayed call carries the key budget-7-2026-11-13." },
+          { "path": ["email", "job"], "label": "200 already sent", "kind": "response", "info": "The email service has seen this key. Nothing is sent now." }
+        ]
+      }
+    ]
+  }
+]

@@ -1,0 +1,643 @@
+[
+  {
+    "kind": "storyboard",
+    "title": "A transfer, a lost ack and a retry",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "app",
+          "label": "Mobile app",
+          "shape": "user",
+          "at": [
+            80,
+            120
+          ],
+          "small": [
+            45,
+            110
+          ],
+          "detail": "Transfers."
+        },
+        {
+          "id": "api",
+          "label": "Payments API",
+          "shape": "service",
+          "at": [
+            250,
+            260
+          ],
+          "small": [
+            125,
+            220
+          ],
+          "detail": "Producer."
+        },
+        {
+          "id": "kafka",
+          "label": "ledger-2",
+          "shape": "queue",
+          "at": [
+            440,
+            120
+          ],
+          "small": [
+            215,
+            110
+          ],
+          "detail": "Partition leader."
+        },
+        {
+          "id": "consumer",
+          "label": "Ledger consumer",
+          "shape": "service",
+          "at": [
+            620,
+            260
+          ],
+          "small": [
+            300,
+            220
+          ],
+          "detail": "Applies."
+        },
+        {
+          "id": "postgres",
+          "label": "Ledger DB",
+          "shape": "database",
+          "at": [
+            790,
+            120
+          ],
+          "small": [
+            370,
+            110
+          ],
+          "detail": "Unique event_id."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Events for one account",
+        "say": "A transfer produces ledger events for account-42. The key sends all of them to ledger-2.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "api",
+            "label": "transfer"
+          },
+          {
+            "from": "api",
+            "to": "kafka",
+            "label": "seq 3"
+          }
+        ]
+      },
+      {
+        "title": "Appended, ack lost",
+        "say": "The broker appends the batch at offset 7120, but the response is lost on the network. The producer only knows the request timed out.",
+        "moves": [
+          {
+            "from": "kafka",
+            "to": "api",
+            "label": "ack lost",
+            "tone": "bad"
+          }
+        ],
+        "states": {
+          "kafka": {
+            "text": "7120: seq 3",
+            "tone": "now"
+          }
+        }
+      },
+      {
+        "title": "Retried with the same sequence",
+        "say": "The producer resends the batch with producer id 4071 and sequence 3. The broker already holds sequence 3 from that producer and answers success without appending.",
+        "moves": [
+          {
+            "from": "api",
+            "to": "kafka",
+            "label": "retry seq 3",
+            "tone": "slow"
+          },
+          {
+            "from": "kafka",
+            "to": "api",
+            "label": "ok, 7120",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "Applied once",
+        "say": "The consumer reads offset 7120 once and inserts the entry. Its unique event_id would have caught a repeat anyway.",
+        "moves": [
+          {
+            "from": "consumer",
+            "to": "postgres",
+            "label": "INSERT",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Duplicates in log",
+          "value": "0"
+        }
+      }
+    ],
+    "idea": "overview"
+  },
+  {
+    "idea": "one-key-one-partition-one-order",
+    "kind": "grid",
+    "title": "Where the default partitioner puts each key",
+    "setup": {
+      "cols": [
+        "murmur2 > 0",
+        "6 partitions",
+        "12 partitions"
+      ],
+      "rows": [
+        "account-17",
+        "account-42",
+        "account-58",
+        "account-91",
+        "account-104",
+        "account-233"
+      ],
+      "rowHeading": "key"
+    },
+    "steps": [
+      {
+        "say": "Each key is hashed with murmur2 and the sign bit cleared.",
+        "cells": [
+          [
+            "1715166964",
+            "",
+            ""
+          ],
+          [
+            "201584324",
+            "",
+            ""
+          ],
+          [
+            "1174630990",
+            "",
+            ""
+          ],
+          [
+            "87276100",
+            "",
+            ""
+          ],
+          [
+            "1335548155",
+            "",
+            ""
+          ],
+          [
+            "624829500",
+            "",
+            ""
+          ]
+        ],
+        "note": "toPositive"
+      },
+      {
+        "say": "Modulo 6 gives the partition. Every account-42 event goes to partition 2, so they stay in order.",
+        "cells": [
+          [
+            "1715166964",
+            "4",
+            ""
+          ],
+          [
+            "201584324",
+            "2",
+            ""
+          ],
+          [
+            "1174630990",
+            "4",
+            ""
+          ],
+          [
+            "87276100",
+            "4",
+            ""
+          ],
+          [
+            "1335548155",
+            "1",
+            ""
+          ],
+          [
+            "624829500",
+            "0",
+            ""
+          ]
+        ],
+        "note": "mod 6"
+      },
+      {
+        "say": "Grow the topic to 12 partitions and several keys move: account-42 to 8, account-58 to 10. Events written after the change land in a new partition, with no order against the old ones.",
+        "cells": [
+          [
+            "1715166964",
+            "4",
+            "4"
+          ],
+          [
+            "201584324",
+            "2",
+            "8"
+          ],
+          [
+            "1174630990",
+            "4",
+            "10"
+          ],
+          [
+            "87276100",
+            "4",
+            "4"
+          ],
+          [
+            "1335548155",
+            "1",
+            "7"
+          ],
+          [
+            "624829500",
+            "0",
+            "0"
+          ]
+        ],
+        "note": "mod 12"
+      },
+      {
+        "say": "Keys that share a partition, like account-17, account-58 and account-91 at 6 partitions, are ordered together; keys in different partitions are not ordered at all.",
+        "cells": [
+          [
+            "1715166964",
+            "4",
+            "4"
+          ],
+          [
+            "201584324",
+            "2",
+            "8"
+          ],
+          [
+            "1174630990",
+            "4",
+            "10"
+          ],
+          [
+            "87276100",
+            "4",
+            "4"
+          ],
+          [
+            "1335548155",
+            "1",
+            "7"
+          ],
+          [
+            "624829500",
+            "0",
+            "0"
+          ]
+        ],
+        "note": "order per partition"
+      }
+    ]
+  },
+  {
+    "kind": "storyboard",
+    "title": "The same lost ack, idempotence off",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "api",
+          "label": "Payments API",
+          "shape": "service",
+          "at": [
+            250,
+            260
+          ],
+          "small": [
+            125,
+            220
+          ],
+          "detail": "Producer."
+        },
+        {
+          "id": "kafka",
+          "label": "ledger-2",
+          "shape": "queue",
+          "at": [
+            440,
+            120
+          ],
+          "small": [
+            215,
+            110
+          ],
+          "detail": "Partition leader."
+        },
+        {
+          "id": "consumer",
+          "label": "Ledger consumer",
+          "shape": "service",
+          "at": [
+            620,
+            260
+          ],
+          "small": [
+            300,
+            220
+          ],
+          "detail": "Applies."
+        },
+        {
+          "id": "postgres",
+          "label": "Ledger DB",
+          "shape": "database",
+          "at": [
+            790,
+            120
+          ],
+          "small": [
+            370,
+            110
+          ],
+          "detail": "Unique event_id."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "No sequence to compare",
+        "say": "With enable.idempotence=false the batch carries no producer id or sequence the broker checks.",
+        "moves": [
+          {
+            "from": "api",
+            "to": "kafka",
+            "label": "batch",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "Appended twice",
+        "say": "The ack is lost, the producer retries, and the broker appends the same events again at offset 7121.",
+        "moves": [
+          {
+            "from": "api",
+            "to": "kafka",
+            "label": "retry",
+            "tone": "slow"
+          }
+        ],
+        "states": {
+          "kafka": {
+            "text": "7120, 7121",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "The consumer sees both",
+        "say": "Both copies are real records; the consumer reads them one after the other.",
+        "moves": [
+          {
+            "from": "consumer",
+            "to": "kafka",
+            "label": "Fetch",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "The database saves the day",
+        "say": "The second INSERT hits the unique event_id and does nothing. Without that key the transfer would be booked twice.",
+        "moves": [
+          {
+            "from": "consumer",
+            "to": "postgres",
+            "label": "skipped",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Duplicates in log",
+          "value": "1"
+        }
+      }
+    ],
+    "idea": "a-lost-ack-becomes-a-duplicate"
+  },
+  {
+    "kind": "storyboard",
+    "title": "Five requests in flight",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "api",
+          "label": "Payments API",
+          "shape": "service",
+          "at": [
+            250,
+            260
+          ],
+          "small": [
+            125,
+            220
+          ],
+          "detail": "Producer."
+        },
+        {
+          "id": "kafka",
+          "label": "ledger-2",
+          "shape": "queue",
+          "at": [
+            440,
+            120
+          ],
+          "small": [
+            215,
+            110
+          ],
+          "detail": "Partition leader."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Batches 2 and 3 in flight",
+        "say": "The producer sends sequence 2, then sequence 3, without waiting: up to 5 requests can be in flight.",
+        "moves": [
+          {
+            "from": "api",
+            "to": "kafka",
+            "label": "seq 2"
+          },
+          {
+            "from": "api",
+            "to": "kafka",
+            "label": "seq 3"
+          }
+        ]
+      },
+      {
+        "title": "Batch 2 fails",
+        "say": "Sequence 2 fails with a retriable error, a leader change, and is not written.",
+        "moves": [
+          {
+            "from": "kafka",
+            "to": "api",
+            "label": "NOT_LEADER",
+            "tone": "bad"
+          }
+        ]
+      },
+      {
+        "title": "Without idempotence: 1, 3, 2",
+        "say": "Without idempotence, sequence 3 is appended and the retry of 2 lands after it. The account’s events are now out of order.",
+        "states": {
+          "kafka": {
+            "text": "1, 3, 2",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "With idempotence: refused, resent",
+        "say": "With idempotence, the broker refuses sequence 3 because 2 is missing. The producer resends 2 and then 3, and the partition holds 1, 2, 3.",
+        "moves": [
+          {
+            "from": "api",
+            "to": "kafka",
+            "label": "seq 2, 3",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Order in ledger-2",
+          "value": "1, 2, 3"
+        }
+      }
+    ],
+    "idea": "retries-could-reorder"
+  },
+  {
+    "kind": "storyboard",
+    "title": "A consumer crash before the commit",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "kafka",
+          "label": "ledger-2",
+          "shape": "queue",
+          "at": [
+            440,
+            120
+          ],
+          "small": [
+            215,
+            110
+          ],
+          "detail": "Partition leader."
+        },
+        {
+          "id": "consumer",
+          "label": "Ledger consumer",
+          "shape": "service",
+          "at": [
+            620,
+            260
+          ],
+          "small": [
+            300,
+            220
+          ],
+          "detail": "Applies."
+        },
+        {
+          "id": "postgres",
+          "label": "Ledger DB",
+          "shape": "database",
+          "at": [
+            790,
+            120
+          ],
+          "small": [
+            370,
+            110
+          ],
+          "detail": "Unique event_id."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Processed",
+        "say": "The consumer reads offsets 7120 to 7125 and inserts all six entries.",
+        "moves": [
+          {
+            "from": "consumer",
+            "to": "postgres",
+            "label": "INSERT x6",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "Crash before commit",
+        "say": "The pod is killed before commitSync. The group’s committed offset is still 7120.",
+        "states": {
+          "consumer": {
+            "text": "killed",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "Read again",
+        "say": "Its partitions move to another member, which starts at the committed offset and reads 7120 to 7125 again.",
+        "moves": [
+          {
+            "from": "consumer",
+            "to": "kafka",
+            "label": "Fetch 7120",
+            "tone": "slow"
+          }
+        ]
+      },
+      {
+        "title": "Skipped by event_id",
+        "say": "Every INSERT hits ON CONFLICT (event_id) DO NOTHING. The ledger is unchanged; then the offset is committed.",
+        "moves": [
+          {
+            "from": "consumer",
+            "to": "postgres",
+            "label": "no-op x6",
+            "tone": "ok"
+          }
+        ],
+        "result": {
+          "label": "Entries booked twice",
+          "value": "0"
+        }
+      }
+    ],
+    "idea": "consumers-still-see-repeats"
+  }
+]

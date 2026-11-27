@@ -1,0 +1,1055 @@
+[
+  {
+    "id": "price-change",
+    "title": "A price change: delete, then refill",
+    "summary": "The kettle goes from £39.00 to £35.00. Follow the save, the delete that follows it, and the first read after, which fills the cache with the new price.",
+    "level": "associate",
+    "kind": "normal",
+    "overview": {
+      "text": "The kettle, product 42, is one of the shop's best sellers: its page is read about once a second, and almost every read is answered by Redis. On Monday morning the buyer drops its price from £39.00 to £35.00.\n\nYou follow the change from the admin page to MySQL, the delete that the app sends to Redis right after the commit, and the first shopper who opens the page afterwards. The cache is wrong for a few milliseconds at most, and the price itself is never written to Redis by the writer at all.",
+      "facts": [
+        [
+          "Product",
+          "product:42, the kettle"
+        ],
+        [
+          "Change",
+          "£39.00 to £35.00, version 7 to 8"
+        ],
+        [
+          "On write",
+          "DEL product:42 after COMMIT"
+        ],
+        [
+          "Safety net",
+          "TTL of 1 hour on every product key"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Before: the copy answers every read",
+        "subtitle": "product:42 is in Redis: £39.00, version 7",
+        "show": [
+          "shoppers",
+          "app",
+          "cache",
+          "db"
+        ],
+        "focus": [
+          "shoppers",
+          "app",
+          "cache"
+        ],
+        "text": "A shopper opens the kettle's page. The app asks Redis first, as in Caching, and Redis has the row as JSON: £39.00, version 7. MySQL is not asked at all.\n\nThe copy carries the row's **version**, a number MySQL raises by one on every change. It costs a few bytes, and it is what later lets anyone tell an old copy from a new one without comparing every field.",
+        "facts": [
+          [
+            "Key",
+            "product:42"
+          ],
+          [
+            "Value",
+            "{price: 39.00, version: 7}"
+          ],
+          [
+            "Answer time",
+            "about 1 ms"
+          ]
+        ],
+        "callouts": {
+          "cache": "£39.00, version 7, TTL 1 h"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "A shopper opens the kettle's page."
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "The app asks Redis first."
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "£39.00 (v7)",
+            "kind": "response",
+            "info": "A hit: the copy is there."
+          },
+          {
+            "path": [
+              "app",
+              "shoppers"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "The page shows £39.00."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli GET product:42",
+          "text": "\"{\\\"id\\\":42,\\\"name\\\":\\\"Kettle\\\",\\\"price\\\":39.00,\\\"version\\\":7}\""
+        }
+      },
+      {
+        "title": "The buyer saves £35.00",
+        "subtitle": "One UPDATE, which also raises the version",
+        "show": [
+          "admin"
+        ],
+        "focus": [
+          "admin",
+          "app",
+          "db"
+        ],
+        "text": "The buyer changes the price on the admin page. The app runs one UPDATE that sets the price and raises the version in the same statement, and commits.\n\nFrom this moment MySQL says £35.00 and Redis still says £39.00. The cache is wrong. Everything in this topic is about making that gap short, and making sure it always closes.",
+        "facts": [
+          [
+            "MySQL",
+            "£35.00, version 8"
+          ],
+          [
+            "Redis",
+            "£39.00, version 7"
+          ],
+          [
+            "Gap so far",
+            "a few milliseconds"
+          ]
+        ],
+        "callouts": {
+          "db": "COMMIT: £35.00, version 8"
+        },
+        "badges": {
+          "cache": "wrong for now"
+        },
+        "packets": [
+          {
+            "path": [
+              "admin",
+              "app"
+            ],
+            "label": "PUT price 35.00",
+            "kind": "request",
+            "info": "The buyer saves the new price."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "UPDATE ... COMMIT",
+            "kind": "request",
+            "info": "MySQL commits £35.00 and version 8."
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row affected",
+            "kind": "response",
+            "info": "The commit is done."
+          }
+        ],
+        "artefact": {
+          "title": "The app's UPDATE",
+          "text": "UPDATE products\n   SET price = 35.00, version = version + 1\n WHERE id = 42;\nCOMMIT;"
+        }
+      },
+      {
+        "title": "Right after the commit: DEL",
+        "subtitle": "The app deletes the key; it does not write the new price",
+        "focus": [
+          "app",
+          "cache"
+        ],
+        "text": "Straight after the commit, the app deletes product:42. It does not SET £35.00. A delete is the same however many times it runs and in whatever order two of them arrive, so two quick saves of one product can never leave the older price behind.\n\nThe order matters too: commit first, then delete. Deleting before the commit would let a read in between fill the old price from MySQL again.",
+        "facts": [
+          [
+            "Command",
+            "DEL product:42"
+          ],
+          [
+            "Sent",
+            "after COMMIT, never before"
+          ],
+          [
+            "Redis reply",
+            "(integer) 1: one key removed"
+          ]
+        ],
+        "callouts": {
+          "cache": "product:42 gone"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "DEL product:42",
+            "kind": "internal",
+            "info": "The app removes the old copy."
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(integer) 1",
+            "kind": "response",
+            "info": "One key was removed."
+          }
+        ],
+        "artefact": {
+          "title": "app/products.js",
+          "text": "await db.query('UPDATE products SET price = ?, version = version + 1\\n' +\n  'WHERE id = ?', [price, id])\n// only after the commit:\nawait redis.del(`product:${id}`)"
+        }
+      },
+      {
+        "title": "The next read fills the new price",
+        "subtitle": "A miss, a read of MySQL, and a SET with a TTL",
+        "focus": [
+          "shoppers",
+          "app",
+          "cache",
+          "db"
+        ],
+        "text": "Half a second later the next shopper opens the page. Redis has nothing, so the read misses, reads the row from MySQL and fills the cache: £35.00, version 8, with a TTL of one hour.\n\nOne shopper paid one database read, about 5 ms, and every read after that is a hit again. The change cost one miss, no matter how popular the product is.",
+        "facts": [
+          [
+            "Miss",
+            "1"
+          ],
+          [
+            "Database read",
+            "about 5 ms"
+          ],
+          [
+            "New copy",
+            "£35.00, version 8, EX 3600"
+          ]
+        ],
+        "callouts": {
+          "cache": "£35.00, version 8"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "The next shopper opens the page."
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET: (nil)",
+            "kind": "error",
+            "info": "A miss: the key was deleted."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT id = 42",
+            "kind": "request",
+            "info": "The app reads the row: £35.00, version 8."
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET ... EX 3600",
+            "kind": "internal",
+            "info": "It fills the cache with a one hour TTL."
+          },
+          {
+            "path": [
+              "app",
+              "shoppers"
+            ],
+            "label": "200 OK, £35.00",
+            "kind": "response",
+            "info": "The shopper sees the new price."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli MONITOR (abridged)",
+          "text": "1763452801.120 \"DEL\" \"product:42\"\n1763452801.630 \"GET\" \"product:42\"\n1763452801.637 \"SET\" \"product:42\" \"{...\\\"price\\\":35.00,\\\"version\\\":8}\"\n                \"EX\" \"3600\""
+        }
+      },
+      {
+        "title": "Why there is still a TTL",
+        "subtitle": "Deletes keep copies right; the TTL catches what slips past",
+        "text": "Every product key also has a TTL of one hour. On a normal day it changes almost nothing: popular products are deleted on every change and read again at once, so the hour rarely runs out on a busy key.\n\nIt is there for the days something goes wrong: a delete lost to a crash, a script that changed MySQL past the app, a race between a slow read and a delete. Whatever the cause, no wrong price lives longer than an hour. The next two examples are those days.",
+        "facts": [
+          [
+            "TTL",
+            "3600 s"
+          ],
+          [
+            "Normal day",
+            "keys are deleted long before"
+          ],
+          [
+            "Bad day",
+            "no mistake lasts over 1 hour"
+          ]
+        ],
+        "callouts": {
+          "cache": "every key: EX 3600"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "Reads go on hitting the new copy."
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "£35.00 (v8)",
+            "kind": "response",
+            "info": "A hit, with the right price."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli TTL product:42",
+          "text": "(integer) 3587\n# seconds left: the copy will be dropped and read again within the hour"
+        }
+      }
+    ]
+  },
+  {
+    "id": "stale-set",
+    "title": "A paused reader puts £39.00 back",
+    "summary": "A read pauses between MySQL and Redis while the price changes. Its late SET brings the old price back for good, until a staleness check finds it and a lease closes the race.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "It is Black Friday and the app servers are busy. Garbage-collection pauses of a few seconds are happening on some of them. The buyer reprices the kettle twice in a minute.\n\nYou follow one unlucky read that misses, reads £39.00 from MySQL, and pauses for 4 s before writing it into Redis. In that gap the price changes and the key is deleted. Nothing is lost and nothing errors, but shoppers see £39.00 for the next 40 minutes, until a staleness check finds it.",
+      "facts": [
+        [
+          "Pause",
+          "4 s, between the SELECT and the SET"
+        ],
+        [
+          "Price",
+          "£39.00 cached, £35.00 in MySQL"
+        ],
+        [
+          "Found by",
+          "a staleness check, 40 minutes later"
+        ],
+        [
+          "Fix",
+          "leases: set only if unchanged"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A miss reads £39.00, then pauses",
+        "subtitle": "10:00:00.0: the key is empty, the read goes to MySQL",
+        "show": [
+          "shoppers",
+          "app",
+          "cache",
+          "db"
+        ],
+        "focus": [
+          "app",
+          "cache",
+          "db"
+        ],
+        "text": "The kettle's key was deleted a moment ago by an earlier change, so this read misses. The app reads the row from MySQL: £39.00, version 7.\n\nThen the app server stops for a garbage-collection pause, 4 seconds long. The request is still holding £39.00 in memory, and it still means to SET it. Nothing about the request knows that time has passed.",
+        "facts": [
+          [
+            "Read from MySQL",
+            "£39.00, version 7"
+          ],
+          [
+            "Paused",
+            "4 s (GC)"
+          ],
+          [
+            "Redis",
+            "product:42 empty"
+          ]
+        ],
+        "callouts": {
+          "app": "holding £39.00, paused 4 s"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "A shopper opens the kettle's page."
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET: (nil)",
+            "kind": "error",
+            "info": "A miss: the key is not in Redis."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT id = 42",
+            "kind": "request",
+            "info": "The app reads the row."
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "£39.00 (v7)",
+            "kind": "response",
+            "info": "The old price, correct at this moment."
+          }
+        ],
+        "artefact": {
+          "title": "app server GC log",
+          "text": "[10:00:00.112] GC pause (G1 Evacuation Pause) 3961ms\n# every request on this server waited, mid-way"
+        }
+      },
+      {
+        "title": "The price changes in the gap",
+        "subtitle": "10:00:01.5: £35.00 committed, the key deleted",
+        "show": [
+          "admin"
+        ],
+        "focus": [
+          "admin",
+          "app",
+          "db",
+          "cache"
+        ],
+        "text": "During the pause the buyer saves £35.00 on another app server. MySQL commits version 8, and that server deletes product:42, exactly as it should.\n\nBut the key is already empty, so the delete removes nothing. The one thing a delete can protect against, an old copy in the cache, is not there yet. It is still sitting in the paused server's memory.",
+        "facts": [
+          [
+            "MySQL",
+            "£35.00, version 8"
+          ],
+          [
+            "DEL product:42",
+            "(integer) 0: nothing to remove"
+          ],
+          [
+            "Paused reader",
+            "still holds £39.00"
+          ]
+        ],
+        "callouts": {
+          "cache": "DEL on an empty key: no effect"
+        },
+        "packets": [
+          {
+            "path": [
+              "admin",
+              "app"
+            ],
+            "label": "PUT price 35.00",
+            "kind": "request",
+            "info": "The buyer saves the new price."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "UPDATE ... COMMIT",
+            "kind": "request",
+            "info": "MySQL now holds £35.00, version 8."
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "DEL product:42",
+            "kind": "internal",
+            "info": "The delete finds nothing to remove."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli MONITOR",
+          "text": "1763460001.501 \"DEL\" \"product:42\"\n# reply: (integer) 0"
+        }
+      },
+      {
+        "title": "The late SET writes the old price",
+        "subtitle": "10:00:04.0: the paused read wakes and fills £39.00",
+        "focus": [
+          "app",
+          "cache"
+        ],
+        "text": "The pause ends. The request carries on where it stopped and writes what it read: £39.00, version 7, with the usual TTL of one hour.\n\nRedis cannot know this value is old. A plain SET just overwrites. The delete that should have dealt with this change has already run, so nothing else will touch the key until the next price change, or the TTL.",
+        "facts": [
+          [
+            "Redis",
+            "£39.00, version 7"
+          ],
+          [
+            "MySQL",
+            "£35.00, version 8"
+          ],
+          [
+            "Next delete",
+            "only at the next price change"
+          ]
+        ],
+        "callouts": {
+          "cache": "£39.00 again: stale"
+        },
+        "badges": {
+          "db": "£35.00, v8"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET £39.00 (v7)",
+            "kind": "error",
+            "info": "The late fill writes the price it read before the change."
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Redis accepts it: a SET always wins."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli MONITOR",
+          "text": "1763460004.075 \"SET\" \"product:42\" \"{...\\\"price\\\":39.00,\\\"version\\\":7}\"\n                \"EX\" \"3600\""
+        }
+      },
+      {
+        "title": "Every shopper now sees £39.00",
+        "subtitle": "Hits, fast, and wrong: no error anywhere",
+        "focus": [
+          "shoppers",
+          "app",
+          "cache"
+        ],
+        "text": "From now on every read of the kettle is a hit, served in a millisecond, with the old price. Nothing errors. The hit rate looks excellent.\n\nShoppers put the kettle in their basket at £39.00 and find £35.00 at checkout, which reads MySQL. Some complain; most just leave. To them the shop simply did not make the change, which is why a stale cache can be nearly as bad as lost data.",
+        "facts": [
+          [
+            "Reads served",
+            "about 1 a second"
+          ],
+          [
+            "Price shown",
+            "£39.00"
+          ],
+          [
+            "Errors logged",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "shoppers": "page £39.00, checkout £35.00"
+        },
+        "packets": [
+          {
+            "path": [
+              "shoppers",
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "A shopper opens the page."
+          },
+          {
+            "path": [
+              "cache",
+              "app",
+              "shoppers"
+            ],
+            "label": "£39.00, hit",
+            "kind": "error",
+            "info": "The old price, served fast."
+          }
+        ],
+        "artefact": {
+          "title": "Support ticket #88217",
+          "text": "Kettle page says £39 but basket says £35??\nOpened 10:41, product 42"
+        }
+      },
+      {
+        "title": "A staleness check finds it",
+        "subtitle": "10:40: sampled keys are compared with MySQL",
+        "text": "The shop runs a small checker every minute. For each product changed in the last minutes it reads the cache and the row and compares versions. At 10:40 it reports product:42: cache version 7, database version 8, stale for 40 minutes.\n\nA short mismatch would be normal lag. A key wrong for 40 minutes is a race or a lost delete. Someone deletes the key by hand and the right price is back.",
+        "facts": [
+          [
+            "Checked",
+            "214 recently changed keys"
+          ],
+          [
+            "Stale",
+            "1, product:42"
+          ],
+          [
+            "Stale for",
+            "40 minutes"
+          ]
+        ],
+        "callouts": {
+          "cache": "found: v7, database at v8"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "The checker reads the copy: version 7."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT version",
+            "kind": "request",
+            "info": "And the row: version 8."
+          }
+        ],
+        "artefact": {
+          "title": "node bin/staleness-check.js",
+          "text": "10:40:00 checked 214 keys changed in the last 60 min\n  product:42  cache v7, db v8, stale for 2400 s\n1 stale of 214 (99.53% consistent within 1 min)"
+        }
+      },
+      {
+        "title": "The fix: a lease on every fill",
+        "subtitle": "A fill is refused if the key changed since the miss",
+        "focus": [
+          "app",
+          "cache"
+        ],
+        "text": "The team makes fills conditional. On a miss the app records a token for the key; every delete changes the token; the fill runs as a small Lua script in Redis that writes only if the token is unchanged and the key is still empty.\n\nReplay the morning with that in place: the paused read comes back, its token was changed by the delete, and its £39.00 is refused. The next read fills £35.00. The pause still happens; it just cannot write any more.",
+        "facts": [
+          [
+            "On miss",
+            "remember lease:product:42"
+          ],
+          [
+            "On DEL",
+            "INCR lease:product:42"
+          ],
+          [
+            "On fill",
+            "SET only if lease unchanged"
+          ]
+        ],
+        "callouts": {
+          "cache": "SET with an old lease: refused"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "fill £39.00, lease 17",
+            "kind": "error",
+            "info": "Refused: the lease is now 18."
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "fill £35.00, lease 18",
+            "kind": "internal",
+            "info": "The next read's fill is accepted."
+          }
+        ],
+        "artefact": {
+          "title": "fill.lua",
+          "text": "-- KEYS[1] product:42  KEYS[2] lease:product:42\n-- ARGV[1] value  ARGV[2] lease seen at the miss\nif redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end\nif redis.call('EXISTS', KEYS[1]) == 1 then return 0 end\nredis.call('SET', KEYS[1], ARGV[1], 'EX', 3600)\nreturn 1"
+        }
+      }
+    ]
+  },
+  {
+    "id": "binlog-deletes",
+    "title": "Deletes from the binlog, and what they cost",
+    "summary": "A nightly price script changes MySQL past the app, and its new prices never reach the cache. Moving the deletes to Debezium and the binlog catches every writer, at the cost of a lag and a pipeline to run.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Every night at 02:00 a pricing script updates a few hundred prices directly in MySQL. The app's delete after each commit never runs for those changes, because the app never sees them. The next morning, shoppers see yesterday's prices for up to an hour, until the TTL drops them.\n\nThe team moves invalidation out of the app and into the database's change log: Debezium reads the binlog, Kafka keeps the changes in order, and a small invalidator deletes each key. You follow a change through it, and the day the connector stops.",
+      "facts": [
+        [
+          "Script",
+          "about 400 UPDATEs at 02:00"
+        ],
+        [
+          "Before",
+          "stale until the 1 hour TTL"
+        ],
+        [
+          "After",
+          "deleted about 0.5 s after each commit"
+        ],
+        [
+          "New parts",
+          "Debezium, Kafka topic, invalidator"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The script writes past the app",
+        "subtitle": "02:00: 400 prices change, and no key is deleted",
+        "show": [
+          "script",
+          "db",
+          "app",
+          "cache",
+          "shoppers"
+        ],
+        "focus": [
+          "script",
+          "db",
+          "cache"
+        ],
+        "text": "The pricing script connects straight to MySQL and runs its UPDATEs. It does not go through the app, so the app's code that deletes keys after a commit never runs for any of them.\n\nThe cache keeps the old prices for those 400 products. Nothing errors, and the morning's first shoppers see yesterday's prices, until each key's one hour TTL runs out.",
+        "facts": [
+          [
+            "Rows changed",
+            "about 400"
+          ],
+          [
+            "Keys deleted",
+            "0"
+          ],
+          [
+            "Stale for",
+            "up to 1 hour each"
+          ]
+        ],
+        "callouts": {
+          "cache": "400 keys with old prices",
+          "script": "UPDATE, straight to MySQL"
+        },
+        "packets": [
+          {
+            "path": [
+              "script",
+              "db"
+            ],
+            "label": "UPDATE 400 rows",
+            "kind": "request",
+            "info": "The script reprices products directly in MySQL."
+          },
+          {
+            "path": [
+              "shoppers",
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "A shopper's read hits the old copy."
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "£39.00, stale",
+            "kind": "error",
+            "info": "Yesterday's price."
+          }
+        ],
+        "artefact": {
+          "title": "reprice.py (the nightly script)",
+          "text": "for product_id, price in new_prices:\n    cur.execute(\"UPDATE products SET price = %s, version = version + 1\"\n                \" WHERE id = %s\", (price, product_id))\nconn.commit()   # nothing here knows about Redis"
+        }
+      },
+      {
+        "title": "Every commit is in the binlog",
+        "subtitle": "Debezium reads it like a replica",
+        "show": [
+          "cdc",
+          "kafka"
+        ],
+        "focus": [
+          "db",
+          "cdc",
+          "kafka"
+        ],
+        "text": "MySQL writes every committed change to its **binlog**, the log replicas read to copy it (see Replication). With binlog_format=ROW each event holds the changed row itself.\n\nA **Debezium** connector reads the binlog like a replica would, and publishes one event per changed row to the Kafka topic shop.products, keyed by product id, so all changes to one product stay in order. It does not matter who wrote the row: the app, the script or someone at a SQL prompt.",
+        "facts": [
+          [
+            "Binlog format",
+            "ROW"
+          ],
+          [
+            "Topic",
+            "shop.products, key = product id"
+          ],
+          [
+            "Writers seen",
+            "all of them"
+          ]
+        ],
+        "callouts": {
+          "cdc": "reads the binlog like a replica"
+        },
+        "packets": [
+          {
+            "path": [
+              "db",
+              "cdc"
+            ],
+            "label": "binlog: id 42 v8",
+            "kind": "internal",
+            "info": "The connector reads the committed change."
+          },
+          {
+            "path": [
+              "cdc",
+              "kafka"
+            ],
+            "label": "shop.products",
+            "kind": "internal",
+            "info": "It publishes the change, keyed by product id."
+          }
+        ],
+        "artefact": {
+          "title": "/etc/kafka-connect/products-cdc.json",
+          "text": "{\n  \"name\": \"products-cdc\",\n  \"config\": {\n    \"connector.class\": \"io.debezium.connector.mysql.MySqlConnector\",\n    \"database.hostname\": \"products-db\",\n    \"topic.prefix\": \"shop\",\n    \"table.include.list\": \"shop.products\"\n  }\n}"
+        }
+      },
+      {
+        "title": "The invalidator deletes each key",
+        "subtitle": "One consumer, one DEL per change, in order",
+        "show": [
+          "inv"
+        ],
+        "focus": [
+          "kafka",
+          "inv",
+          "cache"
+        ],
+        "text": "A small consumer reads shop.products. For each event it deletes product:<id> from Redis, then commits its Kafka offset. If it crashes before the commit, it reads the event again and deletes again, which is harmless: deleting twice is the same as deleting once.\n\nThe app no longer deletes anything after its writes. There is now one place where invalidation happens, and it sees every change.",
+        "facts": [
+          [
+            "Consumer group",
+            "cache-invalidator"
+          ],
+          [
+            "Action",
+            "DEL product:<id>"
+          ],
+          [
+            "Delivery",
+            "at least once; a repeat is harmless"
+          ]
+        ],
+        "callouts": {
+          "inv": "DEL, then commit the offset"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "inv"
+            ],
+            "label": "id 42, v8",
+            "kind": "internal",
+            "info": "The invalidator reads the change event."
+          },
+          {
+            "path": [
+              "inv",
+              "cache"
+            ],
+            "label": "DEL product:42",
+            "kind": "internal",
+            "info": "It deletes the key, whoever made the change."
+          },
+          {
+            "path": [
+              "cache",
+              "inv"
+            ],
+            "label": "(integer) 1",
+            "kind": "response",
+            "info": "The old copy is gone."
+          }
+        ],
+        "artefact": {
+          "title": "invalidator.js",
+          "text": "for await (const msg of consumer) {\n  const { id } = JSON.parse(msg.value).after\n  await redis.del(`product:${id}`)\n  await consumer.commitOffset(msg)   // after the DEL\n}"
+        }
+      },
+      {
+        "title": "The price: half a second of lag",
+        "subtitle": "Between the commit and the delete, reads see the old price",
+        "text": "The delete now arrives about half a second after the commit, not a few milliseconds. For that half second, reads of a changed product still hit the old copy. For a price on a product page that is fine; for the checkout, which reads MySQL, it does not apply.\n\nThe pipeline is also three more things to run and watch. The team adds an alert on binlog lag, measured as the time between a commit and its delete.",
+        "facts": [
+          [
+            "Lag",
+            "about 0.5 s"
+          ],
+          [
+            "New parts to run",
+            "connector, topic, consumer"
+          ],
+          [
+            "Alert",
+            "binlog lag over 30 s"
+          ]
+        ],
+        "callouts": {
+          "cdc": "lag 0.5 s"
+        },
+        "packets": [
+          {
+            "path": [
+              "admin",
+              "app",
+              "db"
+            ],
+            "label": "UPDATE £35.00",
+            "kind": "request",
+            "info": "An ordinary save through the app."
+          },
+          {
+            "path": [
+              "db",
+              "cdc",
+              "kafka",
+              "inv",
+              "cache"
+            ],
+            "label": "DEL, 0.5 s later",
+            "kind": "internal",
+            "info": "The delete arrives through the pipeline."
+          }
+        ],
+        "artefact": {
+          "title": "Prometheus alert rule",
+          "text": "- alert: CacheInvalidationLag\n  expr: invalidator_lag_seconds > 30\n  for: 2m\n  annotations:\n    summary: \"prices may be stale: deletes are behind the binlog\""
+        },
+        "show": [
+          "admin"
+        ]
+      },
+      {
+        "title": "The connector stops, and catches up",
+        "subtitle": "Changes wait in the binlog instead of being lost",
+        "focus": [
+          "db",
+          "cdc",
+          "kafka"
+        ],
+        "down": [
+          "cdc"
+        ],
+        "text": "One afternoon the Kafka Connect worker running Debezium restarts and takes three minutes to come back. While it is down no deletes are sent, and the lag alert fires.\n\nWhen it is back, Debezium resumes from the binlog position it saved and sends every change it missed, in order. No delete is lost, only late. That is the difference from a delete in app code, which a crash loses for good. The one thing to check is that MySQL keeps its binlog longer than any outage the connector could have.",
+        "facts": [
+          [
+            "Down for",
+            "3 minutes"
+          ],
+          [
+            "Deletes lost",
+            "0, sent late"
+          ],
+          [
+            "binlog_expire_logs_seconds",
+            "604800 (7 days)"
+          ]
+        ],
+        "callouts": {
+          "cdc": "resumes from its saved position",
+          "db": "binlog kept 7 days"
+        },
+        "packets": [
+          {
+            "path": [
+              "db",
+              "cdc"
+            ],
+            "label": "binlog from pos 4471",
+            "kind": "retry",
+            "info": "Back up, the connector reads from where it stopped."
+          },
+          {
+            "path": [
+              "cdc",
+              "kafka"
+            ],
+            "label": "37 changes",
+            "kind": "internal",
+            "info": "It publishes everything it missed, in order."
+          },
+          {
+            "path": [
+              "kafka",
+              "inv",
+              "cache"
+            ],
+            "label": "DEL x 37",
+            "kind": "internal",
+            "info": "The keys are deleted, three minutes late."
+          }
+        ],
+        "artefact": {
+          "title": "Kafka Connect log",
+          "text": "INFO Found previous offset {file=binlog.000213, pos=4471}\nINFO Connected to MySQL binlog at products-db:3306, starting at\n     binlog.000213/4471\nINFO 37 records sent during previous 00:00:12"
+        }
+      }
+    ]
+  }
+]

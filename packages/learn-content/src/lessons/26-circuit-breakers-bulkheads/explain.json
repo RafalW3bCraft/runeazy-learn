@@ -1,0 +1,1174 @@
+[
+  {
+    "kind": "storyboard",
+    "title": "Keep one slow dependency from occupying every worker",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "client",
+          "label": "Shopper",
+          "shape": "user",
+          "at": [
+            122,
+            205
+          ],
+          "small": [
+            89,
+            106
+          ],
+          "detail": "Wants a product page even when its review panel is unavailable."
+        },
+        {
+          "id": "api",
+          "label": "Product API",
+          "shape": "service",
+          "at": [
+            419,
+            185
+          ],
+          "small": [
+            296,
+            106
+          ],
+          "detail": "Serves pages and controls which calls can use its worker capacity."
+        },
+        {
+          "id": "review",
+          "label": "Reviews",
+          "shape": "service",
+          "at": [
+            735,
+            230
+          ],
+          "small": [
+            296,
+            266
+          ],
+          "detail": "An optional dependency that can become slow or unavailable."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "The normal page gets its reviews",
+        "say": "Six review calls per second at a 50 ms wait occupy about 0.3 workers on average in the teaching example.",
+        "moves": [
+          {
+            "from": "api",
+            "to": "review",
+            "label": "Fetch reviews"
+          },
+          {
+            "from": "review",
+            "to": "api",
+            "label": "Reply in 50 ms",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "A timeout alone cannot bound the number waiting",
+        "say": "At six calls per second and a ten-second timeout, unconstrained demand would be sixty concurrent waits. There are only twenty API workers.",
+        "moves": [
+          {
+            "from": "api",
+            "to": "review",
+            "label": "Reviews call waits",
+            "tone": "slow"
+          }
+        ],
+        "states": {
+          "api": {
+            "text": "20 workers available",
+            "tone": "plain"
+          }
+        },
+        "result": {
+          "label": "Uncapped wait demand",
+          "value": "60 workers"
+        }
+      },
+      {
+        "title": "A bulkhead puts a limit around review calls",
+        "say": "The lab caps in-flight review calls at ten. Other requests can still use the rest of the worker pool.",
+        "focus": [
+          "api",
+          "review"
+        ],
+        "states": {
+          "review": {
+            "text": "10 calls in flight",
+            "tone": "slow"
+          }
+        },
+        "result": {
+          "label": "Review concurrency cap",
+          "value": "10 calls"
+        }
+      },
+      {
+        "title": "An open breaker stops new review calls",
+        "say": "After the failure threshold, the caller skips new review calls. Calls already sent retain their slots until they finish or time out.",
+        "focus": [
+          "api"
+        ],
+        "states": {
+          "review": {
+            "text": "Breaker open",
+            "tone": "bad"
+          }
+        },
+        "result": {
+          "label": "New review calls",
+          "value": "0"
+        }
+      },
+      {
+        "title": "The page still responds",
+        "say": "The API serves the product page without the reviews. Trial calls after the open interval can test recovery, as the half-open lesson shows.",
+        "moves": [
+          {
+            "from": "api",
+            "to": "client",
+            "label": "Product page without reviews",
+            "tone": "ok"
+          }
+        ],
+        "states": {
+          "api": {
+            "text": "Fallback served",
+            "tone": "ok"
+          }
+        }
+      }
+    ],
+    "idea": "overview"
+  },
+  {
+    "idea": "why-a-timeout-is-not-enough",
+    "kind": "bars",
+    "title": "Workers tied up by one slow service",
+    "setup": {
+      "bars": [
+        {
+          "id": "rate",
+          "label": "Review calls / s",
+          "max": 10
+        },
+        {
+          "id": "wait",
+          "label": "Wait per call",
+          "max": 10,
+          "unit": "s"
+        },
+        {
+          "id": "need",
+          "label": "Workers waiting",
+          "max": 60
+        },
+        {
+          "id": "have",
+          "label": "Workers in the API",
+          "max": 60
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "The shop API has 20 workers. Each product page calls the reviews service, 6 pages a second. Workers tied up = calls a second x seconds each one waits.",
+        "values": {
+          "rate": 6,
+          "wait": 0,
+          "need": 0,
+          "have": 20
+        },
+        "note": "Workers waiting = calls per second x wait per call"
+      },
+      {
+        "say": "On a good day reviews answers in 50 ms. 6 x 0.05 s is 0.3: less than one worker is waiting on reviews at any moment.",
+        "values": {
+          "wait": 0.05,
+          "need": 0.3
+        },
+        "tones": {
+          "need": "ok"
+        },
+        "note": "6 x 0.05 s = 0.3 workers"
+      },
+      {
+        "say": "Reviews gets into trouble and stops answering. Each call now waits the full 10 second timeout before it gives up.",
+        "values": {
+          "wait": 10
+        },
+        "tones": {
+          "wait": "slow"
+        },
+        "note": "Each call waits until the 10 s timeout"
+      },
+      {
+        "say": "6 calls a second, each waiting 10 seconds, needs 60 waiting workers. The API has 20. All 20 are soon stuck on reviews, and pages that never needed reviews wait too.",
+        "values": {
+          "need": 60
+        },
+        "tones": {
+          "need": "bad",
+          "have": "bad"
+        },
+        "note": "6 x 10 s = 60 workers needed, only 20 exist"
+      },
+      {
+        "say": "The timeout worked: no call waited more than 10 seconds. But a timeout limits one wait, not how many waits there are at once. That needs a breaker and a bulkhead.",
+        "note": "Timeout caps each wait; nothing caps the number of waits"
+      }
+    ]
+  },
+  {
+    "idea": "closed",
+    "kind": "slots",
+    "title": "A closed breaker counting the last 10 calls",
+    "setup": {
+      "rows": [
+        {
+          "id": "win",
+          "label": "Last 10 calls",
+          "size": 10
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "Closed is the normal state: every call goes through to the reviews service, and the breaker keeps the results of the last 10 in a sliding window.",
+        "rows": {
+          "win": [
+            {
+              "t": "#1",
+              "tone": "ok"
+            },
+            {
+              "t": "#2",
+              "tone": "ok"
+            },
+            {
+              "t": "#3",
+              "tone": "ok"
+            },
+            {
+              "t": "#4",
+              "tone": "ok"
+            },
+            {
+              "t": "#5",
+              "tone": "ok"
+            },
+            {
+              "t": "#6",
+              "tone": "ok"
+            },
+            {
+              "t": "#7",
+              "tone": "ok"
+            },
+            {
+              "t": "#8",
+              "tone": "ok"
+            },
+            {
+              "t": "#9",
+              "tone": "ok"
+            },
+            {
+              "t": "#10",
+              "tone": "ok"
+            }
+          ]
+        },
+        "event": {
+          "t": "0 of 10 failed: closed",
+          "tone": "ok"
+        }
+      },
+      {
+        "say": "Reviews starts to struggle. Call 11 times out. A new result pushes the oldest out of the window, so the window always holds the last 10.",
+        "rows": {
+          "win": [
+            {
+              "t": "#2",
+              "tone": "ok"
+            },
+            {
+              "t": "#3",
+              "tone": "ok"
+            },
+            {
+              "t": "#4",
+              "tone": "ok"
+            },
+            {
+              "t": "#5",
+              "tone": "ok"
+            },
+            {
+              "t": "#6",
+              "tone": "ok"
+            },
+            {
+              "t": "#7",
+              "tone": "ok"
+            },
+            {
+              "t": "#8",
+              "tone": "ok"
+            },
+            {
+              "t": "#9",
+              "tone": "ok"
+            },
+            {
+              "t": "#10",
+              "tone": "ok"
+            },
+            {
+              "t": "#11",
+              "tone": "bad"
+            }
+          ]
+        },
+        "event": {
+          "t": "1 of 10 failed",
+          "tone": "slow"
+        }
+      },
+      {
+        "say": "Errors, timeouts and refused calls all count as failures. Calls 12 and 13 fail with a 500 and a refused connection.",
+        "rows": {
+          "win": [
+            {
+              "t": "#4",
+              "tone": "ok"
+            },
+            {
+              "t": "#5",
+              "tone": "ok"
+            },
+            {
+              "t": "#6",
+              "tone": "ok"
+            },
+            {
+              "t": "#7",
+              "tone": "ok"
+            },
+            {
+              "t": "#8",
+              "tone": "ok"
+            },
+            {
+              "t": "#9",
+              "tone": "ok"
+            },
+            {
+              "t": "#10",
+              "tone": "ok"
+            },
+            {
+              "t": "#11",
+              "tone": "bad"
+            },
+            {
+              "t": "#12",
+              "tone": "bad"
+            },
+            {
+              "t": "#13",
+              "tone": "bad"
+            }
+          ]
+        },
+        "event": {
+          "t": "3 of 10 failed",
+          "tone": "slow"
+        }
+      },
+      {
+        "say": "Call 14 succeeds, call 15 fails. Still under the threshold, so the breaker stays closed and calls keep going through.",
+        "rows": {
+          "win": [
+            {
+              "t": "#6",
+              "tone": "ok"
+            },
+            {
+              "t": "#7",
+              "tone": "ok"
+            },
+            {
+              "t": "#8",
+              "tone": "ok"
+            },
+            {
+              "t": "#9",
+              "tone": "ok"
+            },
+            {
+              "t": "#10",
+              "tone": "ok"
+            },
+            {
+              "t": "#11",
+              "tone": "bad"
+            },
+            {
+              "t": "#12",
+              "tone": "bad"
+            },
+            {
+              "t": "#13",
+              "tone": "bad"
+            },
+            {
+              "t": "#14",
+              "tone": "ok"
+            },
+            {
+              "t": "#15",
+              "tone": "bad"
+            }
+          ]
+        },
+        "event": {
+          "t": "4 of 10 failed",
+          "tone": "slow"
+        }
+      },
+      {
+        "say": "Call 16 fails too: 5 of the last 10. Half or more failed (Resilience4j's failureRateThreshold, 50% by default), so the breaker opens.",
+        "rows": {
+          "win": [
+            {
+              "t": "#7",
+              "tone": "ok"
+            },
+            {
+              "t": "#8",
+              "tone": "ok"
+            },
+            {
+              "t": "#9",
+              "tone": "ok"
+            },
+            {
+              "t": "#10",
+              "tone": "ok"
+            },
+            {
+              "t": "#11",
+              "tone": "bad"
+            },
+            {
+              "t": "#12",
+              "tone": "bad"
+            },
+            {
+              "t": "#13",
+              "tone": "bad"
+            },
+            {
+              "t": "#14",
+              "tone": "ok"
+            },
+            {
+              "t": "#15",
+              "tone": "bad"
+            },
+            {
+              "t": "#16",
+              "tone": "bad"
+            }
+          ]
+        },
+        "event": {
+          "t": "5 of 10 failed: OPEN",
+          "tone": "bad"
+        }
+      },
+      {
+        "say": "The breaker judges a rate over recent calls, not one bad call. A single timeout changes nothing; a service that keeps failing trips it."
+      }
+    ]
+  },
+  {
+    "idea": "open",
+    "kind": "sequence",
+    "title": "An open breaker fails calls at once",
+    "setup": {
+      "actors": [
+        {
+          "id": "api",
+          "label": "Shop API"
+        },
+        {
+          "id": "cb",
+          "label": "Breaker"
+        },
+        {
+          "id": "rev",
+          "label": "Reviews"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "The breaker for reviews has just opened: half of its last 10 calls failed. Reviews is struggling to recover.",
+        "mark": {
+          "cb": "bad",
+          "rev": "slow"
+        },
+        "note": {
+          "at": "cb",
+          "text": "OPEN: 5 of last 10 failed"
+        }
+      },
+      {
+        "say": "A product page asks for the reviews of product 42. The call reaches the breaker, not the network.",
+        "msgs": [
+          {
+            "from": "api",
+            "to": "cb",
+            "label": "GET /reviews?product=42"
+          }
+        ],
+        "mark": {
+          "api": "now"
+        }
+      },
+      {
+        "say": "The breaker fails it at once, without touching the network. In Resilience4j it throws CallNotPermittedException. The worker is free in microseconds, not 10 seconds.",
+        "msgs": [
+          {
+            "from": "cb",
+            "to": "api",
+            "label": "CallNotPermitted",
+            "tone": "bad"
+          }
+        ],
+        "note": {
+          "at": "api",
+          "text": "failed in microseconds"
+        },
+        "mark": {
+          "api": "ok"
+        }
+      },
+      {
+        "say": "The page for product 7 gets the same fast failure. However many pages ask, not one call goes out to reviews.",
+        "msgs": [
+          {
+            "from": "api",
+            "to": "cb",
+            "label": "GET /reviews?product=7"
+          },
+          {
+            "from": "cb",
+            "to": "api",
+            "label": "CallNotPermitted",
+            "tone": "bad"
+          }
+        ]
+      },
+      {
+        "say": "With no traffic arriving, reviews gets the quiet it needs to recover. Open is a fast failure for the caller and a rest for the service."
+      }
+    ]
+  },
+  {
+    "idea": "half-open",
+    "kind": "timeline",
+    "title": "The breaker tests whether reviews is back",
+    "setup": {
+      "lanes": [
+        {
+          "id": "state",
+          "label": "Breaker"
+        },
+        {
+          "id": "trial",
+          "label": "Trial calls"
+        },
+        {
+          "id": "rest",
+          "label": "Other calls"
+        }
+      ],
+      "from": 0,
+      "to": 15,
+      "unit": "s"
+    },
+    "steps": [
+      {
+        "say": "The breaker opened at 0 s. It stays open for a set wait: waitDurationInOpenState, 60 seconds by default, 5 here. Every call in that time fails fast.",
+        "events": [
+          {
+            "lane": "state",
+            "at": 0,
+            "to": 5,
+            "label": "open: wait 5 s",
+            "tone": "bad"
+          },
+          {
+            "lane": "rest",
+            "at": 0,
+            "to": 5,
+            "label": "fail fast",
+            "tone": "off"
+          }
+        ],
+        "now": 0
+      },
+      {
+        "say": "At 5 s it goes half-open. It lets 3 trial calls through to reviews, and still fails every other call at once.",
+        "events": [
+          {
+            "lane": "state",
+            "at": 5,
+            "to": 6,
+            "label": "half-open",
+            "tone": "slow"
+          },
+          {
+            "lane": "trial",
+            "at": 5,
+            "label": "3 trials",
+            "tone": "now"
+          },
+          {
+            "lane": "rest",
+            "at": 5,
+            "to": 6,
+            "label": "fail fast",
+            "tone": "off"
+          }
+        ],
+        "now": 5
+      },
+      {
+        "say": "Reviews is not ready: the trials mostly fail. The breaker opens again for another 5 seconds.",
+        "events": [
+          {
+            "lane": "trial",
+            "at": 6,
+            "label": "2 of 3 failed",
+            "tone": "bad"
+          },
+          {
+            "lane": "state",
+            "at": 6,
+            "to": 11,
+            "label": "open again",
+            "tone": "bad"
+          },
+          {
+            "lane": "rest",
+            "at": 6,
+            "to": 11,
+            "label": "fail fast",
+            "tone": "off"
+          }
+        ],
+        "now": 6
+      },
+      {
+        "say": "At 11 s it is half-open again, with 3 more trial calls. This time all 3 succeed.",
+        "events": [
+          {
+            "lane": "state",
+            "at": 11,
+            "to": 12,
+            "label": "half-open",
+            "tone": "slow"
+          },
+          {
+            "lane": "trial",
+            "at": 11,
+            "label": "3 trials",
+            "tone": "now"
+          },
+          {
+            "lane": "trial",
+            "at": 12,
+            "label": "3 of 3 ok",
+            "tone": "ok"
+          }
+        ],
+        "now": 12
+      },
+      {
+        "say": "The trials mostly succeeded, so the breaker closes and all calls flow again. A handful of trials, not the full flood, decides whether the service is back.",
+        "events": [
+          {
+            "lane": "state",
+            "at": 12,
+            "to": 15,
+            "label": "closed",
+            "tone": "ok"
+          },
+          {
+            "lane": "rest",
+            "at": 12,
+            "to": 15,
+            "label": "calls go through",
+            "tone": "ok"
+          }
+        ],
+        "now": 15
+      }
+    ]
+  },
+  {
+    "idea": "fallback",
+    "kind": "grid",
+    "title": "Honest fallbacks, and answers that have none",
+    "setup": {
+      "cols": [
+        "If it fails",
+        "Honest?"
+      ],
+      "rows": [
+        "Reviews",
+        "Recommended",
+        "Delivery date",
+        "Price",
+        "Stock level",
+        "Payment"
+      ]
+    },
+    "steps": [
+      {
+        "say": "A fallback is what the page shows when a call fails or is not made. Here are six parts of a product page, one by one.",
+        "cells": [
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "Reviews down: hide the reviews section. The page still sells, and nothing on it is false.",
+        "cells": [
+          [
+            {
+              "t": "hide reviews",
+              "tone": "ok"
+            },
+            {
+              "t": "yes",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "Personal picks down: show the bestsellers instead. Not as good, but still true.",
+        "cells": [
+          [
+            "hide reviews",
+            {
+              "t": "yes",
+              "tone": "ok"
+            }
+          ],
+          [
+            {
+              "t": "bestsellers",
+              "tone": "ok"
+            },
+            {
+              "t": "yes",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "Some values can be shown from a cache, as long as the page says how old they are.",
+        "cells": [
+          [
+            "hide reviews",
+            {
+              "t": "yes",
+              "tone": "ok"
+            }
+          ],
+          [
+            "bestsellers",
+            {
+              "t": "yes",
+              "tone": "ok"
+            }
+          ],
+          [
+            {
+              "t": "cached + age",
+              "tone": "slow"
+            },
+            {
+              "t": "yes",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "A price, a stock level or a payment cannot be guessed. Showing an old price or \"in stock\" could sell what you do not have, so these fail fast with a clear error.",
+        "cells": [
+          [
+            "hide reviews",
+            {
+              "t": "yes",
+              "tone": "ok"
+            }
+          ],
+          [
+            "bestsellers",
+            {
+              "t": "yes",
+              "tone": "ok"
+            }
+          ],
+          [
+            "cached + age",
+            {
+              "t": "yes",
+              "tone": "ok"
+            }
+          ],
+          [
+            {
+              "t": "clear error",
+              "tone": "bad"
+            },
+            {
+              "t": "no fallback",
+              "tone": "off"
+            }
+          ],
+          [
+            {
+              "t": "clear error",
+              "tone": "bad"
+            },
+            {
+              "t": "no fallback",
+              "tone": "off"
+            }
+          ],
+          [
+            {
+              "t": "clear error",
+              "tone": "bad"
+            },
+            {
+              "t": "no fallback",
+              "tone": "off"
+            }
+          ]
+        ]
+      },
+      {
+        "say": "Decide each fallback ahead of time, part by part. A good one keeps the page useful; a dishonest one is worse than an error.",
+        "note": "If it cannot be honest, fail fast and say so"
+      }
+    ]
+  },
+  {
+    "idea": "bulkhead",
+    "kind": "bars",
+    "title": "Which work can still use the 20 API workers?",
+    "mobileDetail": true,
+    "setup": {
+      "bars": [
+        {
+          "id": "used",
+          "label": "Reviews in flight",
+          "max": 10,
+          "unit": "calls"
+        },
+        {
+          "id": "refused",
+          "label": "Review calls refused",
+          "max": 10
+        },
+        {
+          "id": "prices",
+          "label": "Prices in flight",
+          "max": 10,
+          "unit": "calls"
+        },
+        {
+          "id": "free",
+          "label": "API workers free",
+          "max": 20,
+          "unit": "workers"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "The API has 20 request workers. At most 10 can be waiting on reviews at once. In this snapshot each admitted call occupies one worker. The semaphore has zero waiting time.",
+        "note": "Breaker closed · 20 workers available",
+        "values": {
+          "used": 0,
+          "refused": 0,
+          "prices": 0,
+          "free": 20
+        },
+        "tones": {
+          "used": "now",
+          "refused": "off",
+          "prices": "now",
+          "free": "ok"
+        }
+      },
+      {
+        "say": "Ten slow review calls arrive and hold all ten review permits. They occupy ten API workers. The other ten workers are still available.",
+        "note": "Reviews permits used · 10 of 10",
+        "values": {
+          "used": 10,
+          "refused": 0,
+          "prices": 0,
+          "free": 10
+        },
+        "tones": {
+          "used": "slow",
+          "refused": "off",
+          "prices": "now",
+          "free": "ok"
+        }
+      },
+      {
+        "say": "Review call 11 finds no permit. The API immediately returns a page without reviews. The extra call never reaches the reviews service. The ten existing calls are still running.",
+        "note": "11 offered = 10 admitted + 1 local refusal",
+        "values": {
+          "used": 10,
+          "refused": 1,
+          "prices": 0,
+          "free": 10
+        },
+        "tones": {
+          "used": "slow",
+          "refused": "bad",
+          "prices": "now",
+          "free": "ok"
+        }
+      },
+      {
+        "say": "Eight independent price lookups now arrive. They use eight of the remaining workers and fit within their own ten-permit limit. Two workers are free.",
+        "note": "20 workers − 10 reviews − 8 prices = 2 free",
+        "values": {
+          "used": 10,
+          "refused": 1,
+          "prices": 8,
+          "free": 2
+        },
+        "tones": {
+          "used": "slow",
+          "refused": "bad",
+          "prices": "now",
+          "free": "ok"
+        }
+      },
+      {
+        "say": "The price lookups finish and release their workers. Reviews is still slow. Look at local refusals, dependency latency and successful price calls separately to distinguish isolation from recovery.",
+        "note": "Prices remain available while reviews stays saturated.",
+        "values": {
+          "used": 10,
+          "refused": 1,
+          "prices": 0,
+          "free": 10
+        },
+        "tones": {
+          "used": "slow",
+          "refused": "bad",
+          "prices": "now",
+          "free": "ok"
+        }
+      }
+    ]
+  },
+  {
+    "idea": "together",
+    "kind": "timeline",
+    "title": "Bulkhead first, then the breaker",
+    "setup": {
+      "lanes": [
+        {
+          "id": "rev",
+          "label": "Reviews"
+        },
+        {
+          "id": "bh",
+          "label": "Bulkhead"
+        },
+        {
+          "id": "cb",
+          "label": "Breaker"
+        },
+        {
+          "id": "api",
+          "label": "Other pages"
+        }
+      ],
+      "from": 0,
+      "to": 16,
+      "unit": "s"
+    },
+    "steps": [
+      {
+        "say": "At 2 s ten slow review calls take all ten review permits. Each will time out ten seconds after admission. The API has twenty workers.",
+        "now": 2,
+        "events": [
+          {
+            "lane": "rev",
+            "at": 2,
+            "to": 12,
+            "label": "10 calls waiting",
+            "tone": "slow"
+          },
+          {
+            "lane": "bh",
+            "at": 2,
+            "to": 12,
+            "label": "10 permits held",
+            "tone": "slow"
+          }
+        ]
+      },
+      {
+        "say": "Between 2 and 4 s, five more review calls are refused locally. As in Resilience4j by default, local refusals count in the breaker window. Five previous successes and five refusals make a 50% failure rate.",
+        "now": 4,
+        "events": [
+          {
+            "lane": "cb",
+            "at": 2,
+            "to": 4,
+            "label": "5 refusals",
+            "tone": "bad"
+          }
+        ]
+      },
+      {
+        "say": "The breaker opens at 4 s. New review calls fail fast before taking a permit. Opening the breaker leaves the ten earlier calls in flight. Other work can use the remaining workers.",
+        "now": 4,
+        "events": [
+          {
+            "lane": "cb",
+            "at": 4,
+            "to": 9,
+            "label": "open",
+            "tone": "bad"
+          },
+          {
+            "lane": "api",
+            "at": 4,
+            "to": 9,
+            "label": "prices served",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "say": "After the five-second cooldown a new call can trigger half-open trials. A trial also needs a bulkhead permit. If the permits are still held, trial refusals can reopen the breaker.",
+        "now": 9,
+        "events": [
+          {
+            "lane": "cb",
+            "at": 9,
+            "label": "trial admission",
+            "tone": "now"
+          }
+        ]
+      },
+      {
+        "say": "At 12 s the original ten calls time out and their permits are released. Check new trial results before declaring reviews healthy. Capacity becoming free says only that the old calls finished waiting.",
+        "now": 12,
+        "events": [
+          {
+            "lane": "bh",
+            "at": 12,
+            "label": "permits released",
+            "tone": "ok"
+          }
+        ]
+      }
+    ],
+    "mobileDetail": true
+  }
+]

@@ -1,0 +1,1532 @@
+[
+  {
+    "id": "hedged-fanout",
+    "part": "front",
+    "title": "The front end: fan out, and hedge the slow call",
+    "summary": "The code that sends one search to 20 shards, sends a second copy of any call slower than its p95, and cancels whichever copy loses.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "calls",
+        "kind": "table",
+        "label": "Shard calls for one search",
+        "cols": [
+          "shard",
+          "state"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in hedged(shard 13)"
+      },
+      {
+        "id": "clock",
+        "kind": "meter",
+        "label": "Time since the search began",
+        "max": 200,
+        "unit": "ms"
+      },
+      {
+        "id": "share",
+        "kind": "meter",
+        "label": "Hedges, share of recent calls (budget 10%)",
+        "max": 10,
+        "unit": "%"
+      }
+    ],
+    "code": {
+      "title": "search.ts",
+      "lang": "ts",
+      "text": "const BUDGET = 0.10                  // at most 10% hedges\n\nasync function search(q) {\n  const replies = await Promise.all(   // wait for all 20\n    shards.map((shard) => hedged(shard, q)))\n  return merge(replies)\n}\n\nasync function hedged(shard, q) {\n  const first = shard.primary.call(q)  // a Call: reply, cancel\n  const delay = callTimes.p95()        // measured: 66 ms\n  const early = await Promise.race(\n    [first.reply, sleep(delay).then(() => null)])\n  if (early) return early              // 95 calls in 100\n  if (hedges.share() >= BUDGET) return first.reply\n\n  hedges.add()\n  const second = shard.copy.call(q)    // the other rack\n  const { reply, loser } = await Promise.race([\n    first.reply.then((r) => ({ reply: r, loser: second })),\n    second.reply.then((r) => ({ reply: r, loser: first })),\n  ])\n  loser.cancel()                       // the twin stops\n  return reply\n}"
+    },
+    "steps": [
+      {
+        "title": "One search, twenty calls",
+        "text": "A search for blue mug calls all 20 shards at once. `Promise.all` waits for every one, so the search is as slow as its slowest call.",
+        "set": {
+          "calls": [
+            {
+              "id": "s1",
+              "text": "shard 1, rack A",
+              "sub": "waiting"
+            },
+            {
+              "id": "s7",
+              "text": "shard 7, rack B",
+              "sub": "waiting"
+            },
+            {
+              "id": "s13",
+              "text": "shard 13, 10.0.2.23",
+              "sub": "waiting"
+            },
+            {
+              "id": "s18",
+              "text": "shard 18, rack D",
+              "sub": "waiting"
+            },
+            {
+              "id": "s-rest",
+              "text": "16 more shards",
+              "sub": "waiting"
+            }
+          ],
+          "vars": [],
+          "clock": 0,
+          "share": 5
+        },
+        "hi": [
+          "calls"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Each call starts a race",
+        "text": "`hedged` sends the query to the shard's primary and starts a timer set to the measured p95 of shard calls, 66 ms. Whichever finishes first wins.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-delay",
+              "text": "delay",
+              "sub": "66 ms"
+            }
+          ]
+        },
+        "hi": [
+          "v-delay"
+        ],
+        "line": [
+          10,
+          13
+        ]
+      },
+      {
+        "title": "Nineteen answer before the timer",
+        "text": "By 62 ms, 19 calls have a reply and return it. No hedge was sent for them, which is the case for about 95 calls in 100.",
+        "set": {
+          "calls": [
+            {
+              "id": "s1",
+              "text": "shard 1, rack A",
+              "sub": "answered, 48 ms"
+            },
+            {
+              "id": "s7",
+              "text": "shard 7, rack B",
+              "sub": "answered, 51 ms"
+            },
+            {
+              "id": "s13",
+              "text": "shard 13, 10.0.2.23",
+              "sub": "waiting"
+            },
+            {
+              "id": "s18",
+              "text": "shard 18, rack D",
+              "sub": "answered, 55 ms"
+            },
+            {
+              "id": "s-rest",
+              "text": "16 more shards",
+              "sub": "answered by 62 ms"
+            }
+          ],
+          "clock": 62
+        },
+        "hi": [
+          "s1",
+          "s7",
+          "s18",
+          "s-rest"
+        ],
+        "line": 14
+      },
+      {
+        "title": "Shard 13 is silent at 66 ms",
+        "text": "Shard 13's server, 10.0.2.23 in rack C, is in a 612 ms garbage-collection pause. At 66 ms the timer wins the race, and `early` is null.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-delay",
+              "text": "delay",
+              "sub": "66 ms"
+            },
+            {
+              "id": "v-early",
+              "text": "early",
+              "sub": "null"
+            }
+          ],
+          "clock": 66
+        },
+        "bad": [
+          "s13",
+          "v-early"
+        ],
+        "line": [
+          12,
+          13
+        ]
+      },
+      {
+        "title": "Check the budget first",
+        "text": "Hedges are 5% of recent calls, under the 10% budget, so one more may go. At rush hour this line stops hedging before the extra calls feed an overload.",
+        "hi": [
+          "share"
+        ],
+        "line": 15
+      },
+      {
+        "title": "Send the same query to the copy",
+        "text": "Shard 13 has a copy on 10.0.2.28 in rack D. The front end counts the hedge and sends the copy the same query. Two calls now race for one answer.",
+        "set": {
+          "calls": [
+            {
+              "id": "s1",
+              "text": "shard 1, rack A",
+              "sub": "answered, 48 ms"
+            },
+            {
+              "id": "s7",
+              "text": "shard 7, rack B",
+              "sub": "answered, 51 ms"
+            },
+            {
+              "id": "s13",
+              "text": "shard 13, 10.0.2.23",
+              "sub": "waiting"
+            },
+            {
+              "id": "s13b",
+              "text": "shard 13 copy, 10.0.2.28",
+              "sub": "sent at 66 ms"
+            },
+            {
+              "id": "s18",
+              "text": "shard 18, rack D",
+              "sub": "answered, 55 ms"
+            },
+            {
+              "id": "s-rest",
+              "text": "16 more shards",
+              "sub": "answered by 62 ms"
+            }
+          ]
+        },
+        "hi": [
+          "s13b"
+        ],
+        "line": [
+          17,
+          18
+        ]
+      },
+      {
+        "title": "The copy wins",
+        "text": "The copy answers 47 ms later, at 113 ms, while the first call is still stuck in the pause. `Promise.race` takes whichever reply arrives first and remembers the loser.",
+        "set": {
+          "calls": [
+            {
+              "id": "s1",
+              "text": "shard 1, rack A",
+              "sub": "answered, 48 ms"
+            },
+            {
+              "id": "s7",
+              "text": "shard 7, rack B",
+              "sub": "answered, 51 ms"
+            },
+            {
+              "id": "s13",
+              "text": "shard 13, 10.0.2.23",
+              "sub": "waiting"
+            },
+            {
+              "id": "s13b",
+              "text": "shard 13 copy, 10.0.2.28",
+              "sub": "answered, 47 ms"
+            },
+            {
+              "id": "s18",
+              "text": "shard 18, rack D",
+              "sub": "answered, 55 ms"
+            },
+            {
+              "id": "s-rest",
+              "text": "16 more shards",
+              "sub": "answered by 62 ms"
+            }
+          ],
+          "clock": 113,
+          "vars": [
+            {
+              "id": "v-delay",
+              "text": "delay",
+              "sub": "66 ms"
+            },
+            {
+              "id": "v-early",
+              "text": "early",
+              "sub": "null"
+            },
+            {
+              "id": "v-loser",
+              "text": "loser",
+              "sub": "first: 10.0.2.23"
+            }
+          ]
+        },
+        "hi": [
+          "s13b"
+        ],
+        "line": [
+          19,
+          22
+        ]
+      },
+      {
+        "title": "Cancel the loser",
+        "text": "The first call is cancelled, so the paused server can drop it when it wakes instead of searching for nobody. Hedging stays cheap only if losers are cancelled.",
+        "set": {
+          "calls": [
+            {
+              "id": "s1",
+              "text": "shard 1, rack A",
+              "sub": "answered, 48 ms"
+            },
+            {
+              "id": "s7",
+              "text": "shard 7, rack B",
+              "sub": "answered, 51 ms"
+            },
+            {
+              "id": "s13",
+              "text": "shard 13, 10.0.2.23",
+              "sub": "cancelled"
+            },
+            {
+              "id": "s13b",
+              "text": "shard 13 copy, 10.0.2.28",
+              "sub": "answered, 47 ms"
+            },
+            {
+              "id": "s18",
+              "text": "shard 18, rack D",
+              "sub": "answered, 55 ms"
+            },
+            {
+              "id": "s-rest",
+              "text": "16 more shards",
+              "sub": "answered by 62 ms"
+            }
+          ]
+        },
+        "bad": [
+          "s13",
+          "v-loser"
+        ],
+        "line": 23
+      },
+      {
+        "title": "Merge and answer at 117 ms",
+        "text": "All 20 replies are in. Merging takes 4 ms, and the search answers at 117 ms instead of 645. The price was one extra call: 21 instead of 20.",
+        "set": {
+          "clock": 117
+        },
+        "hi": [
+          "clock"
+        ],
+        "line": 6
+      }
+    ]
+  },
+  {
+    "id": "build-histogram",
+    "part": "front",
+    "title": "Build it: a histogram that answers p95",
+    "summary": "The classic answer for percentiles on a hot path: count calls in buckets that grow with the value, then walk the buckets to the rank you want.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "counts",
+        "kind": "table",
+        "label": "counts: bucket to number of calls",
+        "cols": [
+          "bucket",
+          "calls"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables"
+      },
+      {
+        "id": "times",
+        "kind": "list",
+        "label": "Shard call times recorded (ms)",
+        "ends": [
+          "first",
+          "latest"
+        ]
+      }
+    ],
+    "code": {
+      "title": "histogram.ts",
+      "lang": "ts",
+      "text": "class LatencyHistogram {\n  counts = new Map<number, number>()  // bucket -> calls\n  total = 0\n\n  // 4 buckets per doubling: each about 19% wider\n  bucketOf(ms: number) {\n    return Math.floor(Math.log2(Math.max(ms, 1)) * 4)\n  }\n  upperBound(b: number) {\n    return 2 ** ((b + 1) / 4)\n  }\n\n  record(ms: number) {\n    const b = this.bucketOf(ms)\n    this.counts.set(b, (this.counts.get(b) ?? 0) + 1)\n    this.total++\n  }\n\n  percentile(p: number) {             // p = 95 for the p95\n    const rank = Math.ceil(this.total * p / 100)\n    let seen = 0\n    const keys = [...this.counts.keys()].sort((a, b) => a - b)\n    for (const b of keys) {\n      seen += this.counts.get(b)!\n      if (seen >= rank) return this.upperBound(b)\n    }\n    return Infinity\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "Why not keep every time",
+        "text": "To hedge after the p95, the front end needs the p95 of thousands of calls a second. Keeping every time and sorting would cost memory and CPU on every call. So it only counts calls per bucket.",
+        "set": {
+          "counts": [],
+          "vars": [
+            {
+              "id": "v-total",
+              "text": "total",
+              "sub": "0"
+            }
+          ],
+          "times": []
+        },
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "Buckets that grow with the value",
+        "text": "Each bucket is about 19% wider than the one before: 4 per doubling. 38 to 45 ms is one bucket, 609 to 724 ms another. About 64 buckets cover 1 ms to a minute.",
+        "line": [
+          6,
+          11
+        ]
+      },
+      {
+        "title": "Record a 48 ms call",
+        "text": "`log2(48)` is 5.58. Times 4 and rounded down, that is bucket 22, from 45 to 54 ms. Recording one call is one counter in a map, whatever the traffic.",
+        "set": {
+          "counts": [
+            {
+              "id": "b22",
+              "text": "22: 45 to 54 ms",
+              "sub": "1 calls"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-total",
+              "text": "total",
+              "sub": "1"
+            },
+            {
+              "id": "v-b",
+              "text": "b",
+              "sub": "22"
+            }
+          ],
+          "times": [
+            {
+              "id": "t48",
+              "text": "48"
+            }
+          ]
+        },
+        "hi": [
+          "b22",
+          "t48"
+        ],
+        "line": [
+          13,
+          17
+        ]
+      },
+      {
+        "title": "One search's twenty calls",
+        "text": "After the 20 calls of one search, the map holds 4 buckets. Nineteen calls took 39 to 62 ms. Shard 13's 641 ms sits alone in bucket 37, from 609 to 724 ms.",
+        "set": {
+          "counts": [
+            {
+              "id": "b21",
+              "text": "21: 38 to 45 ms",
+              "sub": "4 calls"
+            },
+            {
+              "id": "b22",
+              "text": "22: 45 to 54 ms",
+              "sub": "9 calls"
+            },
+            {
+              "id": "b23",
+              "text": "23: 54 to 64 ms",
+              "sub": "6 calls"
+            },
+            {
+              "id": "b37",
+              "text": "37: 609 to 724 ms",
+              "sub": "1 calls"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-total",
+              "text": "total",
+              "sub": "20"
+            },
+            {
+              "id": "v-b",
+              "text": "b",
+              "sub": "37"
+            }
+          ],
+          "times": [
+            {
+              "id": "t48",
+              "text": "48"
+            },
+            {
+              "id": "t-mid",
+              "text": "...",
+              "sub": "17 more"
+            },
+            {
+              "id": "t62",
+              "text": "62"
+            },
+            {
+              "id": "t641",
+              "text": "641",
+              "sub": "shard 13"
+            }
+          ]
+        },
+        "hi": [
+          "b37",
+          "t641"
+        ],
+        "line": [
+          13,
+          17
+        ]
+      },
+      {
+        "title": "The p95 is the 19th of 20",
+        "text": "The p95 is the time 95% of calls beat. Of 20 calls that is the 19th fastest: `ceil(20 × 95 / 100)` is 19.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-total",
+              "text": "total",
+              "sub": "20"
+            },
+            {
+              "id": "v-rank",
+              "text": "rank",
+              "sub": "19"
+            },
+            {
+              "id": "v-seen",
+              "text": "seen",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "v-rank"
+        ],
+        "line": 20
+      },
+      {
+        "title": "Walk from the fastest bucket",
+        "text": "The loop adds up counts in bucket order. After bucket 21, `seen` is 4. After bucket 22 it is 13, still short of 19.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-total",
+              "text": "total",
+              "sub": "20"
+            },
+            {
+              "id": "v-rank",
+              "text": "rank",
+              "sub": "19"
+            },
+            {
+              "id": "v-seen",
+              "text": "seen",
+              "sub": "13"
+            }
+          ]
+        },
+        "hi": [
+          "b21",
+          "b22"
+        ],
+        "line": [
+          22,
+          24
+        ]
+      },
+      {
+        "title": "Bucket 23 reaches the rank",
+        "text": "Bucket 23 adds 6, and `seen` is 19. The answer is its top edge, 64 ms. The true 19th time was 62 ms: the bucket overstates it a little, never understates it.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-total",
+              "text": "total",
+              "sub": "20"
+            },
+            {
+              "id": "v-rank",
+              "text": "rank",
+              "sub": "19"
+            },
+            {
+              "id": "v-seen",
+              "text": "seen",
+              "sub": "19"
+            },
+            {
+              "id": "v-p95",
+              "text": "p95",
+              "sub": "64 ms"
+            }
+          ]
+        },
+        "hi": [
+          "b23",
+          "v-p95"
+        ],
+        "line": 25
+      },
+      {
+        "title": "Precision for memory",
+        "text": "The answer is at most one bucket width, about 19%, above the truth, and memory is one counter per bucket however many calls arrive. HdrHistogram, which Micrometer uses, makes the same trade with finer buckets.",
+        "hi": [
+          "counts"
+        ]
+      },
+      {
+        "title": "It never forgets",
+        "text": "This histogram counts every call since it started. A pause an hour ago still weighs on the p95 now. The next view shows how Micrometer lets old calls expire.",
+        "hi": [
+          "b37"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "micrometer-time-window",
+    "part": "front",
+    "title": "Inside Spring's metrics: Micrometer's histogram ring",
+    "summary": "Spring Boot measures with Micrometer, which keeps a ring of three histograms so that a percentile reflects about the last two minutes, not all time.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "ring",
+        "kind": "ring",
+        "label": "Ring buffer of 3 histograms (bufferLength 3)"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Ring state"
+      },
+      {
+        "id": "p95",
+        "kind": "meter",
+        "label": "p95 of shard calls, as read now",
+        "max": 400,
+        "unit": "ms"
+      }
+    ],
+    "code": {
+      "title": "time-window histogram, in short",
+      "lang": "ts",
+      "text": "// defaults: expiry 2 minutes, bufferLength 3\nconst ring = [new Hist(), new Hist(), new Hist()]\nlet current = 0\nconst every = 120_000 / ring.length   // rotate every 40 s\nlet lastRotate = now()\n\nfunction record(ms) {\n  rotate()\n  for (const h of ring) h.record(ms)   // into all three\n}\n\nfunction p95() {\n  rotate()\n  return ring[current].percentile(95) // the oldest one\n}\n\nfunction rotate() {\n  while (now() - lastRotate >= every) {\n    ring[current].reset()             // clear the oldest\n    current = (current + 1) % ring.length\n    lastRotate += every\n  }\n}"
+    },
+    "real": {
+      "label": "micrometer: AbstractTimeWindowHistogram.java",
+      "url": "https://github.com/micrometer-metrics/micrometer/blob/main/micrometer-core/src/main/java/io/micrometer/core/instrument/distribution/AbstractTimeWindowHistogram.java",
+      "text": "Each value is recorded into every histogram in a ring of bufferLength. rotate() resets the current one and moves on every expiry / bufferLength. DistributionStatisticConfig's defaults: expiry 2 minutes, bufferLength 3."
+    },
+    "steps": [
+      {
+        "title": "Three histograms in a ring",
+        "text": "A Micrometer `Timer` that publishes percentiles keeps 3 histograms, rotating every 2 minutes / 3 = 40 s. At 20:00:00 a rotation has just happened, and h0 is the one read.",
+        "set": {
+          "ring": [
+            {
+              "id": "h0",
+              "text": "h0: since 19:58:40",
+              "sub": "80 s of calls, read now",
+              "at": 0
+            },
+            {
+              "id": "h1",
+              "text": "h1: since 19:59:20",
+              "sub": "40 s of calls",
+              "at": 120
+            },
+            {
+              "id": "h2",
+              "text": "h2: since 20:00:00",
+              "sub": "just cleared",
+              "at": 240
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-cur",
+              "text": "current",
+              "sub": "h0"
+            },
+            {
+              "id": "v-last",
+              "text": "lastRotate",
+              "sub": "20:00:00"
+            }
+          ],
+          "p95": 66
+        },
+        "hi": [
+          "h0"
+        ],
+        "line": [
+          1,
+          5
+        ]
+      },
+      {
+        "title": "Every call goes into all three",
+        "text": "A shard call takes 52 ms. `record` adds it to every histogram in the ring. So each one holds all calls since its own last reset: h0 the most, h2 the least.",
+        "hi": [
+          "h0",
+          "h1",
+          "h2"
+        ],
+        "line": [
+          7,
+          10
+        ]
+      },
+      {
+        "title": "p95 reads the oldest",
+        "text": "`p95` reads the current histogram, which covers the longest stretch: 80 to 120 seconds. At 20:00:00 it says 66 ms, the delay the front end hedges after.",
+        "hi": [
+          "h0",
+          "p95"
+        ],
+        "line": [
+          12,
+          15
+        ]
+      },
+      {
+        "title": "A slow half minute",
+        "text": "From 20:00:00 to 20:00:30 a deploy warms its caches and shard calls take about 300 ms. Every one goes into all three histograms. h0 now holds 110 s of calls, 27% of them slow.",
+        "set": {
+          "ring": [
+            {
+              "id": "h0",
+              "text": "h0: since 19:58:40",
+              "sub": "27% slow, read now",
+              "at": 0
+            },
+            {
+              "id": "h1",
+              "text": "h1: since 19:59:20",
+              "sub": "43% slow",
+              "at": 120
+            },
+            {
+              "id": "h2",
+              "text": "h2: since 20:00:00",
+              "sub": "100% slow",
+              "at": 240
+            }
+          ],
+          "p95": 300
+        },
+        "bad": [
+          "p95"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      },
+      {
+        "title": "20:00:40: the first rotation",
+        "text": "`rotate` clears h0 and moves on to h1. But h1 also saw the slow half minute, so the p95 stays at about 300 ms. The hedge delay is now far too long to help.",
+        "set": {
+          "ring": [
+            {
+              "id": "h0",
+              "text": "h0: since 20:00:40",
+              "sub": "just cleared",
+              "at": 0
+            },
+            {
+              "id": "h1",
+              "text": "h1: since 19:59:20",
+              "sub": "38% slow, read now",
+              "at": 120
+            },
+            {
+              "id": "h2",
+              "text": "h2: since 20:00:00",
+              "sub": "75% slow",
+              "at": 240
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-cur",
+              "text": "current",
+              "sub": "h1"
+            },
+            {
+              "id": "v-last",
+              "text": "lastRotate",
+              "sub": "20:00:40"
+            }
+          ]
+        },
+        "hi": [
+          "h1"
+        ],
+        "bad": [
+          "p95"
+        ],
+        "line": [
+          17,
+          23
+        ]
+      },
+      {
+        "title": "20:01:20: still there",
+        "text": "Forty seconds later h1 is cleared and h2 is read. h2 was cleared at 20:00:00, just as the slow calls began, so it holds all of them: 30 of its 80 seconds.",
+        "set": {
+          "ring": [
+            {
+              "id": "h0",
+              "text": "h0: since 20:00:40",
+              "sub": "40 s of calls",
+              "at": 0
+            },
+            {
+              "id": "h1",
+              "text": "h1: since 20:01:20",
+              "sub": "just cleared",
+              "at": 120
+            },
+            {
+              "id": "h2",
+              "text": "h2: since 20:00:00",
+              "sub": "38% slow, read now",
+              "at": 240
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-cur",
+              "text": "current",
+              "sub": "h2"
+            },
+            {
+              "id": "v-last",
+              "text": "lastRotate",
+              "sub": "20:01:20"
+            }
+          ]
+        },
+        "hi": [
+          "h2"
+        ],
+        "bad": [
+          "p95"
+        ],
+        "line": [
+          19,
+          20
+        ]
+      },
+      {
+        "title": "20:02:00: the slow calls are gone",
+        "text": "h2 is cleared and h0 is read again. h0 started at 20:00:40, after the slow half minute, so the p95 is back to 66 ms. The bad stretch weighed on it for up to 2 minutes.",
+        "set": {
+          "ring": [
+            {
+              "id": "h0",
+              "text": "h0: since 20:00:40",
+              "sub": "80 s of calls, read now",
+              "at": 0
+            },
+            {
+              "id": "h1",
+              "text": "h1: since 20:01:20",
+              "sub": "40 s of calls",
+              "at": 120
+            },
+            {
+              "id": "h2",
+              "text": "h2: since 20:02:00",
+              "sub": "just cleared",
+              "at": 240
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-cur",
+              "text": "current",
+              "sub": "h0"
+            },
+            {
+              "id": "v-last",
+              "text": "lastRotate",
+              "sub": "20:02:00"
+            }
+          ],
+          "p95": 66
+        },
+        "hi": [
+          "h0",
+          "p95"
+        ],
+        "line": [
+          19,
+          20
+        ]
+      },
+      {
+        "title": "Steady or quick: you choose",
+        "text": "A longer expiry gives steadier percentiles that react later. A longer ring drops old calls in smaller steps. Both are set per timer with `distributionStatisticExpiry` and `distributionStatisticBufferLength`.",
+        "hi": [
+          "ring"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "pause-queue-cancel",
+    "part": "rack-c",
+    "title": "A shard server: one pause, and the queue behind it",
+    "summary": "What a garbage-collection pause does inside a shard server: calls pile up behind it, and the cancels from hedged calls decide how quickly it is back to normal.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "pause",
+        "kind": "meter",
+        "label": "GC pause: ms every thread has been stopped",
+        "max": 612,
+        "unit": "ms"
+      },
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "Calls that have arrived at 10.0.2.23",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "worker",
+        "kind": "vars",
+        "label": "Worker thread"
+      },
+      {
+        "id": "sent",
+        "kind": "table",
+        "label": "Replies sent: how long each call took",
+        "cols": [
+          "call",
+          "took"
+        ]
+      }
+    ],
+    "code": {
+      "title": "shard-server.ts",
+      "lang": "ts",
+      "text": "const queue = new Map<string, Call>()  // keeps arrival order\n\nonCall((call) => queue.set(call.id, call))\nonCancel((id) => queue.delete(id))     // still waiting: drop it\n\nasync function worker() {\n  for (;;) {\n    const call = await takeOldest(queue)\n    const hits = searchShard(call.query)   // about 30 ms\n    call.reply(hits)\n  }\n}\n\n// A GC pause stops every thread: the worker, and the ones\n// that run onCall and onCancel. What arrives waits unread."
+    },
+    "steps": [
+      {
+        "title": "One worker, oldest call first",
+        "text": "Server 10.0.2.23 in rack C holds shard 13. Its worker takes the oldest waiting call, searches for about 30 ms and replies. At 10 searches a second a call arrives every 100 ms, so calls hardly ever wait.",
+        "set": {
+          "pause": 0,
+          "queue": [],
+          "worker": [
+            {
+              "id": "c1",
+              "text": "c1",
+              "sub": "searching"
+            }
+          ],
+          "sent": [
+            {
+              "id": "c0",
+              "text": "c0",
+              "sub": "31 ms"
+            }
+          ]
+        },
+        "hi": [
+          "c1"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "The collector stops every thread",
+        "text": "The JVM has to compact its heap, and stops every application thread to do it. The worker freezes in the middle of c1. The threads that read the network freeze too, so the server cannot even say that it is busy.",
+        "set": {
+          "pause": 60,
+          "worker": [
+            {
+              "id": "c1",
+              "text": "c1",
+              "sub": "frozen"
+            }
+          ]
+        },
+        "hi": [
+          "pause"
+        ],
+        "bad": [
+          "c1"
+        ],
+        "line": 14
+      },
+      {
+        "title": "Calls keep arriving, unread",
+        "text": "The front end knows nothing of the pause and keeps sending. c2, c3 and c4 arrive 80, 180 and 280 ms into it and sit in the kernel's socket buffer. Nobody reads them, and for each one the clock is running.",
+        "set": {
+          "pause": 300,
+          "queue": [
+            {
+              "id": "c2",
+              "text": "c2",
+              "sub": "at 80 ms"
+            },
+            {
+              "id": "c3",
+              "text": "c3",
+              "sub": "at 180 ms"
+            },
+            {
+              "id": "c4",
+              "text": "c4",
+              "sub": "at 280 ms"
+            }
+          ]
+        },
+        "hi": [
+          "pause"
+        ],
+        "line": 15
+      },
+      {
+        "title": "The front end stops waiting",
+        "text": "After 66 ms without an answer, the front end hedged each call to the copy in rack D, took that answer and sent a cancel here. The cancels wait unread too. When the pause ends, c1 to c6 have one. c7 came 32 ms ago and has none.",
+        "set": {
+          "pause": 612,
+          "queue": [
+            {
+              "id": "c2",
+              "text": "c2",
+              "sub": "cancel waiting"
+            },
+            {
+              "id": "c3",
+              "text": "c3",
+              "sub": "cancel waiting"
+            },
+            {
+              "id": "c4",
+              "text": "c4",
+              "sub": "cancel waiting"
+            },
+            {
+              "id": "c5",
+              "text": "c5",
+              "sub": "cancel waiting"
+            },
+            {
+              "id": "c6",
+              "text": "c6",
+              "sub": "cancel waiting"
+            },
+            {
+              "id": "c7",
+              "text": "c7",
+              "sub": "at 580 ms"
+            }
+          ]
+        },
+        "hi": [
+          "c7"
+        ]
+      },
+      {
+        "title": "612 ms: the threads wake up",
+        "text": "The pause ends, and the network threads read everything that piled up. Six calls go into the queue, and each cancel takes its call straight out again. Only c7 is left. Dropping five dead calls cost microseconds.",
+        "set": {
+          "pause": 0,
+          "queue": [
+            {
+              "id": "c7",
+              "text": "c7",
+              "sub": "at 580 ms"
+            }
+          ]
+        },
+        "bad": [
+          "c2",
+          "c3",
+          "c4",
+          "c5",
+          "c6"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "c1 finishes, for nobody",
+        "text": "The worker picks c1 up where it froze and replies 11 ms later, 641 ms after the call arrived. Its cancel found nothing in the queue to delete: a search that has started runs to the end. The front end throws the reply away.",
+        "set": {
+          "worker": [],
+          "sent": [
+            {
+              "id": "c0",
+              "text": "c0",
+              "sub": "31 ms"
+            },
+            {
+              "id": "c1",
+              "text": "c1",
+              "sub": "641 ms, unwanted"
+            }
+          ]
+        },
+        "bad": [
+          "c1"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "c7 is next, almost on time",
+        "text": "The worker takes c7 at once. It arrived 32 ms before the pause ended and has waited 43 ms in all. Had the five cancelled calls still been ahead of it, it would be waiting for 150 ms of searches first.",
+        "set": {
+          "queue": [],
+          "worker": [
+            {
+              "id": "c7",
+              "text": "c7",
+              "sub": "searching"
+            }
+          ]
+        },
+        "hi": [
+          "c7"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Back to normal within 100 ms",
+        "text": "c7's reply leaves 73 ms after it arrived. c8 arrives 68 ms after the pause, finds the worker free and takes the usual 30 ms. One pause cost this server one reply nobody wanted and one slightly slow one.",
+        "set": {
+          "worker": [
+            {
+              "id": "c8",
+              "text": "c8",
+              "sub": "searching"
+            }
+          ],
+          "sent": [
+            {
+              "id": "c0",
+              "text": "c0",
+              "sub": "31 ms"
+            },
+            {
+              "id": "c1",
+              "text": "c1",
+              "sub": "641 ms, unwanted"
+            },
+            {
+              "id": "c7",
+              "text": "c7",
+              "sub": "73 ms"
+            }
+          ]
+        },
+        "hi": [
+          "c7",
+          "c8"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "The same pause without cancels",
+        "text": "Take line 4 away. On waking, the worker searches for c2 to c6 in turn, for nobody. c7 then takes 223 ms, c8 153 and c9 83: three more late calls, and three more hedges. Cancelling keeps a pause from outliving itself.",
+        "set": {
+          "sent": [
+            {
+              "id": "c0",
+              "text": "c0",
+              "sub": "31 ms"
+            },
+            {
+              "id": "c1",
+              "text": "c1",
+              "sub": "641 ms, unwanted"
+            },
+            {
+              "id": "c7",
+              "text": "c7",
+              "sub": "223 ms"
+            },
+            {
+              "id": "c8",
+              "text": "c8",
+              "sub": "153 ms"
+            },
+            {
+              "id": "c9",
+              "text": "c9",
+              "sub": "83 ms"
+            }
+          ],
+          "worker": []
+        },
+        "bad": [
+          "c7",
+          "c8",
+          "c9"
+        ],
+        "line": 4
+      }
+    ]
+  },
+  {
+    "id": "build-tied-requests",
+    "part": "rack-d",
+    "title": "Build it: tied requests that cancel the twin",
+    "summary": "One call goes to two servers, each copy naming the other; the server that starts it first tells its twin to drop the copy, so the search is done once.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "qc",
+        "kind": "list",
+        "label": "10.0.2.23 in rack C: calls waiting",
+        "ends": [
+          "next",
+          "newest"
+        ]
+      },
+      {
+        "id": "qd",
+        "kind": "list",
+        "label": "10.0.2.28 in rack D: calls waiting",
+        "ends": [
+          "next",
+          "newest"
+        ]
+      },
+      {
+        "id": "run",
+        "kind": "table",
+        "label": "Searching now",
+        "cols": [
+          "call",
+          "on server"
+        ]
+      },
+      {
+        "id": "early",
+        "kind": "list",
+        "label": "10.0.2.28: cancels that came before their call"
+      }
+    ],
+    "code": {
+      "title": "tied.ts",
+      "lang": "ts",
+      "text": "// on every shard server\nconst queue = new Map<string, Call>() // keeps arrival order\nconst early = new ExpiringSet(1000)   // cancels that came first\n\nonCall((call) => {\n  if (early.delete(call.id)) return   // the twin has it\n  queue.set(call.id, call)\n})\n\nonCancel((id) => {\n  if (!queue.delete(id)) early.add(id) // not here yet: remember\n})\n\nasync function worker() {\n  for (;;) {\n    const call = await takeOldest(queue)\n    call.twin.cancel(call.id)          // I start: drop yours\n    call.reply(searchShard(call.query))\n  }\n}\n\n// on the front end\nasync function tied(shard, query) {\n  const id = newId()\n  const a = shard.primary.call({ id, query, twin: shard.copy })\n  await sleep(1)                       // two message delays\n  const b = shard.copy.call({ id, query, twin: shard.primary })\n  return Promise.any([a, b])           // the first reply wins\n}"
+    },
+    "real": {
+      "label": "The Tail at Scale (Dean and Barroso, CACM 2013)",
+      "url": "https://www.barroso.org/publications/TheTailAtScale.pdf",
+      "text": "The paper's tied request: each copy is tagged with the identity of the other server, and a request that begins execution sends its counterpart a cancellation. The client waits two network message delays, 1 ms or less, between the two sends."
+    },
+    "steps": [
+      {
+        "title": "Two servers hold shard 13",
+        "text": "Shard 13 lives on 10.0.2.23 in rack C, with a copy on 10.0.2.28 in rack D. Rack C's server is slowed by an index merge: one search is running and three wait behind it. Rack D's server is finishing a search, with nothing waiting.",
+        "set": {
+          "qc": [
+            {
+              "id": "k1",
+              "text": "k1",
+              "sub": "red kettle"
+            },
+            {
+              "id": "k2",
+              "text": "k2",
+              "sub": "desk lamp"
+            },
+            {
+              "id": "k3",
+              "text": "k3",
+              "sub": "blue mug"
+            }
+          ],
+          "qd": [],
+          "run": [
+            {
+              "id": "k0",
+              "text": "k0",
+              "sub": "10.0.2.23"
+            },
+            {
+              "id": "m0",
+              "text": "m0",
+              "sub": "10.0.2.28"
+            }
+          ],
+          "early": []
+        },
+        "hi": [
+          "k1",
+          "k2",
+          "k3"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "The call goes to the primary",
+        "text": "The front end gives the call for shard 13 one id, t7, and sends it to the primary. The call carries the name of its twin, the copy in rack D. It joins the queue in rack C, behind three others.",
+        "set": {
+          "qc": [
+            {
+              "id": "k1",
+              "text": "k1",
+              "sub": "red kettle"
+            },
+            {
+              "id": "k2",
+              "text": "k2",
+              "sub": "desk lamp"
+            },
+            {
+              "id": "k3",
+              "text": "k3",
+              "sub": "blue mug"
+            },
+            {
+              "id": "t7",
+              "text": "t7",
+              "sub": "blue mug"
+            }
+          ]
+        },
+        "hi": [
+          "t7"
+        ],
+        "line": [
+          24,
+          25
+        ]
+      },
+      {
+        "title": "1 ms later, the same id to the copy",
+        "text": "After 1 ms the front end sends t7 to the copy too, naming the primary as its twin. One search now waits in two queues. No timer watches for a slow answer: both servers have the call from the start.",
+        "set": {
+          "qd": [
+            {
+              "id": "t7",
+              "text": "t7",
+              "sub": "blue mug"
+            }
+          ]
+        },
+        "hi": [
+          "t7"
+        ],
+        "line": [
+          26,
+          27
+        ]
+      },
+      {
+        "title": "Rack D gets to it first",
+        "text": "Rack D's server finishes its search 12 ms later and takes the oldest call in its queue: t7. Rack C's server is still on the same slow search, with three calls ahead of its copy of t7.",
+        "set": {
+          "qd": [],
+          "run": [
+            {
+              "id": "k0",
+              "text": "k0",
+              "sub": "10.0.2.23"
+            },
+            {
+              "id": "t7",
+              "text": "t7",
+              "sub": "10.0.2.28"
+            }
+          ]
+        },
+        "hi": [
+          "t7"
+        ],
+        "line": 16
+      },
+      {
+        "title": "I start: twin, drop yours",
+        "text": "Before it searches, rack D's server sends its twin a cancel for t7. Half a millisecond later rack C's server finds t7 still in its queue and deletes it. The slow server never spends a moment on this search.",
+        "set": {
+          "qc": [
+            {
+              "id": "k1",
+              "text": "k1",
+              "sub": "red kettle"
+            },
+            {
+              "id": "k2",
+              "text": "k2",
+              "sub": "desk lamp"
+            },
+            {
+              "id": "k3",
+              "text": "k3",
+              "sub": "blue mug"
+            }
+          ]
+        },
+        "bad": [
+          "t7"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "One search, one reply",
+        "text": "Rack D replies 43 ms after the front end first sent t7. A hedge would have waited 66 ms before even asking rack D, and answered near 100 ms. Tied, the call simply went to whichever server was free first.",
+        "set": {
+          "run": [
+            {
+              "id": "k0",
+              "text": "k0",
+              "sub": "10.0.2.23"
+            }
+          ]
+        },
+        "hi": [
+          "t7"
+        ],
+        "line": [
+          17,
+          18
+        ]
+      },
+      {
+        "title": "Both idle: the primary starts at once",
+        "text": "Later both servers are idle. The front end sends t8 to the primary, which starts it on arrival, half a millisecond later, and sends its cancel straight to rack D.",
+        "set": {
+          "qc": [],
+          "run": [
+            {
+              "id": "t8",
+              "text": "t8",
+              "sub": "10.0.2.23"
+            }
+          ]
+        },
+        "hi": [
+          "t8"
+        ],
+        "line": [
+          16,
+          17
+        ]
+      },
+      {
+        "title": "The cancel arrives before the call",
+        "text": "The cancel reaches rack D 1.0 ms after the start. The front end is only now sending the copy, so rack D has nothing called t8 to delete. It notes the id in `early`, a set that forgets its entries after a second.",
+        "set": {
+          "early": [
+            {
+              "id": "t8",
+              "text": "t8",
+              "sub": "tea towel"
+            }
+          ]
+        },
+        "hi": [
+          "t8"
+        ],
+        "line": 11
+      },
+      {
+        "title": "The copy is dropped at the door",
+        "text": "At 1.5 ms the copy of t8 arrives in rack D. Its id is in `early`, so `onCall` removes the note and returns. The call is never queued and never searched: one search, on the primary, as it should be.",
+        "set": {
+          "early": []
+        },
+        "bad": [
+          "t8"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "Why the front end waits 1 ms",
+        "text": "Send both copies at the same instant and two idle servers both start t8, while their cancels cross on the way. The search runs twice. The 1 ms is two message delays: one for the call to reach the primary, one for its cancel to reach the twin.",
+        "set": {
+          "run": [
+            {
+              "id": "t8",
+              "text": "t8",
+              "sub": "10.0.2.23"
+            },
+            {
+              "id": "t8-twin",
+              "text": "t8 again",
+              "sub": "10.0.2.28"
+            }
+          ]
+        },
+        "bad": [
+          "t8-twin"
+        ],
+        "line": 26
+      }
+    ]
+  }
+]

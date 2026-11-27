@@ -1,0 +1,251 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Write side: a command becomes an event",
+        "subtitle": "The handler appends what happened. It never updates a row.",
+        "callouts": { "store": "append-only: nothing is overwritten" },
+        "packets": [
+          { "path": ["shoppers", "cmd"], "label": "ReserveStock kettle-42", "kind": "request", "info": "A shopper checks out one kettle: a command, which may still be refused." },
+          { "path": ["cmd", "store"], "label": "read stock-kettle-42", "kind": "request", "info": "The handler reads the kettle's stream to learn how many are left." },
+          { "path": ["store", "cmd"], "label": "snapshot + 7 events", "kind": "response", "info": "The latest snapshot and the events after it: 2 left." },
+          { "path": ["cmd", "store"], "label": "StockReserved · 1108", "kind": "request", "info": "The handler appends the fact as event 1108 of the stream." },
+          { "path": ["cmd", "shoppers"], "label": "201 Created", "kind": "response", "info": "The checkout is done as soon as the event is stored." }
+        ]
+      },
+      {
+        "title": "Read side: views built from the events",
+        "subtitle": "Projectors copy each new event into the views that answer queries.",
+        "callouts": { "query": "never reads the event store" },
+        "packets": [
+          { "path": ["store", "proj"], "label": "StockReserved @34112", "kind": "internal", "info": "The projector's subscription to $all delivers the new event." },
+          { "path": ["proj", "pg"], "label": "UPDATE stock_levels", "kind": "internal", "info": "The stock view's row for the kettle goes from 2 to 1." },
+          { "path": ["proj", "es"], "label": "_bulk kettle-42", "kind": "internal", "info": "The search view's document for the kettle is updated too." },
+          { "path": ["shoppers", "query"], "label": "GET /products/kettle-42", "kind": "request", "info": "The shopper's page asks for the kettle." },
+          { "path": ["query", "pg"], "label": "SELECT available", "kind": "request", "info": "The query API reads the stock view: one row, no replay." },
+          { "path": ["pg", "query", "shoppers"], "label": "200 · 1 available", "kind": "response", "info": "The answer comes from the read model." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Events, not state",
+    "steps": [
+      {
+        "title": "Not a 1 in a row: a list of what happened",
+        "subtitle": "The kettle's stock is whatever its events add up to.",
+        "focus": ["shoppers", "cmd", "store"],
+        "badges": { "store": "stock-kettle-42: 1,108" },
+        "callouts": { "cmd": "+4 -1 -1 -1 -1 -1 -1 -1 ... = 1" },
+        "packets": [
+          { "path": ["cmd", "store"], "label": "read stock-kettle-42", "kind": "request", "info": "Every event of the stream, oldest first." },
+          { "path": ["store", "cmd"], "label": "Received, Reserved, ...", "kind": "response", "info": "Replayed in order, they give the current stock: 1 kettle." }
+        ]
+      },
+      {
+        "title": "A command asks, an event records",
+        "subtitle": "ReserveStock may be refused. StockReserved already happened.",
+        "focus": ["shoppers", "cmd", "store"],
+        "callouts": { "cmd": "checks the rule, then records the fact", "store": "a fact in the past tense, never edited" },
+        "packets": [
+          { "path": ["shoppers", "cmd"], "label": "ReserveStock (command)", "kind": "request", "info": "A request in the imperative: please reserve one kettle." },
+          { "path": ["cmd", "store"], "label": "StockReserved (event)", "kind": "request", "info": "The answer was yes, so the handler records what happened." },
+          { "path": ["shoppers", "cmd"], "label": "ReserveStock (command)", "kind": "request", "info": "A second shopper asks for the kettle, now sold out." },
+          { "path": ["cmd", "shoppers"], "label": "409 sold out", "kind": "response", "info": "Refused: a refused command leaves no event behind." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Expected version",
+    "steps": [
+      {
+        "title": "Two handlers load version 811",
+        "subtitle": "Both see one kettle left, and both decide to sell it.",
+        "focus": ["cmd", "store"],
+        "badges": { "store": "kettle at version 811" },
+        "packets": [
+          { "path": ["cmd", "store"], "label": "read (handler A)", "kind": "request", "info": "Handler A loads the kettle's stream." },
+          { "path": ["cmd", "store"], "label": "read (handler B)", "kind": "request", "info": "Handler B, on another machine, loads it at the same moment." },
+          { "path": ["store", "cmd"], "label": "v811 · 1 left", "kind": "response", "info": "Both get version 811 with one kettle left." },
+          { "path": ["cmd", "store"], "label": "append, expected 811", "kind": "request", "info": "Handler A appends StockReserved, expecting version 811. It is stored as 812." }
+        ]
+      },
+      {
+        "title": "The second append is refused",
+        "subtitle": "WrongExpectedVersion: the stream moved on after it was read.",
+        "focus": ["shoppers", "cmd", "store"],
+        "badges": { "store": "kettle at version 812" },
+        "callouts": { "cmd": "B reloads and decides again" },
+        "packets": [
+          { "path": ["cmd", "store"], "label": "append, expected 811", "kind": "request", "info": "Handler B appends, also expecting 811." },
+          { "path": ["store", "cmd"], "label": "WrongExpectedVersion", "kind": "error", "info": "The stream is at 812 now, so the append is refused and nothing is written." },
+          { "path": ["cmd", "store"], "label": "read again", "kind": "retry", "info": "Handler B reloads the stream: version 812, no kettles left." },
+          { "path": ["cmd", "shoppers"], "label": "409 sold out", "kind": "response", "info": "The rule holds: the last kettle was sold exactly once." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Replay and snapshots",
+    "steps": [
+      {
+        "title": "No snapshot: replay all 1,107 events",
+        "subtitle": "Every load reads the stream from event 0, and streams only grow.",
+        "focus": ["cmd", "store"],
+        "badges": { "cmd": "replay: 22 ms" },
+        "packets": [
+          { "path": ["cmd", "store"], "label": "read from event 0", "kind": "request", "info": "With no snapshot, the handler must read the whole stream." },
+          { "path": ["store", "cmd"], "label": "1,107 events", "kind": "response", "info": "Every reservation and delivery since the kettle was first stocked." }
+        ]
+      },
+      {
+        "title": "Snapshot: start at version 1,100",
+        "subtitle": "Read the saved state, then only the 7 events after it.",
+        "focus": ["cmd", "store"],
+        "badges": { "cmd": "replay: 0.6 ms" },
+        "callouts": { "store": "the snapshot is a cache of the events" },
+        "packets": [
+          { "path": ["cmd", "store"], "label": "snapshot + after 1100", "kind": "request", "info": "Read the last snapshot, then the events after its version." },
+          { "path": ["store", "cmd"], "label": "state@1100 + 7 events", "kind": "response", "info": "Seven events to replay instead of 1,107." },
+          { "path": ["cmd", "store"], "label": "snapshot @1200", "kind": "internal", "info": "After 100 more events the handler saves a new snapshot." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Projections",
+    "steps": [
+      {
+        "title": "One log of events, two read models",
+        "subtitle": "Each view has the shape its queries need, and its own checkpoint.",
+        "focus": ["store", "proj", "pg", "es"],
+        "callouts": { "pg": "one row per product: available", "es": "a document per product, in_stock" },
+        "packets": [
+          { "path": ["store", "proj"], "label": "StockReserved @34112", "kind": "internal", "info": "The subscription to $all delivers the event, with its position." },
+          { "path": ["proj", "pg"], "label": "UPDATE + checkpoint", "kind": "internal", "info": "Row and checkpoint are saved in one PostgreSQL transaction." },
+          { "path": ["proj", "es"], "label": "_bulk kettle-42", "kind": "internal", "info": "The same event, written in another shape for search." }
+        ]
+      },
+      {
+        "title": "Queries go to the read models only",
+        "subtitle": "Separate models for writing and for reading: that is CQRS.",
+        "focus": ["shoppers", "query", "pg", "es"],
+        "callouts": { "query": "reads views, never the event store" },
+        "packets": [
+          { "path": ["shoppers", "query"], "label": "GET /search?q=kettle", "kind": "request", "info": "A shopper searches the catalogue." },
+          { "path": ["query", "es"], "label": "search products", "kind": "request", "info": "The query API asks the search view." },
+          { "path": ["es", "query", "shoppers"], "label": "3 kettles in stock", "kind": "response", "info": "Answered from the read model, with no replay at all." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Projection lag",
+    "steps": [
+      {
+        "title": "The append is done before the view knows",
+        "subtitle": "In between, the view still shows the stock as it was.",
+        "badges": { "store": "head 34112", "pg": "checkpoint 34111" },
+        "callouts": { "query": "a stale read: 1 left, really 0" },
+        "packets": [
+          { "path": ["cmd", "shoppers"], "label": "201 Created", "kind": "response", "info": "The last kettle is reserved: event 34112 is stored." },
+          { "path": ["shoppers", "query"], "label": "GET /products/kettle-42", "kind": "request", "info": "The page reads the kettle straight away." },
+          { "path": ["query", "pg"], "label": "SELECT available", "kind": "request", "info": "The stock view has applied events up to 34111 only." },
+          { "path": ["pg", "query"], "label": "1 available (old)", "kind": "response", "info": "The answer is the stock before the shopper's own checkout." }
+        ]
+      },
+      {
+        "title": "A moment later, the view catches up",
+        "subtitle": "The same read now gives the new stock. Nothing was lost.",
+        "badges": { "pg": "checkpoint 34112" },
+        "callouts": { "pg": "now 0 available" },
+        "packets": [
+          { "path": ["store", "proj"], "label": "StockReserved @34112", "kind": "internal", "info": "The projector reaches the new event." },
+          { "path": ["proj", "pg"], "label": "UPDATE stock_levels", "kind": "internal", "info": "The kettle's row goes to 0, and the checkpoint to 34112." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Rebuilding a projection",
+    "steps": [
+      {
+        "title": "Replay all of $all into a new index",
+        "subtitle": "products_v2 is built from position 0, beside the index in use.",
+        "focus": ["store", "proj", "es", "query"],
+        "badges": { "es": "products_v2: 12% built" },
+        "callouts": { "query": "searches still use products_v1" },
+        "packets": [
+          { "path": ["store", "proj"], "label": "events 0 to 499", "kind": "internal", "info": "A second subscription starts at the very first event." },
+          { "path": ["proj", "es"], "label": "_bulk into products_v2", "kind": "internal", "info": "500 events at a time, into the new index only." },
+          { "path": ["store", "proj"], "label": "events 500 to 999", "kind": "internal", "info": "And on, as fast as the store and the index allow." },
+          { "path": ["query", "es"], "label": "search products_v1", "kind": "request", "info": "Meanwhile searches are answered from the old index." }
+        ]
+      },
+      {
+        "title": "Caught up: the alias moves",
+        "subtitle": "One alias update, and every search reads the new index.",
+        "callouts": { "es": "alias products: v1 to v2" },
+        "packets": [
+          { "path": ["proj", "es"], "label": "POST _aliases", "kind": "internal", "info": "Remove products_v1 from the alias and add products_v2, in one call." },
+          { "path": ["shoppers", "query"], "label": "GET /search?q=kettle", "kind": "request", "info": "The next search arrives." },
+          { "path": ["query", "es"], "label": "search products_v2", "kind": "request", "info": "It is served by the rebuilt index; the old one can be deleted." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Upcasting",
+    "steps": [
+      {
+        "title": "Old events keep their old shape",
+        "subtitle": "The store never rewrites history, so 2023 events lack warehouse.",
+        "focus": ["store", "proj", "pg"],
+        "callouts": { "proj": "upcaster: v1 gets warehouse: main" },
+        "packets": [
+          { "path": ["store", "proj"], "label": "StockReserved v1", "kind": "internal", "info": "An event written in 2023, with sku and qty only." },
+          { "path": ["proj", "pg"], "label": "UPDATE ... warehouse main", "kind": "internal", "info": "The projector sees the upcast version 2, with the default warehouse." }
+        ]
+      },
+      {
+        "title": "New events carry the new field",
+        "subtitle": "The projectors know one shape; the upcaster fills the gap on read.",
+        "focus": ["cmd", "store", "proj", "es"],
+        "callouts": { "store": "v1 and v2 events side by side" },
+        "packets": [
+          { "path": ["cmd", "store"], "label": "StockReserved v2", "kind": "request", "info": "Written today, with warehouse: leeds." },
+          { "path": ["store", "proj"], "label": "StockReserved v2", "kind": "internal", "info": "Already in the current shape: the upcaster lets it through." },
+          { "path": ["proj", "es"], "label": "_bulk kettle-42", "kind": "internal", "info": "The search view gets the warehouse for every event, old and new." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "When not to use it",
+    "steps": [
+      {
+        "title": "Four hops for what one UPDATE would do",
+        "subtitle": "For a simple screen, events, projectors and lag are pure cost.",
+        "callouts": { "store": "every change kept for ever", "proj": "one more process to run", "pg": "a copy that lags" },
+        "packets": [
+          { "path": ["shoppers", "cmd"], "label": "change my address", "kind": "request", "info": "A customer edits their delivery address." },
+          { "path": ["cmd", "store"], "label": "AddressChanged", "kind": "request", "info": "An event nobody needs the history of." },
+          { "path": ["store", "proj"], "label": "AddressChanged", "kind": "internal", "info": "Delivered to a projector." },
+          { "path": ["proj", "pg"], "label": "UPDATE customers", "kind": "internal", "info": "Which finally does the one UPDATE a plain table would have done." }
+        ]
+      },
+      {
+        "title": "Worth it where the history is the point",
+        "subtitle": "Stock, money, orders: who did what, and when, must be kept.",
+        "focus": ["cmd", "store", "proj", "pg", "es"],
+        "callouts": { "store": "the audit trail is the data" },
+        "packets": [
+          { "path": ["cmd", "store"], "label": "StockReserved", "kind": "request", "info": "Each reservation is kept, with its order and its time." },
+          { "path": ["store", "proj"], "label": "StockReserved", "kind": "internal", "info": "And it feeds as many views as the shop will ever want." }
+        ]
+      }
+    ]
+  }
+]

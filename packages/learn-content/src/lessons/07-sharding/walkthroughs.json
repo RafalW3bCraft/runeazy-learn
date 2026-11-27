@@ -1,0 +1,2416 @@
+[
+  {
+    "id": "find-user-42",
+    "title": "Finding one user's data across three databases",
+    "summary": "Follow one lookup through the router and see why only one of three databases is asked.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "**Sharding** splits one big database into several smaller ones, called shards. Each shard holds a different slice of the rows. The hard part is knowing, for every query, which shard to ask.\n\nIn this example the shop's users are split over three PostgreSQL databases. You follow one request for user 42 and see how a few lines of code in the app pick the right shard without asking the others.",
+      "facts": [
+        [
+          "Shards",
+          "3 PostgreSQL databases"
+        ],
+        [
+          "Shard key",
+          "user_id"
+        ],
+        [
+          "Routing",
+          "hash(user_id) % 3, done in the app"
+        ],
+        [
+          "Each shard holds",
+          "about 20 million users"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One database is no longer enough",
+        "subtitle": "Too much data, too many writes",
+        "show": [
+          "client",
+          "app"
+        ],
+        "text": "The shop has grown to **60 million users**. All of them, with their orders, live in one PostgreSQL database, and its 2 TB disk is 95% full. At peak hours it also cannot write orders fast enough.\n\nReplicas do not help here. A replica is a full copy, so it needs the same full disk, and it has to replay every write the primary makes. Replication multiplies **reads**. It does nothing for data size or write load.\n\nWhen the data itself has outgrown one machine, you have to **divide** it. That is sharding.",
+        "facts": [
+          [
+            "Users",
+            "60 million"
+          ],
+          [
+            "Database size",
+            "1.8 TB on a 2 TB disk"
+          ],
+          [
+            "Replicas help with",
+            "reads only"
+          ]
+        ],
+        "artefact": {
+          "title": "the old database server",
+          "text": "$ df -h /var/lib/postgresql\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/nvme1n1    2.0T  1.8T   98G  95% /var/lib/postgresql"
+        },
+        "callouts": {
+          "app": "the one database behind it is 95% full"
+        }
+      },
+      {
+        "title": "Three databases (shards), each with a third of the data",
+        "subtitle": "Same tables, different rows",
+        "show": [
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "focus": [
+          "app",
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "text": "The data is split over three separate PostgreSQL servers: the **shards**. Each has the same tables (`users`, `orders`, `carts`) but holds only a third of the rows.\n\nThe split follows one column, the **shard key**. Here it is `user_id`: a user's profile, orders and cart all live on the same shard. So anything about one user can be answered by one database.\n\nThe shards know nothing about each other. Each believes it is the whole database. Something in front must know who lives where, and in this design that is the app. That part of the app is called the **router**.",
+        "facts": [
+          [
+            "shard 1",
+            "10.0.4.11"
+          ],
+          [
+            "shard 2",
+            "10.0.4.12"
+          ],
+          [
+            "shard 3",
+            "10.0.4.13"
+          ],
+          [
+            "Shard key",
+            "user_id"
+          ]
+        ],
+        "badges": {
+          "s1": "about 20 M users",
+          "s2": "about 20 M users",
+          "s3": "about 20 M users"
+        },
+        "artefact": {
+          "title": "app/shards.js",
+          "text": "const { Pool } = require('pg')\n\n// one ordinary PostgreSQL server per shard\nconst SHARDS = [\n  new Pool({ host: '10.0.4.11', database: 'shop' }),   // shard 1\n  new Pool({ host: '10.0.4.12', database: 'shop' }),   // shard 2\n  new Pool({ host: '10.0.4.13', database: 'shop' }),   // shard 3\n]"
+        },
+        "callouts": {
+          "app": "the router: knows who lives where"
+        }
+      },
+      {
+        "title": "The router works out the shard from the user id",
+        "subtitle": "A quick calculation (a hash), not a lookup table",
+        "focus": [
+          "client",
+          "app"
+        ],
+        "text": "A request comes in for user 42's orders. The router has to turn `42` into one of three shards, and it must give the **same answer every time**.\n\nIt does that with arithmetic. First it **hashes** the id: a hash function turns any input into a large number that looks random but is always the same for the same input. Then it takes the remainder after dividing by the number of shards.\n\nFor user 42 the hash is `2714814184`. Divided by 3, the remainder is 1, and position 1 in the list is shard 2 (lists count from 0). No table of users is consulted and no shard is asked. The sum takes about a microsecond.",
+        "facts": [
+          [
+            "hash(\"42\")",
+            "2714814184"
+          ],
+          [
+            "2714814184 % 3",
+            "1"
+          ],
+          [
+            "SHARDS[1]",
+            "shard 2, 10.0.4.12"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "Customer → app: GET /users/42/orders (user 42's orders)"
+          }
+        ],
+        "artefact": {
+          "title": "app/router.js",
+          "text": "const crypto = require('crypto')\n\nfunction hash(key) {                     // any text -> a 32-bit number\n  const md5 = crypto.createHash('md5').update(String(key)).digest()\n  return md5.readUInt32BE(0)\n}\n\nfunction shardFor(userId) {\n  return SHARDS[hash(userId) % SHARDS.length]\n}"
+        },
+        "callouts": {
+          "app": "hash(42) % 3 = 1: that is shard 2"
+        }
+      },
+      {
+        "title": "Only shard 2 is asked",
+        "subtitle": "The other two never hear about it",
+        "text": "The app sends the query to shard 2 and nowhere else. Shard 2 looks through its 20 million users, not 60 million, finds three orders and answers in under 2 ms.\n\nShards 1 and 3 did nothing. They are free to serve other users at the same moment. This is the whole point: **each query costs one small database**, however large the shop becomes.\n\nIt only works because the query names the shard key. `WHERE user_id = 42` is what tells the router where to go.",
+        "facts": [
+          [
+            "Asked",
+            "shard 2 only"
+          ],
+          [
+            "Rows searched",
+            "one third of the data"
+          ],
+          [
+            "Query time",
+            "1.9 ms"
+          ]
+        ],
+        "badges": {
+          "s1": "not asked",
+          "s2": "1 query · 1.9 ms",
+          "s3": "not asked"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "SELECT orders, user 42",
+            "kind": "request",
+            "info": "App → shard 2: SELECT orders WHERE user_id = 42"
+          },
+          {
+            "path": [
+              "s2",
+              "app"
+            ],
+            "label": "3 rows",
+            "kind": "response",
+            "info": "Shard 2 → app: 3 rows in 1.9 ms"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 orders",
+            "kind": "response",
+            "info": "App → customer: 200 OK with 3 orders"
+          }
+        ],
+        "artefact": {
+          "title": "shard 2: postgresql.log",
+          "text": "2026-11-13 12:00:04.171 UTC [4242] LOG:  duration: 1.912 ms  execute\n    <unnamed>: SELECT id, total_cents FROM orders WHERE user_id = $1\n2026-11-13 12:00:04.171 UTC [4242] DETAIL:  parameters: $1 = '42'"
+        },
+        "callouts": {
+          "s2": "has user 42: answers in 1.9 ms"
+        }
+      },
+      {
+        "title": "Other users, other shards",
+        "subtitle": "The hash spreads them evenly",
+        "text": "More requests arrive. User 7 hashes to shard 1. User 17 hashes to shard 3. Then user 7 places an order: that is a **write**, and it goes to shard 1 only. This is what replication could not give you: writes are now spread over three machines.\n\nWhy hash the id instead of using `user_id % 3` directly? Keys are not always numbers (think of email addresses). And real ids carry patterns, for example a partner whose accounts all got ids that are multiples of 3. A hash scrambles such patterns away.\n\nThe result is an even split: out of 100,000 test users the three shards get 33,483, 33,105 and 33,412.",
+        "facts": [
+          [
+            "user 7",
+            "shard 1"
+          ],
+          [
+            "user 17",
+            "shard 3"
+          ],
+          [
+            "100,000 test users",
+            "33,483 / 33,105 / 33,412"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s1"
+            ],
+            "label": "GET /users/7/orders",
+            "kind": "request",
+            "info": "User 7 → app → shard 1: a read"
+          },
+          {
+            "path": [
+              "s1",
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Shard 1 → app → user 7: 200 OK"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s3"
+            ],
+            "label": "GET /users/17/cart",
+            "kind": "request",
+            "info": "User 17 → app → shard 3: a read"
+          },
+          {
+            "path": [
+              "s3",
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Shard 3 → app → user 17: 200 OK"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s1"
+            ],
+            "label": "POST /users/7/orders",
+            "kind": "request",
+            "info": "User 7 → app → shard 1: a write, to this shard only"
+          },
+          {
+            "path": [
+              "s1",
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Shard 1 → app → user 7: 201 Created"
+          }
+        ],
+        "callouts": {
+          "app": "user 7: shard 1 · user 17: shard 3"
+        }
+      },
+      {
+        "title": "What you gained and what you gave up",
+        "subtitle": "The shard key decides everything",
+        "text": "Each shard now carries a third of the data and a third of the writes. When the shop doubles, you add shards instead of buying a bigger machine.\n\nThe price is that **every query must name the shard key**. A query for one user touches one shard. A query *across* users, such as the ten biggest orders today, has no single home: it must be sent to every shard. Joins and transactions between users on different shards are no longer something the database does for you.\n\nSo choosing the shard key is the real design decision, and it is very hard to change later. The next two examples show the two classic problems: adding a shard, and a query that needs them all.",
+        "facts": [
+          [
+            "Per shard",
+            "1/3 of the data and of the writes"
+          ],
+          [
+            "Cheap",
+            "queries that name user_id"
+          ],
+          [
+            "Expensive",
+            "queries across users"
+          ],
+          [
+            "Next example",
+            "Adding a fourth shard"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app → shard 2: names the shard key, one shard"
+          },
+          {
+            "path": [
+              "s2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 orders",
+            "kind": "response",
+            "info": "Shard 2 → app → user 42: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "two queries",
+          "text": "-- names the shard key: the router sends it to one shard\nSELECT * FROM orders WHERE user_id = 42;\n\n-- no user_id: the router cannot choose, every shard must be asked\nSELECT * FROM orders ORDER BY total_cents DESC LIMIT 10;"
+        },
+        "callouts": {
+          "app": "no user_id in a query: no way to route it"
+        }
+      }
+    ]
+  },
+  {
+    "id": "add-a-shard",
+    "title": "Adding a fourth shard",
+    "summary": "Going from 3 to 4 shards with hash % N sends most users to the wrong database. A hash ring moves only a quarter of them.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Shards fill up, so one day you add another. With `hash % N` routing that small change has a huge effect: `N` goes from 3 to 4, and the remainder changes for about **three users in four**.\n\nIn this example you add shard 4 the simple way and watch lookups go to the wrong database. Then you rewind and do it with **consistent hashing**, where only the users that shard 4 takes over have to move.",
+      "facts": [
+        [
+          "Before",
+          "3 shards, each 80% full"
+        ],
+        [
+          "hash % N, from 3 to 4",
+          "74.9% of users change shard"
+        ],
+        [
+          "Consistent hashing",
+          "25.0% of users change shard"
+        ],
+        [
+          "Measured on",
+          "100,000 test users"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Three shards are filling up",
+        "subtitle": "Time to add a machine",
+        "show": [
+          "client",
+          "app",
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "text": "A year on, the shop has 90 million users. Each shard holds 1.6 TB on a 2 TB disk: 80% full. A fourth shard would bring them all down to 60%.\n\nRouting still works as in the first example. User 42 hashes to `2714814184`, the remainder after dividing by 3 is 1, and that means shard 2. Press **Step** to watch the lookup succeed.\n\nKeep an eye on that sum, `hash % 3`. The `3` is about to change.",
+        "facts": [
+          [
+            "Users",
+            "90 million"
+          ],
+          [
+            "Each shard",
+            "1.6 TB of 2 TB (80%)"
+          ],
+          [
+            "User 42",
+            "hash % 3 = 1: shard 2"
+          ]
+        ],
+        "badges": {
+          "s1": "80% full",
+          "s2": "80% full",
+          "s3": "80% full"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app: GET /users/42/orders"
+          },
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "SELECT orders, user 42",
+            "kind": "request",
+            "info": "App → shard 2: hash % 3 = 1, so shard 2"
+          },
+          {
+            "path": [
+              "s2",
+              "app"
+            ],
+            "label": "3 rows",
+            "kind": "response",
+            "info": "Shard 2 → app: 3 rows"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 orders",
+            "kind": "response",
+            "info": "App → user 42: 200 OK with 3 orders"
+          }
+        ],
+        "artefact": {
+          "title": "ops terminal",
+          "text": "$ for h in 11 12 13; do psql -h 10.0.4.$h -Atc \\\n>   \"SELECT pg_size_pretty(pg_database_size('shop'))\"; done\n1641 GB\n1638 GB\n1652 GB"
+        },
+        "callouts": {
+          "s2": "user 42 lives here"
+        }
+      },
+      {
+        "title": "Add shard 4 and change the formula",
+        "subtitle": "A one-line change in the router: % 3 becomes % 4",
+        "show": [
+          "s4"
+        ],
+        "focus": [
+          "app",
+          "s4"
+        ],
+        "text": "A new, empty PostgreSQL server is set up at `10.0.4.14` with the same tables. Its address is added to the router's list and the app is deployed.\n\nThe routing function itself is untouched. It still says `hash % SHARDS.length`. But the list now has four entries, so every lookup quietly became `hash % 4`.\n\nNobody moved any data. Shard 4 is empty, and the other three hold exactly what they held a minute ago.",
+        "facts": [
+          [
+            "Change",
+            "one address added to a list"
+          ],
+          [
+            "Routing",
+            "hash % 3 is now hash % 4"
+          ],
+          [
+            "Data moved",
+            "none"
+          ]
+        ],
+        "badges": {
+          "s4": "empty"
+        },
+        "artefact": {
+          "title": "app/shards.js (diff)",
+          "text": " const SHARDS = [\n   new Pool({ host: '10.0.4.11', database: 'shop' }),   // shard 1\n   new Pool({ host: '10.0.4.12', database: 'shop' }),   // shard 2\n   new Pool({ host: '10.0.4.13', database: 'shop' }),   // shard 3\n+  new Pool({ host: '10.0.4.14', database: 'shop' }),   // shard 4\n ]"
+        },
+        "callouts": {
+          "app": "hash % 3 quietly became hash % 4"
+        }
+      },
+      {
+        "title": "User 42's orders seem to vanish",
+        "subtitle": "The router now looks in the wrong place",
+        "focus": [
+          "client",
+          "app",
+          "s1",
+          "s2"
+        ],
+        "text": "User 42 opens their order history. The hash is the same as ever, `2714814184`. But the remainder after dividing by **4** is 0, not 1. Position 0 in the list is shard 1.\n\nThe router asks shard 1. Shard 1 has never heard of user 42 and truthfully answers: no rows. The app shows an empty order history with a cheerful `200 OK`.\n\nThe three orders are fine. They are sitting on shard 2, where no lookup for user 42 will go any more. No error is raised anywhere, which makes this worse than a crash: to the customer, and to your monitoring, **the data is simply gone**.",
+        "facts": [
+          [
+            "2714814184 % 3",
+            "1: shard 2, where the data is"
+          ],
+          [
+            "2714814184 % 4",
+            "0: shard 1, where the router looks"
+          ],
+          [
+            "Customer sees",
+            "an empty order history"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app: GET /users/42/orders"
+          },
+          {
+            "path": [
+              "app",
+              "s1"
+            ],
+            "label": "SELECT orders, user 42",
+            "kind": "request",
+            "info": "App → shard 1: hash % 4 = 0, so shard 1 (the wrong one)"
+          },
+          {
+            "path": [
+              "s1",
+              "app"
+            ],
+            "label": "0 rows",
+            "kind": "response",
+            "info": "Shard 1 → app: 0 rows, it has never stored user 42"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 0 orders",
+            "kind": "response",
+            "info": "App → user 42: 200 OK, an empty order history"
+          }
+        ],
+        "artefact": {
+          "title": "ops terminal",
+          "text": "$ psql -h 10.0.4.11 -Atc \"SELECT count(*) FROM orders WHERE user_id = 42\"\n0\n$ psql -h 10.0.4.12 -Atc \"SELECT count(*) FROM orders WHERE user_id = 42\"\n3"
+        },
+        "callouts": {
+          "s1": "asked, but has no user 42",
+          "s2": "the 3 orders are still here"
+        }
+      },
+      {
+        "title": "Three users in four must move",
+        "subtitle": "The whole database reshuffles",
+        "show": [
+          "mover"
+        ],
+        "text": "User 42 is not unlucky. Changing the divisor changes the remainder for most numbers: of 100,000 test users, **74,906 land on a different shard**.\n\nTo make routing true again, a copy job has to move every one of them. And look where they go: user 42 from shard 2 to shard 1, user 99 from shard 3 to shard 2. Only a third of the movers go to the new shard. The rest shuffle **between the old shards**, which gain nothing from it.\n\nFor this shop that is 67 million users and 3.6 TB. At 100 MB/s the copy runs for 10 hours, and until it finishes the shop is either closed or showing people empty accounts.",
+        "facts": [
+          [
+            "Users that move",
+            "74.9%, about 67 million"
+          ],
+          [
+            "Data to copy",
+            "3.6 TB, about 10 hours"
+          ],
+          [
+            "Movers going to shard 4",
+            "one third"
+          ],
+          [
+            "Movers between old shards",
+            "two thirds"
+          ]
+        ],
+        "badges": {
+          "mover": "3.6 TB to copy"
+        },
+        "packets": [
+          {
+            "path": [
+              "s2",
+              "mover",
+              "s1"
+            ],
+            "label": "copy user 42",
+            "kind": "internal",
+            "info": "Copy job: user 42's rows, shard 2 → shard 1"
+          },
+          {
+            "path": [
+              "s1",
+              "mover",
+              "s4"
+            ],
+            "label": "copy user 7",
+            "kind": "internal",
+            "info": "Copy job: user 7's rows, shard 1 → shard 4"
+          },
+          {
+            "path": [
+              "s3",
+              "mover",
+              "s2"
+            ],
+            "label": "copy user 99",
+            "kind": "internal",
+            "info": "Copy job: user 99's rows, shard 3 → shard 2"
+          },
+          {
+            "path": [
+              "s1",
+              "mover",
+              "s2"
+            ],
+            "label": "copy user 77",
+            "kind": "internal",
+            "info": "Copy job: user 77's rows, shard 1 → shard 2"
+          }
+        ],
+        "artefact": {
+          "title": "node tools/where.js 7 8 17 42 77 99 250 1001",
+          "text": "user   hash % 3   hash % 4\n   7   shard 1    shard 4    moves\n   8   shard 2    shard 2    stays\n  17   shard 3    shard 3    stays\n  42   shard 2    shard 1    moves\n  77   shard 1    shard 2    moves\n  99   shard 3    shard 2    moves\n 250   shard 2    shard 4    moves\n1001   shard 2    shard 4    moves"
+        },
+        "callouts": {
+          "mover": "moving 67 million users takes 10 hours"
+        }
+      },
+      {
+        "title": "Try again: place the shards on a ring",
+        "subtitle": "This is consistent hashing",
+        "focus": [
+          "app",
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "text": "Go back to three shards and imagine the router had been built differently from day one. (Shard 4 is empty again and the copy job is idle.)\n\nPicture every possible hash value, 0 to 4,294,967,295, bent into a **circle**. Each shard is given 100 points on it, at the hashes of `shard1:0`, `shard1:1` and so on. Many points per shard keep the three slices close to a third each. To place a user, hash the id and walk **clockwise to the next point**. The shard that owns that point owns the user.\n\nUser 42 hashes to `2714814184`. The next point clockwise is `2714822247`, one of the points of shard 2. This is **consistent hashing**: the answer depends on the neighbours on the ring, not on how many shards there are.",
+        "facts": [
+          [
+            "Ring",
+            "0 to 4,294,967,295, joined end to end"
+          ],
+          [
+            "Points per shard",
+            "100 (called virtual nodes)"
+          ],
+          [
+            "hash(\"42\")",
+            "2714814184"
+          ],
+          [
+            "Next point clockwise",
+            "2714822247 (shard2:68)"
+          ]
+        ],
+        "badges": {
+          "s4": "not on the ring yet"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "SELECT orders, user 42",
+            "kind": "request",
+            "info": "App → shard 2: the next point clockwise belongs to shard 2"
+          },
+          {
+            "path": [
+              "s2",
+              "app"
+            ],
+            "label": "3 rows",
+            "kind": "response",
+            "info": "Shard 2 → app: 3 rows"
+          }
+        ],
+        "artefact": {
+          "title": "app/router.js (ring version)",
+          "text": "// ring: [point, shard] pairs sorted by point, 100 points per shard\nconst ring = SHARDS.flatMap((shard, i) =>\n  Array.from({ length: 100 }, (_, v) => [hash(`shard${i + 1}:${v}`), shard])\n).sort((a, b) => a[0] - b[0])\n\nfunction shardFor(userId) {\n  const h = hash(userId)\n  const next = ring.find(([point]) => point >= h) ?? ring[0]  // wrap round\n  return next[1]\n}"
+        },
+        "callouts": {
+          "app": "walk clockwise to the next point: shard 2"
+        }
+      },
+      {
+        "title": "Shard 4 joins the ring",
+        "subtitle": "It only takes from its neighbours",
+        "text": "Now add shard 4. It gets 100 points of its own, dropped onto the circle among the 300 that are already there.\n\nEach new point takes over just the stretch of circle between itself and the point before it. Users in those stretches now belong to shard 4. **Everyone else's next point is unchanged**, so they stay where they are. User 42 still walks clockwise to the same point on shard 2.\n\nOf the 100,000 test users, 25,038 move: **25.0%**, and every one of them moves *to* shard 4. Nothing shuffles between the old shards. That is the least that could possibly move: the new shard's fair share.",
+        "facts": [
+          [
+            "Users that move",
+            "25.0%, about 22.5 million"
+          ],
+          [
+            "Where to",
+            "all of them to shard 4"
+          ],
+          [
+            "Between old shards",
+            "none"
+          ],
+          [
+            "Data to copy",
+            "1.2 TB, about 3 h 20 min"
+          ]
+        ],
+        "badges": {
+          "s4": "on the ring",
+          "mover": "1.2 TB to copy"
+        },
+        "packets": [
+          {
+            "path": [
+              "s1",
+              "mover",
+              "s4"
+            ],
+            "label": "copy 9.7 M users",
+            "kind": "internal",
+            "info": "Copy job: 9.7 million users, shard 1 → shard 4"
+          },
+          {
+            "path": [
+              "s2",
+              "mover",
+              "s4"
+            ],
+            "label": "copy 6.3 M users",
+            "kind": "internal",
+            "info": "Copy job: 6.3 million users, shard 2 → shard 4"
+          },
+          {
+            "path": [
+              "s3",
+              "mover",
+              "s4"
+            ],
+            "label": "copy 6.5 M users",
+            "kind": "internal",
+            "info": "Copy job: 6.5 million users, shard 3 → shard 4"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app → shard 2: same shard as before"
+          },
+          {
+            "path": [
+              "s2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 orders",
+            "kind": "response",
+            "info": "Shard 2 → app → user 42: 200 OK with 3 orders"
+          }
+        ],
+        "artefact": {
+          "title": "node tools/count-moved.js --users 100000 --from 3 --to 4",
+          "text": "scheme          change shard   to shard 4   between old shards\nhash % N       74906 (74.9%)        24946                49960\nring, 100 pts  25038 (25.0%)        25038                    0"
+        },
+        "callouts": {
+          "s4": "takes 25% of the users, from all three",
+          "s2": "user 42 stays put"
+        }
+      },
+      {
+        "title": "Copy the data first, switch the router second",
+        "subtitle": "Even a quarter has to be moved with care",
+        "focus": [
+          "client",
+          "app",
+          "s2",
+          "s4"
+        ],
+        "text": "A quarter is far better than three quarters, but it is still 1.2 TB that is not on shard 4 yet. Switch the router too early and those users get the empty page from before.\n\nThe safe order: **copy** the rows to shard 4 while the router still uses the old ring, **switch** the ring, then **delete** the leftovers on the old shards. During the changeover the router can cover the gap itself: ask the new shard first and, if it has nothing, ask the old one.\n\nUser 5 is one of the movers (shard 2 to shard 4). Press **Step**: the first lookup misses, the fallback finds the orders.\n\n**Rule of thumb:** `hash % N` is fine while N never changes. If you expect to add machines, use a ring from the start, because switching from one scheme to the other is itself a full reshuffle.",
+        "facts": [
+          [
+            "hash % N",
+            "simple, reshuffles on every resize"
+          ],
+          [
+            "Consistent hashing",
+            "moves about 1/N on a resize"
+          ],
+          [
+            "Used by",
+            "Amazon Dynamo, Cassandra"
+          ],
+          [
+            "Still needed",
+            "a careful copy"
+          ]
+        ],
+        "badges": {
+          "s4": "copy in progress"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /users/5/orders",
+            "kind": "request",
+            "info": "User 5 → app: GET /users/5/orders"
+          },
+          {
+            "path": [
+              "app",
+              "s4"
+            ],
+            "label": "SELECT orders, user 5",
+            "kind": "request",
+            "info": "App → shard 4: the new ring says shard 4"
+          },
+          {
+            "path": [
+              "s4",
+              "app"
+            ],
+            "label": "0 rows",
+            "kind": "response",
+            "info": "Shard 4 → app: 0 rows, user 5 has not been copied yet"
+          },
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "SELECT orders, user 5",
+            "kind": "retry",
+            "info": "App → shard 2: fall back to the user's old shard"
+          },
+          {
+            "path": [
+              "s2",
+              "app"
+            ],
+            "label": "2 rows",
+            "kind": "response",
+            "info": "Shard 2 → app: 2 rows"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 2 orders",
+            "kind": "response",
+            "info": "App → user 5: 200 OK with 2 orders"
+          }
+        ],
+        "artefact": {
+          "title": "app/orders.js (while the copy is running)",
+          "text": "async function ordersFor(userId) {\n  const fresh = await newRing.shardFor(userId).query(SQL, [userId])\n  if (fresh.rows.length > 0 || !migrating) return fresh.rows\n\n  const old = await oldRing.shardFor(userId).query(SQL, [userId])\n  return old.rows                       // still on the user's old shard\n}"
+        },
+        "callouts": {
+          "app": "nothing on shard 4 yet: try the old shard"
+        }
+      }
+    ]
+  },
+  {
+    "id": "every-shard",
+    "title": "A query that needs every shard",
+    "summary": "A top-10 report has no shard key, so every shard must be asked. Then one shard goes down.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Sharding makes one kind of query cheap: the kind that names the shard key. Everything else has to be sent to **every** shard and stitched together by the app. This is called **scatter-gather**.\n\nIn this example the shop's admin page asks for the ten biggest orders of the day. You see what that costs when all is well, and what happens to it, and to ordinary users, when one shard goes down.",
+      "facts": [
+        [
+          "Query",
+          "top 10 orders today, all users"
+        ],
+        [
+          "Shards asked",
+          "all 3"
+        ],
+        [
+          "As slow as",
+          "the slowest shard"
+        ],
+        [
+          "What fails",
+          "shard 2, 10.0.4.12"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A question with no user id",
+        "subtitle": "The router has nothing to hash",
+        "show": [
+          "client",
+          "app",
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "focus": [
+          "client",
+          "app"
+        ],
+        "text": "The shop's admin page shows the **ten biggest orders today**. Behind it is one query: sort today's orders by amount, keep the top ten.\n\nOn a single database this is trivial. Here, the router's whole method is *hash the user id, pick the shard*, and this question has no user id in it. The ten biggest orders could belong to anyone, on any shard.\n\nThere is no clever trick. If the answer could be anywhere, **you have to ask everywhere**.",
+        "facts": [
+          [
+            "Request",
+            "GET /admin/top-orders"
+          ],
+          [
+            "Shard key in the query",
+            "none"
+          ],
+          [
+            "Shards that may hold it",
+            "all 3"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /admin/top-orders",
+            "kind": "request",
+            "info": "Admin → app: GET /admin/top-orders"
+          }
+        ],
+        "callouts": {
+          "app": "no user_id: which shard? all of them"
+        }
+      },
+      {
+        "title": "Ask every shard the same question",
+        "subtitle": "This is called scatter",
+        "focus": [
+          "app",
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "text": "The app sends the same query to all three shards at once. This is the **scatter**.\n\nNotice that `LIMIT 10` goes to every shard. The app cannot ask each shard for \"its share\" of the top ten, because it does not know where the big orders are. All ten might be on shard 3. So each shard must return its own full top ten.\n\nThree shards mean three queries for one page view. With 100 shards it would be 100.",
+        "facts": [
+          [
+            "Queries sent",
+            "3, one per shard"
+          ],
+          [
+            "Each shard returns",
+            "its own top 10"
+          ],
+          [
+            "With 100 shards",
+            "100 queries for one page view"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "s1"
+            ],
+            "label": "SELECT top 10 orders",
+            "kind": "request",
+            "info": "App → shard 1: your 10 biggest orders today"
+          },
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "SELECT top 10 orders",
+            "kind": "request",
+            "info": "App → shard 2: your 10 biggest orders today"
+          },
+          {
+            "path": [
+              "app",
+              "s3"
+            ],
+            "label": "SELECT top 10 orders",
+            "kind": "request",
+            "info": "App → shard 3: your 10 biggest orders today"
+          }
+        ],
+        "artefact": {
+          "title": "sent to every shard",
+          "text": "SELECT id, user_id, total_cents\n  FROM orders\n WHERE created_at >= '2026-11-13'\n ORDER BY total_cents DESC\n LIMIT 10;"
+        },
+        "callouts": {
+          "app": "same query to all three, in parallel"
+        }
+      },
+      {
+        "title": "Combine the 30 answers into the top 10",
+        "subtitle": "This is called gather, and it is as slow as the slowest shard",
+        "text": "The answers come back: ten rows from each shard, thirty in all. The app sorts those thirty by amount and keeps the top ten. This is the **gather**.\n\nNow the timing. Shards 1 and 2 answer in 12 and 15 ms. Shard 3 is in the middle of a backup and takes 480 ms. The page cannot be built until the last answer is in, so the request takes **483 ms**.\n\nA scatter-gather query is always as slow as its **slowest** shard. And the more shards you ask, the more likely it is that one of them is having a bad moment.",
+        "facts": [
+          [
+            "shard 1",
+            "10 rows in 12 ms"
+          ],
+          [
+            "shard 2",
+            "10 rows in 15 ms"
+          ],
+          [
+            "shard 3",
+            "10 rows in 480 ms"
+          ],
+          [
+            "Whole request",
+            "483 ms"
+          ]
+        ],
+        "badges": {
+          "s3": "running a backup"
+        },
+        "packets": [
+          {
+            "path": [
+              "s1",
+              "app"
+            ],
+            "label": "10 rows · 12 ms",
+            "kind": "response",
+            "info": "Shard 1 → app: its top 10, after 12 ms"
+          },
+          {
+            "path": [
+              "s2",
+              "app"
+            ],
+            "label": "10 rows · 15 ms",
+            "kind": "response",
+            "info": "Shard 2 → app: its top 10, after 15 ms"
+          },
+          {
+            "path": [
+              "s3",
+              "app"
+            ],
+            "label": "10 rows · 480 ms",
+            "kind": "response",
+            "info": "Shard 3 → app: its top 10, after 480 ms"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · top 10",
+            "kind": "response",
+            "info": "App → admin: 200 OK, 30 rows merged into the top 10"
+          }
+        ],
+        "artefact": {
+          "title": "app server log",
+          "text": "12:00:04.171 scatter GET /admin/top-orders -> 3 shards\n12:00:04.183   shard1 10.0.4.11   10 rows    12 ms\n12:00:04.186   shard2 10.0.4.12   10 rows    15 ms\n12:00:04.651   shard3 10.0.4.13   10 rows   480 ms\n12:00:04.654 merge 30 rows -> top 10, 200 OK, total 483 ms"
+        },
+        "callouts": {
+          "app": "waits for the slowest: 483 ms in total"
+        }
+      },
+      {
+        "title": "Shard 2 goes down",
+        "subtitle": "A third of the users lose access",
+        "down": [
+          "s2"
+        ],
+        "text": "Shard 2's server crashes. Now see who notices.\n\nUser 7 lives on shard 1. Their request is routed there and works as if nothing had happened. The same goes for everyone on shards 1 and 3: **two thirds of the shop is untouched**.\n\nUser 42 lives on shard 2. The router does the same sum as always, connects to `10.0.4.12`, and is refused. User 42 gets an error. There is no other shard to try, because **no other machine has user 42's rows**. Sharding divides the data. It does not copy it.",
+        "facts": [
+          [
+            "Users on shards 1 and 3",
+            "unaffected"
+          ],
+          [
+            "Users on shard 2",
+            "errors, about 1 user in 3"
+          ],
+          [
+            "Other copies of shard 2's data",
+            "none"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s1"
+            ],
+            "label": "GET /users/7/orders",
+            "kind": "request",
+            "info": "User 7 → app → shard 1: works as always"
+          },
+          {
+            "path": [
+              "s1",
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Shard 1 → app → user 7: 200 OK"
+          },
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app: GET /users/42/orders"
+          },
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "SELECT orders, user 42",
+            "kind": "request",
+            "info": "App → shard 2: connection refused",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "App → user 42: 503 Service Unavailable"
+          }
+        ],
+        "artefact": {
+          "title": "app server log",
+          "text": "12:07:31.402 INFO  GET /users/7/orders -> 200 (3 ms) shard1\n12:07:31.655 ERROR GET /users/42/orders -> 503 (2 ms) shard2\n    Error: connect ECONNREFUSED 10.0.4.12:5432"
+        },
+        "callouts": {
+          "s2": "down: user 42's rows exist nowhere else"
+        }
+      },
+      {
+        "title": "The report breaks for everyone",
+        "subtitle": "A query that needs all shards needs all of them up",
+        "down": [
+          "s2"
+        ],
+        "text": "The admin reloads the top-orders page. The app scatters the query as before. Shards 1 and 3 answer. Shard 2 does not.\n\nThe app now has two bad choices. It can **fail** the whole request, although two thirds of the data is right there. Or it can return a **partial** answer built from two shards, which looks perfectly normal and may be wrong: today's biggest order might be on shard 2.\n\nIf you return partial results, say so in the response, as below. And notice the arithmetic: if each shard is up 99.9% of the time, a query that needs all 3 works 99.7% of the time. With 100 shards that drops to 90.5%.",
+        "facts": [
+          [
+            "Shards that answered",
+            "2 of 3"
+          ],
+          [
+            "Choice",
+            "fail, or answer and flag it as partial"
+          ],
+          [
+            "All of 3 shards up",
+            "99.7% of the time"
+          ],
+          [
+            "All of 100 shards up",
+            "90.5% of the time"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /admin/top-orders",
+            "kind": "request",
+            "info": "Admin → app: GET /admin/top-orders"
+          },
+          {
+            "path": [
+              "app",
+              "s1"
+            ],
+            "label": "SELECT top 10 orders",
+            "kind": "request",
+            "info": "App → shard 1: your 10 biggest orders today"
+          },
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "SELECT top 10 orders",
+            "kind": "request",
+            "info": "App → shard 2: connection refused",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "s3"
+            ],
+            "label": "SELECT top 10 orders",
+            "kind": "request",
+            "info": "App → shard 3: your 10 biggest orders today"
+          },
+          {
+            "path": [
+              "s1",
+              "app"
+            ],
+            "label": "10 rows",
+            "kind": "response",
+            "info": "Shard 1 → app: its top 10"
+          },
+          {
+            "path": [
+              "s3",
+              "app"
+            ],
+            "label": "10 rows",
+            "kind": "response",
+            "info": "Shard 3 → app: its top 10"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · partial, 2 of 3",
+            "kind": "response",
+            "info": "App → admin: 200 OK, flagged as partial (shard 2 missing)"
+          }
+        ],
+        "artefact": {
+          "title": "response to the admin page",
+          "text": "HTTP/1.1 200 OK\nContent-Type: application/json\n\n{ \"partial\": true,\n  \"shards_failed\": [\"shard2\"],\n  \"top_orders\": [ { \"id\": 88213, \"user_id\": 7, \"total_cents\": 412000 },\n                  ... 9 more, from shards 1 and 3 only ] }"
+        },
+        "callouts": {
+          "app": "2 of 3 answered: fail, or answer in part?"
+        }
+      },
+      {
+        "title": "The fix: a spare copy per shard, fewer all-shard queries",
+        "subtitle": "Two lessons from one outage",
+        "text": "**Give every shard its own replicas.** A shard is just a database, and one copy of anything is a single point of failure. With a replica per shard (the previous topic), shard 2's crash becomes a failover instead of an outage for a third of your users.\n\n**Keep scatter queries off the busy path.** Pick the shard key so that the everyday queries name it. For the few questions that span users, do the work ahead of time: keep a small `top_orders_today` table that is updated as orders come in, or copy orders to a separate reporting database.\n\nChoosing the shard key is the design decision. Cross-shard queries and joins are the price you pay for it.",
+        "facts": [
+          [
+            "Sharding",
+            "divides data: one copy of each row"
+          ],
+          [
+            "Replication",
+            "copies data: use it per shard"
+          ],
+          [
+            "Scatter queries",
+            "precompute, or run them elsewhere"
+          ]
+        ],
+        "badges": {
+          "s2": "back online"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app → shard 2: one shard, as designed"
+          },
+          {
+            "path": [
+              "s2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 orders",
+            "kind": "response",
+            "info": "Shard 2 → app → user 42: 200 OK with 3 orders"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s1"
+            ],
+            "label": "GET /users/7/orders",
+            "kind": "request",
+            "info": "User 7 → app → shard 1: one shard, as designed"
+          },
+          {
+            "path": [
+              "s1",
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Shard 1 → app → user 7: 200 OK"
+          }
+        ],
+        "callouts": {
+          "s2": "one copy only: needs a replica of its own"
+        }
+      }
+    ]
+  },
+  {
+    "id": "hot-shard",
+    "title": "One busy customer overloads a shard",
+    "summary": "One reseller account sends most of the traffic to a single shard, and adding shards changes nothing until the account gets a shard of its own.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Hashing spreads **users** evenly over the shards. It does not spread **traffic** evenly, because users are not equally busy. One very busy key, called a **hot key**, puts all of its load on whichever shard it hashes to.\n\nIn this example a reseller account starts a sale. Its shard runs out of capacity while the other two idle. You see why the usual answer, another shard, does nothing for it, and what does work: giving that one account a shard of its own.",
+      "facts": [
+        [
+          "Routing",
+          "hash ring on user_id, 3 shards"
+        ],
+        [
+          "Hot key",
+          "account 9000, a reseller"
+        ],
+        [
+          "Its share of shard 2",
+          "87% of the queries"
+        ],
+        [
+          "Fix",
+          "pin the account to its own shard"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A normal day: three shards, evenly loaded",
+        "subtitle": "The hash ring spreads 90 million users",
+        "show": [
+          "client",
+          "app",
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "text": "The shop's 90 million users live on three PostgreSQL shards. The router places each `user_id` with the hash ring from the second example. Each shard holds about 30 million users and answers about **400 queries a second**, using a fifth of its CPU.\n\nThe app keeps a **pool** of 20 open connections to each shard. A request borrows one for the few milliseconds its query takes, then gives it back. On a normal day three or four are in use at any moment.\n\nOne of the users on shard 2 is account 9000. It is a **reseller**: a business that sells the shop's products on its own site and places the orders through the shop's API. Today it is one quiet account among 30 million.",
+        "facts": [
+          [
+            "Each shard",
+            "about 400 queries/s, CPU 20%"
+          ],
+          [
+            "Connection pool",
+            "20 per shard, wait up to 2 s"
+          ],
+          [
+            "Account 9000",
+            "a reseller, on shard 2"
+          ]
+        ],
+        "badges": {
+          "s1": "400 queries/s",
+          "s2": "400 queries/s",
+          "s3": "400 queries/s"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app → shard 2: the ring says shard 2"
+          },
+          {
+            "path": [
+              "s2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 orders",
+            "kind": "response",
+            "info": "Shard 2 → app → user 42: 200 OK in 2 ms"
+          }
+        ],
+        "artefact": {
+          "title": "app/shards.js",
+          "text": "const { Pool } = require('pg')\n\n// per shard: at most 20 connections, wait at most 2 s for a free one\nconst opts = { database: 'shop', max: 20, connectionTimeoutMillis: 2000 }\nconst SHARDS = [\n  new Pool({ host: '10.0.4.11', ...opts }),   // shard 1\n  new Pool({ host: '10.0.4.12', ...opts }),   // shard 2\n  new Pool({ host: '10.0.4.13', ...opts }),   // shard 3\n]"
+        },
+        "callouts": {
+          "s2": "home of user 42 and of account 9000"
+        }
+      },
+      {
+        "title": "The reseller opens a flash sale",
+        "subtitle": "One user id, 2,700 queries a second",
+        "focus": [
+          "client",
+          "app",
+          "s2"
+        ],
+        "text": "At 12:00 the reseller starts a flash sale on its own site. Every page view and every order there becomes an API call to the shop, and every call is for the same user: `user_id = 9000`. That is **2,700 queries a second for one key**.\n\nThe router does what it always does. It hashes `9000` to `3584789959`, walks clockwise on the ring and lands on shard 2. The same key gives the same answer every time. That is the whole point of a hash, and here it is the problem.\n\nHashing spreads **users** evenly. It cannot spread one user's **traffic**, because all of one user's rows live on one shard. A key that is far busier than the rest is called a **hot key**.",
+        "facts": [
+          [
+            "hash(\"9000\")",
+            "3584789959"
+          ],
+          [
+            "On the ring",
+            "shard 2, every time"
+          ],
+          [
+            "Account 9000",
+            "2,700 queries/s"
+          ],
+          [
+            "All other users on shard 2",
+            "400 queries/s"
+          ]
+        ],
+        "badges": {
+          "s1": "400 queries/s",
+          "s2": "3,100 queries/s",
+          "s3": "400 queries/s"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "POST /users/9000/orders",
+            "kind": "request",
+            "info": "Reseller → app → shard 2: an order for account 9000"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "GET /users/9000/orders",
+            "kind": "request",
+            "info": "Reseller → app → shard 2: order status, same shard"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "POST /users/9000/orders",
+            "kind": "request",
+            "info": "Reseller → app → shard 2: another order, same shard"
+          },
+          {
+            "path": [
+              "s2",
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Shard 2 → app → reseller: 201 Created"
+          }
+        ],
+        "callouts": {
+          "app": "user 9000: shard 2, every single time"
+        }
+      },
+      {
+        "title": "Shard 2 is full, and its other users pay",
+        "subtitle": "Two shards idle while one drowns",
+        "text": "Shard 2 now gets 3,100 queries a second and its CPU sits at 100%. A lookup that took 1.9 ms takes 600 ms. All 20 connections in the app's pool for shard 2 are busy, and hundreds of requests queue for one.\n\nUser 42 has nothing to do with the reseller, but lives on the same shard. Their request waits 2 seconds for a free connection, the pool gives up, and the app answers `503`. This is the **noisy neighbour** problem: one customer's load becomes an outage for everyone who shares its shard.\n\nUser 1200 lives on shard 1 and notices nothing. Shards 1 and 3 are at 20% CPU. The system as a whole has plenty of spare capacity. It is in the wrong place.",
+        "facts": [
+          [
+            "Shard 2",
+            "CPU 100%, 3,100 queries/s"
+          ],
+          [
+            "Pool to shard 2",
+            "20 of 20 busy, 340 waiting"
+          ],
+          [
+            "Shards 1 and 3",
+            "CPU 20%"
+          ],
+          [
+            "Users on shard 2",
+            "slow pages and 503 errors"
+          ]
+        ],
+        "badges": {
+          "s1": "CPU 20%",
+          "s2": "CPU 100% · pool full",
+          "s3": "CPU 20%"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app: GET /users/42/orders"
+          },
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "SELECT orders, user 42",
+            "kind": "request",
+            "info": "App → shard 2: no free connection for 2 s, never sent",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "App → user 42: 503 Service Unavailable after 2.0 s"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s1"
+            ],
+            "label": "GET /users/1200/orders",
+            "kind": "request",
+            "info": "User 1200 → app → shard 1: a different shard"
+          },
+          {
+            "path": [
+              "s1",
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Shard 1 → app → user 1200: 200 OK in 3 ms"
+          }
+        ],
+        "artefact": {
+          "title": "app server log",
+          "text": "12:04:18.209 INFO  GET /users/1200/orders -> 200 (3 ms) shard1\n12:04:18.774 ERROR GET /users/42/orders -> 503 (2001 ms) shard2\n    Error: timeout exceeded when trying to connect\n12:04:18.775 WARN  pool shard2 total=20 idle=0 waiting=340"
+        },
+        "callouts": {
+          "s2": "CPU 100%: every user here is slow",
+          "s1": "CPU 20%: spare capacity, unused"
+        }
+      },
+      {
+        "title": "Find out who is using the shard",
+        "subtitle": "The database counts query shapes, not customers",
+        "focus": [
+          "client",
+          "app",
+          "s2"
+        ],
+        "text": "The dashboard shows **one** overloaded shard out of three. An even hash does not produce that by chance, so the first question is: whose queries are these?\n\nPostgreSQL's own query statistics (`pg_stat_statements`) do not say. They group queries by shape and replace each value with `$1`, so 2,700 lookups for account 9000 and one lookup for user 42 are the same line. Counting recent rows per user does say. In five minutes account 9000 placed 27,114 orders. The next busiest user placed 4.\n\n**87% of shard 2's work is for one key.** Put the shard key in your request metrics, so that next time this answer is on a dashboard and not ten minutes into an incident.",
+        "facts": [
+          [
+            "Shard 2, all queries",
+            "3,100 per second"
+          ],
+          [
+            "For account 9000",
+            "2,700 per second (87%)"
+          ],
+          [
+            "For its other 30 M users",
+            "400 per second"
+          ]
+        ],
+        "badges": {
+          "s2": "CPU 100% · pool full"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "GET /users/9000/orders",
+            "kind": "request",
+            "info": "Reseller → app → shard 2: still 2,700 of these a second"
+          },
+          {
+            "path": [
+              "s2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 600 ms",
+            "kind": "response",
+            "info": "Shard 2 → app → reseller: 200 OK, but after 600 ms"
+          }
+        ],
+        "artefact": {
+          "title": "psql -h 10.0.4.12 shop",
+          "text": "shop=# SELECT user_id, count(*) FROM orders\nshop-#  WHERE created_at > now() - interval '5 minutes'\nshop-#  GROUP BY user_id ORDER BY count(*) DESC LIMIT 3;\n user_id | count\n---------+-------\n    9000 | 27114\n 5512111 |     4\n 5512444 |     3\n(3 rows)"
+        },
+        "callouts": {
+          "s2": "87% of the work here is for one account"
+        }
+      },
+      {
+        "title": "Another shard would not help",
+        "subtitle": "One key always lands on one shard",
+        "show": [
+          "s4"
+        ],
+        "focus": [
+          "client",
+          "app",
+          "s2",
+          "s4"
+        ],
+        "text": "The usual cure for a full shard is one more shard, and shard 4 is standing by. Before switching it in, ask the router where account 9000 would live.\n\nWith 4 shards on the ring: still shard 2. With 8: shard 8. With 16: shard 11. The account may move, but it always lands on **exactly one shard**, whole. Shard 4 would take 6.3 million other users off shard 2, and with them about 85 queries a second. Shard 2 would go from 3,100 to 3,015.\n\nAll rows with the same shard key live together. That is what makes single-user queries cheap, and it means **no number of shards can divide one key**. A bigger machine for shard 2 only buys time until the next sale.",
+        "facts": [
+          [
+            "Account 9000 with 4 shards",
+            "shard 2"
+          ],
+          [
+            "With 8 or with 16 shards",
+            "shard 8, shard 11: always one"
+          ],
+          [
+            "Shard 2 after adding shard 4",
+            "3,015 queries/s (was 3,100)"
+          ]
+        ],
+        "badges": {
+          "s2": "CPU 100% · pool full",
+          "s4": "standing by, empty"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "GET /users/9000/orders",
+            "kind": "request",
+            "info": "Reseller → app → shard 2: where it would still go with 4 shards"
+          },
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app: GET /users/42/orders"
+          },
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "SELECT orders, user 42",
+            "kind": "request",
+            "info": "App → shard 2: still no free connection",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "App → user 42: 503 Service Unavailable"
+          }
+        ],
+        "artefact": {
+          "title": "node tools/where.js --shards 3,4,8,16 9000 42",
+          "text": "user   3 shards   4 shards   8 shards   16 shards\n9000   shard 2    shard 2    shard 8    shard 11\n  42   shard 2    shard 2    shard 2    shard 2"
+        },
+        "callouts": {
+          "app": "9000 maps to one shard, whatever N is",
+          "s4": "would take 85 of 3,100 queries/s"
+        }
+      },
+      {
+        "title": "Give the hot account a shard of its own",
+        "subtitle": "One exception in the router, checked before the ring",
+        "show": [
+          "mover"
+        ],
+        "focus": [
+          "client",
+          "app",
+          "s2",
+          "s4",
+          "mover"
+        ],
+        "text": "The fix is to stop treating the hot key like every other key. The router gets a short list of **pinned** accounts that it checks before the ring. Account 9000 is pinned to shard 4. Shard 4 never joins the ring, so it holds that one account and nothing else.\n\nThe order matters. First the copy job copies account 9000's rows from shard 2 to shard 4. Then the pin goes live. Then the old rows are deleted. Moving rows that are in use has a trap of its own: that is the expert example.\n\nNobody else moves. The ring still has three shards, and every other user's lookup gives the same answer as before.",
+        "facts": [
+          [
+            "Change",
+            "one entry in a pinned list"
+          ],
+          [
+            "Shard 4 holds",
+            "account 9000 only"
+          ],
+          [
+            "The ring",
+            "unchanged, 3 shards"
+          ],
+          [
+            "Rows to copy",
+            "one account, 41 GB"
+          ]
+        ],
+        "badges": {
+          "s4": "account 9000 only",
+          "mover": "copying 41 GB"
+        },
+        "packets": [
+          {
+            "path": [
+              "s2",
+              "mover",
+              "s4"
+            ],
+            "label": "copy account 9000",
+            "kind": "internal",
+            "info": "Copy job: account 9000's rows, shard 2 → shard 4"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s4"
+            ],
+            "label": "GET /users/9000/orders",
+            "kind": "request",
+            "info": "Reseller → app → shard 4: pinned, the ring is not consulted"
+          },
+          {
+            "path": [
+              "s4",
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Shard 4 → app → reseller: 200 OK"
+          }
+        ],
+        "artefact": {
+          "title": "app/router.js",
+          "text": "// accounts too busy to share a shard: checked before the ring\nconst PINNED = new Map([\n  [9000, new Pool({ host: '10.0.4.14', ...opts })],   // shard 4\n])\n\nfunction shardFor(userId) {\n  return PINNED.get(Number(userId)) ?? ring.shardFor(userId)\n}"
+        },
+        "callouts": {
+          "app": "pinned list first, then the ring",
+          "s4": "one account, nothing else"
+        }
+      },
+      {
+        "title": "The same sale again, and what the fix cost",
+        "subtitle": "Same load, but only the reseller feels it",
+        "text": "The reseller's next sale sends the same 2,700 queries a second. They all go to shard 4, which runs at 85% CPU. Shard 2 is back at 400 queries a second, and user 42 gets their orders in 2 ms. **The load did not shrink. It stopped landing on 30 million other users.**\n\nThe cost: a whole machine for one customer, and a pinned list that every copy of the router must agree on. Routing is no longer pure arithmetic.\n\nThe limit: one account still cannot outgrow one machine. When it does, split the key itself. Route that account's orders by a **composite key** such as `(user_id, order_id)`, which spreads them over several shards. The price is that \"all orders of account 9000\" becomes a scatter-gather query (the third example).\n\nA hash spreads keys, not load. Measure load per key, and decide ahead of time what you will do with the biggest one.",
+        "facts": [
+          [
+            "Shard 2",
+            "400 queries/s, CPU 20%"
+          ],
+          [
+            "Shard 4",
+            "2,700 queries/s, CPU 85%"
+          ],
+          [
+            "Cost",
+            "one more machine, one exception list"
+          ],
+          [
+            "If it outgrows one machine",
+            "split the key: (user_id, order_id)"
+          ]
+        ],
+        "badges": {
+          "s1": "CPU 20%",
+          "s2": "CPU 20%",
+          "s3": "CPU 20%",
+          "s4": "CPU 85%",
+          "mover": "idle"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s4"
+            ],
+            "label": "POST /users/9000/orders",
+            "kind": "request",
+            "info": "Reseller → app → shard 4: the sale traffic, on its own shard"
+          },
+          {
+            "path": [
+              "s4",
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Shard 4 → app → reseller: 201 Created in 9 ms"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "GET /users/42/orders",
+            "kind": "request",
+            "info": "User 42 → app → shard 2: no queue, no wait"
+          },
+          {
+            "path": [
+              "s2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 orders",
+            "kind": "response",
+            "info": "Shard 2 → app → user 42: 200 OK in 2 ms"
+          }
+        ],
+        "artefact": {
+          "title": "app server log",
+          "text": "12:04:18.209 INFO  GET /users/42/orders -> 200 (2 ms) shard2\n12:04:18.212 INFO  POST /users/9000/orders -> 201 (9 ms) shard4 pinned\n12:04:18.775 INFO  pool shard2 total=20 idle=16 waiting=0\n12:04:18.775 INFO  pool shard4 total=20 idle=3 waiting=0"
+        },
+        "callouts": {
+          "s4": "busy, but only the reseller feels it",
+          "s2": "user 42 is back to 2 ms"
+        }
+      }
+    ]
+  },
+  {
+    "id": "move-while-serving",
+    "title": "Orders lost while moving users to a new shard",
+    "summary": "Users are copied to shard 4 while the shop stays open. Orders written to the old shard after the copy are missed, then deleted with the old rows.",
+    "level": "expert",
+    "kind": "failure",
+    "overview": {
+      "text": "Moving rows between shards takes hours, and the shop cannot close for that long. So the move runs **while customers keep reading and writing**. For a while every moving row exists in two places, and the two copies can disagree.\n\nIn this example shard 4 joins the ring and 22.5 million users are copied to it. The plan is the textbook one: copy, switch the router, delete the leftovers. You watch one order fall into the gap between those steps, see why nothing reports it, and then run the move again in an order that closes the gap.",
+      "facts": [
+        [
+          "Move",
+          "22.5 million users to shard 4"
+        ],
+        [
+          "Copy time",
+          "3 h 20 min, with the shop open"
+        ],
+        [
+          "What is lost",
+          "writes made after a user's copy"
+        ],
+        [
+          "Fix",
+          "dual writes, a short pause, verify"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The plan: copy, switch, delete",
+        "subtitle": "Shard 4 joins the ring while the shop stays open",
+        "show": [
+          "client",
+          "app",
+          "s1",
+          "s2",
+          "s3",
+          "s4",
+          "mover"
+        ],
+        "text": "Shard 4 is joining the hash ring (the second example). A quarter of the users, 22.5 million, now belong to it, and their 1.2 TB of rows must travel there. That takes 3 hours 20 minutes. The shop cannot close for that long, so the move runs **while customers keep reading and writing**.\n\nThe plan has three phases. **Copy** the moving users to shard 4 while the router still uses the old ring. **Switch** the router to the new ring. **Delete** the moved users from their old shards.\n\nUser 5 is one of the movers: on shard 2 today, on shard 4 soon. They have 2 orders. Follow those rows, and one more that is about to exist.",
+        "facts": [
+          [
+            "Users to move",
+            "22.5 million, 1.2 TB"
+          ],
+          [
+            "Copy",
+            "02:00 to 05:20, shop open"
+          ],
+          [
+            "Switch / delete",
+            "05:30 / 06:00"
+          ],
+          [
+            "User 5",
+            "on shard 2 today, 2 orders"
+          ]
+        ],
+        "badges": {
+          "s4": "empty",
+          "mover": "starts at 02:00"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "s2"
+            ],
+            "label": "GET /users/5/orders",
+            "kind": "request",
+            "info": "User 5 → app → shard 2: the old ring says shard 2"
+          },
+          {
+            "path": [
+              "s2",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 2 orders",
+            "kind": "response",
+            "info": "Shard 2 → app → user 5: 200 OK with 2 orders"
+          }
+        ],
+        "artefact": {
+          "title": "runbooks/add-shard-4.md",
+          "text": "02:00  copy    22.5 M users to shard 4. Router: old ring.\n05:30  switch  Router: new ring. A read falls back to the old\n               shard when the new shard returns no rows.\n06:00  delete  Remove the moved users from shards 1 to 3."
+        },
+        "callouts": {
+          "s2": "user 5 lives here: 2 orders",
+          "s4": "empty: will own a quarter of the users"
+        }
+      },
+      {
+        "title": "02:10: the copy job passes user 5",
+        "subtitle": "A copy is a snapshot of one moment",
+        "focus": [
+          "s2",
+          "mover",
+          "s4"
+        ],
+        "text": "The copy job walks through the moving users one by one. At 02:10 it reads user 5's rows from shard 2 and writes them to shard 4: 2 orders. Then it goes on to the next user. **It will not come back.**\n\nA copy is a **snapshot**: it holds what the old shard contained at the instant it was read. For user 5 that instant is 02:10. The switch is at 05:30.\n\nFor those 3 hours 20 minutes shard 2 is still user 5's live home. Whatever user 5 does in that window happens on shard 2, after the snapshot was taken.",
+        "facts": [
+          [
+            "User 5 copied at",
+            "02:10, 2 orders"
+          ],
+          [
+            "Router switches at",
+            "05:30"
+          ],
+          [
+            "Window with two copies",
+            "3 h 20 min"
+          ]
+        ],
+        "badges": {
+          "s2": "user 5: 2 orders",
+          "s4": "user 5: 2 orders",
+          "mover": "copying · 5% done"
+        },
+        "packets": [
+          {
+            "path": [
+              "s2",
+              "mover",
+              "s4"
+            ],
+            "label": "copy user 5 · 2 orders",
+            "kind": "internal",
+            "info": "Copy job: user 5's rows, shard 2 → shard 4"
+          },
+          {
+            "path": [
+              "s2",
+              "mover",
+              "s4"
+            ],
+            "label": "copy the next user",
+            "kind": "internal",
+            "info": "Copy job: on to the next moving user, shard 2 → shard 4"
+          }
+        ],
+        "artefact": {
+          "title": "copy job, for user 5",
+          "text": "$ psql -h 10.0.4.12 -c \\\n>   \"COPY (SELECT * FROM orders WHERE user_id = 5) TO STDOUT\" |\n>   psql -h 10.0.4.14 -c \"COPY orders FROM STDIN\"\nCOPY 2"
+        },
+        "callouts": {
+          "mover": "user 5 done at 02:10: not revisited"
+        }
+      },
+      {
+        "title": "02:14: user 5 places an order",
+        "subtitle": "The router still points at the old shard",
+        "focus": [
+          "client",
+          "app",
+          "s2"
+        ],
+        "text": "Four minutes later user 5 buys something. The router is still on the old ring, so the `INSERT` goes to shard 2. That is correct: shard 2 is still user 5's home. The customer gets `201 Created` and a confirmation email.\n\nOrder 88301 now exists on shard 2 **only**. Shard 4 holds the snapshot from 02:10, and the copy job has moved on.\n\nNothing is broken yet. Every read for user 5 still goes to shard 2 and sees all 3 orders. But the two copies have drifted apart, and nothing in the plan brings them together again.",
+        "facts": [
+          [
+            "Order 88301",
+            "on shard 2 only"
+          ],
+          [
+            "Shard 2 / shard 4",
+            "3 orders / 2 orders"
+          ],
+          [
+            "Customer saw",
+            "201 Created"
+          ]
+        ],
+        "badges": {
+          "s2": "user 5: 3 orders",
+          "s4": "user 5: 2 orders",
+          "mover": "copying · 7% done"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /users/5/orders",
+            "kind": "request",
+            "info": "User 5 → app: POST /users/5/orders"
+          },
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "INSERT order 88301",
+            "kind": "request",
+            "info": "App → shard 2: INSERT, the old ring still says shard 2"
+          },
+          {
+            "path": [
+              "s2",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Shard 2 → app: 1 row inserted"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "App → user 5: 201 Created, order 88301"
+          }
+        ],
+        "artefact": {
+          "title": "shard 2: postgresql.log",
+          "text": "2026-11-13 02:14:09.512 UTC [5120] LOG:  duration: 2.104 ms  execute\n    <unnamed>: INSERT INTO orders (id, user_id, total_cents)\n    VALUES ($1, $2, $3)\n2026-11-13 02:14:09.512 UTC [5120] DETAIL:  parameters: $1 = '88301',\n    $2 = '5', $3 = '12900'"
+        },
+        "callouts": {
+          "app": "old ring: user 5 is on shard 2",
+          "s2": "order 88301 lands here, after the copy"
+        }
+      },
+      {
+        "title": "05:30: the switch, and an order goes missing",
+        "subtitle": "No error, no alert: just one row fewer",
+        "focus": [
+          "client",
+          "app",
+          "s2",
+          "s4"
+        ],
+        "text": "The copy finishes and the router changes to the new ring. User 5 opens their order history. The router asks shard 4 and gets 2 rows. **The order from 02:14 is not on the page.**\n\nThe read fallback does not save it. It asks the old shard only when the new one returns nothing, and 2 rows are not nothing. Every response is a `200`. Error rate and latency are flat. The only signal is a customer asking where the order they paid for has gone.\n\nThere is a second problem. New writes for user 5 now go to shard 4. From this minute **neither shard has everything**, so running the copy again would put older rows from shard 2 on top of newer ones.",
+        "facts": [
+          [
+            "Router",
+            "new ring: user 5 is on shard 4"
+          ],
+          [
+            "Shard 4 answers",
+            "2 orders, 200 OK"
+          ],
+          [
+            "Fallback to shard 2",
+            "not used: the answer was not empty"
+          ],
+          [
+            "Alerts fired",
+            "none"
+          ]
+        ],
+        "badges": {
+          "s2": "user 5: 3 orders",
+          "s4": "user 5: 2 orders",
+          "mover": "copy finished"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /users/5/orders",
+            "kind": "request",
+            "info": "User 5 → app: GET /users/5/orders"
+          },
+          {
+            "path": [
+              "app",
+              "s4"
+            ],
+            "label": "SELECT orders, user 5",
+            "kind": "request",
+            "info": "App → shard 4: the new ring says shard 4"
+          },
+          {
+            "path": [
+              "s4",
+              "app"
+            ],
+            "label": "2 rows",
+            "kind": "response",
+            "info": "Shard 4 → app: 2 rows, the snapshot from 02:10"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 2 orders",
+            "kind": "response",
+            "info": "App → user 5: 200 OK, order 88301 is missing"
+          }
+        ],
+        "artefact": {
+          "title": "ops terminal",
+          "text": "$ psql -h 10.0.4.14 -Atc \"SELECT count(*) FROM orders WHERE user_id = 5\"\n2\n$ psql -h 10.0.4.12 -Atc \"SELECT count(*) FROM orders WHERE user_id = 5\"\n3"
+        },
+        "callouts": {
+          "s4": "2 rows: not empty, so no fallback",
+          "s2": "order 88301 is here and is not asked"
+        }
+      },
+      {
+        "title": "06:00: the delete makes the loss permanent",
+        "subtitle": "The only copy of the order is removed",
+        "text": "The cleanup removes the moved users from their old shards. For user 5 it deletes 3 orders from shard 2. Only 2 were ever copied. **Order 88301, paid for, now exists on no shard.**\n\nUntil this step the order was misplaced: present, but where no lookup went. Comparing the two shards would still have found it. Now it is data loss, and the only way back is a restore from backup.\n\nUser 5 is not special. Every moving user who wrote anything between their own copy and the switch has the same hole. In this run that is about 9,000 orders. The evidence was two numbers that nobody compared: `COPY 2` at 02:10 and `DELETE 3` at 06:00.",
+        "facts": [
+          [
+            "Copied at 02:10",
+            "2 orders"
+          ],
+          [
+            "Deleted at 06:00",
+            "3 orders"
+          ],
+          [
+            "Order 88301",
+            "on no shard"
+          ],
+          [
+            "Same gap, all moving users",
+            "about 9,000 orders"
+          ]
+        ],
+        "badges": {
+          "s2": "user 5: deleted",
+          "s4": "user 5: 2 orders",
+          "mover": "deleting old rows"
+        },
+        "packets": [
+          {
+            "path": [
+              "mover",
+              "s2"
+            ],
+            "label": "DELETE user 5",
+            "kind": "internal",
+            "info": "Copy job → shard 2: DELETE user 5's rows, 3 orders"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s4"
+            ],
+            "label": "GET /users/5/orders",
+            "kind": "request",
+            "info": "User 5 → app → shard 4: looks again"
+          },
+          {
+            "path": [
+              "s4",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 2 orders",
+            "kind": "response",
+            "info": "Shard 4 → app → user 5: still 2 orders, now for good"
+          }
+        ],
+        "artefact": {
+          "title": "cleanup job, for user 5",
+          "text": "$ psql -h 10.0.4.12 -c \"DELETE FROM orders WHERE user_id = 5\"\nDELETE 3\n$ psql -h 10.0.4.14 -Atc \"SELECT count(*) FROM orders WHERE user_id = 5\"\n2"
+        },
+        "callouts": {
+          "s2": "deleted 3 orders: only 2 were copied"
+        }
+      },
+      {
+        "title": "The safe order: write to both, pause, verify",
+        "subtitle": "Close the gap before the copy starts, not after",
+        "focus": [
+          "client",
+          "app",
+          "s2",
+          "s4"
+        ],
+        "text": "Rewind to 02:00. The gap exists because, during the copy, writes went to one shard only. Close it from both ends.\n\n**Dual writes first.** Before the copy starts, the app writes every change for a moving user to both shards. The old shard stays the source of truth: reads still go there. The copy job fills in the past and skips rows that already exist (`ON CONFLICT DO NOTHING`).\n\n**A short write pause at the switch.** For a few seconds the router refuses writes for moving users with `503` and a `Retry-After` header, so no write is in flight.\n\n**Verify, then switch. Delete a week later.** A dual write can fail on one side, and a copy can race with an update. So compare every moving user on both shards, copy again where they differ, and only then change rings.",
+        "facts": [
+          [
+            "During the copy",
+            "writes go to the old and the new shard"
+          ],
+          [
+            "Copy job",
+            "INSERT ... ON CONFLICT DO NOTHING"
+          ],
+          [
+            "At the switch",
+            "writes paused for a few seconds"
+          ],
+          [
+            "Delete",
+            "a week after a clean verify"
+          ]
+        ],
+        "badges": {
+          "s2": "source of truth",
+          "s4": "dual writes on",
+          "mover": "starts at 02:00"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /users/5/orders",
+            "kind": "request",
+            "info": "User 5 → app: the same order as before, at 02:14"
+          },
+          {
+            "path": [
+              "app",
+              "s2"
+            ],
+            "label": "INSERT order 88301",
+            "kind": "request",
+            "info": "App → shard 2: INSERT on the old shard, the source of truth"
+          },
+          {
+            "path": [
+              "app",
+              "s4"
+            ],
+            "label": "INSERT order 88301",
+            "kind": "request",
+            "info": "App → shard 4: the same INSERT again, the dual write"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "App → user 5: 201 Created, order 88301"
+          }
+        ],
+        "artefact": {
+          "title": "app/orders.js (while the move is running)",
+          "text": "async function saveOrder(userId, order) {\n  const home = oldRing.shardFor(userId)       // source of truth\n  const next = newRing.shardFor(userId)\n  await home.query(INSERT_ORDER, order)\n\n  if (next !== home) {                        // this user is moving\n    await next.query(INSERT_ORDER, order)     // dual write\n      .catch(() => recopy.add(userId))        // repaired before the switch\n  }\n}"
+        },
+        "callouts": {
+          "app": "moving user: write to old and new shard",
+          "s4": "gets the order as it happens"
+        }
+      },
+      {
+        "title": "The same night again, and what it cost",
+        "subtitle": "Order 88301 survives the move",
+        "text": "At 02:14 user 5's order goes to shard 2 and to shard 4. At 05:30 the router pauses writes for moving users for 4 seconds. One customer in mid-checkout gets a `503`, and the page retries 5 seconds later. The verify step compares both shards: 37 users differ, are copied again, and a second pass finds none. The router switches. **User 5 sees 3 orders.**\n\nThe cost is real. For three and a half hours every write for a moving user is two writes. A few seconds of writes are refused. 1.2 TB is stored twice for a week. And three temporary code paths have to be written, tested and removed.\n\nTools that move shards for you, such as Vitess and MongoDB's balancer, follow the same order: copy, catch up, a brief write pause, switch, delete afterwards.\n\nThe rule: delete a row from its old place only after you have **proved** it is in the new one.",
+        "facts": [
+          [
+            "Write pause",
+            "4 s, for moving users only"
+          ],
+          [
+            "Verify",
+            "37 users differed, then 0"
+          ],
+          [
+            "Orders lost",
+            "none"
+          ],
+          [
+            "Extra cost",
+            "double writes, 1.2 TB twice for a week"
+          ]
+        ],
+        "badges": {
+          "s2": "kept until 20 Nov",
+          "s4": "user 5: 3 orders",
+          "mover": "verify: 0 differences"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /orders (05:30:02)",
+            "kind": "request",
+            "info": "A moving user → app: an order during the 4 s write pause"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "503 · Retry-After: 5",
+            "kind": "error",
+            "info": "App → that user: 503, try again in 5 seconds"
+          },
+          {
+            "path": [
+              "s2",
+              "mover",
+              "s4"
+            ],
+            "label": "compare user 5",
+            "kind": "internal",
+            "info": "Copy job: user 5 on shard 2 and on shard 4 are identical"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "s4"
+            ],
+            "label": "GET /users/5/orders",
+            "kind": "request",
+            "info": "User 5 → app → shard 4: after the switch"
+          },
+          {
+            "path": [
+              "s4",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 orders",
+            "kind": "response",
+            "info": "Shard 4 → app → user 5: 200 OK, order 88301 included"
+          }
+        ],
+        "artefact": {
+          "title": "ops terminal: verify user 5 before the switch",
+          "text": "$ Q=\"SELECT count(*), md5(string_agg(o::text, ',' ORDER BY id))\n>      FROM orders o WHERE user_id = 5\"\n$ psql -h 10.0.4.12 -Atc \"$Q\"; psql -h 10.0.4.14 -Atc \"$Q\"\n3|5f2a9c41d07be83a6c1e94b2f7d05a18\n3|5f2a9c41d07be83a6c1e94b2f7d05a18"
+        },
+        "callouts": {
+          "s4": "has order 88301: user 5 sees 3 orders",
+          "s2": "old rows stay a week, as the way back"
+        }
+      }
+    ]
+  }
+]

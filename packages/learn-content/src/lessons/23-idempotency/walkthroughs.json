@@ -1,0 +1,1547 @@
+[
+ {
+  "id": "lost-answer-same-key",
+  "title": "A payment that survives a lost answer",
+  "level": "associate",
+  "kind": "normal",
+  "summary": "Follow one 25 dollar payment whose answer is lost on the way back, and see how one key, sent with every try, lets the phone ask again without paying twice.",
+  "overview": {
+   "text": "A customer buys a mug in the shop's phone app and taps **Pay 25.00**. The app sends one request, and the answer to it is lost.\n\nYou follow that payment: why a payment is not safe to repeat by itself, what the phone adds to make it safe, what the API and the database do with it, and what happens when the phone asks a second time.",
+   "facts": [
+    [
+     "Payment",
+     "25.00 dollars for order 6117"
+    ],
+    [
+     "Request",
+     "POST /v1/payments"
+    ],
+    [
+     "Header",
+     "Idempotency-Key, a UUID made by the phone"
+    ],
+    [
+     "Card charged",
+     "once, however often the phone asks"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Some requests are safe to repeat. A payment is not",
+    "subtitle": "What idempotent means, and which HTTP methods are",
+    "show": [
+     "phone",
+     "api"
+    ],
+    "text": "A request is **idempotent** if sending it twice has the same effect on the server as sending it once. HTTP says which methods are, by their meaning.\n\n`GET` only reads. `PUT` replaces a thing with what you sent: send it twice and the thing is the same. `DELETE` removes it: the second one may be answered `404`, but the thing is just as gone. A client may repeat these whenever an answer goes missing. Here the app reads order 6117 twice, and nothing changes.\n\n`POST /v1/payments` means \"make a new payment\". Two of them make two payments. Before the phone may repeat that, something has to make it idempotent.",
+    "facts": [
+     [
+      "GET",
+      "idempotent: only reads"
+     ],
+     [
+      "PUT, DELETE",
+      "idempotent: the same end result"
+     ],
+     [
+      "POST",
+      "not idempotent: each one creates"
+     ],
+     [
+      "Defined in",
+      "RFC 9110, HTTP Semantics"
+     ]
+    ],
+    "callouts": {
+     "phone": "may repeat a GET at any time",
+     "api": "a POST makes a new payment each time"
+    },
+    "packets": [
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "GET /v1/orders/6117",
+      "kind": "request",
+      "info": "Phone → API: GET /v1/orders/6117, read the order"
+     },
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "200 OK",
+      "kind": "response",
+      "info": "API → phone: 200 OK, the order"
+     },
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "GET /v1/orders/6117 (again)",
+      "kind": "retry",
+      "info": "Phone → API: the same GET a second time. Nothing changes on the server"
+     },
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "200 OK",
+      "kind": "response",
+      "info": "API → phone: 200 OK, the same order"
+     }
+    ],
+    "artefact": {
+     "title": "HTTP methods: what a repeat does   (RFC 9110, section 9.2)",
+     "text": "method   safe   idempotent   sent twice\nGET      yes    yes          reads twice, changes nothing\nPUT      no     yes          stores the same content twice\nDELETE   no     yes          already gone the second time\nPOST     no     no           creates two things"
+    }
+   },
+   {
+    "title": "The phone makes up a key before the first try",
+    "subtitle": "12:00:03: the customer taps Pay",
+    "focus": [
+     "phone",
+     "api"
+    ],
+    "text": "The customer taps **Pay 25.00**. Before it sends anything, the app makes up a random id for this one payment: a **UUID**, 36 characters, random enough that no other payment will ever get the same one. This is the **idempotency key**.\n\nThe app saves the key with the order on the phone and sends it in a header, `Idempotency-Key`. The rule for the app is short: **one payment, one key, on every try**. A new key would say \"this is a different payment\".\n\nThe body says what to pay: 2500 cents for order 6117. The key gives this payment a name the API can recognise later.",
+    "facts": [
+     [
+      "Key",
+      "3f6c1c8e-5b0a-4e0e-9d57-0c2f6a1b7e42"
+     ],
+     [
+      "Made by",
+      "the phone, before the first try"
+     ],
+     [
+      "Sent as",
+      "the Idempotency-Key header"
+     ],
+     [
+      "On a retry",
+      "the same key again"
+     ]
+    ],
+    "callouts": {
+     "phone": "one payment, one key, on every try"
+    },
+    "packets": [
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments + key",
+      "kind": "request",
+      "info": "Phone → API: POST /v1/payments, 25.00 for order 6117, with Idempotency-Key 3f6c1c8e…"
+     }
+    ],
+    "artefact": {
+     "title": "The request, as sent",
+     "text": "POST /v1/payments HTTP/1.1\nHost: shop.example.com\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9...\nContent-Type: application/json\nIdempotency-Key: 3f6c1c8e-5b0a-4e0e-9d57-0c2f6a1b7e42\nContent-Length: 53\n\n{\"order_id\": 6117, \"amount\": 2500, \"currency\": \"usd\"}"
+    }
+   },
+   {
+    "title": "The API stores the key first, and only once",
+    "subtitle": "One INSERT decides whether this payment is new",
+    "show": [
+     "db"
+    ],
+    "focus": [
+     "api",
+     "db"
+    ],
+    "text": "Before it touches the card, the API stores the key in a table, `idempotency_keys`. The `key` column is the table's primary key, which makes it unique: PostgreSQL refuses a second row with the same value.\n\nThe statement says: insert this key, and if it is already there, do nothing (`ON CONFLICT DO NOTHING`). PostgreSQL replies `INSERT 0 1`: one row went in. The key is new, so this payment has never been seen, and the API may go on.\n\nThe insert **is** the check. The API does not first ask \"is this key there?\" and insert later. Between those two moments a second copy of the request could slip through, as the third example shows.",
+    "facts": [
+     [
+      "Table",
+      "idempotency_keys, one row per key"
+     ],
+     [
+      "Rule",
+      "key is the primary key: no repeats"
+     ],
+     [
+      "INSERT 0 1",
+      "1 row stored: a new payment"
+     ],
+     [
+      "INSERT 0 0",
+      "0 rows stored: seen before"
+     ]
+    ],
+    "callouts": {
+     "api": "stores the key before any work",
+     "db": "new key: one row stored"
+    },
+    "badges": {
+     "db": "key stored · no answer yet"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT key … DO NOTHING",
+      "kind": "request",
+      "info": "API → database: INSERT the key into idempotency_keys, ON CONFLICT DO NOTHING"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "INSERT 0 1",
+      "kind": "response",
+      "info": "Database → API: INSERT 0 1, one row stored. The key is new"
+     }
+    ],
+    "artefact": {
+     "title": "schema.sql   (the table of keys)",
+     "text": "CREATE TABLE idempotency_keys (\n    key          uuid PRIMARY KEY,    -- a key can be stored only once\n    request_hash text NOT NULL,       -- a hash of the request body\n    status_code  integer,             -- NULL until the work is done\n    body         jsonb,               -- the answer that was sent\n    created_at   timestamptz NOT NULL DEFAULT now()\n);"
+    }
+   },
+   {
+    "title": "Charge the card, then save payment and answer together",
+    "subtitle": "12:00:04: the provider says yes, and one transaction records it",
+    "show": [
+     "bank"
+    ],
+    "focus": [
+     "api",
+     "bank",
+     "db"
+    ],
+    "text": "Now the API does the real work. It asks the **payment provider** to charge the card 25.00, and passes the same key along, so that the provider can recognise a repeat as well. A second later the provider answers: approved.\n\nThen the API records what happened, in **one transaction**: a new row in `payments`, and the answer it is about to send, `201` and its body, in the key's row. A transaction is all or nothing (see Transactions and locks). There is never a payment without its stored answer, or a stored answer without its payment.\n\nThe database now knows two things about key `3f6c1c8e…`: that it was used, and what the answer was.",
+    "facts": [
+     [
+      "Charge",
+      "25.00, approved by the provider"
+     ],
+     [
+      "payments",
+      "1 new row, id 9001"
+     ],
+     [
+      "idempotency_keys",
+      "answer stored: 201 and its body"
+     ],
+     [
+      "Written",
+      "together, in one transaction"
+     ]
+    ],
+    "callouts": {
+     "bank": "charges the card: 25.00",
+     "db": "payment and answer, saved together"
+    },
+    "badges": {
+     "bank": "1 charge · 25.00"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "bank"
+      ],
+      "label": "charge 25.00 + key",
+      "kind": "request",
+      "info": "API → payment provider: charge the card 25.00, with the same idempotency key"
+     },
+     {
+      "path": [
+       "bank",
+       "api"
+      ],
+      "label": "approved",
+      "kind": "response",
+      "info": "Payment provider → API: approved, the card was charged 25.00"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "BEGIN … COMMIT",
+      "kind": "request",
+      "info": "API → database: one transaction, the payment row and the stored answer"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "COMMIT",
+      "kind": "response",
+      "info": "Database → API: COMMIT, both are saved"
+     }
+    ],
+    "artefact": {
+     "title": "What the API sends to PostgreSQL after the charge",
+     "text": "BEGIN;\nINSERT INTO payments (id, order_id, amount_cents, status)\n    VALUES (9001, 6117, 2500, 'succeeded');\nUPDATE idempotency_keys\n   SET status_code = 201,\n       body = '{\"id\": 9001, \"amount\": 2500, \"status\": \"succeeded\"}'\n WHERE key = '3f6c1c8e-5b0a-4e0e-9d57-0c2f6a1b7e42';\nCOMMIT;"
+    }
+   },
+   {
+    "title": "The answer is lost on the way back",
+    "subtitle": "12:00:05: the customer's train goes into a tunnel",
+    "focus": [
+     "phone",
+     "api"
+    ],
+    "cut": [
+     [
+      "phone",
+      "api"
+     ]
+    ],
+    "text": "The API sends `201 Created`. At that moment the customer's train enters a tunnel and the phone loses its signal. The answer never arrives, and after 10 seconds the app's request times out.\n\nLook at what the phone knows: it sent a payment and heard nothing. It would know exactly the same if the request had been lost on the way **in** and the card had never been charged.\n\nWithout a key, both choices are bad. Send again, and the customer may pay twice. Do not send again, and the customer may have paid nothing and gets no mug. With a key, the app does not have to choose.",
+    "facts": [
+     [
+      "Sent by the API",
+      "201 Created, payment 9001"
+     ],
+     [
+      "Received by the phone",
+      "nothing"
+     ],
+     [
+      "App timeout",
+      "10 seconds"
+     ],
+     [
+      "What the phone knows",
+      "not whether the card was charged"
+     ]
+    ],
+    "callouts": {
+     "phone": "no answer: was I charged?",
+     "api": "charged the card, sent the answer"
+    },
+    "badges": {
+     "bank": "1 charge · 25.00"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "201 Created · 9001",
+      "kind": "response",
+      "info": "API → phone: 201 Created, payment 9001. The phone has no signal, so it never arrives",
+      "drop": true
+     }
+    ],
+    "artefact": {
+     "title": "Xcode console   (the app's log, trimmed)",
+     "text": "Error Domain=NSURLErrorDomain Code=-1001 \"The request timed out.\"\n    UserInfo={NSLocalizedDescription=The request timed out.,\n    NSErrorFailingURLStringKey=https://shop.example.com/v1/payments}"
+    }
+   },
+   {
+    "title": "The retry carries the same key, and gets the same answer",
+    "subtitle": "12:00:15: out of the tunnel, the app sends the payment again",
+    "focus": [
+     "phone",
+     "api",
+     "db",
+     "bank"
+    ],
+    "text": "The signal is back, and the app sends the payment again: the same body and the **same key**.\n\nThe API runs the same `INSERT`. This time PostgreSQL replies `INSERT 0 0`: no row went in, because the key is already there. So this is a repeat. The API reads the stored answer from the key's row and sends it: `201 Created`, payment `9001`. It is the answer the phone missed.\n\nThe payment provider is not asked. No second row appears in `payments`. The retry took 9 ms, and the customer sees **Paid**.",
+    "facts": [
+     [
+      "INSERT",
+      "0 rows: the key is already there"
+     ],
+     [
+      "Answer",
+      "the stored 201, payment 9001"
+     ],
+     [
+      "Payment provider",
+      "not asked"
+     ],
+     [
+      "Card charged",
+      "once"
+     ]
+    ],
+    "callouts": {
+     "db": "key already there: a repeat",
+     "phone": "gets the answer it missed"
+    },
+    "badges": {
+     "bank": "not asked"
+    },
+    "packets": [
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments + same key",
+      "kind": "retry",
+      "info": "Phone → API: the same POST again, with the same Idempotency-Key 3f6c1c8e…"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT key … DO NOTHING",
+      "kind": "request",
+      "info": "API → database: INSERT the key, ON CONFLICT DO NOTHING"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "INSERT 0 0",
+      "kind": "response",
+      "info": "Database → API: INSERT 0 0, the key is already there"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "SELECT status_code, body",
+      "kind": "request",
+      "info": "API → database: read the stored answer for this key"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "201 + the stored body",
+      "kind": "response",
+      "info": "Database → API: status 201 and the body that was sent the first time"
+     },
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "201 Created · 9001",
+      "kind": "response",
+      "info": "API → phone: 201 Created, payment 9001, the stored answer. No new charge"
+     }
+    ],
+    "artefact": {
+     "title": "psql shop   (what the API ran for the retry)",
+     "text": "shop=> INSERT INTO idempotency_keys (key, request_hash)\nshop->   VALUES ('3f6c1c8e-5b0a-4e0e-9d57-0c2f6a1b7e42', 'f2ca1bb6')\nshop->   ON CONFLICT (key) DO NOTHING;\nINSERT 0 0\nshop=> SELECT status_code, body FROM idempotency_keys\nshop->  WHERE key = '3f6c1c8e-5b0a-4e0e-9d57-0c2f6a1b7e42';\n status_code |                        body\n-------------+-----------------------------------------------------\n         201 | {\"id\": 9001, \"amount\": 2500, \"status\": \"succeeded\"}\n(1 row)"
+    }
+   },
+   {
+    "title": "One payment, sent twice, charged once",
+    "subtitle": "What each part had to do",
+    "text": "The same request reached the API twice, and the card was charged once. Three small things made that true.\n\nThe **phone** made up one key for the payment and sent it on every try. The **API** stored the key before it did any work, and let the database refuse a second copy. The **database** kept the answer next to the key, so the repeat could be answered without doing the work again.\n\nThe key made this `POST` idempotent: sending it again changes nothing. That matters because the phone can never know whether its first try arrived. The next example takes the same train through the same tunnel, without a key.",
+    "facts": [
+     [
+      "Requests sent",
+      "2"
+     ],
+     [
+      "Payments made",
+      "1"
+     ],
+     [
+      "Card charged",
+      "once: 25.00"
+     ],
+     [
+      "Cost",
+      "one more row, one more lookup"
+     ]
+    ],
+    "callouts": {
+     "phone": "same key on every try",
+     "api": "stores the key before any work",
+     "db": "keeps the answer next to the key"
+    },
+    "badges": {
+     "bank": "1 charge · 25.00"
+    },
+    "artefact": {
+     "title": "api.log   (both tries of the one payment)",
+     "text": "2026-11-13T12:00:03.412Z POST /v1/payments 201 1287ms\n    key=3f6c1c8e-5b0a-4e0e-9d57-0c2f6a1b7e42 new payment=9001\n2026-11-13T12:00:15.630Z POST /v1/payments 201 9ms\n    key=3f6c1c8e-5b0a-4e0e-9d57-0c2f6a1b7e42 replayed payment=9001"
+    }
+   }
+  ]
+ },
+ {
+  "id": "no-key-charged-twice",
+  "title": "No key: a retry charges the card twice",
+  "level": "associate",
+  "kind": "failure",
+  "summary": "The same lost answer, in an app that sends no key: the automatic retry becomes a second charge. See what the customer and the support team notice, and the fix.",
+  "overview": {
+   "text": "This is the shop's app as it was a month earlier. It pays with a plain `POST`, and its network code retries a request that times out, as it does for every other call.\n\nA customer pays 25.00 on a train. The answer is lost in a tunnel, the app retries, and the customer is charged 50.00. Nobody sees an error. Follow how it happens, how it is found, and how it is fixed.",
+   "facts": [
+    [
+     "App",
+     "retries any request that times out"
+    ],
+    [
+     "Request",
+     "POST /v1/payments, no key"
+    ],
+    [
+     "Customer paid",
+     "50.00 for a 25.00 mug"
+    ],
+    [
+     "Errors shown or logged",
+     "none"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "A payment with nothing to recognise it by",
+    "subtitle": "12:00:03: the customer taps Pay, and all goes well",
+    "show": [
+     "phone",
+     "api",
+     "db",
+     "bank"
+    ],
+    "text": "The customer taps **Pay 25.00**. The app sends `POST /v1/payments` with the order and the amount, and nothing else. The API saves payment `9001`, asks the payment provider to charge the card, and gets its answer ready: `201 Created`.\n\nSo far this is a correct payment. Notice what the request did not carry: anything that says *which* payment it is. If the same bytes arrive again, the API cannot tell a repeat from a new payment.\n\nThe app's network code has a habit it applies to every call it makes: if no answer comes within 10 seconds, send the request again.",
+    "facts": [
+     [
+      "Request",
+      "POST /v1/payments, no key"
+     ],
+     [
+      "Payment",
+      "9001: 25.00 for order 6117"
+     ],
+     [
+      "App timeout",
+      "10 seconds"
+     ],
+     [
+      "On a timeout",
+      "send it again, up to 3 times"
+     ]
+    ],
+    "callouts": {
+     "phone": "retries any call that times out",
+     "bank": "charges the card: 25.00"
+    },
+    "badges": {
+     "bank": "1 charge · 25.00"
+    },
+    "packets": [
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments",
+      "kind": "request",
+      "info": "Phone → API: POST /v1/payments, 25.00 for order 6117. No key"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT payment 9001",
+      "kind": "request",
+      "info": "API → database: save payment 9001, 25.00 for order 6117"
+     },
+     {
+      "path": [
+       "api",
+       "bank"
+      ],
+      "label": "charge 25.00",
+      "kind": "request",
+      "info": "API → payment provider: charge the card 25.00"
+     },
+     {
+      "path": [
+       "bank",
+       "api"
+      ],
+      "label": "approved",
+      "kind": "response",
+      "info": "Payment provider → API: approved, the card was charged 25.00"
+     }
+    ],
+    "artefact": {
+     "title": "PaymentClient.swift   (the app's network code)",
+     "text": "var request = URLRequest(url: paymentsURL)\nrequest.httpMethod = \"POST\"\nrequest.timeoutInterval = 10          // give up after 10 seconds\nrequest.httpBody = try JSONEncoder().encode(payment)\n\n// shared by every call in the app: on a timeout, send it again\nlet (data, _) = try await withRetries(3) {\n    try await URLSession.shared.data(for: request)\n}"
+    }
+   },
+   {
+    "title": "The answer is lost, and the app retries by itself",
+    "subtitle": "12:00:05 a tunnel, 12:00:13 a timeout, 12:00:15 a second try",
+    "focus": [
+     "phone",
+     "api"
+    ],
+    "text": "The API's `201` leaves just as the train enters a tunnel. It never reaches the phone. Ten seconds after sending, the app's request times out.\n\nThe retry code does what it was written to do. When the signal returns it sends the request again: the same method, the same path, the same body.\n\nThe app is not being careless. Retrying is right for nearly every call it makes: reading the catalogue, loading an order, saving an address. Those are safe to repeat. The payment is the one call where a repeat does something new, and nothing in the code treats it differently.",
+    "facts": [
+     [
+      "First answer",
+      "201 Created, lost in the tunnel"
+     ],
+     [
+      "The app saw",
+      "a timeout after 10 s"
+     ],
+     [
+      "The app did",
+      "sent the same POST again"
+     ]
+    ],
+    "callouts": {
+     "phone": "timed out: sends it again",
+     "api": "has already charged the card once"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "201 Created · 9001",
+      "kind": "response",
+      "info": "API → phone: 201 Created, payment 9001. The phone has no signal, so it never arrives",
+      "drop": true
+     },
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments (again)",
+      "kind": "retry",
+      "info": "Phone → API: the same POST a second time, byte for byte"
+     }
+    ]
+   },
+   {
+    "title": "To the API, the retry is a brand-new payment",
+    "subtitle": "12:00:15: a second row, a second charge",
+    "focus": [
+     "api",
+     "db",
+     "bank"
+    ],
+    "text": "The second request arrives. Nothing in it says \"I am the payment you just handled\". The API does what it does for every `POST /v1/payments`: it saves a row, charges the card and answers `201 Created`. This time the payment is `9002`.\n\nCould the database have stopped it? Not as it is. The `payments` table allows several payments for one order on purpose, because a declined card may be followed by another card. A second row for order 6117 breaks no rule.\n\nThis answer reaches the phone. The app shows **Paid**, and the customer puts the phone away.",
+    "facts": [
+     [
+      "Payment 9001",
+      "12:00:04, 25.00, succeeded"
+     ],
+     [
+      "Payment 9002",
+      "12:00:16, 25.00, succeeded"
+     ],
+     [
+      "The app shows",
+      "Paid, once"
+     ],
+     [
+      "The card was charged",
+      "twice: 50.00"
+     ]
+    ],
+    "callouts": {
+     "db": "two payments for order 6117",
+     "bank": "charges the card 25.00 again"
+    },
+    "badges": {
+     "bank": "2 charges · 50.00"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT payment 9002",
+      "kind": "request",
+      "info": "API → database: save payment 9002, 25.00 for order 6117"
+     },
+     {
+      "path": [
+       "api",
+       "bank"
+      ],
+      "label": "charge 25.00",
+      "kind": "request",
+      "info": "API → payment provider: charge the card 25.00, for the second time"
+     },
+     {
+      "path": [
+       "bank",
+       "api"
+      ],
+      "label": "approved",
+      "kind": "response",
+      "info": "Payment provider → API: approved, the card was charged another 25.00"
+     },
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "201 Created · 9002",
+      "kind": "response",
+      "info": "API → phone: 201 Created, payment 9002. The app shows Paid"
+     }
+    ],
+    "artefact": {
+     "title": "api.log",
+     "text": "2026-11-13T12:00:03.412Z 198.51.100.24 POST /v1/payments 201 1287ms\n    order=6117 payment=9001\n2026-11-13T12:00:15.630Z 198.51.100.24 POST /v1/payments 201 1304ms\n    order=6117 payment=9002"
+    }
+   },
+   {
+    "title": "The customer finds it on a card statement",
+    "subtitle": "Three days later: two lines of 25.00, one mug",
+    "focus": [
+     "phone",
+     "bank"
+    ],
+    "text": "Nothing in the shop's systems looks wrong. Two requests, two `201`s, two payments. There is no error in any log and no alarm, because every part did what it was told.\n\nThe customer sees it: two lines of 25.00 from the shop on the card statement, and one mug in the post. They write to support.\n\nA double charge costs more than the refund. It costs a support ticket and some of the customer's trust, and a customer who asks the bank to take the money back costs the shop a fee on top. And the shop hears about the bug from its customers, days after it happened.",
+    "facts": [
+     [
+      "Errors logged",
+      "none"
+     ],
+     [
+      "Alarms",
+      "none"
+     ],
+     [
+      "Found by",
+      "the customer, on a card statement"
+     ],
+     [
+      "Found after",
+      "3 days"
+     ]
+    ],
+    "callouts": {
+     "phone": "one mug, two charges of 25.00"
+    },
+    "badges": {
+     "bank": "2 charges · 50.00"
+    }
+   },
+   {
+    "title": "Support finds how many customers it happened to",
+    "subtitle": "One query: orders with more than one successful payment",
+    "focus": [
+     "api",
+     "db",
+     "bank"
+    ],
+    "text": "A support engineer looks up order 6117 and sees two successful payments 12 seconds apart. One ticket is rarely the whole story, so the next question is: who else?\n\nOne query answers it: count the orders that have more than one successful payment. It finds 41 in the last 30 days. In each pair the payments are a few seconds apart: the gap of a timeout and a retry.\n\nThe first repair is by hand: refund the second payment of every pair, and write to 41 customers. That mends the past. It does nothing about the next tunnel.",
+    "facts": [
+     [
+      "Order 6117",
+      "2 payments, 12 s apart"
+     ],
+     [
+      "Orders charged twice",
+      "41 in 30 days"
+     ],
+     [
+      "First repair",
+      "41 refunds, by hand"
+     ]
+    ],
+    "callouts": {
+     "db": "41 orders with two payments",
+     "bank": "41 refunds to send"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "bank"
+      ],
+      "label": "refund payment 9002",
+      "kind": "request",
+      "info": "API → payment provider: refund payment 9002, 25.00"
+     },
+     {
+      "path": [
+       "bank",
+       "api"
+      ],
+      "label": "refunded",
+      "kind": "response",
+      "info": "Payment provider → API: 25.00 is on its way back to the card"
+     }
+    ],
+    "artefact": {
+     "title": "psql shop",
+     "text": "shop=> SELECT count(*) FROM (\nshop(>   SELECT order_id FROM payments\nshop(>    WHERE status = 'succeeded'\nshop(>      AND created_at > now() - interval '30 days'\nshop(>    GROUP BY order_id HAVING count(*) > 1) AS charged_twice;\n count\n-------\n    41\n(1 row)"
+    }
+   },
+   {
+    "title": "The fix: one key per payment, checked by the database",
+    "subtitle": "The app names the payment. The API refuses to do it twice",
+    "focus": [
+     "phone",
+     "api",
+     "db"
+    ],
+    "text": "The fix has two halves.\n\n**The app** makes up a UUID when the customer taps Pay, keeps it with the order, and sends it as `Idempotency-Key` on every try. **The API** stores the key in a table with a unique constraint before it charges the card, and saves its answer next to the key. When the key comes again, it sends the saved answer. The first example follows this path step by step.\n\n\"Never retry a payment\" was considered and dropped. A customer who sees \"something went wrong\" taps Pay again by hand, and that is the same double charge. Or they give up, and an order that may already be paid looks unpaid.",
+    "facts": [
+     [
+      "The app",
+      "one UUID per payment, on every try"
+     ],
+     [
+      "The API",
+      "stores the key before it charges"
+     ],
+     [
+      "A repeat",
+      "gets the saved answer, no charge"
+     ],
+     [
+      "Not a fix",
+      "\"never retry\": customers tap again"
+     ]
+    ],
+    "callouts": {
+     "phone": "now sends an Idempotency-Key",
+     "db": "new table: idempotency_keys"
+    },
+    "packets": [
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments + key",
+      "kind": "request",
+      "info": "Phone → API: POST /v1/payments with an Idempotency-Key header"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT key … DO NOTHING",
+      "kind": "request",
+      "info": "API → database: INSERT the key into idempotency_keys, ON CONFLICT DO NOTHING"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "INSERT 0 1",
+      "kind": "response",
+      "info": "Database → API: INSERT 0 1, the key is new. Go on and charge"
+     }
+    ],
+    "artefact": {
+     "title": "PaymentClient.swift   (fixed)",
+     "text": "// made once, when the customer taps Pay, and saved with the order\nlet key = order.paymentKey ?? UUID().uuidString.lowercased()\norder.paymentKey = key\n\nvar request = URLRequest(url: paymentsURL)\nrequest.httpMethod = \"POST\"\nrequest.setValue(key, forHTTPHeaderField: \"Idempotency-Key\")"
+    }
+   },
+   {
+    "title": "The same tunnel, with a key",
+    "subtitle": "The retry still happens. The second charge does not",
+    "text": "Take the train again with the new app. The `201` is lost in the tunnel, and the app times out and retries, exactly as before. The retry carries the same key, the database already holds it, and the API sends the saved answer for payment `9001`. One row, one charge.\n\nSome writes need no key at all, because repeating them is harmless by nature. \"Set order 6117 to shipped\" can be sent ten times: the order is shipped. \"Add 25 loyalty points\" cannot: ten sends add 250. Where you can, design a write as **set to**, not **add**.\n\n**The rule:** a timeout never tells you whether the work was done. So make every write safe to send twice: by its meaning, or with a key.",
+    "facts": [
+     [
+      "Retries sent",
+      "1, as before"
+     ],
+     [
+      "Payments made",
+      "1"
+     ],
+     [
+      "Safe by nature",
+      "set the status to shipped"
+     ],
+     [
+      "Needs a key",
+      "add 25 points, charge 25.00"
+     ]
+    ],
+    "callouts": {
+     "phone": "retries, and that is fine now",
+     "db": "same key: a repeat",
+     "bank": "charged the card once"
+    },
+    "badges": {
+     "bank": "1 charge · 25.00"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "201 Created · 9001",
+      "kind": "response",
+      "info": "API → phone: 201 Created, payment 9001. Lost in the tunnel again",
+      "drop": true
+     },
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments + same key",
+      "kind": "retry",
+      "info": "Phone → API: the same POST with the same Idempotency-Key"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT key … DO NOTHING",
+      "kind": "request",
+      "info": "API → database: INSERT the key, ON CONFLICT DO NOTHING"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "INSERT 0 0",
+      "kind": "response",
+      "info": "Database → API: INSERT 0 0, the key is already there"
+     },
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "201 Created · 9001",
+      "kind": "response",
+      "info": "API → phone: the saved answer for payment 9001. No second charge"
+     }
+    ],
+    "artefact": {
+     "title": "Two ways to write an update",
+     "text": "-- safe to repeat: says what the result must be\nUPDATE orders SET status = 'shipped' WHERE id = 6117;\n\n-- not safe to repeat: says how much to change\nUPDATE customers SET points = points + 25 WHERE id = 318;"
+    }
+   }
+  ]
+ },
+ {
+  "id": "check-then-insert",
+  "title": "Two copies at once: who checks the key?",
+  "level": "associate",
+  "kind": "tradeoff",
+  "summary": "A key only works if exactly one copy of a request can win. See an API that checks the key itself let two copies through, why the database must decide, and how long to keep a key.",
+  "overview": {
+   "text": "The shop's first version of idempotency keys was written the obvious way: look the key up, and if it is not there, do the work and store it. It passed every test.\n\nThen a payment and its retry were worked on at the same time. Both looked the key up before either had stored it, and a customer was charged twice by the code that was written to prevent it. This example shows the gap and the fix, and two choices that come with keys: what to tell a retry that arrives too early, and how long to keep a key.",
+   "facts": [
+    [
+     "Version one",
+     "SELECT the key, work, then INSERT it"
+    ],
+    [
+     "The gap",
+     "as long as the work takes"
+    ],
+    [
+     "Version two",
+     "INSERT first: the database picks a winner"
+    ],
+    [
+     "Keys kept for",
+     "24 hours"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "Version one: ask first, store last",
+    "subtitle": "It reads like the rule, and it passes every test",
+    "show": [
+     "phone",
+     "api",
+     "db",
+     "bank"
+    ],
+    "focus": [
+     "api",
+     "db",
+     "bank"
+    ],
+    "text": "The first version of the handler does three things in order. It asks the database whether the key is in `idempotency_keys`. If it is, the handler sends the stored answer. If it is not, the handler charges the card, and when that is done it inserts the key with the answer.\n\nIn every test this works. A payment goes through, the key is stored, and a retry sent afterwards finds the key and gets the stored answer.\n\nNotice when the key is stored: at the **end**. From the moment the check says \"not seen\" until the insert, the database knows nothing about this payment. That gap is as long as the call to the payment provider: about a second on a good day.",
+    "facts": [
+     [
+      "Step 1",
+      "SELECT: is the key there?"
+     ],
+     [
+      "Step 2",
+      "charge the card, about 1 s"
+     ],
+     [
+      "Step 3",
+      "INSERT the key and the answer"
+     ],
+     [
+      "Between 1 and 3",
+      "the database knows nothing"
+     ]
+    ],
+    "callouts": {
+     "api": "checks first, stores last",
+     "db": "hears of the key only at the end"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "SELECT … WHERE key = …",
+      "kind": "request",
+      "info": "API → database: is this key in idempotency_keys?"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "0 rows",
+      "kind": "response",
+      "info": "Database → API: 0 rows, the key has not been seen"
+     },
+     {
+      "path": [
+       "api",
+       "bank"
+      ],
+      "label": "charge 25.00",
+      "kind": "request",
+      "info": "API → payment provider: charge the card 25.00"
+     },
+     {
+      "path": [
+       "bank",
+       "api"
+      ],
+      "label": "approved",
+      "kind": "response",
+      "info": "Payment provider → API: approved, after about a second"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT key + answer",
+      "kind": "request",
+      "info": "API → database: store the key and the answer, now that the work is done"
+     }
+    ],
+    "artefact": {
+     "title": "src/payments.js   (version one)",
+     "text": "const seen = await db.query(\n  'SELECT status_code, body FROM idempotency_keys WHERE key = $1', [key])\nif (seen.rowCount > 0) return sendStored(res, seen.rows[0])  // a repeat\n\nconst charge = await provider.charge(order)               // about 1 s\nconst body = await savePayment(order, charge)\nawait db.query(\n  'INSERT INTO idempotency_keys (key, request_hash, status_code, body)' +\n  ' VALUES ($1, $2, 201, $3)', [key, hash, body])\nres.status(201).json(body)"
+    }
+   },
+   {
+    "title": "A slow provider, and a retry that arrives too early",
+    "subtitle": "12:00:03 the first copy, 12:00:13 the second, both in progress",
+    "focus": [
+     "phone",
+     "api",
+     "bank"
+    ],
+    "text": "On a busy Friday the payment provider is slow: a charge that takes one second now takes 12. A customer's app sends a payment at 12:00:03. The API checks the key, finds nothing, and asks the provider to charge.\n\nThe app waits 10 seconds, times out, and sends the payment again with the same key, as it should. The second copy reaches the API at 12:00:13. The first copy is still waiting for the provider.\n\nNow two copies of one payment are inside the API at the same time. The same happens within milliseconds when a customer taps Pay twice, or when a stalled network delivers a late request and its retry together.",
+    "facts": [
+     [
+      "A charge takes",
+      "12 s today, 1 s normally"
+     ],
+     [
+      "App timeout",
+      "10 s"
+     ],
+     [
+      "Copy 1",
+      "at the provider since 12:00:03"
+     ],
+     [
+      "Copy 2",
+      "arrives at 12:00:13, same key"
+     ]
+    ],
+    "callouts": {
+     "bank": "slow today: 12 s for a charge",
+     "api": "two copies of one payment in progress"
+    },
+    "badges": {
+     "bank": "slow · 12 s per charge",
+     "api": "2 copies in progress"
+    },
+    "packets": [
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments + key",
+      "kind": "request",
+      "info": "Phone → API: POST /v1/payments with Idempotency-Key 3f6c1c8e…, at 12:00:03"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "SELECT … WHERE key = …",
+      "kind": "request",
+      "info": "API → database: copy 1 asks whether the key has been seen"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "0 rows",
+      "kind": "response",
+      "info": "Database → API: 0 rows. Copy 1 goes on"
+     },
+     {
+      "path": [
+       "api",
+       "bank"
+      ],
+      "label": "charge 25.00 (copy 1)",
+      "kind": "request",
+      "info": "API → payment provider: charge 25.00 for copy 1. This takes 12 s today"
+     },
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments + same key",
+      "kind": "retry",
+      "info": "Phone → API: the same POST with the same key, at 12:00:13"
+     }
+    ]
+   },
+   {
+    "title": "Both copies pass the check, and both charge",
+    "subtitle": "The check was true when it was made, and stale when it was used",
+    "focus": [
+     "api",
+     "db",
+     "bank"
+    ],
+    "text": "The second copy runs the same code. It asks the database for the key. The first copy has not stored it yet, so the answer is again 0 rows: not seen. The second copy goes on and charges the card.\n\nBoth charges go through. Each copy then inserts the key. The first insert works. The second fails with `duplicate key value violates unique constraint`. The primary key does its job, but **after** the card was charged twice, and a failed insert cannot take a charge back.\n\nThis is a **check-then-act race**: the code checked, acted on the answer later, and the world changed in between. The fix is to make the check and the claim one single step.",
+    "facts": [
+     [
+      "Copy 1 checks at 12:00:03",
+      "0 rows: not seen"
+     ],
+     [
+      "Copy 2 checks at 12:00:13",
+      "0 rows: not seen"
+     ],
+     [
+      "Card charged",
+      "twice: 50.00"
+     ],
+     [
+      "Second INSERT",
+      "error 23505, too late"
+     ]
+    ],
+    "callouts": {
+     "db": "asked twice, said \"not seen\" twice",
+     "bank": "charges the card twice"
+    },
+    "badges": {
+     "bank": "2 charges · 50.00"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "SELECT … WHERE key = …",
+      "kind": "request",
+      "info": "API → database: copy 2 asks whether the key has been seen"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "0 rows",
+      "kind": "response",
+      "info": "Database → API: 0 rows again. Copy 1 has not stored the key yet"
+     },
+     {
+      "path": [
+       "api",
+       "bank"
+      ],
+      "label": "charge 25.00 (copy 2)",
+      "kind": "request",
+      "info": "API → payment provider: charge 25.00 for copy 2"
+     },
+     {
+      "path": [
+       "bank",
+       "api"
+      ],
+      "label": "approved, twice",
+      "kind": "response",
+      "info": "Payment provider → API: both charges approved, 12:00:15 and 12:00:25"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "ERROR 23505: duplicate key",
+      "kind": "error",
+      "info": "Database → API: copy 2's INSERT is refused, the key is already there"
+     }
+    ],
+    "artefact": {
+     "title": "PostgreSQL log   (the second copy's INSERT, after its charge)",
+     "text": "2026-11-13 12:00:25.412 UTC [8123] ERROR:  duplicate key value violates\n    unique constraint \"idempotency_keys_pkey\"\n2026-11-13 12:00:25.412 UTC [8123] DETAIL:  Key (key)=\n    (3f6c1c8e-5b0a-4e0e-9d57-0c2f6a1b7e42) already exists."
+    }
+   },
+   {
+    "title": "The fix: store the key first, and let the database pick",
+    "subtitle": "One INSERT is both the check and the claim",
+    "focus": [
+     "api",
+     "db"
+    ],
+    "text": "Version two turns the order around. The first thing the handler does is **insert** the key, with `ON CONFLICT DO NOTHING`. Only if a row really went in does it charge the card.\n\nThis works because the database sees every insert and applies the unique rule itself. If two copies insert the same key at the very same moment, PostgreSQL makes one of them wait until the other is finished, and then tells it that the key exists. Exactly one copy gets `INSERT 0 1`. No timing can make it two.\n\nCode in the API cannot give that promise. Two handlers, or two API servers, each see only their own request. The database is the one place that sees them all.",
+    "facts": [
+     [
+      "First statement",
+      "INSERT … ON CONFLICT DO NOTHING"
+     ],
+     [
+      "INSERT 0 1",
+      "you are first: do the work"
+     ],
+     [
+      "INSERT 0 0",
+      "someone has the key: do not charge"
+     ],
+     [
+      "Decided by",
+      "the database, not the API's code"
+     ]
+    ],
+    "callouts": {
+     "api": "inserts first, charges second",
+     "db": "one winner per key, whatever the timing"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT key … (copy 1)",
+      "kind": "request",
+      "info": "API → database: copy 1 inserts the key, ON CONFLICT DO NOTHING"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "INSERT 0 1",
+      "kind": "response",
+      "info": "Database → API: INSERT 0 1. Copy 1 has the key and may charge"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT key … (copy 2)",
+      "kind": "request",
+      "info": "API → database: copy 2 inserts the same key, ON CONFLICT DO NOTHING"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "INSERT 0 0",
+      "kind": "response",
+      "info": "Database → API: INSERT 0 0. The key is taken, so copy 2 must not charge"
+     }
+    ],
+    "artefact": {
+     "title": "src/payments.js   (version two)",
+     "text": "const claim = await db.query(\n  'INSERT INTO idempotency_keys (key, request_hash) VALUES ($1, $2)' +\n  ' ON CONFLICT (key) DO NOTHING', [key, hash])\n\nif (claim.rowCount === 0) return replay(key, hash, res)   // not first\n\nconst charge = await provider.charge(order, key)   // the key goes along\nawait saveResult(key, order, charge)   // payment + answer, one transaction"
+    }
+   },
+   {
+    "title": "The same Friday with version two",
+    "subtitle": "The early retry is told to wait, and the card is charged once",
+    "focus": [
+     "phone",
+     "api",
+     "db"
+    ],
+    "text": "Replay the slow Friday. Copy 1 inserts the key at 12:00:03 and goes to the provider. Copy 2 arrives at 12:00:13 and tries the same insert: `INSERT 0 0`. It reads the key's row and finds no answer stored yet. The first copy is still working.\n\nWhat should copy 2 say? It must not charge, and it has no answer to send. The usual choice is `409 Conflict`: this payment is in progress, ask again shortly. The other choice is to hold the request until copy 1 is done. That is kinder to the client, and it ties up a connection for as long as the provider is slow.\n\nThe app waits two seconds and asks again. By then copy 1 has finished, and the third request gets the stored `201`. Three requests, one charge.",
+    "facts": [
+     [
+      "Copy 1, 12:00:03",
+      "INSERT 0 1: charges the card"
+     ],
+     [
+      "Copy 2, 12:00:13",
+      "INSERT 0 0, no answer yet: 409"
+     ],
+     [
+      "Third request, 12:00:15",
+      "the stored 201"
+     ],
+     [
+      "Card charged",
+      "once"
+     ]
+    ],
+    "callouts": {
+     "api": "409: in progress, ask again",
+     "db": "key is there, answer not yet",
+     "phone": "waits 2 s, then asks again"
+    },
+    "packets": [
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments + same key",
+      "kind": "retry",
+      "info": "Phone → API: copy 2, the same POST with the same key, at 12:00:13"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "INSERT key … DO NOTHING",
+      "kind": "request",
+      "info": "API → database: copy 2 inserts the key, ON CONFLICT DO NOTHING"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "INSERT 0 0",
+      "kind": "response",
+      "info": "Database → API: INSERT 0 0. The key is there, and no answer is stored yet"
+     },
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "409 Conflict",
+      "kind": "error",
+      "info": "API → phone: 409 Conflict, this payment is still in progress"
+     },
+     {
+      "path": [
+       "phone",
+       "api"
+      ],
+      "label": "POST /v1/payments + same key",
+      "kind": "retry",
+      "info": "Phone → API: a third request with the same key, at 12:00:15"
+     },
+     {
+      "path": [
+       "api",
+       "phone"
+      ],
+      "label": "201 Created · 9001",
+      "kind": "response",
+      "info": "API → phone: the stored 201 for payment 9001. One charge in all"
+     }
+    ],
+    "artefact": {
+     "title": "The answer to copy 2",
+     "text": "HTTP/1.1 409 Conflict\nContent-Type: application/problem+json\nRetry-After: 2\n\n{\"type\": \"https://shop.example.com/problems/payment-in-progress\",\n \"title\": \"A request with this Idempotency-Key is still in progress\"}"
+    }
+   },
+   {
+    "title": "How long to keep a key, and what a key may be used for",
+    "subtitle": "Two rules that every table of keys needs",
+    "focus": [
+     "api",
+     "db"
+    ],
+    "text": "Every payment adds a row to `idempotency_keys`. Kept for ever, the table only grows. Deleted too soon, a late retry finds no key and is treated as a new payment: a double charge again.\n\nSo keep a key **longer than any client keeps retrying**. The shop's app gives up after a minute, and the shop keeps keys for 24 hours. Stripe's API, for one, removes keys once they are at least 24 hours old. A longer window is safer and costs storage. A shorter one is cheaper and riskier. A nightly job deletes the old rows.\n\nThe second rule: a key belongs to one request. If the same key arrives with a different body, 40.00 where it was 25.00, the API must neither send the old answer nor run the new request. It answers `422`. That is what the `request_hash` column is for.",
+    "facts": [
+     [
+      "Kept too long",
+      "the table grows without end"
+     ],
+     [
+      "Deleted too soon",
+      "a late retry is charged again"
+     ],
+     [
+      "The shop keeps keys",
+      "24 hours"
+     ],
+     [
+      "Same key, different body",
+      "422, and nothing is done"
+     ]
+    ],
+    "callouts": {
+     "db": "keys older than 24 hours are deleted"
+    },
+    "badges": {
+     "db": "keys: the last 24 hours"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "DELETE keys older than 24 h",
+      "kind": "internal",
+      "info": "API → database: the nightly clean-up job deletes the keys that are more than 24 hours old"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "DELETE 5184",
+      "kind": "response",
+      "info": "Database → API: DELETE 5184, that many old keys are gone"
+     }
+    ],
+    "artefact": {
+     "title": "psql shop   (the nightly clean-up job)",
+     "text": "shop=> DELETE FROM idempotency_keys\nshop->  WHERE created_at < now() - interval '24 hours';\nDELETE 5184"
+    }
+   },
+   {
+    "title": "One winner per key: the same rule works for messages",
+    "subtitle": "A queue delivers at least once, so the worker keeps ids too",
+    "show": [
+     "queue",
+     "worker"
+    ],
+    "text": "After each payment the API puts a message on a queue, and a worker adds loyalty points to the customer's account: 25 points for 25.00. A queue delivers **at least once** (see Message Queues). If the worker crashes after its work and before it confirms the message, the queue delivers it again, and \"add 25 points\" done twice is 50 points.\n\nThe cure is the one you just saw. Every message has an id. In one transaction, the worker inserts that id into a table with a unique rule and adds the points. If the insert reports 0 rows, the message was handled before, and the worker skips it.\n\n**The takeaway:** \"only once\" has to be decided by the one place that sees every copy, in a single step. Ask first and store later, and sooner or later two copies meet in the gap.",
+    "facts": [
+     [
+      "A queue promises",
+      "at least once: repeats happen"
+     ],
+     [
+      "The worker's table",
+      "processed_messages, unique id"
+     ],
+     [
+      "INSERT 0 0",
+      "handled before: skip it"
+     ],
+     [
+      "Points added",
+      "25, once"
+     ]
+    ],
+    "callouts": {
+     "queue": "delivers the same message twice",
+     "worker": "same id: skips the second copy",
+     "db": "one row per message id"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "payment.succeeded 9001",
+      "kind": "internal",
+      "info": "API → event queue: payment 9001 succeeded, 25.00"
+     },
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "payment.succeeded 9001",
+      "kind": "request",
+      "info": "Event queue → points worker: payment 9001 succeeded"
+     },
+     {
+      "path": [
+       "worker",
+       "db"
+      ],
+      "label": "INSERT id + add 25 points",
+      "kind": "request",
+      "info": "Points worker → database: one transaction, the message id and 25 points"
+     },
+     {
+      "path": [
+       "queue",
+       "worker"
+      ],
+      "label": "payment.succeeded (again)",
+      "kind": "retry",
+      "info": "Event queue → points worker: the same message, delivered a second time"
+     },
+     {
+      "path": [
+       "worker",
+       "db"
+      ],
+      "label": "INSERT id … DO NOTHING",
+      "kind": "request",
+      "info": "Points worker → database: insert the message id, ON CONFLICT DO NOTHING"
+     },
+     {
+      "path": [
+       "db",
+       "worker"
+      ],
+      "label": "INSERT 0 0",
+      "kind": "response",
+      "info": "Database → points worker: INSERT 0 0, this message was handled before"
+     }
+    ],
+    "artefact": {
+     "title": "What the points worker sends to PostgreSQL for each message",
+     "text": "BEGIN;\nINSERT INTO processed_messages (message_id)\n    VALUES ('5b1d6a0e-2c47-4f8b-a1d3-9e0f7c6b5a42')\n    ON CONFLICT (message_id) DO NOTHING;\n-- INSERT 0 1: new, so add the points.  INSERT 0 0: skip to COMMIT\nUPDATE customers SET points = points + 25 WHERE id = 318;\nCOMMIT;"
+    }
+   }
+  ]
+ }
+]

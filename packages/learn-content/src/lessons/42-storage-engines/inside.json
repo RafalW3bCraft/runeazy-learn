@@ -1,0 +1,1755 @@
+[
+  {
+    "id": "lsm-write-read",
+    "part": "memtable",
+    "title": "RocksDB's path: log, memtable, level 0",
+    "summary": "An LSM tree in short: a write is a log append and a skip list insert, and a read looks in the memtable, every level-0 file, then one file per level.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "wal",
+        "kind": "list",
+        "label": "Write-ahead log: appended in order",
+        "ends": [
+          "older",
+          "newest"
+        ]
+      },
+      {
+        "id": "mem",
+        "kind": "table",
+        "label": "Memtable: a skip list, sorted by key",
+        "cols": [
+          "key",
+          "entry"
+        ]
+      },
+      {
+        "id": "fill",
+        "kind": "meter",
+        "label": "Memtable size (write_buffer_size 64 MB)",
+        "max": 64,
+        "unit": "MB"
+      },
+      {
+        "id": "l0",
+        "kind": "list",
+        "label": "Level 0: SST files, newest first",
+        "ends": [
+          "newest",
+          "oldest"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables"
+      }
+    ],
+    "code": {
+      "title": "lsm.ts",
+      "lang": "ts",
+      "text": "class LSM {\n  memtable = new SkipList<string, Entry>()  // sorted by key\n  immutable: SkipList[] = []   // full, waiting to be flushed\n  l0: SST[] = []               // level 0, newest first\n  levels: Level[] = []         // L1 to L6: no overlaps inside\n  lastSeq = 0\n\n  put(key: string, value: string | null) {  // null: delete\n    const seq = ++this.lastSeq\n    wal.append({ seq, key, value })\n    wal.sync()                 // on disk before we answer\n    this.memtable.insert(key, { seq, value })\n    if (this.memtable.bytes >= WRITE_BUFFER_SIZE) {\n      this.immutable.unshift(this.memtable)\n      this.memtable = new SkipList()\n      scheduleFlush()          // background: write one SST\n    }\n  }\n\n  get(key: string) {\n    for (const m of [this.memtable, ...this.immutable]) {\n      const e = m.get(key)\n      if (e) return e.value    // null: it was deleted\n    }\n    for (const sst of this.l0) {  // every one: they overlap\n      if (!sst.bloom.mayContain(key)) continue\n      const e = sst.get(key)\n      if (e) return e.value\n    }\n    for (const level of this.levels) {\n      const e = level.fileFor(key)?.get(key)  // one file\n      if (e) return e.value\n    }\n    return null\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "A cart event for cart 88412",
+        "text": "The shop adds a mug to cart 88412. MyRocks calls `put('88412#17', 'add mug')`: the key is the cart id and the event number. The memtable is almost full, at 63 MB of 64.",
+        "set": {
+          "wal": [
+            {
+              "id": "w8999",
+              "text": "#8999 88410#3",
+              "sub": "set qty 2"
+            },
+            {
+              "id": "w9000",
+              "text": "#9000 88412#16",
+              "sub": "add paper"
+            }
+          ],
+          "mem": [
+            {
+              "id": "m1",
+              "text": "88410#3",
+              "sub": "set qty 2 (seq 8999)"
+            },
+            {
+              "id": "m2",
+              "text": "88412#16",
+              "sub": "add paper (seq 9000)"
+            },
+            {
+              "id": "m3",
+              "text": "88415#1",
+              "sub": "new cart (seq 8990)"
+            }
+          ],
+          "fill": 63,
+          "l0": [
+            {
+              "id": "f214",
+              "text": "000214.sst",
+              "sub": "keys 88150 to 88960"
+            },
+            {
+              "id": "f213",
+              "text": "000213.sst",
+              "sub": "keys 88200 to 88990"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "88412#17"
+            },
+            {
+              "id": "v-value",
+              "text": "value",
+              "sub": "add mug"
+            }
+          ]
+        },
+        "hi": [
+          "v-key"
+        ],
+        "line": 8
+      },
+      {
+        "title": "Append to the log, then sync",
+        "text": "The write gets sequence number 9001 and goes to the end of the log. The sync makes it durable: after a crash, replaying the log rebuilds the memtable. Appending never seeks.",
+        "set": {
+          "wal": [
+            {
+              "id": "w8999",
+              "text": "#8999 88410#3",
+              "sub": "set qty 2"
+            },
+            {
+              "id": "w9000",
+              "text": "#9000 88412#16",
+              "sub": "add paper"
+            },
+            {
+              "id": "w9001",
+              "text": "#9001 88412#17",
+              "sub": "add mug"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "88412#17"
+            },
+            {
+              "id": "v-value",
+              "text": "value",
+              "sub": "add mug"
+            },
+            {
+              "id": "v-seq",
+              "text": "seq",
+              "sub": "9001"
+            }
+          ]
+        },
+        "hi": [
+          "w9001"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "Insert into the skip list",
+        "text": "The entry goes into the memtable at its place in key order, between `88412#16` and `88415#1`. No file on disk is touched. The write is done.",
+        "set": {
+          "mem": [
+            {
+              "id": "m1",
+              "text": "88410#3",
+              "sub": "set qty 2 (seq 8999)"
+            },
+            {
+              "id": "m2",
+              "text": "88412#16",
+              "sub": "add paper (seq 9000)"
+            },
+            {
+              "id": "m4",
+              "text": "88412#17",
+              "sub": "add mug (seq 9001)"
+            },
+            {
+              "id": "m3",
+              "text": "88415#1",
+              "sub": "new cart (seq 8990)"
+            }
+          ],
+          "fill": 64
+        },
+        "hi": [
+          "m4"
+        ],
+        "line": 12
+      },
+      {
+        "title": "64 MB: the memtable is full",
+        "text": "The memtable reached `write_buffer_size`, 64 MB by default. It becomes immutable, and a new, empty memtable takes the next writes at once. Writers never wait for the disk here.",
+        "set": {
+          "mem": [],
+          "fill": 0
+        },
+        "hi": [
+          "fill"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "A flush writes one level-0 file",
+        "text": "In the background the full memtable is written out, in key order, as `000215.sst`, with an index and a bloom filter. The log entries it held are no longer needed.",
+        "set": {
+          "l0": [
+            {
+              "id": "f215",
+              "text": "000215.sst",
+              "sub": "keys 88300 to 88980"
+            },
+            {
+              "id": "f214",
+              "text": "000214.sst",
+              "sub": "keys 88150 to 88960"
+            },
+            {
+              "id": "f213",
+              "text": "000213.sst",
+              "sub": "keys 88200 to 88990"
+            }
+          ],
+          "wal": []
+        },
+        "hi": [
+          "f215"
+        ],
+        "line": 16
+      },
+      {
+        "title": "A delete is a write too",
+        "text": "The shopper removes event `88410#3`. RocksDB cannot change `000215.sst`, so it writes a **tombstone**: the key with no value. It hides older versions until compaction drops them.",
+        "set": {
+          "mem": [
+            {
+              "id": "m5",
+              "text": "88410#3",
+              "sub": "tombstone (seq 9002)"
+            }
+          ],
+          "fill": 1,
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "88410#3"
+            },
+            {
+              "id": "v-value",
+              "text": "value",
+              "sub": "null"
+            },
+            {
+              "id": "v-seq",
+              "text": "seq",
+              "sub": "9002"
+            }
+          ]
+        },
+        "hi": [
+          "m5"
+        ],
+        "line": [
+          8,
+          12
+        ]
+      },
+      {
+        "title": "A read starts with the memtables",
+        "text": "The cart page reads `88407#2`. Newer data shadows older, so the read starts with the newest place: the memtable, then any immutable one. The key is not there.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "88407#2"
+            },
+            {
+              "id": "v-e",
+              "text": "e",
+              "sub": "undefined"
+            }
+          ]
+        },
+        "hi": [
+          "mem"
+        ],
+        "line": [
+          21,
+          23
+        ]
+      },
+      {
+        "title": "Level 0: ask every bloom filter",
+        "text": "Level-0 files overlap: each one holds whatever its memtable collected, so the key could be in any of them. The bloom filters of `000215` and `000214` say \"certainly not here\".",
+        "hi": [
+          "f215",
+          "f214"
+        ],
+        "line": [
+          25,
+          26
+        ]
+      },
+      {
+        "title": "A false positive costs a read",
+        "text": "The bloom filter of `000213` says \"maybe\". RocksDB reads the block from the file, and the key is not there. At 10 bits per key that happens about 1% of the time.",
+        "bad": [
+          "f213"
+        ],
+        "line": 27
+      },
+      {
+        "title": "Then one file per level",
+        "text": "Inside L1 to L6 files do not overlap, so each level has at most one file whose range holds the key. The key is found in L2. A write touched one log and memory; this read looked in up to 6 places.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "88407#2"
+            },
+            {
+              "id": "v-e",
+              "text": "e",
+              "sub": "add lamp (L2)"
+            }
+          ]
+        },
+        "hi": [
+          "v-e"
+        ],
+        "line": [
+          30,
+          31
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-btree-split",
+    "part": "btree",
+    "title": "Build it: a B+ tree insert that splits pages",
+    "summary": "The classic B+ tree insert: walk down to a leaf, add the key, and when a page overflows split it and push a key up, maybe all the way to a new root.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "tree",
+        "kind": "tree",
+        "label": "B+ tree pages, at most 3 keys each"
+      },
+      {
+        "id": "path",
+        "kind": "list",
+        "label": "path: pages above the leaf",
+        "ends": [
+          "root",
+          "parent"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in insert and split"
+      },
+      {
+        "id": "dirty",
+        "kind": "meter",
+        "label": "Pages changed by this one insert",
+        "max": 6,
+        "unit": "pages"
+      }
+    ],
+    "code": {
+      "title": "btree.ts",
+      "lang": "ts",
+      "text": "const MAX = 3                // keys per page (InnoDB: hundreds)\n\nfunction insert(root: Page, key: number, row: Row): Page {\n  const path: Page[] = []    // pages from the root down\n  let page = root\n  while (!page.leaf) {\n    path.push(page)\n    page = page.children[childIndex(page.keys, key)]\n  }\n  insertSorted(page, key, row)\n  while (page.keys.length > MAX) {   // too full: split\n    const [right, sep] = split(page)\n    const parent = path.pop()\n    if (!parent) return newRoot(page, sep, right) // grows up\n    insertChild(parent, sep, right)  // one more pointer\n    page = parent                    // it may overflow too\n  }\n  return root\n}\n\nfunction split(page: Page): [Page, number] {\n  const mid = Math.floor(page.keys.length / 2)\n  const right = page.moveOut(mid)    // upper half: new page\n  // a leaf copies its first key up; an inner page moves it\n  const sep = page.leaf ? right.keys[0] : right.keys.shift()!\n  return [right, sep]\n}"
+    },
+    "steps": [
+      {
+        "title": "A small tree, and one new key",
+        "text": "Rows live only in the leaves; the root holds keys that steer the search. Pages here hold 3 keys so splits show up quickly. The app calls `insert(root, 45, row)`.",
+        "set": {
+          "tree": [
+            {
+              "id": "r",
+              "text": "30 | 60 | 90",
+              "sub": "root"
+            },
+            {
+              "id": "a",
+              "text": "10 | 20 | 25",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "b",
+              "text": "30 | 40 | 50",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "c",
+              "text": "60 | 70",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "d",
+              "text": "90 | 95",
+              "sub": "leaf",
+              "parent": "r"
+            }
+          ],
+          "path": [],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "45"
+            }
+          ],
+          "dirty": 0
+        },
+        "hi": [
+          "v-key"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Walk down to the leaf",
+        "text": "At the root, 45 is between 30 and 60, so the search follows the second pointer, to the leaf `30 | 40 | 50`. The root is remembered in `path`, because a split may need to come back up.",
+        "set": {
+          "path": [
+            {
+              "id": "r",
+              "text": "30 | 60 | 90",
+              "sub": "root"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "45"
+            },
+            {
+              "id": "v-page",
+              "text": "page",
+              "sub": "leaf b"
+            }
+          ]
+        },
+        "hi": [
+          "b",
+          "r"
+        ],
+        "line": [
+          6,
+          8
+        ]
+      },
+      {
+        "title": "Put 45 in the leaf, in order",
+        "text": "The key goes in at its place in the leaf: `30 | 40 | 45 | 50`. That is 4 keys in a page that holds 3. The page overflows.",
+        "set": {
+          "tree": [
+            {
+              "id": "r",
+              "text": "30 | 60 | 90",
+              "sub": "root"
+            },
+            {
+              "id": "a",
+              "text": "10 | 20 | 25",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "b",
+              "text": "30 | 40 | 45 | 50",
+              "sub": "leaf: 4 keys",
+              "parent": "r"
+            },
+            {
+              "id": "c",
+              "text": "60 | 70",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "d",
+              "text": "90 | 95",
+              "sub": "leaf",
+              "parent": "r"
+            }
+          ],
+          "dirty": 1
+        },
+        "bad": [
+          "b"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Split the leaf in half",
+        "text": "The upper half moves to a new page: `45 | 50`. A leaf **copies** its first key up as the separator, 45, because every row must stay in a leaf.",
+        "set": {
+          "tree": [
+            {
+              "id": "r",
+              "text": "30 | 60 | 90",
+              "sub": "root"
+            },
+            {
+              "id": "a",
+              "text": "10 | 20 | 25",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "b",
+              "text": "30 | 40",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "e",
+              "text": "45 | 50",
+              "sub": "new leaf",
+              "parent": "r"
+            },
+            {
+              "id": "c",
+              "text": "60 | 70",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "d",
+              "text": "90 | 95",
+              "sub": "leaf",
+              "parent": "r"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "45"
+            },
+            {
+              "id": "v-page",
+              "text": "page",
+              "sub": "leaf b"
+            },
+            {
+              "id": "v-mid",
+              "text": "mid",
+              "sub": "2"
+            },
+            {
+              "id": "v-sep",
+              "text": "sep",
+              "sub": "45"
+            }
+          ],
+          "dirty": 2
+        },
+        "hi": [
+          "e",
+          "v-sep"
+        ],
+        "line": [
+          22,
+          25
+        ]
+      },
+      {
+        "title": "The parent gets one more pointer",
+        "text": "The root takes 45 and a pointer to the new leaf. Now the root holds `30 | 45 | 60 | 90`: 4 keys. It overflows too, so the loop goes on one level up.",
+        "set": {
+          "tree": [
+            {
+              "id": "r",
+              "text": "30 | 45 | 60 | 90",
+              "sub": "root: 4 keys"
+            },
+            {
+              "id": "a",
+              "text": "10 | 20 | 25",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "b",
+              "text": "30 | 40",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "e",
+              "text": "45 | 50",
+              "sub": "new leaf",
+              "parent": "r"
+            },
+            {
+              "id": "c",
+              "text": "60 | 70",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "d",
+              "text": "90 | 95",
+              "sub": "leaf",
+              "parent": "r"
+            }
+          ],
+          "path": [],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "45"
+            },
+            {
+              "id": "v-page",
+              "text": "page",
+              "sub": "root"
+            },
+            {
+              "id": "v-sep",
+              "text": "sep",
+              "sub": "45"
+            }
+          ],
+          "dirty": 3
+        },
+        "bad": [
+          "r"
+        ],
+        "line": [
+          13,
+          16
+        ]
+      },
+      {
+        "title": "Split the root: 60 moves up",
+        "text": "The root splits like the leaf, with one difference. An inner page **moves** its middle key up instead of copying it: 60 leaves both halves. The left keeps `30 | 45`, the new right page `90`.",
+        "set": {
+          "tree": [
+            {
+              "id": "r",
+              "text": "30 | 45",
+              "sub": "inner"
+            },
+            {
+              "id": "r2",
+              "text": "90",
+              "sub": "new inner"
+            },
+            {
+              "id": "a",
+              "text": "10 | 20 | 25",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "b",
+              "text": "30 | 40",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "e",
+              "text": "45 | 50",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "c",
+              "text": "60 | 70",
+              "sub": "leaf",
+              "parent": "r2"
+            },
+            {
+              "id": "d",
+              "text": "90 | 95",
+              "sub": "leaf",
+              "parent": "r2"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "45"
+            },
+            {
+              "id": "v-page",
+              "text": "page",
+              "sub": "root"
+            },
+            {
+              "id": "v-mid",
+              "text": "mid",
+              "sub": "2"
+            },
+            {
+              "id": "v-sep",
+              "text": "sep",
+              "sub": "60"
+            }
+          ],
+          "dirty": 4
+        },
+        "hi": [
+          "r2",
+          "v-sep"
+        ],
+        "line": [
+          23,
+          25
+        ]
+      },
+      {
+        "title": "No parent left: a new root",
+        "text": "`path` is empty, so there is no parent to take 60. A new root page is made with one key, 60, over the two halves. The tree is now 3 pages tall.",
+        "set": {
+          "tree": [
+            {
+              "id": "nr",
+              "text": "60",
+              "sub": "new root"
+            },
+            {
+              "id": "r",
+              "text": "30 | 45",
+              "sub": "inner",
+              "parent": "nr"
+            },
+            {
+              "id": "r2",
+              "text": "90",
+              "sub": "inner",
+              "parent": "nr"
+            },
+            {
+              "id": "a",
+              "text": "10 | 20 | 25",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "b",
+              "text": "30 | 40",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "e",
+              "text": "45 | 50",
+              "sub": "leaf",
+              "parent": "r"
+            },
+            {
+              "id": "c",
+              "text": "60 | 70",
+              "sub": "leaf",
+              "parent": "r2"
+            },
+            {
+              "id": "d",
+              "text": "90 | 95",
+              "sub": "leaf",
+              "parent": "r2"
+            }
+          ],
+          "dirty": 5
+        },
+        "hi": [
+          "nr"
+        ],
+        "line": 14
+      },
+      {
+        "title": "It grows at the top, so it stays balanced",
+        "text": "A B-tree never grows downwards. A new level appears only at the root, so every leaf is the same distance away. Any lookup reads exactly 3 pages here, and about 4 in a big InnoDB table.",
+        "hi": [
+          "a",
+          "b",
+          "e",
+          "c",
+          "d"
+        ]
+      },
+      {
+        "title": "One row, five pages",
+        "text": "One small insert changed 5 pages, each written whole later: 16 KB apiece in InnoDB. Splits also leave pages half empty. That is the B-tree's write amplification, paid in place of compaction.",
+        "hi": [
+          "dirty"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rocksdb-compaction-pick",
+    "part": "compaction",
+    "title": "Inside RocksDB: which compaction runs next",
+    "summary": "How RocksDB's leveled compaction scores every level, picks the one most over its target, and chooses the file whose merge rewrites the least.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "lv",
+        "kind": "table",
+        "label": "Levels: what each holds, and its target",
+        "cols": [
+          "level",
+          "size"
+        ]
+      },
+      {
+        "id": "sc",
+        "kind": "list",
+        "label": "Scores, highest first",
+        "ends": [
+          "compact first",
+          "later"
+        ]
+      },
+      {
+        "id": "files",
+        "kind": "table",
+        "label": "L1 files: bytes they overlap in L2",
+        "cols": [
+          "file",
+          "size, overlap, ratio"
+        ]
+      },
+      {
+        "id": "job",
+        "kind": "vars",
+        "label": "The compaction job"
+      }
+    ],
+    "code": {
+      "title": "leveled compaction, in short",
+      "lang": "ts",
+      "text": "function computeScores(v: Version): Score[] {\n  const trigger = opts.level0_file_num_compaction_trigger // 4\n  const l0 = v.files[0].filter((f) => !f.beingCompacted)\n  const scores = [{ level: 0, score: l0.length / trigger }]\n  for (let L = 1; L < v.numLevels - 1; L++) { // not the last\n    const files = v.files[L].filter((f) => !f.beingCompacted)\n    const target = maxBytesForLevel(L)   // 256 MB x 10^(L-1)\n    scores.push({ level: L, score: bytes(files) / target })\n  }\n  return scores.sort((a, b) => b.score - a.score)\n}\n\nfunction pickCompaction(v: Version) {\n  const top = computeScores(v)[0]\n  if (top.score < 1) return null           // nothing is due\n  const inputs = top.level === 0\n    ? overlappingL0Files(v)                // they overlap\n    : [minOverlappingRatio(v.files[top.level])]\n  const next = v.files[top.level + 1]\n    .filter((f) => overlaps(f, inputs))    // same key range\n  return { inputs: [...inputs, ...next], output: top.level + 1 }\n}"
+    },
+    "real": {
+      "label": "facebook/rocksdb: db/version_set.cc",
+      "url": "https://github.com/facebook/rocksdb/blob/main/db/version_set.cc",
+      "text": "ComputeCompactionScore() scores L0 by files not being compacted over level0_file_num_compaction_trigger, other levels by bytes over MaxBytesForLevel(), then sorts levels by score. compaction_pri defaults to kMinOverlappingRatio."
+    },
+    "steps": [
+      {
+        "title": "The tree after a busy minute",
+        "text": "Level 0 holds 3 files. With `level_compaction_dynamic_level_bytes` off, L1's target is `max_bytes_for_level_base`, 256 MB, and each level below is 10 times bigger. Newer RocksDB turns that option on and sizes levels from the last one.",
+        "set": {
+          "lv": [
+            {
+              "id": "l0",
+              "text": "L0",
+              "sub": "3 files, trigger 4"
+            },
+            {
+              "id": "l1",
+              "text": "L1",
+              "sub": "300 MB of 256 MB"
+            },
+            {
+              "id": "l2",
+              "text": "L2",
+              "sub": "2,150 MB of 2,560 MB"
+            },
+            {
+              "id": "l3",
+              "text": "L3 (last level)",
+              "sub": "21 GB"
+            }
+          ],
+          "sc": [],
+          "files": [],
+          "job": []
+        },
+        "hi": [
+          "lv"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Level 0 is scored by file count",
+        "text": "Every read must look in every level-0 file, so level 0 counts files, not bytes. 3 files over `level0_file_num_compaction_trigger`, 4: a score of 0.75.",
+        "set": {
+          "sc": [
+            {
+              "id": "l0",
+              "text": "L0",
+              "sub": "0.75"
+            }
+          ]
+        },
+        "hi": [
+          "l0"
+        ],
+        "line": [
+          2,
+          4
+        ]
+      },
+      {
+        "title": "Other levels: size over target",
+        "text": "L1 holds 300 MB of its 256 MB: 1.17. L2 holds 2,150 of 2,560 MB: 0.84. L3 is the last level here. Data has nowhere to go from it, so it gets no score.",
+        "set": {
+          "sc": [
+            {
+              "id": "l0",
+              "text": "L0",
+              "sub": "0.75"
+            },
+            {
+              "id": "l1",
+              "text": "L1",
+              "sub": "1.17"
+            },
+            {
+              "id": "l2",
+              "text": "L2",
+              "sub": "0.84"
+            }
+          ]
+        },
+        "hi": [
+          "l1",
+          "l2"
+        ],
+        "line": [
+          5,
+          8
+        ]
+      },
+      {
+        "title": "Sort: the highest score first",
+        "text": "The levels are sorted by score. L1 is the most over its target, so it is first in line. Score 1 is the threshold: below it a level is within its budget.",
+        "set": {
+          "sc": [
+            {
+              "id": "l1",
+              "text": "L1",
+              "sub": "1.17"
+            },
+            {
+              "id": "l2",
+              "text": "L2",
+              "sub": "0.84"
+            },
+            {
+              "id": "l0",
+              "text": "L0",
+              "sub": "0.75"
+            }
+          ]
+        },
+        "hi": [
+          "l1"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Over 1: a compaction is due",
+        "text": "The top score is 1.17, so there is work to do. RocksDB will move some of L1 down into L2. If every score were under 1, the picker would return nothing and the disk would rest.",
+        "set": {
+          "job": [
+            {
+              "id": "j-lvl",
+              "text": "level",
+              "sub": "L1 to L2"
+            }
+          ]
+        },
+        "hi": [
+          "l1",
+          "j-lvl"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "Pick the L1 file with least overlap",
+        "text": "Any L1 file could go, but each must be merged with the L2 files covering its key range. `compaction_pri` defaults to `kMinOverlappingRatio`: pick the file whose overlap in L2 is smallest for its size.",
+        "set": {
+          "files": [
+            {
+              "id": "f301",
+              "text": "000301.sst",
+              "sub": "64 MB, overlaps 900 MB: 14.1"
+            },
+            {
+              "id": "f302",
+              "text": "000302.sst",
+              "sub": "64 MB, overlaps 380 MB: 5.9"
+            },
+            {
+              "id": "f303",
+              "text": "000303.sst",
+              "sub": "64 MB, overlaps 640 MB: 10.0"
+            }
+          ]
+        },
+        "hi": [
+          "f302"
+        ],
+        "line": 18
+      },
+      {
+        "title": "Add the L2 files in its key range",
+        "text": "`000302.sst` covers keys that 3 L2 files also cover, 380 MB in all. They are merged together into new L2 files, keeping only the newest version of each key.",
+        "set": {
+          "job": [
+            {
+              "id": "j-lvl",
+              "text": "level",
+              "sub": "L1 to L2"
+            },
+            {
+              "id": "j-in",
+              "text": "inputs",
+              "sub": "000302 + 3 L2 files"
+            },
+            {
+              "id": "j-out",
+              "text": "output",
+              "sub": "L2, about 444 MB"
+            }
+          ]
+        },
+        "hi": [
+          "f302",
+          "j-in"
+        ],
+        "line": [
+          19,
+          21
+        ]
+      },
+      {
+        "title": "While it runs, the scores change",
+        "text": "A flush adds a fourth level-0 file: 4 of 4 is a score of 1.0. Files already in a compaction are left out, so L1 now scores 236 of 256 MB, 0.92. Next time, level 0 goes first.",
+        "set": {
+          "lv": [
+            {
+              "id": "l0",
+              "text": "L0",
+              "sub": "4 files, trigger 4"
+            },
+            {
+              "id": "l1",
+              "text": "L1",
+              "sub": "300 MB, 64 MB compacting"
+            },
+            {
+              "id": "l2",
+              "text": "L2",
+              "sub": "2,150 MB of 2,560 MB"
+            },
+            {
+              "id": "l3",
+              "text": "L3 (last level)",
+              "sub": "21 GB"
+            }
+          ],
+          "sc": [
+            {
+              "id": "l0",
+              "text": "L0",
+              "sub": "1.00"
+            },
+            {
+              "id": "l1",
+              "text": "L1",
+              "sub": "0.92"
+            },
+            {
+              "id": "l2",
+              "text": "L2",
+              "sub": "0.84"
+            }
+          ]
+        },
+        "hi": [
+          "l0"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Why the smallest overlap",
+        "text": "Each pick moves 64 MB down a level. `000302` rewrites about 444 MB to do it; `000301` would have rewritten 964 MB. Picking the cheapest move again and again keeps write amplification down.",
+        "hi": [
+          "f302"
+        ],
+        "bad": [
+          "f301"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "wal-crash-recovery",
+    "part": "wal",
+    "title": "A crash, then recovery: replay the log",
+    "summary": "A crash empties the memtable, so on restart RocksDB replays the write-ahead log, checks every record's checksum and stops at the first one that is not whole.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "wal",
+        "kind": "list",
+        "label": "Write-ahead log 000216.log, on disk",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "mem",
+        "kind": "table",
+        "label": "Memtable: in memory only, sorted by key",
+        "cols": [
+          "key",
+          "entry"
+        ]
+      },
+      {
+        "id": "sst",
+        "kind": "table",
+        "label": "000217.sst: a new level-0 file",
+        "cols": [
+          "key",
+          "entry"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables of the running process"
+      }
+    ],
+    "code": {
+      "title": "recover.ts",
+      "lang": "ts",
+      "text": "function recover(db: LSM) {\n  const { ssts, logNumber } = readManifest()  // on disk\n  db.l0 = ssts.level0\n  db.memtable = new SkipList()\n  for (const file of walFilesFrom(logNumber)) {\n    for (const rec of file.records()) {       // in write order\n      if (crc32c(rec.type, rec.data) !== rec.checksum)\n        return finish(db)                     // torn: stop here\n      for (const { seq, key, value } of decode(rec.data)) {\n        db.memtable.insert(key, { seq, value })\n        db.lastSeq = seq\n      }\n    }\n  }\n  finish(db)\n}\n\nfunction finish(db: LSM) {\n  flushToLevel0(db.memtable)   // one new SST, in key order\n  db.memtable = new SkipList()\n  deleteOldLogs()              // all of it is in SSTs now\n  wal = newLogFile()           // next write: lastSeq + 1\n}"
+    },
+    "real": {
+      "label": "facebook/rocksdb: include/rocksdb/options.h",
+      "url": "https://github.com/facebook/rocksdb/blob/main/include/rocksdb/options.h",
+      "text": "`wal_recovery_mode` defaults to `kPointInTimeRecovery`, which stops the WAL playback at the first inconsistency. `avoid_flush_during_recovery` defaults to false: replayed logs are flushed on DB open. db/log_format.h gives the 7-byte record header."
+    },
+    "steps": [
+      {
+        "title": "Three writes since the last flush",
+        "text": "A delete, a new lamp and a change to the mug in cart 88412. Each was appended to the log and synced before its commit returned, then put in the memtable, which lives in memory only. The last flush, `000215.sst`, covers everything up to sequence number 9001.",
+        "set": {
+          "wal": [
+            {
+              "id": "w1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "w2",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            },
+            {
+              "id": "w3",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            }
+          ],
+          "mem": [
+            {
+              "id": "w1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "w3",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            },
+            {
+              "id": "w2",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            }
+          ],
+          "sst": [],
+          "vars": [
+            {
+              "id": "lastSeq",
+              "text": "lastSeq",
+              "sub": "9004"
+            }
+          ]
+        },
+        "hi": [
+          "w1",
+          "w2",
+          "w3"
+        ]
+      },
+      {
+        "title": "The power fails in the middle of a write",
+        "text": "A fourth write, `88440#2`, is being appended when the power goes. Only the first part of its record reaches the disk. Its commit never returned, so the shop was never told that this write is safe.",
+        "set": {
+          "wal": [
+            {
+              "id": "w1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "w2",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            },
+            {
+              "id": "w3",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            },
+            {
+              "id": "w4",
+              "text": "88440#2",
+              "sub": "seq 9005: cut off"
+            }
+          ]
+        },
+        "bad": [
+          "w4"
+        ]
+      },
+      {
+        "title": "Memory is gone, the files remain",
+        "text": "The memtable and every variable vanish with the process. What is left is on disk: the SST files, the manifest that lists them, and the log, with three whole records and part of a fourth.",
+        "set": {
+          "mem": [],
+          "vars": []
+        },
+        "hi": [
+          "wal"
+        ]
+      },
+      {
+        "title": "Restart: the manifest says where to begin",
+        "text": "RocksDB first reads its MANIFEST, the record of which SST files exist and which log to replay from. Logs before number 216 are already covered by SST files, so the replay starts at `000216.log`, with an empty memtable.",
+        "set": {
+          "vars": [
+            {
+              "id": "logNumber",
+              "text": "logNumber",
+              "sub": "216"
+            }
+          ]
+        },
+        "hi": [
+          "logNumber"
+        ],
+        "line": [
+          2,
+          5
+        ]
+      },
+      {
+        "title": "Replay 9002 to 9004: the checksums match",
+        "text": "Every log record starts with a 7-byte header: a checksum, a length and a type. Recovery works out each checksum again, and three match. Their entries go into the new memtable in the order they were written, and `lastSeq` is 9004 again.",
+        "set": {
+          "mem": [
+            {
+              "id": "w1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "w3",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            },
+            {
+              "id": "w2",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            }
+          ],
+          "vars": [
+            {
+              "id": "logNumber",
+              "text": "logNumber",
+              "sub": "216"
+            },
+            {
+              "id": "lastSeq",
+              "text": "lastSeq",
+              "sub": "9004"
+            }
+          ]
+        },
+        "hi": [
+          "w1",
+          "w2",
+          "w3"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "Record 9005: the checksum is wrong",
+        "text": "The stored checksum does not fit the half-written bytes. RocksDB's default mode, `kPointInTimeRecovery`, stops the replay at the first record that is not whole. The write is dropped, and that is correct: nobody was promised it.",
+        "set": {
+          "wal": [
+            {
+              "id": "w1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "w2",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            },
+            {
+              "id": "w3",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            }
+          ]
+        },
+        "bad": [
+          "w4"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "Flush what was replayed",
+        "text": "By default RocksDB does not leave replayed data in memory only. It writes the memtable out as a new level-0 file, sorted by key, the delete included as a tombstone. The three entries are now in `000217.sst`.",
+        "set": {
+          "sst": [
+            {
+              "id": "w1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "w3",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            },
+            {
+              "id": "w2",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            }
+          ],
+          "mem": []
+        },
+        "hi": [
+          "w1",
+          "w3",
+          "w2"
+        ],
+        "line": [
+          19,
+          20
+        ]
+      },
+      {
+        "title": "Delete the old log and open",
+        "text": "Every record of `000216.log` is in an SST file now, so the log is deleted and a new, empty one is started. The database opens. The next write gets sequence number 9005, and the crash cost nothing that had been confirmed.",
+        "set": {
+          "wal": [],
+          "vars": [
+            {
+              "id": "logNumber",
+              "text": "logNumber",
+              "sub": "218"
+            },
+            {
+              "id": "lastSeq",
+              "text": "lastSeq",
+              "sub": "9004"
+            }
+          ]
+        },
+        "hi": [
+          "logNumber"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-compaction-merge",
+    "part": "levels",
+    "title": "Build it: the merge that writes level 1",
+    "summary": "The heart of a compaction: a k-way merge with a min-heap that reads sorted files in key order, keeps the newest version of each key and drops the rest.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "a",
+        "kind": "list",
+        "label": "Input 0: 000217.sst, level 0 (newest)",
+        "ends": [
+          "smallest key",
+          "largest key"
+        ]
+      },
+      {
+        "id": "b",
+        "kind": "list",
+        "label": "Input 1: 000215.sst, level 0 (older)",
+        "ends": [
+          "smallest key",
+          "largest key"
+        ]
+      },
+      {
+        "id": "heap",
+        "kind": "list",
+        "label": "Min-heap: the next entry of each input",
+        "ends": [
+          "pops first",
+          "pops last"
+        ]
+      },
+      {
+        "id": "out",
+        "kind": "list",
+        "label": "Output: a new level-1 file, sorted by key"
+      }
+    ],
+    "code": {
+      "title": "compact.ts",
+      "lang": "ts",
+      "text": "type Entry = { key: string, seq: number, value: string | null }\n\nfunction compact(inputs: Iter<Entry>[], lastLevel: boolean) {\n  const heap = new MinHeap<{ e: Entry, from: number }>(\n    (a, b) => a.e.key < b.e.key ||   // smallest key first,\n      (a.e.key === b.e.key && a.e.seq > b.e.seq)) // then newest\n  inputs.forEach((it, from) => {     // the head of each file\n    const first = it.next()\n    if (!first.done) heap.push({ e: first.value, from })\n  })\n  const out = new SSTWriter()\n  let lastKey: string | null = null\n  while (heap.size > 0) {\n    const { e, from } = heap.pop()\n    const next = inputs[from].next() // refill from that file\n    if (!next.done) heap.push({ e: next.value, from })\n    if (e.key === lastKey) continue  // an older version: drop\n    lastKey = e.key\n    if (e.value === null && lastLevel) continue  // tombstone\n    out.add(e)                       // arrives in key order\n  }\n  return out.finish()  // then swap it in, delete the inputs\n}"
+    },
+    "steps": [
+      {
+        "title": "Two sorted files with the same keys",
+        "text": "Level-0 files overlap, so a compaction merges them into level 1. Each file is sorted by key, and three entries of each are shown. Two keys are in both: `88410#3` was deleted after the older file was written, and `88412#17` was written again.",
+        "set": {
+          "a": [
+            {
+              "id": "a1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "a2",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            },
+            {
+              "id": "a3",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            }
+          ],
+          "b": [
+            {
+              "id": "b1",
+              "text": "88409#5",
+              "sub": "seq 8100: add pen"
+            },
+            {
+              "id": "b2",
+              "text": "88410#3",
+              "sub": "seq 8440: add book"
+            },
+            {
+              "id": "b3",
+              "text": "88412#17",
+              "sub": "seq 9001: add mug"
+            }
+          ],
+          "heap": [],
+          "out": []
+        },
+        "hi": [
+          "a1",
+          "b2",
+          "a2",
+          "b3"
+        ],
+        "line": 3
+      },
+      {
+        "title": "Put the head of each file in the heap",
+        "text": "The heap holds the next unread entry of every input: one per file, however long the files are. It orders them by key, and for the same key the higher sequence number first, because higher means newer.",
+        "set": {
+          "a": [
+            {
+              "id": "a2",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            },
+            {
+              "id": "a3",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            }
+          ],
+          "b": [
+            {
+              "id": "b2",
+              "text": "88410#3",
+              "sub": "seq 8440: add book"
+            },
+            {
+              "id": "b3",
+              "text": "88412#17",
+              "sub": "seq 9001: add mug"
+            }
+          ],
+          "heap": [
+            {
+              "id": "b1",
+              "text": "88409#5",
+              "sub": "seq 8100: add pen"
+            },
+            {
+              "id": "a1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            }
+          ]
+        },
+        "hi": [
+          "b1",
+          "a1"
+        ],
+        "line": [
+          7,
+          9
+        ]
+      },
+      {
+        "title": "Pop the smallest key: 88409#5",
+        "text": "`88409#5` is the smallest key anywhere, so it is written to the output first. The heap is refilled from the file it came from, the older one: `88410#3`, seq 8440. It lands behind the newer entry for the same key.",
+        "set": {
+          "b": [
+            {
+              "id": "b3",
+              "text": "88412#17",
+              "sub": "seq 9001: add mug"
+            }
+          ],
+          "heap": [
+            {
+              "id": "a1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "b2",
+              "text": "88410#3",
+              "sub": "seq 8440: add book"
+            }
+          ],
+          "out": [
+            {
+              "id": "b1",
+              "text": "88409#5",
+              "sub": "seq 8100: add pen"
+            }
+          ]
+        },
+        "hi": [
+          "b1"
+        ],
+        "line": [
+          14,
+          16
+        ]
+      },
+      {
+        "title": "A tombstone comes out, and is kept",
+        "text": "The newest entry for `88410#3` is a delete. This output is level 1, not the last level, so an older value of the key may still sit further down. The tombstone is written out, to go on hiding it.",
+        "set": {
+          "a": [
+            {
+              "id": "a3",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            }
+          ],
+          "heap": [
+            {
+              "id": "b2",
+              "text": "88410#3",
+              "sub": "seq 8440: add book"
+            },
+            {
+              "id": "a2",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            }
+          ],
+          "out": [
+            {
+              "id": "b1",
+              "text": "88409#5",
+              "sub": "seq 8100: add pen"
+            },
+            {
+              "id": "a1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            }
+          ]
+        },
+        "hi": [
+          "a1"
+        ],
+        "line": [
+          19,
+          20
+        ]
+      },
+      {
+        "title": "The older 88410#3 is dropped",
+        "text": "Next out of the heap is the same key again, seq 8440. A newer entry for this key has just been handled, so this one is never written. Here a compaction frees space: the deleted row is gone from disk.",
+        "set": {
+          "b": [],
+          "heap": [
+            {
+              "id": "a2",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            },
+            {
+              "id": "b3",
+              "text": "88412#17",
+              "sub": "seq 9001: add mug"
+            }
+          ]
+        },
+        "bad": [
+          "b2"
+        ],
+        "line": 17
+      },
+      {
+        "title": "88412#17: the newer version wins",
+        "text": "Two entries for `88412#17` are at the top. Seq 9004 pops first and is written. Seq 9001 pops next, matches `lastKey` and is dropped. Sorting the newest first turns \"keep the latest\" into \"keep the first\".",
+        "set": {
+          "a": [],
+          "heap": [
+            {
+              "id": "a3",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            }
+          ],
+          "out": [
+            {
+              "id": "b1",
+              "text": "88409#5",
+              "sub": "seq 8100: add pen"
+            },
+            {
+              "id": "a1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "a2",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            }
+          ]
+        },
+        "hi": [
+          "a2"
+        ],
+        "bad": [
+          "b3"
+        ],
+        "line": [
+          17,
+          18
+        ]
+      },
+      {
+        "title": "The last entry, and the cost",
+        "text": "`88431#1` is the last entry: 6 were read, 4 written, sorted, one per key. The new file replaces both inputs. Look at `88409#5`: nothing about it changed, yet it was read and written again. That rewriting, at every level, is an LSM tree's write amplification.",
+        "set": {
+          "heap": [],
+          "out": [
+            {
+              "id": "b1",
+              "text": "88409#5",
+              "sub": "seq 8100: add pen"
+            },
+            {
+              "id": "a1",
+              "text": "88410#3",
+              "sub": "seq 9002: delete"
+            },
+            {
+              "id": "a2",
+              "text": "88412#17",
+              "sub": "seq 9004: mug x2"
+            },
+            {
+              "id": "a3",
+              "text": "88431#1",
+              "sub": "seq 9003: add lamp"
+            }
+          ]
+        },
+        "hi": [
+          "a3",
+          "b1"
+        ],
+        "line": [
+          20,
+          22
+        ]
+      }
+    ]
+  }
+]

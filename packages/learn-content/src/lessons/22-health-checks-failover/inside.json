@@ -1,0 +1,1786 @@
+[
+  {
+    "id": "lb-check-loop",
+    "part": "lb",
+    "title": "The load balancer: count checks, flip the state",
+    "summary": "The checker in code: ask every server every 2 seconds, count failures and passes in a row, and let pick() choose only among servers that are up.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "table",
+        "kind": "table",
+        "label": "Server table: state and counters",
+        "cols": [
+          "server",
+          "state"
+        ]
+      },
+      {
+        "id": "pool",
+        "kind": "list",
+        "label": "pool: the servers pick() chooses from"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in checkOne"
+      }
+    ],
+    "code": {
+      "title": "checker.ts",
+      "lang": "ts",
+      "text": "const FALL = 3, RISE = 2\nconst servers = [app1, app2, app3]  // up, fails, passes\n\nsetInterval(() => servers.forEach(checkOne), 2000)\n\nasync function checkOne(s) {\n  const ok = await get(`${s.addr}/health`, { timeout: 1000 })\n    .then(r => r.status === 200, () => false)\n  if (ok) {\n    s.fails = 0\n    s.passes++\n    if (!s.up && s.passes >= RISE) s.up = true   // back in\n  } else {\n    s.passes = 0\n    s.fails++\n    if (s.up && s.fails >= FALL) s.up = false    // out\n  }\n}\n\nlet next = 0\nfunction pick() {                  // round robin, up only\n  const pool = servers.filter(s => s.up)\n  if (pool.length === 0) return null   // 503 for all\n  return pool[next++ % pool.length]\n}"
+    },
+    "steps": [
+      {
+        "title": "Every 2 s, ask each server",
+        "text": "Every 2 seconds the load balancer runs `checkOne` for each server. Each one has a state and two counters: failed checks in a row and passed checks in a row. All three are UP, so all three are in the pool.",
+        "set": {
+          "table": [
+            {
+              "id": "app1",
+              "text": "app server 1",
+              "sub": "UP, fails 0"
+            },
+            {
+              "id": "app2",
+              "text": "app server 2",
+              "sub": "UP, fails 0"
+            },
+            {
+              "id": "app3",
+              "text": "app server 3",
+              "sub": "UP, fails 0"
+            }
+          ],
+          "pool": [
+            {
+              "id": "app1",
+              "text": "app server 1"
+            },
+            {
+              "id": "app2",
+              "text": "app server 2"
+            },
+            {
+              "id": "app3",
+              "text": "app server 3"
+            }
+          ],
+          "vars": []
+        },
+        "line": 4
+      },
+      {
+        "title": "App server 2 dies, unnoticed",
+        "text": "At 12:00:10 the process on app server 2 is killed. The table still says UP, so `pick()` keeps giving it every third request, and those requests fail.",
+        "bad": [
+          "app2"
+        ],
+        "line": [
+          22,
+          24
+        ]
+      },
+      {
+        "title": "First failed check",
+        "text": "At 12:00:11 the check is refused, so `ok` is false. The pass count resets and the fail count goes to 1. One failure could be a lost packet, so the state does not change yet.",
+        "set": {
+          "table": [
+            {
+              "id": "app1",
+              "text": "app server 1",
+              "sub": "UP, fails 0"
+            },
+            {
+              "id": "app2",
+              "text": "app server 2",
+              "sub": "UP, fails 1"
+            },
+            {
+              "id": "app3",
+              "text": "app server 3",
+              "sub": "UP, fails 0"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-s",
+              "text": "s",
+              "sub": "app server 2"
+            },
+            {
+              "id": "v-ok",
+              "text": "ok",
+              "sub": "false"
+            },
+            {
+              "id": "v-fails",
+              "text": "s.fails",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "v-fails"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "Third failure in a row: out",
+        "text": "The checks at 12:00:13 and 12:00:15 fail too. `fails` reaches `FALL`, 3, so `up` turns false. From the next request on, `pick()` builds its pool from app servers 1 and 3 only.",
+        "set": {
+          "table": [
+            {
+              "id": "app1",
+              "text": "app server 1",
+              "sub": "UP, fails 0"
+            },
+            {
+              "id": "app2",
+              "text": "app server 2",
+              "sub": "DOWN, fails 3"
+            },
+            {
+              "id": "app3",
+              "text": "app server 3",
+              "sub": "UP, fails 0"
+            }
+          ],
+          "pool": [
+            {
+              "id": "app1",
+              "text": "app server 1"
+            },
+            {
+              "id": "app3",
+              "text": "app server 3"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-s",
+              "text": "s",
+              "sub": "app server 2"
+            },
+            {
+              "id": "v-ok",
+              "text": "ok",
+              "sub": "false"
+            },
+            {
+              "id": "v-fails",
+              "text": "s.fails",
+              "sub": "3"
+            }
+          ]
+        },
+        "bad": [
+          "app2"
+        ],
+        "line": 16
+      },
+      {
+        "title": "The survivors share the load",
+        "text": "`pick()` now alternates between app servers 1 and 3. Each gets half of the traffic instead of a third, so each needs that much room to spare. No request goes to app server 2.",
+        "hi": [
+          "app1",
+          "app3"
+        ],
+        "line": [
+          22,
+          24
+        ]
+      },
+      {
+        "title": "Back up, but not trusted yet",
+        "text": "At 12:00:41 app server 2 answers `200` again. `fails` resets to 0 and `passes` becomes 1. One pass is not enough: a server that has just started may crash again at once.",
+        "set": {
+          "table": [
+            {
+              "id": "app1",
+              "text": "app server 1",
+              "sub": "UP, fails 0"
+            },
+            {
+              "id": "app2",
+              "text": "app server 2",
+              "sub": "DOWN, passes 1"
+            },
+            {
+              "id": "app3",
+              "text": "app server 3",
+              "sub": "UP, fails 0"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-s",
+              "text": "s",
+              "sub": "app server 2"
+            },
+            {
+              "id": "v-ok",
+              "text": "ok",
+              "sub": "true"
+            },
+            {
+              "id": "v-passes",
+              "text": "s.passes",
+              "sub": "1"
+            }
+          ]
+        },
+        "hi": [
+          "v-passes"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "Second pass: back in the pool",
+        "text": "At 12:00:43 the second check in a row passes. `passes` reaches `RISE`, so `up` is true again and app server 2 is back in the pool, 33 seconds after it died.",
+        "set": {
+          "table": [
+            {
+              "id": "app1",
+              "text": "app server 1",
+              "sub": "UP, fails 0"
+            },
+            {
+              "id": "app2",
+              "text": "app server 2",
+              "sub": "UP, passes 2"
+            },
+            {
+              "id": "app3",
+              "text": "app server 3",
+              "sub": "UP, fails 0"
+            }
+          ],
+          "pool": [
+            {
+              "id": "app1",
+              "text": "app server 1"
+            },
+            {
+              "id": "app2",
+              "text": "app server 2"
+            },
+            {
+              "id": "app3",
+              "text": "app server 3"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-s",
+              "text": "s",
+              "sub": "app server 2"
+            },
+            {
+              "id": "v-ok",
+              "text": "ok",
+              "sub": "true"
+            },
+            {
+              "id": "v-passes",
+              "text": "s.passes",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "app2"
+        ],
+        "line": 12
+      },
+      {
+        "title": "Each counter resets the other",
+        "text": "Every result resets the other counter, so `FALL` and `RISE` count results **in a row**. A server that fails every other check is never taken out, and one that passes every other check never comes back.",
+        "hi": [
+          "table"
+        ],
+        "line": [
+          13,
+          14
+        ]
+      }
+    ]
+  },
+  {
+    "id": "failover-no-room",
+    "part": "app1",
+    "title": "The survivors: failover with no room to spare",
+    "summary": "Where a dead server's requests go, and how two servers that are only a little too full fail their own checks and take the whole shop down.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "app1",
+        "kind": "list",
+        "label": "app server 1: requests each second (room for 5)"
+      },
+      {
+        "id": "app2",
+        "kind": "list",
+        "label": "app server 2: requests each second (room for 5)"
+      },
+      {
+        "id": "app3",
+        "kind": "list",
+        "label": "app server 3: requests each second (room for 5)"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "The numbers behind it"
+      }
+    ],
+    "code": {
+      "title": "room.ts",
+      "lang": "ts",
+      "text": "const ROOM = 5      // requests a second one server answers\nconst TIMEOUT = 1   // seconds a health check waits\n\nfunction share(traffic: number, pool: Server[]) {\n  for (const s of pool) s.arriving = traffic / pool.length\n}\n\nfunction everySecond(s: Server) {     // inside one server\n  const over = s.arriving - ROOM      // more than it can do\n  s.waiting = Math.max(0, s.waiting + over)\n  s.wait = s.waiting / ROOM           // seconds in line\n}\n\nfunction healthOk(s: Server) {  // /health waits in line too\n  return s.alive && s.wait < TIMEOUT\n}\n\n// Before it happens: can the rest carry everything?\nfunction canLose(traffic: number, servers: number, lost = 1) {\n  return traffic / (servers - lost) <= ROOM\n}"
+    },
+    "steps": [
+      {
+        "title": "12 requests a second, three servers",
+        "text": "The shop gets 12 requests a second, and `share` gives each app server 4. Each one can answer 5 a second, so each has room for 1 more. That looks like spare room. It is not enough.",
+        "set": {
+          "app1": [
+            {
+              "id": "r1",
+              "text": "req 1"
+            },
+            {
+              "id": "r2",
+              "text": "req 2"
+            },
+            {
+              "id": "r3",
+              "text": "req 3"
+            },
+            {
+              "id": "r4",
+              "text": "req 4"
+            }
+          ],
+          "app2": [
+            {
+              "id": "r5",
+              "text": "req 5"
+            },
+            {
+              "id": "r6",
+              "text": "req 6"
+            },
+            {
+              "id": "r7",
+              "text": "req 7"
+            },
+            {
+              "id": "r8",
+              "text": "req 8"
+            }
+          ],
+          "app3": [
+            {
+              "id": "r9",
+              "text": "req 9"
+            },
+            {
+              "id": "r10",
+              "text": "req 10"
+            },
+            {
+              "id": "r11",
+              "text": "req 11"
+            },
+            {
+              "id": "r12",
+              "text": "req 12"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-pool",
+              "text": "pool",
+              "sub": "3 servers"
+            },
+            {
+              "id": "v-each",
+              "text": "each gets",
+              "sub": "4 req/s (room 5)"
+            }
+          ]
+        },
+        "hi": [
+          "v-each"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "App server 3 dies",
+        "text": "At 12:00:10 the process on app server 3 is killed. For about 5 seconds its 4 requests a second fail, until three checks in a row have failed and HAProxy takes it out of the pool.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-pool",
+              "text": "pool",
+              "sub": "3 servers, 1 dead"
+            },
+            {
+              "id": "v-each",
+              "text": "each gets",
+              "sub": "4 req/s (room 5)"
+            }
+          ]
+        },
+        "bad": [
+          "r9",
+          "r10",
+          "r11",
+          "r12"
+        ],
+        "line": 15
+      },
+      {
+        "title": "Failover: its requests move",
+        "text": "The pool has 2 servers now, so `share` gives each of them 6 requests a second. The 4 that went to app server 3 land on app servers 1 and 2, two each. This is the failover.",
+        "set": {
+          "app1": [
+            {
+              "id": "r1",
+              "text": "req 1"
+            },
+            {
+              "id": "r2",
+              "text": "req 2"
+            },
+            {
+              "id": "r3",
+              "text": "req 3"
+            },
+            {
+              "id": "r4",
+              "text": "req 4"
+            },
+            {
+              "id": "r9",
+              "text": "req 9"
+            },
+            {
+              "id": "r10",
+              "text": "req 10"
+            }
+          ],
+          "app2": [
+            {
+              "id": "r5",
+              "text": "req 5"
+            },
+            {
+              "id": "r6",
+              "text": "req 6"
+            },
+            {
+              "id": "r7",
+              "text": "req 7"
+            },
+            {
+              "id": "r8",
+              "text": "req 8"
+            },
+            {
+              "id": "r11",
+              "text": "req 11"
+            },
+            {
+              "id": "r12",
+              "text": "req 12"
+            }
+          ],
+          "app3": [],
+          "vars": [
+            {
+              "id": "v-pool",
+              "text": "pool",
+              "sub": "2 servers"
+            },
+            {
+              "id": "v-each",
+              "text": "each gets",
+              "sub": "6 req/s (room 5)"
+            }
+          ]
+        },
+        "hi": [
+          "r9",
+          "r10",
+          "r11",
+          "r12"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "One more than each can answer",
+        "text": "Each survivor gets 6 a second and answers 5. The one left over waits in line, and the line grows by 1 every second. After 5 seconds 5 requests are waiting, and a new arrival waits a full second for its turn.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-pool",
+              "text": "pool",
+              "sub": "2 servers"
+            },
+            {
+              "id": "v-each",
+              "text": "each gets",
+              "sub": "6 req/s (room 5)"
+            },
+            {
+              "id": "v-waiting",
+              "text": "s.waiting",
+              "sub": "5 requests"
+            },
+            {
+              "id": "v-wait",
+              "text": "s.wait",
+              "sub": "1.0 s"
+            }
+          ]
+        },
+        "hi": [
+          "v-waiting",
+          "v-wait"
+        ],
+        "bad": [
+          "r10",
+          "r12"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "The health check waits in line too",
+        "text": "`GET /health` is one more request in that line. Its answer comes after a second or more, and HAProxy's check timeout is 1 second. To HAProxy, a server that is too full looks just like a dead one.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-pool",
+              "text": "pool",
+              "sub": "2 servers"
+            },
+            {
+              "id": "v-each",
+              "text": "each gets",
+              "sub": "6 req/s (room 5)"
+            },
+            {
+              "id": "v-waiting",
+              "text": "s.waiting",
+              "sub": "5 requests"
+            },
+            {
+              "id": "v-wait",
+              "text": "s.wait",
+              "sub": "1.0 s"
+            },
+            {
+              "id": "v-ok",
+              "text": "healthOk(s)",
+              "sub": "false"
+            }
+          ]
+        },
+        "bad": [
+          "v-ok"
+        ],
+        "line": [
+          14,
+          16
+        ]
+      },
+      {
+        "title": "Both survivors are taken out",
+        "text": "Both are equally full, so both miss three checks in a row at almost the same moment. HAProxy marks them DOWN. The pool is empty: all 12 requests a second get `503`, though two servers are running.",
+        "set": {
+          "app1": [],
+          "app2": [],
+          "vars": [
+            {
+              "id": "v-pool",
+              "text": "pool",
+              "sub": "0 servers"
+            },
+            {
+              "id": "v-failed",
+              "text": "failed",
+              "sub": "12 req/s, all 503"
+            }
+          ]
+        },
+        "bad": [
+          "v-pool",
+          "v-failed"
+        ]
+      },
+      {
+        "title": "Idle, they recover. Then it repeats",
+        "text": "With no traffic the lines empty in seconds, two checks pass and both servers come back. They get 6 a second each again, one too many, and fall again. The shop flaps up and down until app server 3 returns.",
+        "set": {
+          "app1": [
+            {
+              "id": "r1",
+              "text": "req 1"
+            },
+            {
+              "id": "r2",
+              "text": "req 2"
+            },
+            {
+              "id": "r3",
+              "text": "req 3"
+            },
+            {
+              "id": "r4",
+              "text": "req 4"
+            },
+            {
+              "id": "r9",
+              "text": "req 9"
+            },
+            {
+              "id": "r10",
+              "text": "req 10"
+            }
+          ],
+          "app2": [
+            {
+              "id": "r5",
+              "text": "req 5"
+            },
+            {
+              "id": "r6",
+              "text": "req 6"
+            },
+            {
+              "id": "r7",
+              "text": "req 7"
+            },
+            {
+              "id": "r8",
+              "text": "req 8"
+            },
+            {
+              "id": "r11",
+              "text": "req 11"
+            },
+            {
+              "id": "r12",
+              "text": "req 12"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-pool",
+              "text": "pool",
+              "sub": "2 servers"
+            },
+            {
+              "id": "v-each",
+              "text": "each gets",
+              "sub": "6 req/s (room 5)"
+            },
+            {
+              "id": "v-waiting",
+              "text": "s.waiting",
+              "sub": "0, growing again"
+            }
+          ]
+        },
+        "hi": [
+          "v-waiting"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "Plan for the loss before it comes",
+        "text": "`canLose(12, 3)` is false: 12 over the 2 that are left is 6 each. A fourth server makes it true: 3 each on a normal day, 4 each with one gone. Run enough servers that the rest can carry it all, or keep traffic at 10.",
+        "set": {
+          "vars": [
+            {
+              "id": "c1",
+              "text": "canLose(12, 3)",
+              "sub": "false: 6 each"
+            },
+            {
+              "id": "c2",
+              "text": "canLose(12, 4)",
+              "sub": "true: 4 each"
+            },
+            {
+              "id": "c3",
+              "text": "canLose(10, 3)",
+              "sub": "true: 5 each"
+            }
+          ]
+        },
+        "hi": [
+          "c1",
+          "c2",
+          "c3"
+        ],
+        "line": [
+          19,
+          21
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-phi-accrual",
+    "part": "lb",
+    "title": "Build it: a phi accrual failure detector",
+    "summary": "Instead of counting failed checks, measure how unusual the current silence is for this server, and call it down when a late answer becomes too unlikely.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "gaps",
+        "kind": "list",
+        "label": "gaps between passed checks of app server 2",
+        "ends": [
+          "older",
+          "newest"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in phi"
+      },
+      {
+        "id": "phi",
+        "kind": "meter",
+        "label": "phi: how sure we are that it is down",
+        "max": 10
+      }
+    ],
+    "code": {
+      "title": "phi.ts",
+      "lang": "ts",
+      "text": "class PhiDetector {\n  gaps: number[] = []   // ms between passed checks, last 100\n  last = 0\n\n  heartbeat(now: number) {         // a check just passed\n    if (this.last) {\n      this.gaps.push(now - this.last)\n      if (this.gaps.length > 100) this.gaps.shift()\n    }\n    this.last = now\n  }\n\n  phi(now: number) {\n    const mean = avg(this.gaps)\n    const sd = Math.max(stddev(this.gaps), 100)  // a floor\n    const silent = now - this.last\n    const pLater = normalTail((silent - mean) / sd)\n    return -Math.log10(pLater)   // 1: 10%, 2: 1%, 3: 0.1%\n  }\n\n  isDown(now: number) {\n    return this.phi(now) > 8   // wrong 1 time in 10^8\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "Remember the gaps",
+        "text": "Each time a check of app server 2 passes, the detector stores the gap since the previous pass. The last 100 gaps describe normal for this server: about 2,000 ms apart.",
+        "set": {
+          "gaps": [
+            {
+              "id": "g1",
+              "text": "2000",
+              "sub": "ms"
+            },
+            {
+              "id": "g2",
+              "text": "2010",
+              "sub": "ms"
+            },
+            {
+              "id": "g3",
+              "text": "1990",
+              "sub": "ms"
+            },
+            {
+              "id": "g4",
+              "text": "2005",
+              "sub": "ms"
+            },
+            {
+              "id": "g5",
+              "text": "1995",
+              "sub": "ms"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-last",
+              "text": "last",
+              "sub": "12:00:09.000"
+            }
+          ],
+          "phi": 0
+        },
+        "hi": [
+          "g5",
+          "v-last"
+        ],
+        "line": [
+          5,
+          10
+        ]
+      },
+      {
+        "title": "Mean and spread",
+        "text": "The gaps average 2,000 ms and barely vary: the measured spread is 7 ms. A floor of 100 ms keeps one slightly late answer from looking like a disaster.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-last",
+              "text": "last",
+              "sub": "12:00:09.000"
+            },
+            {
+              "id": "v-mean",
+              "text": "mean",
+              "sub": "2,000 ms"
+            },
+            {
+              "id": "v-sd",
+              "text": "sd",
+              "sub": "100 ms (measured 7)"
+            }
+          ]
+        },
+        "hi": [
+          "v-sd"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "2.2 s of silence: phi 1.6",
+        "text": "App server 2 dies after its pass at 12:00:09. At 2.2 s of silence, a gap that long happens 2.3% of the time. phi is -log10(0.023): 1.6. A late answer is still quite likely.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-mean",
+              "text": "mean",
+              "sub": "2,000 ms"
+            },
+            {
+              "id": "v-sd",
+              "text": "sd",
+              "sub": "100 ms (measured 7)"
+            },
+            {
+              "id": "v-silent",
+              "text": "silent",
+              "sub": "2,200 ms"
+            },
+            {
+              "id": "v-p",
+              "text": "pLater",
+              "sub": "2.3%"
+            }
+          ],
+          "phi": 1.6
+        },
+        "hi": [
+          "v-p",
+          "phi"
+        ],
+        "line": [
+          16,
+          18
+        ]
+      },
+      {
+        "title": "2.5 s of silence: phi 6.5",
+        "text": "At 2.5 s the silence is 5 spreads above the mean. Only about 3 gaps in 10 million are that long, so phi is 6.5. Suspicion grows smoothly with the silence, not in steps of one check.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-mean",
+              "text": "mean",
+              "sub": "2,000 ms"
+            },
+            {
+              "id": "v-sd",
+              "text": "sd",
+              "sub": "100 ms (measured 7)"
+            },
+            {
+              "id": "v-silent",
+              "text": "silent",
+              "sub": "2,500 ms"
+            },
+            {
+              "id": "v-p",
+              "text": "pLater",
+              "sub": "3 in 10 million"
+            }
+          ],
+          "phi": 6.5
+        },
+        "hi": [
+          "phi"
+        ],
+        "line": [
+          16,
+          18
+        ]
+      },
+      {
+        "title": "Past 8: call it down",
+        "text": "At 2.6 s phi is 9, past the threshold of 8: a late answer is now less likely than 1 in 100 million. The server is marked down 2.6 s after its last pass, where `fall 3` took about 6 s.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-mean",
+              "text": "mean",
+              "sub": "2,000 ms"
+            },
+            {
+              "id": "v-sd",
+              "text": "sd",
+              "sub": "100 ms (measured 7)"
+            },
+            {
+              "id": "v-silent",
+              "text": "silent",
+              "sub": "2,600 ms"
+            },
+            {
+              "id": "v-p",
+              "text": "pLater",
+              "sub": "1 in 1 billion"
+            },
+            {
+              "id": "v-down",
+              "text": "isDown",
+              "sub": "true"
+            }
+          ],
+          "phi": 9
+        },
+        "bad": [
+          "v-down",
+          "phi"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      },
+      {
+        "title": "A busy evening: the gaps spread",
+        "text": "On Friday evening app server 2 is busy, and some answers come late: gaps of 3.4 s and 3.2 s. They go into the same list, and the oldest gaps drop out of it.",
+        "set": {
+          "gaps": [
+            {
+              "id": "h1",
+              "text": "2000",
+              "sub": "ms"
+            },
+            {
+              "id": "h2",
+              "text": "3400",
+              "sub": "ms"
+            },
+            {
+              "id": "h3",
+              "text": "2100",
+              "sub": "ms"
+            },
+            {
+              "id": "h4",
+              "text": "1900",
+              "sub": "ms"
+            },
+            {
+              "id": "h5",
+              "text": "3200",
+              "sub": "ms"
+            },
+            {
+              "id": "h6",
+              "text": "2000",
+              "sub": "ms"
+            }
+          ],
+          "vars": [],
+          "phi": 0
+        },
+        "hi": [
+          "h2",
+          "h5"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "Same threshold, more patience",
+        "text": "Now the mean is 2,433 ms and the spread 618 ms, so phi reaches 8 only after 5.9 s of silence. A 1.4 s pause, which `fall 1` turned into a false DOWN, now gives phi 1.2.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-mean",
+              "text": "mean",
+              "sub": "2,433 ms"
+            },
+            {
+              "id": "v-sd",
+              "text": "sd",
+              "sub": "618 ms"
+            },
+            {
+              "id": "v-silent",
+              "text": "silent",
+              "sub": "3,400 ms"
+            }
+          ],
+          "phi": 1.2
+        },
+        "hi": [
+          "v-sd",
+          "phi"
+        ],
+        "line": [
+          14,
+          17
+        ]
+      },
+      {
+        "title": "Why it is a good interview answer",
+        "text": "A fixed count asks how many checks failed. phi asks how unusual this silence is for this server. One threshold, a chance of being wrong, fits steady and jittery servers alike. Cassandra uses phi too, with `phi_convict_threshold` 8.",
+        "hi": [
+          "phi"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "haproxy-health-counter",
+    "part": "lb",
+    "title": "Inside HAProxy: fall and rise in one counter",
+    "summary": "HAProxy tracks each server check with a single number that jumps to the ends, which gives it fall, rise and its log lines from one integer.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "cells",
+        "kind": "list",
+        "label": "Values check->health can take (rise 2, fall 3)",
+        "ends": [
+          "bad",
+          "good"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "app server 2 right now"
+      },
+      {
+        "id": "meter",
+        "kind": "meter",
+        "label": "check->health",
+        "max": 4
+      }
+    ],
+    "code": {
+      "title": "check.c, in short",
+      "lang": "ts",
+      "text": "// health: 0..rise-1 = bad, rise..rise+fall-1 = good\nfunction setCheckStatus(check, passed) {\n  const top = check.rise + check.fall - 1   // 2 + 3 - 1 = 4\n  if (!passed && check.health > 0) {\n    check.health--\n    if (check.health < check.rise) check.health = 0\n  } else if (passed && check.health < top) {\n    check.health++\n    if (check.health >= check.rise) check.health = top\n  }\n  if (check.health === 0) setStopped(check.server)\n  else if (check.health >= check.rise) setRunning(check.server)\n}\n\nfunction logStatus(check) {          // \"status: 2/3 UP\"\n  return check.health >= check.rise\n    ? `${check.health - check.rise + 1}/${check.fall} UP`\n    : `${check.health}/${check.rise} DOWN`\n}"
+    },
+    "real": {
+      "label": "haproxy/src/check.c",
+      "url": "https://github.com/haproxy/haproxy/blob/master/src/check.c",
+      "text": "set_server_check_status() moves check->health: a failure below rise drops it to 0, a pass that reaches rise sets it to rise+fall-1. check_notify_failure() stops the server only when health is 0."
+    },
+    "steps": [
+      {
+        "title": "One number per check",
+        "text": "HAProxy keeps no separate fail and pass counts. Each check has one integer, `health`. With `rise 2` and `fall 3` it runs from 0 to 4, and 2 or more means UP. A healthy server sits at the top: 4.",
+        "set": {
+          "cells": [
+            {
+              "id": "h0",
+              "text": "0",
+              "sub": "DOWN"
+            },
+            {
+              "id": "h1",
+              "text": "1",
+              "sub": "DOWN"
+            },
+            {
+              "id": "h2",
+              "text": "2",
+              "sub": "UP"
+            },
+            {
+              "id": "h3",
+              "text": "3",
+              "sub": "UP"
+            },
+            {
+              "id": "h4",
+              "text": "4",
+              "sub": "UP"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-health",
+              "text": "check.health",
+              "sub": "4"
+            },
+            {
+              "id": "v-state",
+              "text": "server",
+              "sub": "UP"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "3/3 UP"
+            }
+          ],
+          "meter": 4
+        },
+        "hi": [
+          "h4"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "A failed check: 4 to 3",
+        "text": "At 12:00:11 app server 2 refuses the check, and `health` drops to 3. That is still at least `rise`, so the server stays UP. The log shows the failures it can still take: `2/3 UP`.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-health",
+              "text": "check.health",
+              "sub": "3"
+            },
+            {
+              "id": "v-state",
+              "text": "server",
+              "sub": "UP"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "2/3 UP"
+            }
+          ],
+          "meter": 3
+        },
+        "hi": [
+          "h3",
+          "v-log"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "Another: 3 to 2",
+        "text": "At 12:00:13 the next check fails, and `health` is 2: the lowest value that is still UP. The log says `1/3 UP`. One more failure and the server is out.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-health",
+              "text": "check.health",
+              "sub": "2"
+            },
+            {
+              "id": "v-state",
+              "text": "server",
+              "sub": "UP"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "1/3 UP"
+            }
+          ],
+          "meter": 2
+        },
+        "hi": [
+          "h2",
+          "v-log"
+        ],
+        "line": 5
+      },
+      {
+        "title": "In between: check faster",
+        "text": "Between the two ends a server is in transition. If `fastinter` is set, HAProxy checks it at that shorter interval while it goes down or comes up, so the verdict comes sooner.",
+        "hi": [
+          "h1",
+          "h2",
+          "h3"
+        ]
+      },
+      {
+        "title": "Below rise: straight to 0",
+        "text": "At 12:00:15 `health` would drop to 1, below `rise`. HAProxy sets it straight to 0 instead. The log switches to counting passes: `0/2 DOWN`, none of the 2 it needs.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-health",
+              "text": "check.health",
+              "sub": "0"
+            },
+            {
+              "id": "v-state",
+              "text": "server",
+              "sub": "UP"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "0/2 DOWN"
+            }
+          ],
+          "meter": 0
+        },
+        "hi": [
+          "h0"
+        ],
+        "bad": [
+          "h1"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "At 0, out of rotation",
+        "text": "With `health` at 0 the server is set to stopped, which takes it out of the pool. More failed checks change nothing: `health` never goes below 0.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-health",
+              "text": "check.health",
+              "sub": "0"
+            },
+            {
+              "id": "v-state",
+              "text": "server",
+              "sub": "DOWN"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "0/2 DOWN"
+            }
+          ]
+        },
+        "bad": [
+          "v-state"
+        ],
+        "line": 11
+      },
+      {
+        "title": "First pass: 0 to 1",
+        "text": "At 12:00:41 a check passes and `health` rises to 1. That is below `rise`, so the server stays DOWN and the log says `1/2 DOWN`. A failure now would send it back to 0.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-health",
+              "text": "check.health",
+              "sub": "1"
+            },
+            {
+              "id": "v-state",
+              "text": "server",
+              "sub": "DOWN"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "1/2 DOWN"
+            }
+          ],
+          "meter": 1
+        },
+        "hi": [
+          "h1",
+          "v-log"
+        ],
+        "line": [
+          7,
+          8
+        ]
+      },
+      {
+        "title": "Reaching rise: jump to the top",
+        "text": "At 12:00:43 the second pass takes `health` to 2, equal to `rise`. HAProxy sets it straight to 4, the top. The log reads `3/3 UP`: the server again has all 3 failures to spare.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-health",
+              "text": "check.health",
+              "sub": "4"
+            },
+            {
+              "id": "v-state",
+              "text": "server",
+              "sub": "DOWN"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "3/3 UP"
+            }
+          ],
+          "meter": 4
+        },
+        "hi": [
+          "h4"
+        ],
+        "line": 9
+      },
+      {
+        "title": "Back in rotation",
+        "text": "At `rise` or above the server is set running and gets requests again. Every `status: x/y` in HAProxy's log is this one number, shown as failures left or passes made.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-health",
+              "text": "check.health",
+              "sub": "4"
+            },
+            {
+              "id": "v-state",
+              "text": "server",
+              "sub": "UP"
+            },
+            {
+              "id": "v-log",
+              "text": "log",
+              "sub": "3/3 UP"
+            }
+          ]
+        },
+        "hi": [
+          "v-state"
+        ],
+        "line": 12
+      },
+      {
+        "title": "Why one counter is enough",
+        "text": "The jumps give hysteresis for free. A server that is UP shrugs off a stray failure, because its next pass puts it back at 4. A server at 0 must earn `rise` passes in a row, because one failure on the way up resets it to 0.",
+        "hi": [
+          "cells"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "haproxy-slowstart",
+    "part": "lb",
+    "title": "Inside HAProxy: slowstart, a gentle way back",
+    "summary": "A server that comes back cold is not given its full share at once: HAProxy raises its weight step by step over the slowstart time.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "w",
+        "kind": "meter",
+        "label": "app server 2: weight w (16 is full)",
+        "max": 16
+      },
+      {
+        "id": "app1",
+        "kind": "list",
+        "label": "app server 1: requests each second"
+      },
+      {
+        "id": "app2",
+        "kind": "list",
+        "label": "app server 2: requests each second"
+      },
+      {
+        "id": "app3",
+        "kind": "list",
+        "label": "app server 3: requests each second"
+      }
+    ],
+    "code": {
+      "title": "server.c, in short",
+      "lang": "ts",
+      "text": "const WDIV = 16       // BE_WEIGHT_SCALE: the full weight\n\nfunction setRunning(sv: Server) {    // enough checks passed\n  sv.lastChange = nowSeconds()\n  sv.state = sv.slowstart <= 0 ? 'RUNNING' : 'STARTING'\n  recalcEweight(sv)\n  if (sv.state === 'STARTING') wakeIn(1000, warmup, sv)\n}\n\nfunction recalcEweight(sv: Server) {\n  const up = nowSeconds() - sv.lastChange\n  if (up >= sv.slowstart && sv.state === 'STARTING')\n    sv.state = 'RUNNING'             // full throttle\n  let w = WDIV\n  if (sv.state === 'STARTING')       // grows with time up\n    w = Math.floor((WDIV * up + sv.slowstart) / sv.slowstart)\n  sv.eweight = sv.uweight * w        // round robin uses this\n}\n\nfunction warmup(sv: Server) {        // one task per server\n  if (sv.state !== 'STARTING') return   // done: no more runs\n  recalcEweight(sv)\n  if (sv.state === 'STARTING') wakeIn(1000, warmup, sv)\n}"
+    },
+    "real": {
+      "label": "haproxy/src/server.c",
+      "url": "https://github.com/haproxy/haproxy/blob/master/src/server.c",
+      "text": "server_recalc_eweight() gives a STARTING server w = (wdiv * seconds up + slowstart) / slowstart, and the full wdiv once it is RUNNING. server_warmup() runs it again, at least a second apart, while the server is STARTING."
+    },
+    "steps": [
+      {
+        "title": "App server 2 is back, and cold",
+        "text": "App server 2 was restarted after a crash. While it is DOWN, round robin shares 9 requests a second between app servers 1 and 3. Its memory is empty, so at first every page it builds needs the database and is slow.",
+        "set": {
+          "w": 0,
+          "app1": [
+            {
+              "id": "r1",
+              "text": "req 1"
+            },
+            {
+              "id": "r2",
+              "text": "req 2"
+            },
+            {
+              "id": "r3",
+              "text": "req 3"
+            },
+            {
+              "id": "r4",
+              "text": "req 4"
+            },
+            {
+              "id": "r5",
+              "text": "req 5"
+            }
+          ],
+          "app2": [],
+          "app3": [
+            {
+              "id": "r6",
+              "text": "req 6"
+            },
+            {
+              "id": "r7",
+              "text": "req 7"
+            },
+            {
+              "id": "r8",
+              "text": "req 8"
+            },
+            {
+              "id": "r9",
+              "text": "req 9"
+            }
+          ]
+        },
+        "hi": [
+          "app2"
+        ]
+      },
+      {
+        "title": "No slowstart: full weight at once",
+        "text": "Without `slowstart`, the second passed check makes the server RUNNING with the full weight, 16 of 16. A third of the traffic lands on it in the same instant: 3 requests a second.",
+        "set": {
+          "w": 16,
+          "app1": [
+            {
+              "id": "r1",
+              "text": "req 1"
+            },
+            {
+              "id": "r2",
+              "text": "req 2"
+            },
+            {
+              "id": "r3",
+              "text": "req 3"
+            }
+          ],
+          "app2": [
+            {
+              "id": "r4",
+              "text": "req 4"
+            },
+            {
+              "id": "r5",
+              "text": "req 5"
+            },
+            {
+              "id": "r9",
+              "text": "req 9"
+            }
+          ],
+          "app3": [
+            {
+              "id": "r6",
+              "text": "req 6"
+            },
+            {
+              "id": "r7",
+              "text": "req 7"
+            },
+            {
+              "id": "r8",
+              "text": "req 8"
+            }
+          ]
+        },
+        "hi": [
+          "r4",
+          "r5",
+          "r9"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "Too much, too soon",
+        "text": "Cold, it cannot keep up. Its answers come late, the health check among them, and three checks time out. HAProxy takes it out again, 6 seconds after it let it in. In and out, in and out: flapping.",
+        "set": {
+          "w": 0,
+          "app1": [
+            {
+              "id": "r1",
+              "text": "req 1"
+            },
+            {
+              "id": "r2",
+              "text": "req 2"
+            },
+            {
+              "id": "r3",
+              "text": "req 3"
+            },
+            {
+              "id": "r4",
+              "text": "req 4"
+            },
+            {
+              "id": "r5",
+              "text": "req 5"
+            }
+          ],
+          "app2": [],
+          "app3": [
+            {
+              "id": "r6",
+              "text": "req 6"
+            },
+            {
+              "id": "r7",
+              "text": "req 7"
+            },
+            {
+              "id": "r8",
+              "text": "req 8"
+            },
+            {
+              "id": "r9",
+              "text": "req 9"
+            }
+          ]
+        },
+        "bad": [
+          "app2",
+          "w"
+        ]
+      },
+      {
+        "title": "With slowstart 30s: UP, but STARTING",
+        "text": "Now the server line says `slowstart 30s`. When the second check passes, the state is STARTING, not RUNNING. `w` is worked out at once: (16 × 0 + 30) / 30 = 1. The others have 16 each, so it gets 1 request in 33.",
+        "set": {
+          "w": 1
+        },
+        "hi": [
+          "w"
+        ],
+        "line": [
+          15,
+          16
+        ]
+      },
+      {
+        "title": "The warmup task wakes up",
+        "text": "A task of its own works the weight out again while the state is STARTING, then sleeps for a second or more. At 6 seconds up `w` is (16 × 6 + 30) / 30 = 4. Its share is 4 of 36: about 1 request a second.",
+        "set": {
+          "w": 4,
+          "app1": [
+            {
+              "id": "r1",
+              "text": "req 1"
+            },
+            {
+              "id": "r2",
+              "text": "req 2"
+            },
+            {
+              "id": "r3",
+              "text": "req 3"
+            },
+            {
+              "id": "r4",
+              "text": "req 4"
+            }
+          ],
+          "app2": [
+            {
+              "id": "r5",
+              "text": "req 5"
+            }
+          ],
+          "app3": [
+            {
+              "id": "r6",
+              "text": "req 6"
+            },
+            {
+              "id": "r7",
+              "text": "req 7"
+            },
+            {
+              "id": "r8",
+              "text": "req 8"
+            },
+            {
+              "id": "r9",
+              "text": "req 9"
+            }
+          ]
+        },
+        "hi": [
+          "r5"
+        ],
+        "line": [
+          20,
+          23
+        ]
+      },
+      {
+        "title": "15 seconds up: w is 9",
+        "text": "(16 × 15 + 30) / 30 = 9, so its share is 9 of 41: about 2 requests a second. Each step is small. Its memory fills while the load is still light, and its answers get faster.",
+        "set": {
+          "w": 9,
+          "app1": [
+            {
+              "id": "r1",
+              "text": "req 1"
+            },
+            {
+              "id": "r2",
+              "text": "req 2"
+            },
+            {
+              "id": "r3",
+              "text": "req 3"
+            },
+            {
+              "id": "r4",
+              "text": "req 4"
+            }
+          ],
+          "app2": [
+            {
+              "id": "r5",
+              "text": "req 5"
+            },
+            {
+              "id": "r9",
+              "text": "req 9"
+            }
+          ],
+          "app3": [
+            {
+              "id": "r6",
+              "text": "req 6"
+            },
+            {
+              "id": "r7",
+              "text": "req 7"
+            },
+            {
+              "id": "r8",
+              "text": "req 8"
+            }
+          ]
+        },
+        "hi": [
+          "r9"
+        ],
+        "line": 16
+      },
+      {
+        "title": "30 seconds up: RUNNING",
+        "text": "At 30 seconds `up` reaches `slowstart`. The state becomes RUNNING and `w` is the full 16. Each server gets 3 requests a second again, and this time app server 2 is warm.",
+        "set": {
+          "w": 16,
+          "app1": [
+            {
+              "id": "r1",
+              "text": "req 1"
+            },
+            {
+              "id": "r2",
+              "text": "req 2"
+            },
+            {
+              "id": "r3",
+              "text": "req 3"
+            }
+          ],
+          "app2": [
+            {
+              "id": "r5",
+              "text": "req 5"
+            },
+            {
+              "id": "r9",
+              "text": "req 9"
+            },
+            {
+              "id": "r4",
+              "text": "req 4"
+            }
+          ],
+          "app3": [
+            {
+              "id": "r6",
+              "text": "req 6"
+            },
+            {
+              "id": "r7",
+              "text": "req 7"
+            },
+            {
+              "id": "r8",
+              "text": "req 8"
+            }
+          ]
+        },
+        "hi": [
+          "r4"
+        ],
+        "line": [
+          12,
+          14
+        ]
+      },
+      {
+        "title": "rise says when, slowstart says how fast",
+        "text": "The task finds the state is no longer STARTING and stops. `rise` decides when a server may come back. `slowstart` decides how fast. Use both: a few passed checks first, then a ramp, so a cold server is not asked for its full share in its first second.",
+        "hi": [
+          "w"
+        ],
+        "line": 21
+      }
+    ]
+  }
+]

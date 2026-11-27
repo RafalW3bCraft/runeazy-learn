@@ -1,0 +1,267 @@
+[
+  {
+    "id": "one-real-page",
+    "title": "One real page, from alert to fix",
+    "summary": "The database fails at 3 a.m. Follow the one page it causes, from the burn rate alert to the acknowledgement, the runbook and the fix.",
+    "level": "associate",
+    "kind": "normal",
+    "overview": {
+      "text": "The shop has done the work: it pages on symptoms, on the burn rate of its error budget, grouped by service, with a runbook linked from every paging alert. This week Priya is the primary on-call and Tom the secondary.\n\nAt 03:00 the database primary fails. You follow what happens minute by minute: what fires, what is held back, who is woken, and how long shoppers wait.",
+      "facts": [
+        ["SLO", "99.9% of requests succeed over 30 days"],
+        ["Page when", "1 h and 5 min both burn faster than 14.4"],
+        ["Grouping", "by service, the database inhibits the rest"],
+        ["On call", "Priya, then Tom after 5 min"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A quiet night",
+        "subtitle": "02:59: 2,000 requests a second, 0.02% failing",
+        "show": ["users", "app", "db", "prometheus", "alertmanager", "paging", "primary", "secondary", "tickets"],
+        "text": "Shoppers send 2,000 requests a second and 0.02% of them fail, a burn rate of 0.2: far inside the budget. Prometheus scrapes the app and the database every 15 seconds and checks the alert rules every minute.\n\nNothing is firing, so nobody is told anything. That is what a good pager does on a good night: stays silent.",
+        "facts": [["Requests", "2,000 a second"], ["Failing", "0.02%"], ["Burn rate", "0.2"]],
+        "packets": [
+          { "path": ["users", "app", "db"], "label": "GET /checkout", "kind": "request", "info": "A shopper's request, answered as normal." },
+          { "path": ["prometheus", "app"], "label": "scrape /metrics", "kind": "internal", "info": "Prometheus reads the app's request and error counters." }
+        ],
+        "artefact": {
+          "title": "/etc/prometheus/rules/shop.yml",
+          "text": "- alert: ErrorBudgetBurnFast\n  expr: job:errors:ratio_rate1h > (14.4 * 0.001)\n    and job:errors:ratio_rate5m > (14.4 * 0.001)\n  labels: { severity: page, service: db }\n  annotations:\n    runbook_url: https://runbooks.shop.example.com/db-down"
+        }
+      },
+      {
+        "title": "The database primary fails",
+        "subtitle": "03:00: 40% of requests start failing",
+        "focus": ["users", "app", "db"],
+        "text": "The database primary stops answering. Every request that needs it fails: 40% of all requests, at checkout, search and basket. Shoppers see an error page.\n\nNothing has paged yet. The burn rate alert looks at the last hour as well as the last 5 minutes, so it needs a couple of minutes of failures before the hour's average crosses 14.4. That wait is what stops a 30-second blip from waking anyone.",
+        "facts": [["Failing", "40% of requests"], ["Burn rate now", "400"], ["Pages so far", "none"]],
+        "callouts": { "db": "primary not answering" },
+        "packets": [
+          { "path": ["users", "app", "db"], "label": "GET /checkout", "kind": "error", "drop": true, "info": "The database refuses the connection: the shopper gets a 500." }
+        ],
+        "artefact": { "title": "app log", "text": "03:00:04 ERROR connect ECONNREFUSED 10.0.2.11:5432\n03:00:04 POST /checkout 500 12ms\n03:00:05 GET /search?q=kettle 500 9ms" }
+      },
+      {
+        "title": "11 alerts fire, one page goes out",
+        "subtitle": "03:03: Alertmanager groups and inhibits",
+        "focus": ["prometheus", "alertmanager", "paging"],
+        "text": "At 03:03 the burn rate rule fires for the database, checkout, search and basket, in both zones, and the cause alerts fire too: 11 alerts.\n\nAlertmanager groups them by service, and its inhibition rule holds back every alert on a service that depends on the database while the database's own alert fires. What leaves is one page about the database, listing the rest. Repeats of the same alert are deduplicated into the same incident.",
+        "facts": [["Alerts firing", "11"], ["Pages sent", "1"], ["Held back", "10"]],
+        "callouts": { "alertmanager": "1 page: service=db" },
+        "packets": [
+          { "path": ["prometheus", "alertmanager"], "label": "11 alerts", "kind": "error", "info": "Every rule whose condition is true sends its alert." },
+          { "path": ["alertmanager", "paging", "primary"], "label": "PAGE: db", "kind": "error", "info": "One notification for the group, with a link to the runbook." }
+        ],
+        "artefact": { "title": "amtool alert query", "text": "Alertname             Starts At  Summary\nErrorBudgetBurnFast   03:03      service=db  burn 400x\nErrorBudgetBurnFast   03:03      service=checkout (inhibited)\nErrorBudgetBurnFast   03:03      service=search (inhibited)\n... 8 more" }
+      },
+      {
+        "title": "Priya acknowledges",
+        "subtitle": "03:05: 2 minutes after the page",
+        "focus": ["paging", "primary", "secondary"],
+        "text": "Priya's phone rings. She acknowledges in the app 2 minutes later. The acknowledgement tells the paging service that someone has it, so it does not escalate to Tom.\n\nShe trusts the page because the pager has not cried wolf all week: three pages, all real. A pager that rings every night for nothing gets answered slowly, if at all.",
+        "facts": [["Paged", "03:03"], ["Acknowledged", "03:05"], ["Escalated", "no"]],
+        "callouts": { "primary": "acked in 2 min" },
+        "packets": [
+          { "path": ["primary", "paging"], "label": "ACK", "kind": "response", "info": "Priya has it: the paging service stops its escalation clock." }
+        ],
+        "artefact": { "title": "paging service, incident #8812", "text": "03:03 Triggered: ErrorBudgetBurnFast service=db\n03:03 Notified Priya (primary) by push and phone\n03:05 Acknowledged by Priya\n03:05 Escalation to Tom (secondary) cancelled" }
+      },
+      {
+        "title": "The runbook says what to do",
+        "subtitle": "03:05 to 03:13: fail over to the replica",
+        "focus": ["primary", "db", "app"],
+        "text": "The page links to the runbook for this alert. It says what the alert means, how to confirm it, and the first steps: check the replica's lag, promote it, point the app at it.\n\nPriya has never failed this database over before. She follows the steps someone wrote in daylight, and the replica is the new primary 8 minutes after she acknowledged. Working it out alone would have taken about 25.",
+        "facts": [["Runbook", "db-down"], ["Time to fix", "8 min"], ["Without a runbook", "about 25 min"]],
+        "callouts": { "db": "replica promoted at 03:13" },
+        "packets": [
+          { "path": ["app", "db"], "label": "connect new primary", "kind": "request", "info": "The app reconnects to the promoted replica." },
+          { "path": ["users", "app", "db"], "label": "GET /checkout", "kind": "request", "info": "Requests succeed again." }
+        ],
+        "artefact": { "title": "runbooks/db-down.md", "text": "1. Confirm: pg_isready -h db-primary (expect: no response)\n2. Check replica lag: SELECT now() - pg_last_xact_replay_timestamp();\n3. Fence the old primary, then promote: pg_ctl promote -D $PGDATA\n4. Point the app at db-replica: update the DB_HOST secret, restart\n5. Post in #incidents: what failed, what you did" }
+      },
+      {
+        "title": "Resolved, and a ticket for the morning",
+        "subtitle": "03:13: errors back to 0.02%",
+        "text": "Errors fall back to 0.02% and the alerts resolve; the paging service closes the incident. The outage lasted 13 minutes. At 40% failing, that is about 12% of the month's error budget.\n\nThe follow-up is not a page: a ticket to rebuild a replica and write the postmortem (see Incidents and postmortems). Priya goes back to sleep.",
+        "facts": [["Outage", "13 minutes"], ["Pages", "1"], ["Follow-up", "a ticket, in working hours"]],
+        "callouts": { "tickets": "OPS-4123: rebuild replica" },
+        "packets": [
+          { "path": ["prometheus", "alertmanager"], "label": "resolved", "kind": "response", "info": "The rules are no longer true: the alerts resolve." },
+          { "path": ["alertmanager", "tickets"], "label": "OPS-4123", "kind": "internal", "info": "The rest of the work waits for the morning." }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "unanswered-page",
+    "title": "The page nobody answered",
+    "summary": "The only person on call has a flat phone battery. The outage runs for 40 minutes before anyone looks, and the team adds an escalation policy.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Before this night, the shop's on-call was one person, and the paging service rang only them. There was no secondary and no escalation: if the page was missed, it stayed missed.\n\nOn Saturday at 02:10 the app's search starts failing 30% of requests. The alert works and the page is sent on time. You follow why it still takes 40 minutes for anyone to act, and what the team changes on Monday.",
+      "facts": [
+        ["On call", "Sam, alone"],
+        ["Escalation", "none configured"],
+        ["Problem", "30% of search requests failing"],
+        ["Time to acknowledge", "38 min"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The alert fires on time",
+        "subtitle": "02:13: 3 minutes after search starts failing",
+        "show": ["users", "app", "db", "prometheus", "alertmanager", "paging", "primary", "secondary", "tickets"],
+        "focus": ["users", "app", "prometheus", "alertmanager"],
+        "text": "A bad query plan makes search time out: 30% of search requests fail. The burn rate rule notices within 3 minutes and fires.\n\nEverything up to here worked. Detection is only the first step: an alert is worth nothing until a person acts on it.",
+        "facts": [["Started", "02:10"], ["Alert fired", "02:13"], ["Requests failing", "30% of search"]],
+        "callouts": { "prometheus": "fired after 3 min" },
+        "packets": [
+          { "path": ["users", "app", "db"], "label": "GET /search", "kind": "error", "drop": true, "info": "The query times out: a 504 for the shopper." },
+          { "path": ["prometheus", "alertmanager"], "label": "SearchErrors", "kind": "error", "info": "The rule fires and Alertmanager receives the alert." }
+        ],
+        "artefact": { "title": "prometheus log", "text": "02:13:00 level=info component=rules alert=ErrorBudgetBurnFast\n  service=search state=firing burn=300" }
+      },
+      {
+        "title": "The page goes to one phone",
+        "subtitle": "02:13: Sam's phone, battery flat",
+        "focus": ["alertmanager", "paging", "primary"],
+        "text": "Alertmanager sends the page to the paging service, which rings Sam, the only person on the schedule. Sam's phone died at midnight.\n\nThe paging service is waiting for an acknowledgement. With no escalation policy it has nobody else to try, so it keeps ringing a phone that is off, every few minutes, as configured.",
+        "facts": [["Notified", "Sam (primary)"], ["Delivered", "no: phone off"], ["Next in line", "nobody"]],
+        "callouts": { "primary": "phone off, no ACK" },
+        "badges": { "secondary": "not on the policy" },
+        "packets": [
+          { "path": ["alertmanager", "paging", "primary"], "label": "PAGE", "kind": "error", "drop": true, "info": "The call never connects." }
+        ],
+        "artefact": { "title": "paging service, incident #9104", "text": "02:13 Triggered: ErrorBudgetBurnFast service=search\n02:13 Notified Sam by push: not delivered\n02:18 Notified Sam by phone: no answer\n02:23 Notified Sam by phone: no answer" }
+      },
+      {
+        "title": "Shoppers keep failing",
+        "subtitle": "02:13 to 02:51: 38 minutes of nothing",
+        "text": "For 38 minutes, almost one search in three fails. Customers on the status page ask what is wrong. Search's error budget burns at 300: this one night spends about a third of its month's budget.\n\nNobody in the company knows except the monitoring, and the monitoring has no one else to tell.",
+        "facts": [["Burn rate", "300"], ["Budget spent tonight", "about a third of the month's"], ["People aware", "none"]],
+        "callouts": { "users": "1 search in 3 fails" },
+        "packets": [
+          { "path": ["users", "app", "db"], "label": "GET /search", "kind": "error", "drop": true, "info": "Still failing, every minute." },
+          { "path": ["paging", "primary"], "label": "PAGE again", "kind": "error", "drop": true, "info": "The paging service tries Sam again." }
+        ]
+      },
+      {
+        "title": "Sam wakes and acknowledges",
+        "subtitle": "02:51: 38 minutes after the page",
+        "focus": ["primary", "paging", "app"],
+        "text": "Sam wakes, charges the phone, sees the pages and acknowledges at 02:51. The runbook for search errors says to roll back the latest index change, which takes 6 minutes. Search recovers at 02:57.\n\nThe outage lasted 47 minutes. 3 were detection, 38 were waiting for a human, 6 were the fix.",
+        "facts": [["Detect", "3 min"], ["Wait for a human", "38 min"], ["Fix", "6 min"]],
+        "callouts": { "primary": "acked after 38 min" },
+        "packets": [
+          { "path": ["primary", "paging"], "label": "ACK", "kind": "response", "info": "At last someone has it." }
+        ],
+        "artefact": { "title": "paging service, incident #9104", "text": "02:51 Acknowledged by Sam\n02:57 Resolved: ErrorBudgetBurnFast service=search\nTime to acknowledge: 38 min" }
+      },
+      {
+        "title": "Monday: a secondary and an escalation",
+        "subtitle": "No single phone stands between an alert and a person",
+        "focus": ["paging", "primary", "secondary"],
+        "text": "The team adds a secondary to every week of the rotation and an escalation policy: if the primary does not acknowledge in 5 minutes, page the secondary; 5 minutes after that, the engineering manager.\n\nThey also make sure nobody is on call alone more than one week in four, and that the paging service gets phone numbers and push, so one dead channel is not the end.",
+        "facts": [["Escalate after", "5 min"], ["Then", "secondary, then manager"], ["Rotation", "weekly, 4 people"]],
+        "callouts": { "secondary": "paged after 5 min" },
+        "packets": [
+          { "path": ["paging", "secondary"], "label": "escalated PAGE", "kind": "error", "info": "The next person is rung when the first does not answer." },
+          { "path": ["secondary", "paging"], "label": "ACK", "kind": "response", "info": "Acknowledged 2 minutes later." }
+        ],
+        "artefact": { "title": "escalation-policy.yaml", "text": "escalation_policy: shop-on-call\nrules:\n  - notify: primary\n    escalate_after: 5m\n  - notify: secondary\n    escalate_after: 5m\n  - notify: engineering-manager" }
+      },
+      {
+        "title": "The same night, replayed",
+        "subtitle": "Acknowledged after 7 minutes, not 38",
+        "text": "With the new policy, the same flat battery costs 5 minutes: the secondary is paged at 02:18, acknowledges at 02:20, and runs the same 6-minute rollback. Search is back at 02:26.\n\nThe outage drops from 47 minutes to 16. Nothing about the alert changed: only who it reaches when the first person cannot answer.",
+        "facts": [["Outage before", "47 min"], ["Outage after", "16 min"], ["Alert rules changed", "none"]],
+        "callouts": { "app": "search back at 02:26" },
+        "packets": [
+          { "path": ["users", "app", "db"], "label": "GET /search", "kind": "request", "info": "Search answers again, half an hour sooner." }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "noisy-pager",
+    "title": "Cutting the noise without going blind",
+    "summary": "The on-call is paged about 30 times a week and acts on 3. The team demotes cause alerts, adds durations and burn rates, and weighs what each change costs.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Over a year the shop added an alert after every incident: CPU, memory, pod restarts, disk, a 1% error threshold checked every minute. Each made sense alone. Together they page about 30 times a week, and the on-call acts on 3.\n\nThe team decides to cut the noise. Every change removes pages, and every change could also hide or delay a real problem. You follow each change and what it costs.",
+      "facts": [
+        ["Pages a week", "about 30"],
+        ["Pages acted on", "3 (10%)"],
+        ["Median time to acknowledge", "12 min, and rising"],
+        ["Goal", "most pages lead to action"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Count first: what did each page lead to?",
+        "subtitle": "A month of pages, sorted by what the on-call did",
+        "show": ["users", "app", "db", "prometheus", "alertmanager", "paging", "primary", "secondary", "tickets"],
+        "text": "The team exports a month of pages and marks each one: acted on, or nothing to do. 118 pages, 12 acted on. DBHighCPU from the nightly batch job alone is 30. The 1% error check flapping on short blips is 40.\n\nThe pager has been teaching the on-call that a page usually means nothing. That is why acknowledgements have slowed to 12 minutes.",
+        "facts": [["Pages in a month", "118"], ["Acted on", "12"], ["Biggest sources", "DBHighCPU 30, flapping 40"]],
+        "callouts": { "primary": "acted on 10% of pages" },
+        "packets": [
+          { "path": ["alertmanager", "paging", "primary"], "label": "DBHighCPU", "kind": "error", "info": "The batch job's CPU alert, again." },
+          { "path": ["primary", "paging"], "label": "ACK, ignored", "kind": "response", "info": "Acknowledged without looking." }
+        ],
+        "artefact": { "title": "pages by alert, last 30 days", "text": "alert                   pages  acted on\nCheckoutErrors (1% now)    40         4\nDBHighCPU                  30         0\nPodRestarts                24         1\nDiskUsage80                12         0\nother                      12         7" }
+      },
+      {
+        "title": "Causes become tickets or dashboards",
+        "subtitle": "CPU and restarts stop paging",
+        "focus": ["prometheus", "alertmanager", "tickets", "primary"],
+        "text": "DBHighCPU and PodRestarts are causes: they hurt nobody on their own. The team removes PodRestarts, keeps CPU on a dashboard, and sets DiskUsage to severity ticket with a prediction: page nobody, but open a ticket when the disk will be full within 10 days.\n\nThe cost: if high CPU ever does slow queries, nobody is paged for the CPU. They are paged for the slow queries, which is what matters, and the dashboard shows the CPU when they look.",
+        "facts": [["Pages removed", "66 a month"], ["Now tickets", "disk, slow burns"], ["Still caught", "anything users feel"]],
+        "callouts": { "tickets": "DiskWillFill: ticket" },
+        "packets": [
+          { "path": ["prometheus", "alertmanager", "tickets"], "label": "DiskWillFill", "kind": "internal", "info": "Severity ticket: fixed this week, in working hours." }
+        ],
+        "artefact": { "title": "/etc/prometheus/rules/shop.yml", "text": "- alert: DiskWillFill\n  expr: predict_linear(node_filesystem_avail_bytes[6h], 10*86400) < 0\n  labels: { severity: ticket }" }
+      },
+      {
+        "title": "A duration stops the flapping",
+        "subtitle": "for: 5m on the error check",
+        "focus": ["prometheus", "app"],
+        "text": "The 1% error check pages on every 3-minute blip, often twice. Adding for: 5m means the error rate must stay over 1% for 5 minutes in a row before it fires.\n\nThe cost: a real outage now pages 5 minutes later. At 40% failing, that is 5 more minutes of errors before anyone is woken. The team accepts it for now, and looks for something better.",
+        "facts": [["Pages removed", "about 36 a month"], ["Detection of a real outage", "5 minutes later"], ["Blips paged", "none"]],
+        "callouts": { "prometheus": "pending until 5 min" },
+        "packets": [
+          { "path": ["prometheus", "app"], "label": "still over 1%?", "kind": "internal", "info": "The alert waits, pending, and checks again each minute." }
+        ],
+        "artefact": { "title": "/etc/prometheus/rules/shop.yml", "text": "- alert: CheckoutErrors\n  expr: job:errors:ratio_rate1m > 0.01\n  for: 5m\n  labels: { severity: page }" }
+      },
+      {
+        "title": "Burn rates: fast and quiet",
+        "subtitle": "Page at 14.4 over 1 h and 5 min; ticket for slow burns",
+        "focus": ["prometheus", "alertmanager", "paging", "tickets"],
+        "text": "A burn rate alert does better than a fixed duration. A full outage at 40% burns at 400, so the last hour crosses 14.4 within 3 minutes: faster than for: 5m. A blip of a few minutes barely moves the hour, so it does not page. A slow leak of 0.5%, which never crossed 1%, now opens a ticket.\n\nThe cost is understanding: burn rates need an SLO and take a page to explain. The SLOs topic has the details.",
+        "facts": [["Outage detected", "about 3 min"], ["Blips paged", "none"], ["Slow leaks", "now a ticket"]],
+        "callouts": { "prometheus": "page at 14.4, ticket at 2" },
+        "packets": [
+          { "path": ["prometheus", "alertmanager", "tickets"], "label": "ErrorBudgetBurn", "kind": "internal", "info": "The 0.5% leak, caught for the first time, as a ticket." },
+          { "path": ["prometheus", "alertmanager", "paging", "primary"], "label": "ErrorBudgetBurnFast", "kind": "error", "info": "Reserved for when users are hurting now." }
+        ],
+        "artefact": { "title": "promtool query instant", "text": "job:errors:ratio_rate1h / 0.001\n{job=\"shop\"}  0.2    # a normal night\n{job=\"shop\"}  20.2   # 3 min into an outage: page" }
+      },
+      {
+        "title": "A month later",
+        "subtitle": "Fewer pages, faster answers",
+        "text": "The next month brings 14 pages, and 11 needed action. Acknowledgements are back to 2 minutes, because the on-call believes the pager again. One slow leak was caught as a ticket and fixed on a Tuesday afternoon.\n\nThe team keeps the count running: any alert that pages twice for nothing gets fixed, demoted to a ticket, or deleted.",
+        "facts": [["Pages a month", "118 to 14"], ["Acted on", "10% to 79%"], ["Time to acknowledge", "12 min to 2 min"]],
+        "callouts": { "primary": "11 of 14 pages acted on" },
+        "packets": [
+          { "path": ["alertmanager", "paging", "primary"], "label": "PAGE", "kind": "error", "info": "Rare, and almost always real." },
+          { "path": ["primary", "paging"], "label": "ACK", "kind": "response", "info": "Answered in 2 minutes." }
+        ],
+        "artefact": { "title": "pages by alert, next 30 days", "text": "alert                   pages  acted on\nErrorBudgetBurnFast        9         9\nSyntheticCheckout          3         2\nother                      2         0" }
+      }
+    ]
+  }
+]

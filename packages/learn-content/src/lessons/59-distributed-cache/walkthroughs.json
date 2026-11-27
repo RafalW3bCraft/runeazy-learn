@@ -1,0 +1,1126 @@
+[
+  {
+    "id": "one-read",
+    "title": "One read, four nodes",
+    "level": "associate",
+    "kind": "normal",
+    "summary": "Follow a read for product 42 from the shopper to the one cache node that holds it, then a miss on another node, and see why one node is busier than the rest.",
+    "overview": {
+      "text": "The shop's product cache is four Redis nodes, 10.0.4.11 to 10.0.4.14, each with maxmemory 8gb. The app servers read every product page through them with cache-aside, and the client library in the app decides which node holds each key.\n\nNothing goes wrong in this example. The point is to see who picks the node, how, and what that means for the database and for the busiest node.",
+      "facts": [
+        [
+          "Traffic",
+          "40,000 product reads a second"
+        ],
+        [
+          "Cache",
+          "4 Redis nodes, 8 GB each"
+        ],
+        [
+          "Placement",
+          "consistent hashing in the app"
+        ],
+        [
+          "Database",
+          "PostgreSQL, about 5,000 reads a second"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A shopper opens product 42",
+        "subtitle": "The app must find the one node that holds product:42",
+        "show": [
+          "client",
+          "app",
+          "c1",
+          "c2",
+          "c3",
+          "c4",
+          "db"
+        ],
+        "focus": [
+          "client",
+          "app"
+        ],
+        "text": "A shopper opens the page for product 42, a blue mug. The app server reads `product:42` from the cache first, as with any cache-aside read (see Caching).\n\nThe difference here is that there are four caches, and only one of them holds `product:42`. The app does not ask each node in turn: that would be four round trips for every read. It works out the right node itself, from the key alone, with the list of nodes in its config.",
+        "facts": [
+          [
+            "Key",
+            "product:42"
+          ],
+          [
+            "Nodes in the config",
+            "4"
+          ],
+          [
+            "Round trips per read",
+            "1"
+          ]
+        ],
+        "callouts": {
+          "app": "which of the four holds product:42?"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "A shopper opens the page for product 42."
+          }
+        ],
+        "artefact": {
+          "title": "/srv/shop/cache.js",
+          "text": "export const cache = new HashRing([\n  '10.0.4.11:6379', '10.0.4.12:6379',\n  '10.0.4.13:6379', '10.0.4.14:6379',\n], { distribution: 'ketama', timeoutMs: 100, ejectAfterMs: 2000 })"
+        }
+      },
+      {
+        "title": "The hash of the key picks node 2",
+        "subtitle": "Each node has many points on a ring; the key goes to the next one",
+        "focus": [
+          "app",
+          "c1",
+          "c2",
+          "c3",
+          "c4"
+        ],
+        "text": "The client library hashes each node's address 100 times and places those points on a ring of numbers. It hashes the key the same way, and walks clockwise to the first node point it meets. For `product:42` that point belongs to node 2, 10.0.4.12.\n\nEvery app server has the same node list and the same hash function, so every app server sends `product:42` to node 2. No node is asked, and the nodes know nothing about one another. This is consistent hashing, as in Sharding, used for a cache.",
+        "facts": [
+          [
+            "Points per node",
+            "100"
+          ],
+          [
+            "hash(product:42)",
+            "lands between two node 2 points"
+          ],
+          [
+            "Owner",
+            "node 2, 10.0.4.12"
+          ]
+        ],
+        "callouts": {
+          "c2": "owns product:42"
+        },
+        "artefact": {
+          "title": "what the client does",
+          "text": "h = hash('product:42')            // 2,893,077,341\npoint = ring.firstAtOrAfter(h)    // 2,901,442,018\npoint.node                        // 10.0.4.12:6379"
+        }
+      },
+      {
+        "title": "Node 2 answers: a hit",
+        "subtitle": "One round trip, well under a millisecond",
+        "focus": [
+          "app",
+          "c2"
+        ],
+        "text": "The app sends `GET product:42` straight to node 2. Node 2 holds it, because it has been read many times today, and answers at once. The shopper gets the page without the database being asked.\n\nThe other three nodes were not involved at all. That is what lets the cache grow: four nodes can hold four times the keys and take four times the reads of one, as long as each read goes to exactly one node.",
+        "facts": [
+          [
+            "Node",
+            "10.0.4.12"
+          ],
+          [
+            "Answer",
+            "hit"
+          ],
+          [
+            "Database asked",
+            "no"
+          ]
+        ],
+        "callouts": {
+          "c2": "hit: the mug, 10 pounds"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c2"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "The app goes straight to node 2."
+          },
+          {
+            "path": [
+              "c2",
+              "app"
+            ],
+            "label": "hit",
+            "kind": "response",
+            "info": "Node 2 has it and answers."
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "The page goes back to the shopper."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h cache-2 MONITOR",
+          "text": "1763467203.112504 [0 10.0.1.21:51844] \"GET\" \"product:42\""
+        }
+      },
+      {
+        "title": "Another key, another node: a miss",
+        "subtitle": "product:7 hashes to node 4, which does not have it yet",
+        "focus": [
+          "app",
+          "c4",
+          "db"
+        ],
+        "text": "A moment later someone opens product 7, which few people look at. Its key hashes to node 4. Node 4 does not hold it: it was evicted to make room an hour ago. So it is a miss.\n\nThe app reads product 7 from PostgreSQL and writes it into node 4, the node the key hashes to, so the next reader finds it there. A miss is filled on the key's own node, never on whichever node happened to be asked.",
+        "facts": [
+          [
+            "Owner",
+            "node 4, 10.0.4.14"
+          ],
+          [
+            "Answer",
+            "miss, then filled"
+          ],
+          [
+            "Database reads",
+            "about 5,000 a second in all"
+          ]
+        ],
+        "callouts": {
+          "c4": "miss: product:7 was evicted"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c4"
+            ],
+            "label": "GET product:7",
+            "kind": "request",
+            "info": "product:7 hashes to node 4."
+          },
+          {
+            "path": [
+              "c4",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "error",
+            "info": "Node 4 does not have it: a miss."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT product 7",
+            "kind": "retry",
+            "info": "The app reads it from the database."
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "The database answers."
+          },
+          {
+            "path": [
+              "app",
+              "c4"
+            ],
+            "label": "SET product:7 EX 3600",
+            "kind": "internal",
+            "info": "The app fills node 4, the key's own node."
+          }
+        ],
+        "artefact": {
+          "title": "app log",
+          "text": "cache miss product:7 node=10.0.4.14 db=4.1ms filled ttl=3600"
+        }
+      },
+      {
+        "title": "Equal keys, unequal reads",
+        "subtitle": "Node 3 holds the bestsellers and is the busiest",
+        "focus": [
+          "c1",
+          "c2",
+          "c3",
+          "c4"
+        ],
+        "text": "Each node holds about a quarter of the keys, but not a quarter of the reads. The shop's bestsellers happen to hash to node 3, so node 3 serves about 16,000 reads a second while node 2 serves about 7,000.\n\nThat is normal, and fine while node 3 has room to spare. But one key cannot be split over nodes: if one product went viral, all its reads would land on one node. Teams then keep a copy of such keys in the app's own memory (see Multi-level caching) or read them from replicas.",
+        "facts": [
+          [
+            "Node 3",
+            "about 16,000 reads a second"
+          ],
+          [
+            "Node 2",
+            "about 7,000 reads a second"
+          ],
+          [
+            "Hottest key",
+            "product:1, on node 3"
+          ]
+        ],
+        "callouts": {
+          "c3": "bestsellers live here"
+        },
+        "badges": {
+          "c1": "8k reads/s",
+          "c2": "7k reads/s",
+          "c3": "16k reads/s",
+          "c4": "9k reads/s"
+        },
+        "artefact": {
+          "title": "redis-cli -h cache-3 INFO stats",
+          "text": "instantaneous_ops_per_sec:16112\nkeyspace_hits:1183420511\nkeyspace_misses:152940877\nevicted_keys:880214"
+        }
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Four nodes, one database that sees about one read in eight",
+        "text": "Put together: 40,000 reads a second go out over four nodes, about 87% of them are hits, and the database sees about 5,000 a second, a quarter of what it can comfortably take.\n\nThe cost of splitting the cache is that every app server must agree on the node list. Change the list carelessly, by adding a node or losing one, and keys land on nodes that do not have them. The next two examples show both.",
+        "facts": [
+          [
+            "Hit rate",
+            "about 87%"
+          ],
+          [
+            "Database reads",
+            "about 5,000 a second"
+          ],
+          [
+            "Database headroom",
+            "comfortable up to about 20,000"
+          ]
+        ],
+        "callouts": {
+          "db": "one read in eight lands here"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Reads keep coming."
+          },
+          {
+            "path": [
+              "app",
+              "c2"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "Each one goes to its own node."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h cache-1 INFO keyspace",
+          "text": "# Keyspace\ndb0:keys=2814005,expires=2814005,avg_ttl=2210452"
+        }
+      }
+    ]
+  },
+  {
+    "id": "node-dies",
+    "title": "Node 3 dies at the busiest hour",
+    "level": "professional",
+    "kind": "failure",
+    "summary": "Cache node 3, the one holding the bestsellers, crashes at 20:00. Follow the timeouts, the flood on the database, the cold neighbours, the cold replacement, and how a replica would have avoided most of it.",
+    "overview": {
+      "text": "At 20:00 on a weekday, the shop's busiest hour, the machine running cache node 3 loses power. There are no replicas: the team thought a cache needs none, because it only holds copies.\n\nThey are right that no data is lost. What they lose is the hit rate for a quarter of the keys, the busiest quarter, and the database takes those reads instead. You follow it minute by minute.",
+      "facts": [
+        [
+          "Time",
+          "20:00, peak traffic"
+        ],
+        [
+          "Failed node",
+          "cache node 3, 10.0.4.13"
+        ],
+        [
+          "Replicas",
+          "none"
+        ],
+        [
+          "Database",
+          "comfortable up to about 20,000 reads a second"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "20:00: everything is warm",
+        "subtitle": "87% hits, the database at a quarter of its comfort",
+        "show": [
+          "client",
+          "app",
+          "c1",
+          "c2",
+          "c3",
+          "c4",
+          "db"
+        ],
+        "text": "Just before the failure the cache is warm. 40,000 reads a second go out over four nodes, node 3 takes the most because it holds the bestsellers, and the database sees about 5,000 reads a second.\n\nEach node knows only its own keys. Node 3's keys are on node 3 and nowhere else: there is no other copy in any cache.",
+        "facts": [
+          [
+            "Hit rate",
+            "87%"
+          ],
+          [
+            "Node 3",
+            "about 16,000 reads a second"
+          ],
+          [
+            "Database",
+            "about 5,000 reads a second"
+          ]
+        ],
+        "callouts": {
+          "c3": "the only copy of the bestsellers"
+        },
+        "badges": {
+          "c3": "16k reads/s",
+          "db": "5k reads/s"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c3"
+            ],
+            "label": "GET product:1",
+            "kind": "request",
+            "info": "The bestseller is read from node 3."
+          },
+          {
+            "path": [
+              "c3",
+              "app"
+            ],
+            "label": "hit",
+            "kind": "response",
+            "info": "A hit, as it has been all day."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h cache-3 INFO memory",
+          "text": "used_memory_human:7.91G\nmaxmemory_human:8.00G\nmaxmemory_policy:allkeys-lru"
+        }
+      },
+      {
+        "title": "20:00:01: node 3 stops answering",
+        "subtitle": "Every read for its keys waits 100 ms and times out",
+        "down": [
+          "c3"
+        ],
+        "focus": [
+          "app",
+          "c3"
+        ],
+        "text": "The machine goes dark. The app does not know yet: it keeps sending node 3's keys to node 3, and each read waits for the 100 ms timeout before giving up.\n\nA timeout is worse than a quick error. Each one holds an app worker for 100 ms, and with 16,000 reads a second for node 3 that adds up fast. This is why the client timeout for a cache is kept short.",
+        "facts": [
+          [
+            "Timeout",
+            "100 ms"
+          ],
+          [
+            "Reads hitting it",
+            "about 16,000 a second"
+          ],
+          [
+            "Data lost",
+            "none: the cache held copies"
+          ]
+        ],
+        "callouts": {
+          "c3": "no answer: 100 ms timeouts"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c3"
+            ],
+            "label": "GET product:1",
+            "kind": "error",
+            "info": "The read waits 100 ms and times out.",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "app log",
+          "text": "20:00:01.204 cache ETIMEDOUT 10.0.4.13:6379 GET product:1 after 100ms\n20:00:01.209 cache ETIMEDOUT 10.0.4.13:6379 GET product:88 after 100ms\n20:00:01.231 cache ETIMEDOUT 10.0.4.13:6379 GET product:3 after 100ms"
+        }
+      },
+      {
+        "title": "The database takes node 3's slice",
+        "subtitle": "From about 5,000 to about 20,000 reads a second",
+        "focus": [
+          "app",
+          "db"
+        ],
+        "text": "Each timed-out read falls back to the database, as cache-aside says it should. Node 3's whole slice of the traffic now lands on PostgreSQL at once.\n\nThis is what a lost cache node really costs: not data but load. The database goes from about 5,000 reads a second to about 20,000, its comfortable limit, and pages for the bestsellers slow down. Had two nodes failed, it would be well past it.",
+        "facts": [
+          [
+            "Database reads",
+            "about 5,000 to about 20,000 a second"
+          ],
+          [
+            "Database load",
+            "about 25% to about 100%"
+          ],
+          [
+            "Page time",
+            "up for the bestsellers"
+          ]
+        ],
+        "callouts": {
+          "db": "takes every read node 3 used to answer"
+        },
+        "badges": {
+          "db": "20k reads/s"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT product 1",
+            "kind": "retry",
+            "info": "The app falls back to the database."
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "It answers, more slowly as the load climbs."
+          }
+        ],
+        "artefact": {
+          "title": "psql: SELECT numbackends, xact_commit FROM pg_stat_database",
+          "text": " numbackends | xact_commit\n-------------+-------------\n         184 |  9318840112"
+        }
+      },
+      {
+        "title": "20:00:03: node 3 ejected, neighbours cold",
+        "subtitle": "Its keys rehash to the other three, which do not have them",
+        "focus": [
+          "app",
+          "c2",
+          "c4",
+          "db"
+        ],
+        "text": "After 2 seconds of timeouts the client library marks node 3 dead and takes it off the ring. The timeouts stop: node 3's keys now hash to the next points on the ring, which belong to nodes 1, 2 and 4.\n\nThose nodes have never held these keys, so every first read is still a miss and a database read. Only as each key is filled does its node start answering it. The popular keys come back within seconds; the long tail takes longer, and three nodes hold less than four did.",
+        "facts": [
+          [
+            "Ejected after",
+            "2 s of failures"
+          ],
+          [
+            "Nodes left",
+            "3"
+          ],
+          [
+            "Memory left",
+            "24 GB of 32 GB"
+          ]
+        ],
+        "callouts": {
+          "c4": "now owns some of node 3's keys, empty"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c4"
+            ],
+            "label": "GET product:1",
+            "kind": "request",
+            "info": "product:1 now hashes to node 4."
+          },
+          {
+            "path": [
+              "c4",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "error",
+            "info": "Node 4 has never held it: a miss."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT product 1",
+            "kind": "retry",
+            "info": "One more database read."
+          },
+          {
+            "path": [
+              "app",
+              "c4"
+            ],
+            "label": "SET product:1",
+            "kind": "internal",
+            "info": "Filled: the next read is a hit."
+          }
+        ],
+        "artefact": {
+          "title": "app log",
+          "text": "20:00:03.210 cache 10.0.4.13:6379 marked dead after 2000ms: removed\n20:00:03.210 cache ring rebuilt: 3 nodes, 300 points"
+        }
+      },
+      {
+        "title": "20:12: a replacement, cold",
+        "subtitle": "Node 3 is back, empty, and its keys come home to it",
+        "show": [],
+        "focus": [
+          "app",
+          "c3",
+          "db"
+        ],
+        "text": "The on-call engineer starts a replacement at the same address. The client sees it answer and puts it back on the ring, so its old keys hash to it again.\n\nIt is empty: a cache has nothing on disk to load. So the bestsellers miss a second time, and the database gets a second wave, smaller than the first because the keys are only missing in one place now. Some teams warm a new node first, by copying keys or replaying reads, before it takes traffic.",
+        "facts": [
+          [
+            "Downtime",
+            "12 minutes"
+          ],
+          [
+            "Replacement",
+            "same address, empty"
+          ],
+          [
+            "Second wave",
+            "every key it owns misses once"
+          ]
+        ],
+        "callouts": {
+          "c3": "back, but empty: every read a miss"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c3"
+            ],
+            "label": "GET product:1",
+            "kind": "request",
+            "info": "product:1 hashes to node 3 again."
+          },
+          {
+            "path": [
+              "c3",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "error",
+            "info": "The new node is empty: another miss."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT product 1",
+            "kind": "retry",
+            "info": "The database takes the second wave."
+          }
+        ],
+        "artefact": {
+          "title": "cache-3 redis log",
+          "text": "1:M 18 Nov 2026 20:12:40.118 * Server initialized\n1:M 18 Nov 2026 20:12:40.119 * Ready to accept connections tcp"
+        }
+      },
+      {
+        "title": "With a replica: a short blip",
+        "subtitle": "Replica 3 has the same keys and is promoted in seconds",
+        "show": [
+          "r3"
+        ],
+        "focus": [
+          "c3",
+          "r3",
+          "app"
+        ],
+        "down": [
+          "c3"
+        ],
+        "text": "Now the same failure with a replica for each node. Replica 3, 10.0.4.23, has copied every write node 3 took, so it holds the same keys.\n\nWhen node 3 stops answering, the others agree it has failed after the node timeout, here 3 seconds, and replica 3 is promoted. The client follows, and the bestsellers are hits again. The database sees 3 seconds of extra reads, not 12 minutes. The cost is twice the memory, for a cache that only holds copies.",
+        "facts": [
+          [
+            "Failover",
+            "about 3 s"
+          ],
+          [
+            "Keys lost",
+            "none: the replica had them"
+          ],
+          [
+            "Cost",
+            "twice the cache memory"
+          ]
+        ],
+        "callouts": {
+          "r3": "promoted: same keys, warm"
+        },
+        "packets": [
+          {
+            "path": [
+              "c3",
+              "r3"
+            ],
+            "label": "replication stream",
+            "kind": "internal",
+            "info": "Before the failure, every write is copied to replica 3."
+          },
+          {
+            "path": [
+              "app",
+              "r3"
+            ],
+            "label": "GET product:1",
+            "kind": "request",
+            "info": "After the promotion the client reads from replica 3."
+          },
+          {
+            "path": [
+              "r3",
+              "app"
+            ],
+            "label": "hit",
+            "kind": "response",
+            "info": "A hit: the database never notices."
+          }
+        ],
+        "artefact": {
+          "title": "replica 3 redis log",
+          "text": "1:S 18 Nov 2026 20:00:01.212 # Connection with primary lost.\n1:S 18 Nov 2026 20:00:04.390 # Failover election won.\n1:M 18 Nov 2026 20:00:04.391 # configEpoch set to 7 after successful failover"
+        }
+      },
+      {
+        "title": "What to take away",
+        "subtitle": "A lost cache node loses speed, and the database pays",
+        "text": "Nothing was lost, and the shop stayed up, because cache-aside always has the database to fall back on. But the database took four times its usual reads, twice: once when node 3 died and once when it came back empty.\n\nSize the database for the loss of your busiest cache node, keep cache timeouts short, and if the database cannot take that slice, give the cache replicas. With more, smaller nodes, each node's slice is smaller too.",
+        "facts": [
+          [
+            "Lost data",
+            "none"
+          ],
+          [
+            "Database peak",
+            "about 4 times normal"
+          ],
+          [
+            "Fixes",
+            "replicas, short timeouts, more nodes"
+          ]
+        ],
+        "callouts": {
+          "db": "size it for the busiest node's slice"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/1",
+            "kind": "request",
+            "info": "Reads go on as before."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT product 1",
+            "kind": "retry",
+            "info": "The database is the safety net."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "fifth-node",
+    "title": "Adding a fifth node before Black Friday",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "The cache is full and evicting before the sales. Add a fifth node three ways: hash % N, consistent hashing, and Redis Cluster, and compare what each costs the database.",
+    "overview": {
+      "text": "Two weeks before Black Friday the team sees the cache nodes at their 8 GB limit, evicting thousands of keys a second, and the hit rate slipping. They decide to add a fifth node, 10.0.4.15.\n\nHow many keys move to the new node decides how many reads miss at once. You see the same change three ways, and why the rule for placing keys matters more for a cache than the extra memory does.",
+      "facts": [
+        [
+          "Nodes",
+          "4, adding a fifth"
+        ],
+        [
+          "Memory",
+          "8 GB each, all full"
+        ],
+        [
+          "Traffic",
+          "40,000 reads a second"
+        ],
+        [
+          "New node",
+          "10.0.4.15, empty"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The nodes are full and evicting",
+        "subtitle": "Every node at maxmemory, dropping keys it will need again",
+        "show": [
+          "client",
+          "app",
+          "c1",
+          "c2",
+          "c3",
+          "c4",
+          "db"
+        ],
+        "focus": [
+          "c1",
+          "c2",
+          "c3",
+          "c4"
+        ],
+        "text": "New products for the sale have pushed every node to its 8 GB limit. With `allkeys-lru` each node drops its least recently used keys to make room, so products that are read now and then are gone before they are read again.\n\nThe hit rate has slipped from 87% to 80%, and the database is reading more. More memory would help, and adding a node adds 8 GB. But adding a node also changes where keys go.",
+        "facts": [
+          [
+            "Memory",
+            "8.00 of 8.00 GB on every node"
+          ],
+          [
+            "Evictions",
+            "thousands a second"
+          ],
+          [
+            "Hit rate",
+            "87% down to 80%"
+          ]
+        ],
+        "callouts": {
+          "c2": "full: evicting to make room"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c2"
+            ],
+            "label": "SET product:1001",
+            "kind": "internal",
+            "info": "A new sale product is filled into node 2."
+          },
+          {
+            "path": [
+              "c2",
+              "app"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Node 2 evicts an older key to fit it."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h cache-2 INFO stats | grep evicted",
+          "text": "evicted_keys:93120554"
+        }
+      },
+      {
+        "title": "hash % N: 80% of keys move",
+        "subtitle": "From % 4 to % 5, most keys hash to a different node",
+        "show": [
+          "c5"
+        ],
+        "focus": [
+          "app",
+          "c5",
+          "db"
+        ],
+        "text": "Suppose the app picked nodes with `hash(key) % 4`. Now it is `% 5`, and a key keeps its node only if both give the same answer: about one key in five. The other 80% now hash to a node that does not have them.\n\nFor a database that would mean copying data. For a cache it means misses: 80% of keys miss at once, the database takes most of the traffic, and the old copies sit unused until they are evicted. Done at peak, this alone could take the database down.",
+        "facts": [
+          [
+            "Keys moved",
+            "about 80%"
+          ],
+          [
+            "Hit rate",
+            "falls far below 70% at first"
+          ],
+          [
+            "Database",
+            "well past its limit for a while"
+          ]
+        ],
+        "callouts": {
+          "db": "most reads at once: a stampede"
+        },
+        "badges": {
+          "app": "80% of keys moved"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c5"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "product:42 was on node 2; % 5 sends it to node 5."
+          },
+          {
+            "path": [
+              "c5",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "error",
+            "info": "Node 5 is empty: a miss."
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT product 42",
+            "kind": "retry",
+            "info": "And so for most keys: the database takes the flood."
+          }
+        ],
+        "artefact": {
+          "title": "which keys keep their node",
+          "text": "hash % 4 == hash % 5 for about 1 key in 5\nmoved = 1 - 1/5 = 80% of keys, all misses"
+        }
+      },
+      {
+        "title": "Consistent hashing: about 20% move",
+        "subtitle": "Node 5 takes only the keys just before its points",
+        "focus": [
+          "app",
+          "c2",
+          "c5"
+        ],
+        "text": "With the ring, node 5's 100 points land between existing points, and it takes only the keys that now fall just before its points. That is about a fifth of all keys, taken a little from each of the other four. Every other key stays where it was, warm.\n\nSo a fifth of the keys miss once, the database sees a bump rather than a flood, and the extra 8 GB lets the hit rate climb above where it started. This is why cache clients such as ketama and Envoy's ring hash use consistent hashing.",
+        "facts": [
+          [
+            "Keys moved",
+            "about 20%"
+          ],
+          [
+            "Taken from",
+            "each of the 4 old nodes"
+          ],
+          [
+            "Hit rate",
+            "dips a little, then rises"
+          ]
+        ],
+        "callouts": {
+          "c5": "takes about a fifth of the keys"
+        },
+        "badges": {
+          "app": "20% of keys moved"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c2"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "product:42 still hashes to node 2."
+          },
+          {
+            "path": [
+              "c2",
+              "app"
+            ],
+            "label": "hit",
+            "kind": "response",
+            "info": "Still a hit: it never moved."
+          }
+        ],
+        "artefact": {
+          "title": "/srv/shop/cache.js",
+          "text": "export const cache = new HashRing([\n  '10.0.4.11:6379', '10.0.4.12:6379', '10.0.4.13:6379',\n  '10.0.4.14:6379', '10.0.4.15:6379',   // new\n], { distribution: 'ketama' })"
+        }
+      },
+      {
+        "title": "Redis Cluster: move slots, keys and all",
+        "subtitle": "add-node, then rebalance moves 3,276 slots to the new node",
+        "focus": [
+          "c1",
+          "c5"
+        ],
+        "text": "With Redis Cluster the nodes own hash slots, not ring points. The new node joins empty, then `rebalance` moves about a fifth of the 16,384 slots to it, a share from each node.\n\nFor each slot it moves, Redis copies the slot's keys across with MIGRATE before handing the slot over. So the keys arrive warm, and no read misses because of the move. The cost is the copying itself, which uses network and some CPU on the nodes while it runs.",
+        "facts": [
+          [
+            "Slots moved",
+            "3,276 of 16,384"
+          ],
+          [
+            "Keys",
+            "copied with their slots"
+          ],
+          [
+            "Misses caused",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "c5": "slots arrive with their keys"
+        },
+        "packets": [
+          {
+            "path": [
+              "c1",
+              "app",
+              "c5"
+            ],
+            "label": "MIGRATE slot 3277",
+            "kind": "internal",
+            "info": "The keys of each moving slot are copied to node 5."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli --cluster",
+          "text": "$ redis-cli --cluster add-node 10.0.4.15:6379 10.0.4.11:6379\n[OK] New node added correctly.\n$ redis-cli --cluster rebalance 10.0.4.11:6379 --cluster-use-empty-masters\n>>> Rebalancing across 5 nodes. Total weight = 5.00\nMoving 819 slots from 10.0.4.11:6379 to 10.0.4.15:6379"
+        }
+      },
+      {
+        "title": "ASK while moving, MOVED after",
+        "subtitle": "The client follows a redirect instead of missing",
+        "focus": [
+          "app",
+          "c1",
+          "c5"
+        ],
+        "text": "The client keeps a copy of the slot map, so for a while it still sends some keys to their old node. While a slot is migrating, the old node answers **ASK**: this key has already gone, try node 5 just this once. When the slot has moved for good, it answers **MOVED**, and the client reloads its whole slot map.\n\nEither way the read is a hit, one hop later. A burst of redirects during a rebalance is normal; a steady stream means a client is not updating its map.",
+        "facts": [
+          [
+            "ASK",
+            "slot moving: retry once on the new node"
+          ],
+          [
+            "MOVED",
+            "slot moved: reload the map"
+          ],
+          [
+            "Extra cost",
+            "one hop, for a few seconds"
+          ]
+        ],
+        "callouts": {
+          "c1": "MOVED 3933 10.0.4.15:6379"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "c1"
+            ],
+            "label": "GET product:12",
+            "kind": "request",
+            "info": "The client's old map still says node 1."
+          },
+          {
+            "path": [
+              "c1",
+              "app"
+            ],
+            "label": "MOVED",
+            "kind": "error",
+            "info": "The slot has moved: the client reloads its map."
+          },
+          {
+            "path": [
+              "app",
+              "c5"
+            ],
+            "label": "GET product:12",
+            "kind": "retry",
+            "info": "It asks node 5."
+          },
+          {
+            "path": [
+              "c5",
+              "app"
+            ],
+            "label": "hit",
+            "kind": "response",
+            "info": "A hit: the key came with its slot."
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -c -h cache-1 GET product:12",
+          "text": "-> Redirected to slot [3933] located at 10.0.4.15:6379\n\"{\\\"id\\\":12,\\\"name\\\":\\\"Green teapot\\\",\\\"price\\\":24}\""
+        }
+      },
+      {
+        "title": "Choosing how to grow",
+        "subtitle": "What each way of placing keys costs when the fleet changes",
+        "text": "Never use `hash % N` for a cache you will ever resize: the first change misses most of the cache at once. Consistent hashing in the client or a proxy costs only the new node's share in misses, and needs nothing from the cache nodes. Redis Cluster costs no misses at all, but needs a cluster-aware client and runs a migration.\n\nAll three get the extra memory. Grow before the peak, not during it, so even a bump lands on a quiet database.",
+        "facts": [
+          [
+            "hash % N",
+            "about 80% of keys miss"
+          ],
+          [
+            "Consistent hashing",
+            "about 20% miss once"
+          ],
+          [
+            "Redis Cluster",
+            "no misses, a few redirects"
+          ]
+        ],
+        "callouts": {
+          "db": "add nodes on a quiet day"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Black Friday traffic arrives."
+          },
+          {
+            "path": [
+              "app",
+              "c5"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "Five warm nodes take it."
+          }
+        ]
+      }
+    ]
+  }
+]

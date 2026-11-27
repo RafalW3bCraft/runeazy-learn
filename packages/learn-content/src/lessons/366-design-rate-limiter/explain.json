@@ -1,0 +1,707 @@
+[
+  {
+    "kind": "storyboard",
+    "title": "Every request asks the same counter",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "client",
+          "label": "API client",
+          "shape": "user",
+          "at": [
+            90,
+            200
+          ],
+          "small": [
+            50,
+            165
+          ],
+          "detail": "Key k-42."
+        },
+        {
+          "id": "envoy",
+          "label": "Regional Envoys",
+          "shape": "service",
+          "at": [
+            330,
+            200
+          ],
+          "small": [
+            165,
+            165
+          ],
+          "detail": "One per region."
+        },
+        {
+          "id": "ratelimit",
+          "label": "Ratelimit service",
+          "shape": "service",
+          "at": [
+            580,
+            90
+          ],
+          "small": [
+            290,
+            80
+          ],
+          "detail": "OK or OVER_LIMIT."
+        },
+        {
+          "id": "redis",
+          "label": "Redis",
+          "shape": "cache",
+          "at": [
+            770,
+            100
+          ],
+          "small": [
+            370,
+            80
+          ],
+          "detail": "Counter per window."
+        },
+        {
+          "id": "api",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            600,
+            320
+          ],
+          "small": [
+            300,
+            260
+          ],
+          "detail": "What the limit protects."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "A request at the edge",
+        "say": "k-42 calls GET /orders in 3 regions at once, 6 times each. Each regional Envoy gets its share.",
+        "moves": [
+          {
+            "from": "client",
+            "to": "envoy",
+            "label": "GET /orders"
+          }
+        ]
+      },
+      {
+        "title": "Ask the service",
+        "say": "Envoy sends the descriptor api_key=k-42 to the rate limit service, which increments the counter for this minute in Redis.",
+        "moves": [
+          {
+            "from": "envoy",
+            "to": "ratelimit",
+            "label": "ShouldRateLimit",
+            "tone": "work"
+          },
+          {
+            "from": "ratelimit",
+            "to": "redis",
+            "label": "INCRBY",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "The first five",
+        "say": "Counts 1 to 5 are within the limit: OK, and Envoy forwards the request to the API.",
+        "moves": [
+          {
+            "from": "envoy",
+            "to": "api",
+            "label": "allowed",
+            "tone": "ok"
+          }
+        ],
+        "states": {
+          "redis": {
+            "text": "count 5",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "The rest",
+        "say": "Counts 6 to 18 are OVER_LIMIT. Envoy answers 429 itself; the API never sees them.",
+        "moves": [
+          {
+            "from": "envoy",
+            "to": "client",
+            "label": "429",
+            "tone": "bad"
+          }
+        ],
+        "result": {
+          "label": "Reached the API",
+          "value": "5 of 18"
+        }
+      }
+    ],
+    "idea": "overview"
+  },
+  {
+    "kind": "storyboard",
+    "title": "A counter that expires with its minute",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "envoy",
+          "label": "Regional Envoys",
+          "shape": "service",
+          "at": [
+            330,
+            200
+          ],
+          "small": [
+            165,
+            165
+          ],
+          "detail": "One per region."
+        },
+        {
+          "id": "ratelimit",
+          "label": "Ratelimit service",
+          "shape": "service",
+          "at": [
+            580,
+            90
+          ],
+          "small": [
+            290,
+            80
+          ],
+          "detail": "OK or OVER_LIMIT."
+        },
+        {
+          "id": "redis",
+          "label": "Redis",
+          "shape": "cache",
+          "at": [
+            770,
+            100
+          ],
+          "small": [
+            370,
+            80
+          ],
+          "detail": "Counter per window."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Descriptors",
+        "say": "Envoy’s route config says which request facts to send: here the x-api-key header as the descriptor api_key.",
+        "moves": [
+          {
+            "from": "envoy",
+            "to": "ratelimit",
+            "label": "api_key=k-42",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "Window key",
+        "say": "The service builds a Redis key from the domain, the descriptor and the start of the current minute, so 10:01 and 10:02 are different counters.",
+        "states": {
+          "ratelimit": {
+            "text": "key ..._10:01",
+            "tone": "now"
+          }
+        }
+      },
+      {
+        "title": "Increment and expire",
+        "say": "INCRBY adds the hit and EXPIRE makes the key vanish after the window, in one pipeline. No clean-up job is needed.",
+        "moves": [
+          {
+            "from": "ratelimit",
+            "to": "redis",
+            "label": "INCRBY, EXPIRE",
+            "tone": "work"
+          },
+          {
+            "from": "redis",
+            "to": "ratelimit",
+            "label": "6",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "Compare",
+        "say": "6 is above 5: OVER_LIMIT. A fixed window can admit up to twice the limit across a window boundary, which most APIs accept.",
+        "states": {
+          "ratelimit": {
+            "text": "OVER_LIMIT",
+            "tone": "bad"
+          }
+        },
+        "result": {
+          "label": "Window",
+          "value": "1 minute, fixed"
+        }
+      }
+    ],
+    "idea": "count-per-key-per-window"
+  },
+  {
+    "idea": "one-budget-across-regions",
+    "kind": "grid",
+    "title": "k-42, limit 5 a minute, 6 requests per region",
+    "setup": {
+      "cols": [
+        "sent",
+        "shared: 200",
+        "local: 200",
+        "local excess",
+        "local: 429"
+      ],
+      "rows": [
+        "1 region",
+        "2 regions",
+        "3 regions",
+        "4 regions",
+        "6 regions"
+      ],
+      "rowHeading": "regions"
+    },
+    "steps": [
+      {
+        "say": "Each active region carries 6 of k-42’s requests.",
+        "cells": [
+          [
+            "6",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "12",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "18",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "24",
+            "",
+            "",
+            "",
+            ""
+          ],
+          [
+            "36",
+            "",
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "6 x regions"
+      },
+      {
+        "say": "With one shared counter, the limit is the limit.",
+        "cells": [
+          [
+            "6",
+            "5",
+            "",
+            "",
+            ""
+          ],
+          [
+            "12",
+            "5",
+            "",
+            "",
+            ""
+          ],
+          [
+            "18",
+            "5",
+            "",
+            "",
+            ""
+          ],
+          [
+            "24",
+            "5",
+            "",
+            "",
+            ""
+          ],
+          [
+            "36",
+            "5",
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "always 5"
+      },
+      {
+        "say": "With a bucket per Envoy, each region admits up to the limit on its own.",
+        "cells": [
+          [
+            "6",
+            "5",
+            "5",
+            "",
+            ""
+          ],
+          [
+            "12",
+            "5",
+            "10",
+            "",
+            ""
+          ],
+          [
+            "18",
+            "5",
+            "15",
+            "",
+            ""
+          ],
+          [
+            "24",
+            "5",
+            "20",
+            "",
+            ""
+          ],
+          [
+            "36",
+            "5",
+            "30",
+            "",
+            ""
+          ]
+        ],
+        "note": "5 x regions"
+      },
+      {
+        "say": "Everything above the plan is load the customer did not pay for.",
+        "cells": [
+          [
+            "6",
+            "5",
+            "5",
+            "0",
+            ""
+          ],
+          [
+            "12",
+            "5",
+            "10",
+            "5",
+            ""
+          ],
+          [
+            "18",
+            "5",
+            "15",
+            "10",
+            ""
+          ],
+          [
+            "24",
+            "5",
+            "20",
+            "15",
+            ""
+          ],
+          [
+            "36",
+            "5",
+            "30",
+            "25",
+            ""
+          ]
+        ],
+        "note": "admitted - 5"
+      },
+      {
+        "say": "And only the sixth request in each region is refused.",
+        "cells": [
+          [
+            "6",
+            "5",
+            "5",
+            "0",
+            "1"
+          ],
+          [
+            "12",
+            "5",
+            "10",
+            "5",
+            "2"
+          ],
+          [
+            "18",
+            "5",
+            "15",
+            "10",
+            "3"
+          ],
+          [
+            "24",
+            "5",
+            "20",
+            "15",
+            "4"
+          ],
+          [
+            "36",
+            "5",
+            "30",
+            "25",
+            "6"
+          ]
+        ],
+        "note": "1 per region"
+      }
+    ]
+  },
+  {
+    "kind": "storyboard",
+    "title": "Fast, independent and wrong for quotas",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "client",
+          "label": "API client",
+          "shape": "user",
+          "at": [
+            90,
+            200
+          ],
+          "small": [
+            50,
+            165
+          ],
+          "detail": "Key k-42."
+        },
+        {
+          "id": "envoy",
+          "label": "Regional Envoys",
+          "shape": "service",
+          "at": [
+            330,
+            200
+          ],
+          "small": [
+            165,
+            165
+          ],
+          "detail": "One per region."
+        },
+        {
+          "id": "api",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            600,
+            320
+          ],
+          "small": [
+            300,
+            260
+          ],
+          "detail": "What the limit protects."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "A bucket in each proxy",
+        "say": "local_ratelimit gives each Envoy a token bucket: max_tokens 5, refilled 5 every 60 s. No network call at all.",
+        "states": {
+          "envoy": {
+            "text": "5 tokens",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "Each region spends its own",
+        "say": "eu-west, us-east and ap-south each see 6 requests and spend 5 tokens.",
+        "moves": [
+          {
+            "from": "client",
+            "to": "envoy",
+            "label": "GET /orders"
+          },
+          {
+            "from": "envoy",
+            "to": "api",
+            "label": "allowed",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "title": "Only the sixth is refused",
+        "say": "Each Envoy refuses only its own sixth request, so the customer sees 3 errors and the API sees 15 calls.",
+        "moves": [
+          {
+            "from": "envoy",
+            "to": "client",
+            "label": "429",
+            "tone": "bad"
+          }
+        ],
+        "states": {
+          "api": {
+            "text": "15 calls",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "When local is right",
+        "say": "To protect a backend from overload, a local limit per proxy is ideal. To enforce what a customer bought, you need a shared count or a limit divided between regions.",
+        "result": {
+          "label": "Admitted",
+          "value": "5 x regions"
+        }
+      }
+    ],
+    "idea": "local-buckets-multiply-the-limit"
+  },
+  {
+    "kind": "storyboard",
+    "title": "The limiter must not take the API down",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "envoy",
+          "label": "Regional Envoys",
+          "shape": "service",
+          "at": [
+            330,
+            200
+          ],
+          "small": [
+            165,
+            165
+          ],
+          "detail": "One per region."
+        },
+        {
+          "id": "ratelimit",
+          "label": "Ratelimit service",
+          "shape": "service",
+          "at": [
+            580,
+            90
+          ],
+          "small": [
+            290,
+            80
+          ],
+          "detail": "OK or OVER_LIMIT."
+        },
+        {
+          "id": "redis",
+          "label": "Redis",
+          "shape": "cache",
+          "at": [
+            770,
+            100
+          ],
+          "small": [
+            370,
+            80
+          ],
+          "detail": "Counter per window."
+        },
+        {
+          "id": "api",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            600,
+            320
+          ],
+          "small": [
+            300,
+            260
+          ],
+          "detail": "What the limit protects."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "A call on every request",
+        "say": "The global check adds a network round trip to each request, so the filter has a short timeout, 20 ms by default.",
+        "moves": [
+          {
+            "from": "envoy",
+            "to": "ratelimit",
+            "label": "ShouldRateLimit",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "Redis is slow",
+        "say": "A failover in the Redis cluster makes the service miss the deadline.",
+        "states": {
+          "redis": {
+            "text": "failing over",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "Fail open",
+        "say": "failure_mode_deny is false by default, so Envoy allows the request and counts the error. The customer is briefly unlimited, not refused.",
+        "moves": [
+          {
+            "from": "envoy",
+            "to": "api",
+            "label": "allowed",
+            "tone": "slow"
+          }
+        ]
+      },
+      {
+        "title": "Belt and braces",
+        "say": "A generous local limit in each Envoy still caps the worst case while the global check is down.",
+        "states": {
+          "envoy": {
+            "text": "local cap",
+            "tone": "ok"
+          }
+        },
+        "result": {
+          "label": "On limiter failure",
+          "value": "allow, capped"
+        }
+      }
+    ],
+    "idea": "fail-open-fail-fast"
+  }
+]

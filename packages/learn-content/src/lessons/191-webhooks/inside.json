@@ -1,0 +1,370 @@
+[
+  {
+    "id": "signature-check",
+    "part": "receiver",
+    "title": "Inside the endpoint: checking Stripe-Signature",
+    "summary": "Recompute the HMAC over the raw body and compare, then check the timestamp.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "req",
+        "kind": "vars",
+        "label": "The request"
+      },
+      {
+        "id": "calc",
+        "kind": "vars",
+        "label": "The check"
+      }
+    ],
+    "code": {
+      "title": "webhooks/verify.go",
+      "lang": "go",
+      "text": "func verify(body []byte, t int64, v1 string) error {\n\tif time.Since(time.Unix(t, 0)) > 5*time.Minute {\n\t\treturn errTooOld // a replayed request\n\t}\n\tmac := hmac.New(sha256.New, endpointSecret)\n\tfmt.Fprintf(mac, \"%d.\", t)\n\tmac.Write(body) // raw bytes, exactly as received\n\twant := hex.EncodeToString(mac.Sum(nil))\n\tif !hmac.Equal([]byte(want), []byte(v1)) {\n\t\treturn errBadSignature // answer 400\n\t}\n\treturn nil\n}"
+    },
+    "real": {
+      "label": "Stripe Docs: verify signatures manually",
+      "url": "https://docs.stripe.com/webhooks/signature",
+      "text": "The signed payload is the timestamp, a full stop and the raw body; v1 is its HMAC-SHA256 with the endpoint secret."
+    },
+    "steps": [
+      {
+        "title": "Read the header",
+        "text": "Stripe-Signature gives t = 1763900000 and v1 = 0144f7dab2f4…",
+        "set": {
+          "req": [
+            {
+              "id": "t",
+              "text": "t",
+              "sub": "1763900000"
+            },
+            {
+              "id": "v1",
+              "text": "v1",
+              "sub": "0144f7dab2…"
+            },
+            {
+              "id": "amt",
+              "text": "amount_total",
+              "sub": "4200"
+            }
+          ],
+          "calc": []
+        },
+        "hi": [
+          "t",
+          "v1"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Fresh enough?",
+        "text": "The timestamp is a few seconds old, well inside five minutes. An old t would mean a recorded request being replayed.",
+        "set": {
+          "calc": [
+            {
+              "id": "age",
+              "text": "age",
+              "sub": "3 s"
+            }
+          ]
+        },
+        "hi": [
+          "age"
+        ],
+        "line": [
+          2,
+          4
+        ]
+      },
+      {
+        "title": "Recompute the HMAC",
+        "text": "HMAC-SHA256 with the endpoint secret over \"t.\" and the raw body gives the same hex string as v1.",
+        "set": {
+          "calc": [
+            {
+              "id": "age",
+              "text": "age",
+              "sub": "3 s"
+            },
+            {
+              "id": "want",
+              "text": "want",
+              "sub": "0144f7dab2…"
+            }
+          ]
+        },
+        "hi": [
+          "want"
+        ],
+        "line": [
+          5,
+          8
+        ]
+      },
+      {
+        "title": "Equal: accept",
+        "text": "hmac.Equal compares in constant time, so an attacker cannot guess v1 byte by byte from response timings.",
+        "set": {
+          "calc": [
+            {
+              "id": "age",
+              "text": "age",
+              "sub": "3 s"
+            },
+            {
+              "id": "want",
+              "text": "want",
+              "sub": "0144f7dab2…"
+            },
+            {
+              "id": "ok",
+              "text": "result",
+              "sub": "valid"
+            }
+          ]
+        },
+        "hi": [
+          "ok"
+        ],
+        "line": [
+          9,
+          12
+        ]
+      },
+      {
+        "title": "A changed body",
+        "text": "Change amount_total to 1 and keep the header: the HMAC becomes c8e46d0cbd3d…, which does not match. The endpoint answers 400.",
+        "set": {
+          "req": [
+            {
+              "id": "t",
+              "text": "t",
+              "sub": "1763900000"
+            },
+            {
+              "id": "v1",
+              "text": "v1",
+              "sub": "0144f7dab2…"
+            },
+            {
+              "id": "amt",
+              "text": "amount_total",
+              "sub": "1"
+            }
+          ],
+          "calc": [
+            {
+              "id": "want",
+              "text": "want",
+              "sub": "c8e46d0cbd…"
+            },
+            {
+              "id": "ok",
+              "text": "result",
+              "sub": "bad signature"
+            }
+          ]
+        },
+        "bad": [
+          "ok",
+          "amt"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      }
+    ]
+  },
+  {
+    "id": "event-ledger",
+    "part": "dedupe",
+    "title": "Inside processed_events: one row per event",
+    "summary": "The primary key turns \"have we seen this event?\" into one INSERT.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "processed_events",
+        "cols": [
+          "event_id",
+          "received_at"
+        ]
+      },
+      {
+        "id": "res",
+        "kind": "vars",
+        "label": "This delivery"
+      }
+    ],
+    "code": {
+      "title": "schema.sql",
+      "lang": "sql",
+      "text": "CREATE TABLE processed_events (\n  event_id    text PRIMARY KEY,\n  received_at timestamptz NOT NULL DEFAULT now()\n);\n\nINSERT INTO processed_events (event_id)\nVALUES ($1)\nON CONFLICT (event_id) DO NOTHING;\n-- INSERT 0 1: new event, queue the work\n-- INSERT 0 0: seen before, just answer 200"
+    },
+    "real": {
+      "label": "PostgreSQL: INSERT ... ON CONFLICT",
+      "url": "https://www.postgresql.org/docs/current/sql-insert.html",
+      "text": "ON CONFLICT DO NOTHING skips a row that would violate a unique constraint and reports how many rows were inserted."
+    },
+    "steps": [
+      {
+        "title": "An empty table",
+        "text": "No events handled yet. event_id is the primary key, so each id can appear once.",
+        "set": {
+          "rows": [],
+          "res": [
+            {
+              "id": "d",
+              "text": "delivery",
+              "sub": "(none yet)"
+            }
+          ]
+        },
+        "hi": [
+          "d"
+        ],
+        "line": [
+          1,
+          4
+        ]
+      },
+      {
+        "title": "Attempt 1: new",
+        "text": "evt_1NG8Du is inserted. The command tag INSERT 0 1 says one row went in: queue the fulfilment job.",
+        "set": {
+          "rows": [
+            {
+              "id": "e1",
+              "text": "evt_1NG8Du",
+              "sub": "12:00:01"
+            }
+          ],
+          "res": [
+            {
+              "id": "d",
+              "text": "delivery",
+              "sub": "attempt 1"
+            },
+            {
+              "id": "tag",
+              "text": "result",
+              "sub": "INSERT 0 1"
+            }
+          ]
+        },
+        "hi": [
+          "e1",
+          "tag"
+        ],
+        "line": [
+          6,
+          9
+        ]
+      },
+      {
+        "title": "Attempt 2: seen",
+        "text": "The same id again. The primary key already holds it, so DO NOTHING applies: INSERT 0 0. Answer 200, queue nothing.",
+        "set": {
+          "res": [
+            {
+              "id": "d",
+              "text": "delivery",
+              "sub": "attempt 2"
+            },
+            {
+              "id": "tag",
+              "text": "result",
+              "sub": "INSERT 0 0"
+            }
+          ]
+        },
+        "hi": [
+          "tag"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "Attempt 3: seen",
+        "text": "A third delivery, a minute later: INSERT 0 0 again. Still one row for this event, still one shipment.",
+        "set": {
+          "res": [
+            {
+              "id": "d",
+              "text": "delivery",
+              "sub": "attempt 3"
+            },
+            {
+              "id": "tag",
+              "text": "result",
+              "sub": "INSERT 0 0"
+            }
+          ]
+        },
+        "hi": [
+          "tag"
+        ],
+        "line": 10
+      },
+      {
+        "title": "Another event",
+        "text": "A different payment has a different id and is inserted normally. Concurrent deliveries of one id cannot both insert: the second waits on the key and then gets 0 rows.",
+        "set": {
+          "rows": [
+            {
+              "id": "e1",
+              "text": "evt_1NG8Du",
+              "sub": "12:00:01"
+            },
+            {
+              "id": "e2",
+              "text": "evt_1NG9Kp",
+              "sub": "12:02:47"
+            }
+          ],
+          "res": [
+            {
+              "id": "d",
+              "text": "delivery",
+              "sub": "evt_1NG9Kp, attempt 1"
+            },
+            {
+              "id": "tag",
+              "text": "result",
+              "sub": "INSERT 0 1"
+            }
+          ]
+        },
+        "hi": [
+          "e2"
+        ],
+        "line": [
+          6,
+          9
+        ]
+      },
+      {
+        "title": "Old rows can go",
+        "text": "Stripe stops retrying after three days, so rows older than, say, 30 days can be deleted by a nightly job without risking a repeat.",
+        "set": {
+          "res": [
+            {
+              "id": "d",
+              "text": "cleanup",
+              "sub": "rows older than 30 days"
+            }
+          ]
+        },
+        "hi": [
+          "d"
+        ],
+        "line": 3
+      }
+    ]
+  }
+]

@@ -1,0 +1,290 @@
+[
+  {
+    "id": "pilot-light-failover",
+    "title": "London is lost: a pilot light failover",
+    "summary": "Follow the shop from the moment its London region fails to taking orders in Ireland 45 minutes later, with 5 seconds of orders lost.",
+    "level": "associate",
+    "kind": "normal",
+    "overview": {
+      "text": "The shop has chosen a **pilot light**: a replica of its PostgreSQL database runs in Ireland all the time, 5 seconds behind London, and the app servers there are switched off until they are needed. Its backups are copied to another account and locked. The team has drilled the failover twice this year. At 14:00 on a Tuesday, the London region suffers a major outage. Follow the recovery step by step.",
+      "facts": [
+        ["RPO target", "15 minutes (about 30 orders)"],
+        ["RTO target", "1 hour"],
+        ["Plan", "pilot light, $1,500 a month"],
+        ["Replication lag", "about 5 s"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A normal afternoon",
+        "subtitle": "Orders go to London; changes cross to Ireland seconds later.",
+        "show": ["shoppers", "dns", "appA", "appB", "db1", "db2"],
+        "callouts": { "db2": "replica, 5 s behind, app servers off" },
+        "text": "Shoppers look up shop.example.com, get London's address and send their orders to the two app servers there. Each order is committed to the London database, and a moment later **asynchronous replication** sends the change to the replica in Ireland. The replica is the pilot light: small and cheap, but already holding almost all the data. Nothing else runs in Ireland, so the plan costs $1,500 a month on top of the $8,000 the shop costs in London.",
+        "facts": [["Orders", "120 an hour"], ["Ireland replica", "5 s behind"], ["Ireland app servers", "off"]],
+        "artefact": { "title": "psql on the Ireland replica", "text": "select now() - pg_last_xact_replay_timestamp() as replay_lag;\n replay_lag\n------------\n 00:00:05" },
+        "packets": [
+          { "path": ["shoppers", "appA", "db1"], "label": "POST /orders", "kind": "request", "info": "An order is saved in London." },
+          { "path": ["db1", "db2"], "label": "WAL: order 81512", "kind": "internal", "info": "Seconds later the change reaches Ireland." }
+        ]
+      },
+      {
+        "title": "14:00: London stops answering",
+        "subtitle": "Both app servers and the database are gone at once.",
+        "focus": ["shoppers", "appA", "appB", "db1"],
+        "down": ["appA", "appB"],
+        "badges": { "db1": "region outage" },
+        "callouts": { "shoppers": "every order fails" },
+        "text": "The region's networking fails. Health checks mark both app servers down, but there is no other server in London to send shoppers to: this is not a failed server, it is a lost place. The on-call engineer is paged, confirms with the cloud provider's status page that the whole region is affected, and the incident commander declares a disaster at 14:05. Declaring it is a decision: failing over has its own risks, so the runbook says to do it when the outage is regional and expected to last longer than the RTO.",
+        "facts": [["Detected", "14:01"], ["Disaster declared", "14:05"], ["Clock for the RTO", "running since 14:00"]],
+        "packets": [
+          { "path": ["shoppers", "appA"], "label": "POST /orders", "kind": "error", "drop": true, "info": "Nothing in London answers." },
+          { "path": ["shoppers", "appB"], "label": "POST /orders", "kind": "error", "drop": true, "info": "The second server is in the same lost region." }
+        ]
+      },
+      {
+        "title": "Promote the replica",
+        "subtitle": "Ireland's database stops following London and accepts writes.",
+        "show": ["app2"],
+        "focus": ["db1", "db2"],
+        "badges": { "db2": "primary now" },
+        "callouts": { "db1": "fenced: never take writes again" },
+        "text": "The first command makes the Ireland replica a primary. It stops waiting for changes from London and starts accepting writes. Anything London had committed but not yet sent is lost: about 5 seconds of orders, well inside the 15 minute RPO. London is also **fenced**: its old database is marked so that, if the region comes back, it must not take writes, or two copies of the shop's orders would drift apart.",
+        "facts": [["Data lost", "about 5 s, under 1 order"], ["Time taken", "5 minutes"], ["Old primary", "fenced"]],
+        "artefact": { "title": "On the Ireland database", "text": "$ pg_ctl promote -D /var/lib/postgresql/16/main\nwaiting for server to promote.... done\nserver promoted" },
+        "packets": [
+          { "path": ["db1", "db2"], "label": "last 5 s of WAL", "kind": "error", "drop": true, "info": "The last changes never arrive: that is the data lost." }
+        ]
+      },
+      {
+        "title": "Light the pilot: start the app",
+        "subtitle": "App servers start in Ireland from the same images and config.",
+        "focus": ["app2", "db2"],
+        "badges": { "app2": "0 to 4 servers" },
+        "callouts": { "app2": "secrets and config copied here too" },
+        "text": "The infrastructure code builds the app servers in Ireland: the same container image as London, the same configuration, and the secrets the app needs, such as the database password and the payment provider's key, which were copied to Ireland in advance. Starting four servers and warming them up takes about 30 minutes. This is where a pilot light is slower than a warm standby, which would already have one server running and only need to scale it up.",
+        "facts": [["Servers started", "4"], ["Time taken", "30 minutes"], ["Secrets", "already copied to Ireland"]],
+        "artefact": { "title": "terraform apply -var region=eu-west-1", "text": "module.app.aws_autoscaling_group.app: desired 0 -> 4\nApply complete! Resources: 0 added, 1 changed, 0 destroyed." },
+        "packets": [
+          { "path": ["app2", "db2"], "label": "health: SELECT 1", "kind": "internal", "info": "Each new server checks it can reach the promoted database." },
+          { "path": ["db2", "app2"], "label": "ok", "kind": "response", "info": "The app is ready to take orders." }
+        ]
+      },
+      {
+        "title": "Switch DNS to Ireland",
+        "subtitle": "With a 60 s TTL, shoppers move over within a minute or two.",
+        "focus": ["shoppers", "dns", "app2"],
+        "badges": { "dns": "TTL 60 s" },
+        "text": "The last step points shop.example.com at Ireland. Because the record has a time to live of 60 seconds, browsers and resolvers that asked a moment ago keep the old London answer for up to a minute, then ask again and get Ireland. A long TTL, such as a day, would have kept many shoppers knocking on London's door long after the shop was ready. Short TTLs on the records a failover changes are part of the plan.",
+        "facts": [["Old answer", "198.51.100.20 (London)"], ["New answer", "203.0.113.80 (Ireland)"], ["TTL", "60 s"]],
+        "packets": [
+          { "path": ["shoppers", "dns"], "label": "shop.example.com?", "kind": "request", "info": "Once the old answer expires, shoppers ask again." },
+          { "path": ["dns", "shoppers"], "label": "203.0.113.80", "kind": "response", "info": "Now the answer is Ireland." }
+        ]
+      },
+      {
+        "title": "14:45: orders again, inside both targets",
+        "subtitle": "Down for 45 minutes, 5 seconds of orders lost.",
+        "callouts": { "app2": "taking orders", "shoppers": "45 min down, under 1 h" },
+        "text": "At 14:45 orders flow again: 45 minutes down against an RTO of 1 hour, and about 5 seconds of data lost against an RPO of 15 minutes. It went to plan because the plan had been drilled: the runbook was current, the secrets were in Ireland, and the team knew the commands. When London recovers, the team will not rush back. Failing back is a second, planned move: London is rebuilt as a replica of Ireland, catches up, and the switch happens on a quiet night.",
+        "facts": [["Down for", "45 minutes"], ["Data lost", "about 5 s"], ["Fail back", "planned for a quiet night"]],
+        "artefact": { "title": "Incident timeline", "text": "14:00 London region outage begins\n14:05 disaster declared, runbook DR-1\n14:10 Ireland replica promoted, London fenced\n14:40 4 app servers healthy in Ireland\n14:45 DNS switched, orders flowing" },
+        "packets": [
+          { "path": ["shoppers", "app2", "db2"], "label": "POST /orders", "kind": "request", "info": "Orders are taken in Ireland." },
+          { "path": ["db2", "app2", "shoppers"], "label": "order saved", "kind": "response", "info": "Shoppers are served again." }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "dropped-table",
+    "title": "A dropped table and a restore nobody tried",
+    "summary": "A migration deletes the orders table. The warm standby copies the mistake, the first restore fails, and 14 hours of orders are lost: then the fixes.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "The shop has moved to a **warm standby** in Ireland, 5 seconds behind London, and feels safe. Its backups are taken once a day at midnight and kept in another account. Nobody has restored one since the backup job was set up a year ago. At 14:00 a migration script meant for the test database runs against production and drops the `orders` table. No region is lost: the data itself is.",
+      "facts": [
+        ["Strategy", "warm standby in Ireland"],
+        ["Backups", "daily at 00:00, other account"],
+        ["Last test restore", "never"],
+        ["The mistake", "DROP TABLE orders at 14:00"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "14:00: the table is gone",
+        "subtitle": "A migration meant for test runs against production.",
+        "show": ["shoppers", "appA", "appB", "db1"],
+        "focus": ["shoppers", "appA", "db1"],
+        "badges": { "db1": "no table orders" },
+        "callouts": { "db1": "DROP TABLE orders" },
+        "text": "An engineer runs a cleanup migration. The connection string in their shell points at production, not test, and the script drops the `orders` table. Every app server is up and the region is fine, but every checkout now fails with an error: the table it writes to does not exist. This is the third shape of disaster, **data lost**, and it is the one that no amount of running copies protects against.",
+        "facts": [["Region", "healthy"], ["App servers", "up"], ["Orders table", "gone"]],
+        "artefact": { "title": "PostgreSQL log, London", "text": "14:00:03 LOG:  statement: DROP TABLE orders CASCADE;\n14:00:04 ERROR:  relation \"orders\" does not exist\n14:00:04 STATEMENT:  INSERT INTO orders (id, ...) VALUES (81512, ...)" },
+        "packets": [
+          { "path": ["shoppers", "appA", "db1"], "label": "POST /orders", "kind": "error", "drop": true, "info": "The insert fails: there is no orders table." }
+        ]
+      },
+      {
+        "title": "The standby copied the mistake",
+        "subtitle": "Five seconds later Ireland has dropped the table too.",
+        "show": ["db2", "app2"],
+        "focus": ["db1", "db2"],
+        "badges": { "db2": "no table orders" },
+        "callouts": { "db2": "replicated the DROP in 5 s" },
+        "text": "The first idea is to fail over to Ireland. But replication does exactly what it is built to do: it copies every change, and a `DROP TABLE` is a change. Five seconds after London, the warm standby dropped the table as well. A replica protects against losing a place, not against a bad write. Only a copy from before 14:00 still has the orders, and that means a backup.",
+        "facts": [["Replica lag", "5 s"], ["Orders in Ireland", "gone too"], ["Copies before 14:00", "the backups only"]],
+        "packets": [
+          { "path": ["db1", "db2"], "label": "DROP TABLE orders", "kind": "error", "info": "The mistake crosses to Ireland like any other change." },
+          { "path": ["shoppers", "app2", "db2"], "label": "POST /orders", "kind": "error", "drop": true, "info": "Failing over would not help: Ireland has no orders table either." }
+        ]
+      },
+      {
+        "title": "The first restore fails",
+        "subtitle": "The backup is encrypted with a key nobody can find.",
+        "show": ["backups"],
+        "focus": ["backups", "db1"],
+        "callouts": { "backups": "encrypted with a key that was rotated" },
+        "text": "The team fetches last night's backup from the other account and starts the restore. After 40 minutes it stops: the backup is encrypted with a key that was rotated in the spring, and the old key was deleted. Finding a copy in an old password manager takes three hours. Nothing about this was hard; it was simply never tried. A backup that has never been restored is a hope, not a backup.",
+        "facts": [["Backup found", "00:00 today, 1 TB"], ["First attempt", "failed after 40 minutes"], ["Old key found", "after 3 hours"]],
+        "artefact": { "title": "pgbackrest restore", "text": "P00 ERROR: [043]: unable to decrypt backup.manifest:\n            check repo1-cipher-pass\nP00   INFO: restore command end: aborted with exception [043]" },
+        "packets": [
+          { "path": ["backups", "db1"], "label": "restore 1 TB", "kind": "error", "drop": true, "info": "The restore cannot decrypt the backup." }
+        ]
+      },
+      {
+        "title": "Restored, but to midnight",
+        "subtitle": "The second restore works. Everything after 00:00 is lost.",
+        "focus": ["backups", "db1"],
+        "badges": { "db1": "orders up to 00:00" },
+        "text": "With the right key, the 1 TB restore takes three and a half hours. The shop takes orders again at 22:00, eight hours after the mistake. But the newest backup was taken at midnight, and there was no archive of the changes since, so every order from 00:00 to 14:00 is gone: 14 hours, about 1,680 orders, against an RPO of 15 minutes. The team rebuilds what it can from payment provider records and emails to shoppers.",
+        "facts": [["Down for", "8 hours"], ["Data lost", "14 hours, about 1,680 orders"], ["RPO target", "15 minutes"]],
+        "artefact": { "title": "pgbackrest restore, second attempt", "text": "P00   INFO: restore backup set 20261117-000002F\nP00   INFO: restore size = 1TB, file total = 41208\nP00   INFO: restore command end: completed successfully (3h31m)" },
+        "packets": [
+          { "path": ["backups", "db1"], "label": "restore 1 TB", "kind": "retry", "info": "The second attempt restores last night's copy." },
+          { "path": ["shoppers", "appA", "db1"], "label": "POST /orders", "kind": "request", "info": "At 22:00 orders work again." }
+        ]
+      },
+      {
+        "title": "Fix the RPO: archive every change",
+        "subtitle": "A base backup plus the WAL archive restores to any second.",
+        "focus": ["db1", "backups"],
+        "callouts": { "backups": "WAL every minute: restore to 13:59" },
+        "text": "The first fix is for the RPO. PostgreSQL writes every change to its write-ahead log (WAL). Archiving each WAL file to the backup store as it fills, at least once a minute, means a restore can replay the base backup and then every change up to a chosen moment: **point-in-time recovery**. With it, the team could have restored to 13:59:59 and lost one minute of orders, not fourteen hours.",
+        "facts": [["Base backup", "daily"], ["WAL archived", "at least every minute"], ["Possible RPO", "about 1 minute"]],
+        "artefact": { "title": "/etc/pgbackrest/pgbackrest.conf", "text": "[shop]\npg1-path=/var/lib/postgresql/16/main\n[global]\nrepo1-type=s3\narchive-async=y\n# postgresql.conf: archive_command = 'pgbackrest archive-push %p'\n# archive_timeout = 60" },
+        "packets": [
+          { "path": ["db1", "backups"], "label": "WAL 0000000100A2", "kind": "internal", "info": "Every filled WAL segment is copied out within a minute." },
+          { "path": ["db1", "backups"], "label": "WAL 0000000100A3", "kind": "internal", "info": "The backup store now holds every change, not just nightly copies." }
+        ]
+      },
+      {
+        "title": "Fix the RTO: restore every week",
+        "subtitle": "A job restores last night's backup and checks it, automatically.",
+        "callouts": { "db2": "Sunday test restore: 3 h 31 min, ok", "backups": "keys kept beside the backups' policy" },
+        "text": "The second fix is for the time. Every Sunday a job restores the newest backup into a scratch database, replays the WAL to an hour ago, counts the rows in the main tables against production, and alerts if anything fails or takes longer than planned. The encryption keys are kept with the recovery runbook, in the backup account. Twice a year the team also runs a full drill. A restore that has been done 50 times is not the risky part of a disaster any more.",
+        "facts": [["Test restore", "weekly, automatic"], ["Checks", "row counts, time taken"], ["Full drill", "twice a year"]],
+        "artefact": { "title": "Weekly restore test", "text": "restore-test 2026-11-22 03:00 start\nrestored base 20261122-000002F + WAL to 02:00\norders: 1,204,118 rows (prod 1,204,240) ok\nduration 3h31m (budget 4h) PASS" },
+        "packets": [
+          { "path": ["backups", "db2"], "label": "test restore", "kind": "internal", "info": "Last night's backup is restored into a scratch copy." },
+          { "path": ["db2", "app2"], "label": "row counts ok", "kind": "response", "info": "The result is checked and reported every week." }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "choosing-a-strategy",
+    "title": "Pilot light or active-active?",
+    "summary": "Weigh what each strategy costs every month against what an hour down costs, and see why offsite, locked backups are needed whichever you pick.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The shop's leaders ask: why not run in two regions all the time, so a disaster costs nothing? The engineers put numbers on it. An hour down loses about $7,200 of orders (120 orders at about $60 each), plus some trust. A whole-region loss long enough to matter is rare, perhaps once in several years. Each strategy has a monthly price and an expected time to recover.",
+      "facts": [
+        ["Revenue an hour", "about $7,200"],
+        ["Shop in London", "$8,000 a month"],
+        ["Targets", "RPO 15 min, RTO 1 h"]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Backup and restore: $200, 6 hours",
+        "subtitle": "Cheapest, but misses both targets for a lost region.",
+        "show": ["shoppers", "appA", "appB", "db1", "backups"],
+        "focus": ["db1", "backups"],
+        "callouts": { "backups": "daily copy: RPO 24 h" },
+        "text": "With backups alone, losing London means building everything in Ireland and restoring 1 TB: about 6 hours if drilled, about $43,200 of lost orders. The RPO is the gap between backups: 24 hours with a daily backup, an hour or so with frequent backups and point-in-time recovery. It is still the right plan for things that can wait, such as an internal reporting system, and every other plan needs it too, against deleted data.",
+        "facts": [["Cost", "$200 a month"], ["RTO", "about 6 h"], ["One region loss", "about $43,200 of orders"]],
+        "artefact": { "title": "dr-plan.md, option A", "text": "A. Backup and restore\n   monthly: $200   RTO: 6 h   RPO: 24 h (1 h with WAL)\n   meets targets: no" },
+        "packets": [
+          { "path": ["db1", "backups"], "label": "daily backup", "kind": "internal", "info": "Copies go to the backup store; nothing else runs elsewhere." },
+          { "path": ["shoppers", "appA", "db1"], "label": "POST /orders", "kind": "request", "info": "All orders are served from London." }
+        ]
+      },
+      {
+        "title": "Pilot light: $1,500, 45 minutes",
+        "subtitle": "A replica in Ireland meets both targets, if drilled.",
+        "show": ["db2", "app2"],
+        "focus": ["db1", "db2", "app2"],
+        "badges": { "db2": "5 s behind", "app2": "off until needed" },
+        "text": "A replica in Ireland, fed by asynchronous replication, brings the RPO down to the replication lag: seconds. The app servers stay off, so the monthly cost is mostly the replica: $1,500. Recovery is promote, start four servers, switch DNS: about 45 minutes when drilled, inside the 1 hour RTO. Untested, a stale runbook can push it past an hour and a half. That is $18,000 a year to turn a $43,200 loss into one of about $5,400.",
+        "facts": [["Cost", "$1,500 a month"], ["RTO", "about 45 min, drilled"], ["RPO", "the lag, seconds"]],
+        "packets": [
+          { "path": ["db1", "db2"], "label": "replicate", "kind": "internal", "info": "Ireland stays a few seconds behind London." },
+          { "path": ["db2", "app2"], "label": "ready to start", "kind": "internal", "info": "The app servers are defined in code but not running." }
+        ]
+      },
+      {
+        "title": "Warm standby: $4,000, 10 minutes",
+        "subtitle": "A small copy of the app already runs; scale it up.",
+        "focus": ["app2", "db2"],
+        "badges": { "app2": "1 small server" },
+        "callouts": { "app2": "already serving health checks" },
+        "text": "Keeping one small app server running in Ireland means the code, secrets and configuration there are exercised every day, and failing over is mostly scaling up: about 10 minutes. It costs $4,000 a month. For this shop, going from 45 minutes to 10 saves about $4,200 per region loss but costs $30,000 more a year. That only pays off if region losses are frequent, or if the business values being seen to be up far above the lost orders.",
+        "facts": [["Cost", "$4,000 a month"], ["RTO", "about 10 min"], ["Extra over pilot light", "$30,000 a year"]],
+        "artefact": { "title": "dr-plan.md, option C", "text": "C. Warm standby\n   monthly: $4,000   RTO: 10 min   RPO: lag (5 s)\n   meets targets: yes, with margin" },
+        "packets": [
+          { "path": ["shoppers", "app2", "db2"], "label": "synthetic check", "kind": "internal", "info": "A robot order every minute proves Ireland works." }
+        ]
+      },
+      {
+        "title": "Active-active: $9,000, a minute",
+        "subtitle": "Both regions serve; the hard part is the data.",
+        "focus": ["shoppers", "appA", "app2", "db1", "db2"],
+        "callouts": { "db2": "writes in both: who owns order 81512?" },
+        "text": "Serving from both regions makes a region loss a blip: health checks drop London and Ireland takes everyone in about a minute. But the bill nearly doubles, to $9,000 a month on top of London, and every write now happens in two places. Two shoppers buying the last kettle in two regions must not both succeed, so the data must be partitioned by owner or kept consistent across regions, as Multi-region explains. That is a redesign of the app, not a setting.",
+        "facts": [["Cost", "$9,000 a month"], ["RTO", "about 1 min"], ["New problem", "writes in two regions"]],
+        "packets": [
+          { "path": ["shoppers", "appA", "db1"], "label": "POST /orders", "kind": "request", "info": "Half the orders are written in London." },
+          { "path": ["shoppers", "app2", "db2"], "label": "POST /orders", "kind": "request", "info": "Half in Ireland, so the two must agree." }
+        ]
+      },
+      {
+        "title": "None of them survives a stolen account",
+        "subtitle": "Every strategy still needs backups out of the account's reach.",
+        "focus": ["db1", "db2", "backups"],
+        "badges": { "db1": "deleted", "db2": "deleted" },
+        "callouts": { "backups": "other account, locked 30 days" },
+        "text": "All four plans protect against losing a place. None protects against an attacker with the shop's admin keys, who can delete both regions in minutes, or a script that deletes data everywhere at once. So whichever strategy is chosen, backups are copied to a separate account with different people's keys and locked so they cannot be deleted for 30 days. That costs about $100 a month more.",
+        "facts": [["Protects against", "ransomware, deleted accounts, bad scripts"], ["Lock", "30 days, nobody can delete"], ["Cost", "about $100 a month"]],
+        "artefact": { "title": "Backup bucket policy, account 2222", "text": "ObjectLockConfiguration:\n  ObjectLockEnabled: Enabled\n  Rule:\n    DefaultRetention: { Mode: COMPLIANCE, Days: 30 }" },
+        "packets": [
+          { "path": ["db1", "backups"], "label": "copy to account 2222", "kind": "internal", "info": "Each backup leaves the shop's own account." },
+          { "path": ["backups", "db2"], "label": "restore", "kind": "retry", "info": "After an attack, a clean account is rebuilt from it." }
+        ]
+      },
+      {
+        "title": "The decision: pilot light, drilled",
+        "subtitle": "Meet the targets at the lowest price, and prove it twice a year.",
+        "callouts": { "app2": "pilot light + drills", "backups": "locked copies, WAL every minute" },
+        "text": "The shop picks a pilot light with point-in-time backups in a locked, separate account: about $1,600 a month, meeting an RPO of 15 minutes and an RTO of 1 hour. The money saved over active-active pays for what makes the plan real: a weekly automatic restore test, two full drills a year, and a runbook that lists every dependency, from the payment key to the DNS records. If the business later sets an RTO of 5 minutes, the numbers will point to warm standby or active-active instead.",
+        "facts": [["Chosen", "pilot light"], ["Monthly", "about $1,600"], ["Drills", "twice a year, plus weekly restores"]],
+        "packets": [
+          { "path": ["db1", "db2"], "label": "replicate", "kind": "internal", "info": "The pilot light stays lit." },
+          { "path": ["db1", "backups"], "label": "WAL archive", "kind": "internal", "info": "Locked copies keep every change, out of reach." }
+        ]
+      }
+    ]
+  }
+]

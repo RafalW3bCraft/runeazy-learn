@@ -1,0 +1,872 @@
+[
+  {
+    "id": "baseline",
+    "title": "Six partitions, four members",
+    "summary": "1,800 records a second over 6 partitions and 4 members. Two members get two partitions each and fall behind by 200 records a second between them.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "1,800 records a second over 6 partitions and 4 members. Two members get two partitions each and fall behind by 200 records a second between them. Kafka gives each partition to one member of a consumer group; the range assignor hands out contiguous ranges, and each member here can process 500 records a second.",
+      "facts": [
+        [
+          "Partitions",
+          "6"
+        ],
+        [
+          "Members",
+          "4"
+        ],
+        [
+          "Lag growth per s",
+          "200"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Records spread over partitions",
+        "subtitle": "6 partitions, 300 records a second each.",
+        "show": [
+          "producer",
+          "kafka"
+        ],
+        "focus": [
+          "producer",
+          "kafka"
+        ],
+        "text": "The **orders service** produces 1,800 records a second to the **orders** topic, keyed by order id. The default partitioner hashes the key, so every event of one order lands in the same partition and stays in order, and the load spreads evenly: about **300** records a second into each of the **6** partitions.",
+        "callouts": {
+          "kafka": "6 partitions"
+        },
+        "facts": [
+          [
+            "Partitions",
+            "6"
+          ],
+          [
+            "Per partition",
+            "300/s"
+          ]
+        ],
+        "artefact": {
+          "title": "Topic",
+          "text": "kafka-topics.sh --describe --topic orders\nTopic: orders PartitionCount: 6 ReplicationFactor: 3"
+        },
+        "packets": [
+          {
+            "path": [
+              "producer",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "Keyed by order id."
+          },
+          {
+            "path": [
+              "kafka",
+              "producer"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Appended to the partition."
+          }
+        ]
+      },
+      {
+        "title": "The group is assigned",
+        "subtitle": "JoinGroup, then SyncGroup with the range assignor.",
+        "show": [
+          "coordinator",
+          "consumers"
+        ],
+        "focus": [
+          "coordinator",
+          "consumers"
+        ],
+        "text": "**4** members of group **fulfilment** send JoinGroup to the **group coordinator**. The leader member runs the range assignor and the coordinator hands each member its partitions in SyncGroup: member 1: P0,P1; member 2: P2,P3; member 3: P4; member 4: P5. Each partition has exactly one owner in the group.",
+        "callouts": {
+          "coordinator": "4 owners"
+        },
+        "facts": [
+          [
+            "Members",
+            "4"
+          ],
+          [
+            "Idle",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Assignment",
+          "text": "consumer-fulfilment-1 -> P0,P1\nconsumer-fulfilment-2 -> P2,P3\nconsumer-fulfilment-3 -> P4\nconsumer-fulfilment-4 -> P5"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumers",
+              "coordinator"
+            ],
+            "label": "JoinGroup",
+            "kind": "internal",
+            "info": "Every member joins."
+          },
+          {
+            "path": [
+              "coordinator",
+              "consumers"
+            ],
+            "label": "SyncGroup",
+            "kind": "response",
+            "info": "Its partitions."
+          }
+        ]
+      },
+      {
+        "title": "Members fetch, process, commit",
+        "subtitle": "Up to 500 records a second each.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "consumers",
+          "kafka",
+          "postgres",
+          "coordinator"
+        ],
+        "text": "Each busy member polls its partitions, writes a pick list row per order to **PostgreSQL** and then commits its offsets to the coordinator, which stores them in __consumer_offsets. Committing after the write means a crash replays records instead of skipping them. A member processes at most **500** records a second; the busiest one here is offered **600**.",
+        "callouts": {
+          "consumers": "600/s busiest"
+        },
+        "facts": [
+          [
+            "Capacity per member",
+            "500/s"
+          ],
+          [
+            "Busiest member",
+            "600/s"
+          ]
+        ],
+        "artefact": {
+          "title": "Poll loop, Java",
+          "text": "var records = consumer.poll(Duration.ofMillis(500));\nfor (var r : records) warehouse.insert(r.value());\nconsumer.commitSync();"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumers",
+              "kafka"
+            ],
+            "label": "Fetch",
+            "kind": "request",
+            "info": "Its own partitions."
+          },
+          {
+            "path": [
+              "consumers",
+              "postgres"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "One pick list row per order."
+          },
+          {
+            "path": [
+              "consumers",
+              "coordinator"
+            ],
+            "label": "OffsetCommit",
+            "kind": "internal",
+            "info": "After the write."
+          }
+        ]
+      },
+      {
+        "title": "Lag tells the story",
+        "subtitle": "Log end minus committed, per partition.",
+        "show": [
+          "monitor"
+        ],
+        "focus": [
+          "monitor",
+          "kafka"
+        ],
+        "text": "The **lag monitor** reads each partition’s log end offset and the group’s committed offset. Lag grows by **200** records a second in all, and only on the partitions whose owner is offered more than 500 a second. The total capacity is not the problem; the share each member gets is.",
+        "callouts": {
+          "monitor": "+200/s"
+        },
+        "facts": [
+          [
+            "Lag growth",
+            "200/s"
+          ],
+          [
+            "Active members",
+            "4"
+          ]
+        ],
+        "artefact": {
+          "title": "kafka-consumer-groups.sh --describe",
+          "text": "PARTITION  CURRENT  LOG-END  LAG\n0          50700    51200    500\n1          50700    51200    500\n2          50700    51200    500\n3          50700    51200    500"
+        },
+        "packets": [
+          {
+            "path": [
+              "monitor",
+              "kafka"
+            ],
+            "label": "lag?",
+            "kind": "request",
+            "info": "Per partition."
+          },
+          {
+            "path": [
+              "kafka",
+              "monitor"
+            ],
+            "label": "+200/s",
+            "kind": "retry",
+            "info": "The trend per partition."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Partitions, members, ranges, lag.",
+        "text": "6 partitions and 4 members gave **4** busy members and **0** idle ones; the range assignor’s split put up to **600** records a second on one member, so lag grows **200** a second. Parallelism in a group is capped by partitions, and evenness depends on the partition count dividing by the member count.",
+        "callouts": {
+          "kafka": "6 partitions"
+        },
+        "facts": [
+          [
+            "Lag growth",
+            "200/s"
+          ],
+          [
+            "Idle members",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "producer",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "The next records."
+          },
+          {
+            "path": [
+              "consumers",
+              "kafka"
+            ],
+            "label": "Fetch",
+            "kind": "request",
+            "info": "Owners read on."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "ceiling",
+    "title": "Eight pods on three partitions",
+    "summary": "The team scales the group to 8 pods, but the topic has 3 partitions. Five pods sit idle and lag grows 300 a second.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The team scales the group to 8 pods, but the topic has 3 partitions. Five pods sit idle and lag grows 300 a second. Kafka gives each partition to one member of a consumer group; the range assignor hands out contiguous ranges, and each member here can process 500 records a second.",
+      "facts": [
+        [
+          "Partitions",
+          "3"
+        ],
+        [
+          "Members",
+          "8"
+        ],
+        [
+          "Lag growth per s",
+          "300"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Records spread over partitions",
+        "subtitle": "3 partitions, 600 records a second each.",
+        "show": [
+          "producer",
+          "kafka"
+        ],
+        "focus": [
+          "producer",
+          "kafka"
+        ],
+        "text": "The **orders service** produces 1,800 records a second to the **orders** topic, keyed by order id. The default partitioner hashes the key, so every event of one order lands in the same partition and stays in order, and the load spreads evenly: about **600** records a second into each of the **3** partitions.",
+        "callouts": {
+          "kafka": "3 partitions"
+        },
+        "facts": [
+          [
+            "Partitions",
+            "3"
+          ],
+          [
+            "Per partition",
+            "600/s"
+          ]
+        ],
+        "artefact": {
+          "title": "Topic",
+          "text": "kafka-topics.sh --describe --topic orders\nTopic: orders PartitionCount: 3 ReplicationFactor: 3"
+        },
+        "packets": [
+          {
+            "path": [
+              "producer",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "Keyed by order id."
+          },
+          {
+            "path": [
+              "kafka",
+              "producer"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Appended to the partition."
+          }
+        ]
+      },
+      {
+        "title": "The group is assigned",
+        "subtitle": "JoinGroup, then SyncGroup with the range assignor.",
+        "show": [
+          "coordinator",
+          "consumers"
+        ],
+        "focus": [
+          "coordinator",
+          "consumers"
+        ],
+        "text": "**8** members of group **fulfilment** send JoinGroup to the **group coordinator**. The leader member runs the range assignor and the coordinator hands each member its partitions in SyncGroup: member 1: P0; member 2: P1; member 3: P2; member 4: none; member 5: none; member 6: none; member 7: none; member 8: none. Each partition has exactly one owner in the group.",
+        "callouts": {
+          "coordinator": "3 owners"
+        },
+        "facts": [
+          [
+            "Members",
+            "8"
+          ],
+          [
+            "Idle",
+            "5"
+          ]
+        ],
+        "artefact": {
+          "title": "Assignment",
+          "text": "consumer-fulfilment-1 -> P0\nconsumer-fulfilment-2 -> P1\nconsumer-fulfilment-3 -> P2\nconsumer-fulfilment-4 -> none\nconsumer-fulfilment-5 -> none\nconsumer-fulfilment-6 -> none"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumers",
+              "coordinator"
+            ],
+            "label": "JoinGroup",
+            "kind": "internal",
+            "info": "Every member joins."
+          },
+          {
+            "path": [
+              "coordinator",
+              "consumers"
+            ],
+            "label": "SyncGroup",
+            "kind": "response",
+            "info": "Its partitions."
+          }
+        ]
+      },
+      {
+        "title": "Members fetch, process, commit",
+        "subtitle": "Up to 500 records a second each.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "consumers",
+          "kafka",
+          "postgres",
+          "coordinator"
+        ],
+        "text": "Each busy member polls its partitions, writes a pick list row per order to **PostgreSQL** and then commits its offsets to the coordinator, which stores them in __consumer_offsets. Committing after the write means a crash replays records instead of skipping them. A member processes at most **500** records a second; the busiest one here is offered **600**.",
+        "callouts": {
+          "consumers": "600/s busiest"
+        },
+        "facts": [
+          [
+            "Capacity per member",
+            "500/s"
+          ],
+          [
+            "Busiest member",
+            "600/s"
+          ]
+        ],
+        "artefact": {
+          "title": "Poll loop, Java",
+          "text": "var records = consumer.poll(Duration.ofMillis(500));\nfor (var r : records) warehouse.insert(r.value());\nconsumer.commitSync();"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumers",
+              "kafka"
+            ],
+            "label": "Fetch",
+            "kind": "request",
+            "info": "Its own partitions."
+          },
+          {
+            "path": [
+              "consumers",
+              "postgres"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "One pick list row per order."
+          },
+          {
+            "path": [
+              "consumers",
+              "coordinator"
+            ],
+            "label": "OffsetCommit",
+            "kind": "internal",
+            "info": "After the write."
+          }
+        ]
+      },
+      {
+        "title": "Lag tells the story",
+        "subtitle": "Log end minus committed, per partition.",
+        "show": [
+          "monitor"
+        ],
+        "focus": [
+          "monitor",
+          "kafka"
+        ],
+        "text": "The **lag monitor** reads each partition’s log end offset and the group’s committed offset. Lag grows by **300** records a second in all, and only on the partitions whose owner is offered more than 500 a second. The total capacity is not the problem; the share each member gets is.",
+        "callouts": {
+          "monitor": "+300/s"
+        },
+        "facts": [
+          [
+            "Lag growth",
+            "300/s"
+          ],
+          [
+            "Active members",
+            "3"
+          ]
+        ],
+        "artefact": {
+          "title": "kafka-consumer-groups.sh --describe",
+          "text": "PARTITION  CURRENT  LOG-END  LAG\n0          53200    54200    1000\n1          53200    54200    1000\n2          53200    54200    1000"
+        },
+        "packets": [
+          {
+            "path": [
+              "monitor",
+              "kafka"
+            ],
+            "label": "lag?",
+            "kind": "request",
+            "info": "Per partition."
+          },
+          {
+            "path": [
+              "kafka",
+              "monitor"
+            ],
+            "label": "+300/s",
+            "kind": "retry",
+            "info": "The trend per partition."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Partitions, members, ranges, lag.",
+        "text": "3 partitions and 8 members gave **3** busy members and **5** idle ones; the range assignor’s split put up to **600** records a second on one member, so lag grows **300** a second. Parallelism in a group is capped by partitions, and evenness depends on the partition count dividing by the member count.",
+        "callouts": {
+          "kafka": "3 partitions"
+        },
+        "facts": [
+          [
+            "Lag growth",
+            "300/s"
+          ],
+          [
+            "Idle members",
+            "5"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "producer",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "The next records."
+          },
+          {
+            "path": [
+              "consumers",
+              "kafka"
+            ],
+            "label": "Fetch",
+            "kind": "request",
+            "info": "Owners read on."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rebalance",
+    "title": "Two pods join during a backlog",
+    "summary": "Starting from 6 partitions and 4 members, two pods are added to drain the lag. The rebalance moves partitions, then lag drains.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "Starting from 6 partitions and 4 members, two pods are added to drain the lag. The rebalance moves partitions, then lag drains. Kafka gives each partition to one member of a consumer group; the range assignor hands out contiguous ranges, and each member here can process 500 records a second.",
+      "facts": [
+        [
+          "Partitions",
+          "6"
+        ],
+        [
+          "Members",
+          "6"
+        ],
+        [
+          "Lag growth per s",
+          "0"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Records spread over partitions",
+        "subtitle": "6 partitions, 300 records a second each.",
+        "show": [
+          "producer",
+          "kafka"
+        ],
+        "focus": [
+          "producer",
+          "kafka"
+        ],
+        "text": "The **orders service** produces 1,800 records a second to the **orders** topic, keyed by order id. The default partitioner hashes the key, so every event of one order lands in the same partition and stays in order, and the load spreads evenly: about **300** records a second into each of the **6** partitions.",
+        "callouts": {
+          "kafka": "6 partitions"
+        },
+        "facts": [
+          [
+            "Partitions",
+            "6"
+          ],
+          [
+            "Per partition",
+            "300/s"
+          ]
+        ],
+        "artefact": {
+          "title": "Topic",
+          "text": "kafka-topics.sh --describe --topic orders\nTopic: orders PartitionCount: 6 ReplicationFactor: 3"
+        },
+        "packets": [
+          {
+            "path": [
+              "producer",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "Keyed by order id."
+          },
+          {
+            "path": [
+              "kafka",
+              "producer"
+            ],
+            "label": "ack",
+            "kind": "response",
+            "info": "Appended to the partition."
+          }
+        ]
+      },
+      {
+        "title": "The rebalance",
+        "subtitle": "Cooperative: only moved partitions pause.",
+        "show": [
+          "coordinator",
+          "consumers"
+        ],
+        "focus": [
+          "coordinator",
+          "consumers",
+          "kafka"
+        ],
+        "text": "Two new pods send **JoinGroup**. With the cooperative sticky assignor, members 1 and 2 give up only P1 and P3, which go to the new members in a second round; everyone else keeps reading. Under the eager protocol all six partitions would stop until SyncGroup. Lag built up before the change, about **500** on P0, now drains at 500 - 300 = 200 a second.",
+        "callouts": {
+          "coordinator": "rebalance"
+        },
+        "facts": [
+          [
+            "Lag on P0",
+            "500"
+          ],
+          [
+            "Drain rate",
+            "200/s"
+          ]
+        ],
+        "artefact": {
+          "title": "Consumer log",
+          "text": "Revoke previously assigned partitions orders-1\nAdding newly assigned partitions: orders-0\nSuccessfully joined group with generation 8"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumers",
+              "coordinator"
+            ],
+            "label": "JoinGroup",
+            "kind": "internal",
+            "info": "New members."
+          },
+          {
+            "path": [
+              "coordinator",
+              "consumers"
+            ],
+            "label": "revoke P1",
+            "kind": "retry",
+            "info": "Only what moves."
+          }
+        ]
+      },
+      {
+        "title": "The group is assigned",
+        "subtitle": "JoinGroup, then SyncGroup with the range assignor.",
+        "show": [
+          "coordinator",
+          "consumers"
+        ],
+        "focus": [
+          "coordinator",
+          "consumers"
+        ],
+        "text": "**6** members of group **fulfilment** send JoinGroup to the **group coordinator**. The leader member runs the range assignor and the coordinator hands each member its partitions in SyncGroup: member 1: P0; member 2: P1; member 3: P2; member 4: P3; member 5: P4; member 6: P5. Each partition has exactly one owner in the group.",
+        "callouts": {
+          "coordinator": "6 owners"
+        },
+        "facts": [
+          [
+            "Members",
+            "6"
+          ],
+          [
+            "Idle",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Assignment",
+          "text": "consumer-fulfilment-1 -> P0\nconsumer-fulfilment-2 -> P1\nconsumer-fulfilment-3 -> P2\nconsumer-fulfilment-4 -> P3\nconsumer-fulfilment-5 -> P4\nconsumer-fulfilment-6 -> P5"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumers",
+              "coordinator"
+            ],
+            "label": "JoinGroup",
+            "kind": "internal",
+            "info": "Every member joins."
+          },
+          {
+            "path": [
+              "coordinator",
+              "consumers"
+            ],
+            "label": "SyncGroup",
+            "kind": "response",
+            "info": "Its partitions."
+          }
+        ]
+      },
+      {
+        "title": "Members fetch, process, commit",
+        "subtitle": "Up to 500 records a second each.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "consumers",
+          "kafka",
+          "postgres",
+          "coordinator"
+        ],
+        "text": "Each busy member polls its partitions, writes a pick list row per order to **PostgreSQL** and then commits its offsets to the coordinator, which stores them in __consumer_offsets. Committing after the write means a crash replays records instead of skipping them. A member processes at most **500** records a second; the busiest one here is offered **300**.",
+        "callouts": {
+          "consumers": "300/s busiest"
+        },
+        "facts": [
+          [
+            "Capacity per member",
+            "500/s"
+          ],
+          [
+            "Busiest member",
+            "300/s"
+          ]
+        ],
+        "artefact": {
+          "title": "Poll loop, Java",
+          "text": "var records = consumer.poll(Duration.ofMillis(500));\nfor (var r : records) warehouse.insert(r.value());\nconsumer.commitSync();"
+        },
+        "packets": [
+          {
+            "path": [
+              "consumers",
+              "kafka"
+            ],
+            "label": "Fetch",
+            "kind": "request",
+            "info": "Its own partitions."
+          },
+          {
+            "path": [
+              "consumers",
+              "postgres"
+            ],
+            "label": "INSERT",
+            "kind": "request",
+            "info": "One pick list row per order."
+          },
+          {
+            "path": [
+              "consumers",
+              "coordinator"
+            ],
+            "label": "OffsetCommit",
+            "kind": "internal",
+            "info": "After the write."
+          }
+        ]
+      },
+      {
+        "title": "Lag tells the story",
+        "subtitle": "Log end minus committed, per partition.",
+        "show": [
+          "monitor"
+        ],
+        "focus": [
+          "monitor",
+          "kafka"
+        ],
+        "text": "The **lag monitor** reads each partition’s log end offset and the group’s committed offset. Lag stays flat: every member is offered no more than 500 records a second, so each partition’s committed offset keeps pace with its log end.",
+        "callouts": {
+          "monitor": "+0/s"
+        },
+        "facts": [
+          [
+            "Lag growth",
+            "0/s"
+          ],
+          [
+            "Active members",
+            "6"
+          ]
+        ],
+        "artefact": {
+          "title": "kafka-consumer-groups.sh --describe",
+          "text": "PARTITION  CURRENT  LOG-END  LAG\n0          51200    51200    0\n1          51200    51200    0\n2          51200    51200    0\n3          51200    51200    0"
+        },
+        "packets": [
+          {
+            "path": [
+              "monitor",
+              "kafka"
+            ],
+            "label": "lag?",
+            "kind": "request",
+            "info": "Per partition."
+          },
+          {
+            "path": [
+              "kafka",
+              "monitor"
+            ],
+            "label": "+0/s",
+            "kind": "response",
+            "info": "The trend per partition."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Partitions, members, ranges, lag.",
+        "text": "6 partitions and 6 members gave **6** busy members and **0** idle ones; the range assignor’s split put up to **300** records a second on one member, so lag grows **0** a second. Parallelism in a group is capped by partitions, and evenness depends on the partition count dividing by the member count.",
+        "callouts": {
+          "kafka": "6 partitions"
+        },
+        "facts": [
+          [
+            "Lag growth",
+            "0/s"
+          ],
+          [
+            "Idle members",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "producer",
+              "kafka"
+            ],
+            "label": "produce",
+            "kind": "request",
+            "info": "The next records."
+          },
+          {
+            "path": [
+              "consumers",
+              "kafka"
+            ],
+            "label": "Fetch",
+            "kind": "request",
+            "info": "Owners read on."
+          }
+        ]
+      }
+    ]
+  }
+]

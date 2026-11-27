@@ -1,0 +1,351 @@
+[
+  {
+    "id": "routing-table",
+    "part": "isp",
+    "title": "Inside the ISP router: the routing table",
+    "summary": "Follow one packet through a router: read the address, find the longest matching route, lower the TTL, queue it, and send it on.",
+    "level": "beginner",
+    "boxes": [
+      { "id": "routes", "kind": "table", "label": "Routing table: destination to next hop", "cols": ["destination", "next hop"] },
+      { "id": "pkt", "kind": "vars", "label": "The packet's header" },
+      { "id": "queue", "kind": "list", "label": "Queue to the next hop", "ends": ["next out", "last in"] }
+    ],
+    "code": {
+      "title": "forward.py (what every router does)",
+      "lang": "python",
+      "text": "def forward(packet, table, queues):\n    # 1. find every route that covers the address\n    matches = [r for r in table\n               if r.prefix.contains(packet.dst)]\n    if not matches:\n        return drop(packet, 'no route')\n    # 2. the most specific one wins\n    route = max(matches, key=lambda r: r.prefix.length)\n    # 3. one hop less to live\n    packet.ttl -= 1\n    if packet.ttl == 0:\n        return drop(packet, 'TTL expired')\n    # 4. wait in line for the link, if there is room\n    q = queues[route.next_hop]\n    if len(q) >= q.limit:\n        return drop(packet, 'queue full')\n    q.append(packet)"
+    },
+    "real": {
+      "label": "Linux: fib_table_lookup in net/ipv4/fib_trie.c",
+      "url": "https://github.com/torvalds/linux/blob/master/net/ipv4/fib_trie.c",
+      "text": "Linux keeps its IPv4 routes in a compressed trie and finds the longest matching prefix in fib_table_lookup. Hardware routers do the same lookup in special memory, for every packet."
+    },
+    "steps": [
+      {
+        "title": "A packet arrives",
+        "text": "A packet from your home reaches the ISP router. The router reads only the header: where it goes, 203.0.113.10, and how many hops it may still make, its TTL.",
+        "set": {
+          "routes": [
+            { "id": "r-shop", "text": "203.0.113.0/24", "sub": "router A" },
+            { "id": "r-home", "text": "198.51.100.0/24", "sub": "your street" },
+            { "id": "r-default", "text": "0.0.0.0/0 (default)", "sub": "upstream" }
+          ],
+          "pkt": [
+            { "id": "dst", "text": "dst", "sub": "203.0.113.10" },
+            { "id": "src", "text": "src", "sub": "198.51.100.7" },
+            { "id": "ttl", "text": "ttl", "sub": "63" }
+          ]
+        },
+        "hi": ["dst"],
+        "line": 1
+      },
+      {
+        "title": "Two routes cover the address",
+        "text": "203.0.113.10 is inside 203.0.113.0/24, the shop's block of 256 addresses. It is also inside 0.0.0.0/0, the default route, which covers every address.",
+        "hi": ["r-shop", "r-default", "dst"],
+        "line": [3, 4]
+      },
+      {
+        "title": "The most specific route wins",
+        "text": "/24 means the first 24 bits must match; /0 means none do. The longer match is the more exact one, so the packet goes to router A. This is longest prefix match.",
+        "hi": ["r-shop"],
+        "bad": ["r-default"],
+        "line": 8
+      },
+      {
+        "title": "One hop less to live",
+        "text": "The router lowers the TTL from 63 to 62. If a mistake ever made packets go round in a loop, the TTL would reach 0 and the packet would be dropped. traceroute uses this to find each hop.",
+        "set": { "pkt": [{ "id": "dst", "text": "dst", "sub": "203.0.113.10" }, { "id": "src", "text": "src", "sub": "198.51.100.7" }, { "id": "ttl", "text": "ttl", "sub": "62" }] },
+        "hi": ["ttl"],
+        "line": [10, 12]
+      },
+      {
+        "title": "In line for the link",
+        "text": "The link to router A is busy, so the packet waits in its queue behind two others. Then it is sent, and the router forgets it.",
+        "set": { "queue": [{ "id": "p1", "text": "to 203.0.113.50" }, { "id": "p2", "text": "to 203.0.113.10" }, { "id": "p3", "text": "our packet" }] },
+        "hi": ["p3"],
+        "line": [14, 17],
+        "flow": [{ "from": "pkt", "to": "queue", "label": "enqueue", "kind": "ask" }]
+      },
+      {
+        "title": "A full queue drops packets",
+        "text": "In a rush the queue fills up. A packet that finds no room is dropped. This is how most packet loss happens on the internet, and TCP takes it as a sign to slow down.",
+        "set": { "queue": [{ "id": "p1", "text": "to 203.0.113.50" }, { "id": "p2", "text": "to 203.0.113.10" }, { "id": "p3", "text": "our packet" }, { "id": "p4", "text": "to 203.0.113.10" }, { "id": "p5", "text": "to 203.0.113.50" }] },
+        "bad": ["p5"],
+        "line": [15, 16]
+      },
+      {
+        "title": "Router A fails: the table changes",
+        "text": "The neighbours stop hearing from router A, so the route through it is withdrawn and the next best one, through router B, takes its place. New packets go the long way.",
+        "set": { "routes": [{ "id": "r-shop2", "text": "203.0.113.0/24", "sub": "router B (+25 ms)" }, { "id": "r-home", "text": "198.51.100.0/24", "sub": "your street" }, { "id": "r-default", "text": "0.0.0.0/0 (default)", "sub": "upstream" }] },
+        "hi": ["r-shop2"],
+        "line": 8
+      }
+    ]
+  },
+  {
+    "id": "nat-table",
+    "part": "home",
+    "title": "Inside the home router: the NAT table",
+    "summary": "See how two devices with private addresses share one public address: the router rewrites each packet and remembers the swap by port.",
+    "level": "beginner",
+    "boxes": [
+      { "id": "nat", "kind": "table", "label": "NAT table: inside to outside", "cols": ["inside address:port", "outside port"] },
+      { "id": "pkt", "kind": "vars", "label": "The packet being rewritten" }
+    ],
+    "code": {
+      "title": "nat.py (what the router does)",
+      "lang": "python",
+      "text": "PUBLIC = '198.51.100.7'\ntable = {}   # (inside ip, inside port) -> outside port\n\ndef going_out(p):\n    key = (p.src, p.sport)\n    if key not in table:\n        table[key] = free_port(prefer=p.sport)\n    p.src, p.sport = PUBLIC, table[key]\n    return p\n\ndef coming_in(p):\n    for (ip, port), out in table.items():\n        if out == p.dport:\n            p.dst, p.dport = ip, port\n            return p\n    return drop(p)   # nobody inside asked for this"
+    },
+    "real": {
+      "label": "netfilter conntrack and NAT in Linux",
+      "url": "https://github.com/torvalds/linux/blob/master/net/netfilter/nf_nat_core.c",
+      "text": "Home routers running Linux, such as OpenWrt, do this with netfilter: conntrack tracks each flow and nf_nat rewrites the addresses. conntrack -L lists the table."
+    },
+    "steps": [
+      {
+        "title": "The laptop sends to the shop",
+        "text": "The packet leaves the laptop from 192.168.1.23, port 51200. That address is private: on the internet it means nothing, and thousands of homes use it.",
+        "set": { "pkt": [{ "id": "src", "text": "src", "sub": "192.168.1.23:51200" }, { "id": "dst", "text": "dst", "sub": "203.0.113.10:443" }] },
+        "hi": ["src"],
+        "line": 4
+      },
+      {
+        "title": "Write down the swap",
+        "text": "The router has no entry for 192.168.1.23:51200 yet, so it makes one. Port 51200 is free on the outside, so it keeps the same number.",
+        "set": { "nat": [{ "id": "e-laptop", "text": "192.168.1.23:51200", "sub": "51200" }] },
+        "hi": ["e-laptop"],
+        "line": [5, 7]
+      },
+      {
+        "title": "Rewrite and send",
+        "text": "The source becomes the home's public address, 198.51.100.7, port 51200. To the shop's server, the packet comes from your home, not from your laptop.",
+        "set": { "pkt": [{ "id": "src2", "text": "src", "sub": "198.51.100.7:51200" }, { "id": "dst", "text": "dst", "sub": "203.0.113.10:443" }] },
+        "hi": ["src2"],
+        "line": 8
+      },
+      {
+        "title": "The phone calls out too",
+        "text": "The phone's call leaves from 192.168.1.42, port 40112. It gets its own entry and leaves with the same public address and its own port.",
+        "set": { "nat": [{ "id": "e-laptop", "text": "192.168.1.23:51200", "sub": "51200" }, { "id": "e-phone", "text": "192.168.1.42:40112", "sub": "40112" }] },
+        "hi": ["e-phone"],
+        "line": [5, 8]
+      },
+      {
+        "title": "An answer comes back",
+        "text": "The shop answers to 198.51.100.7, port 51200. The router finds 51200 in its table and puts back the laptop's address and port.",
+        "set": { "pkt": [{ "id": "src3", "text": "src", "sub": "203.0.113.10:443" }, { "id": "dst2", "text": "dst", "sub": "192.168.1.23:51200" }] },
+        "hi": ["e-laptop", "dst2"],
+        "line": [11, 15],
+        "flow": [{ "from": "nat", "to": "pkt", "label": "51200 is the laptop", "kind": "answer" }]
+      },
+      {
+        "title": "Nobody asked: dropped",
+        "text": "A packet arrives for port 8000. No entry matches, because nothing inside started that conversation, so it is dropped. That is why a device behind NAT cannot be called first, unless a port is forwarded.",
+        "set": { "pkt": [{ "id": "src4", "text": "src", "sub": "192.0.2.99:5555" }, { "id": "dst3", "text": "dst", "sub": "198.51.100.7:8000" }] },
+        "bad": ["dst3"],
+        "line": 16
+      }
+    ]
+  },
+  {
+    "id": "build-tcp-receiver",
+    "part": "laptop",
+    "title": "Build it: TCP's receive buffer",
+    "summary": "Write the part of TCP that turns lost and out-of-order packets back into the page, in order: the buffer, the next number expected, and the ACK.",
+    "level": "associate",
+    "boxes": [
+      { "id": "buf", "kind": "list", "label": "Arrived early: held back", "ends": ["lowest", "highest"] },
+      { "id": "app", "kind": "list", "label": "Handed to the browser, in order", "ends": ["first", "latest"], "arrows": true },
+      { "id": "vars", "kind": "vars", "label": "Receiver state" }
+    ],
+    "code": {
+      "title": "receiver.js",
+      "lang": "javascript",
+      "text": "let next = 41          // the packet number expected next\nconst early = new Map() // arrived out of order\n\nfunction onPacket(n, data) {\n  if (n < next) return ack()        // a copy we have\n  early.set(n, data)\n  // hand on everything that is now in order\n  while (early.has(next)) {\n    deliver(early.get(next))\n    early.delete(next)\n    next++\n  }\n  return ack()\n}\n\nfunction ack() {\n  // \"I have everything before next\"\n  send({ ack: next, sack: [...early.keys()] })\n}"
+    },
+    "real": {
+      "label": "Linux: tcp_data_queue in net/ipv4/tcp_input.c",
+      "url": "https://github.com/torvalds/linux/blob/master/net/ipv4/tcp_input.c",
+      "text": "Linux hands in-order data straight to the socket and keeps early segments in an out-of-order queue, a red-black tree, until the gap is filled."
+    },
+    "steps": [
+      {
+        "title": "Packets 41 and 42 expected",
+        "text": "The browser has the page up to packet 40. The receiver expects 41 next. Every byte TCP sends is numbered, so the receiver always knows what comes next.",
+        "set": { "app": [{ "id": "d40", "text": "40" }], "vars": [{ "id": "next", "text": "next", "sub": "41" }] },
+        "hi": ["next"],
+        "line": 1
+      },
+      {
+        "title": "41 arrives in order",
+        "text": "Packet 41 is the one expected, so it goes straight to the browser and next becomes 42. The ACK says: I have everything before 42.",
+        "set": { "app": [{ "id": "d40", "text": "40" }, { "id": "d41", "text": "41" }], "vars": [{ "id": "next", "text": "next", "sub": "42" }, { "id": "ackv", "text": "ack sent", "sub": "42" }] },
+        "hi": ["d41", "ackv"],
+        "line": [8, 13]
+      },
+      {
+        "title": "42 is lost, 43 arrives",
+        "text": "43 is not the one expected. It is kept aside in the buffer, and the ACK still says 42: a duplicate ACK. Selective ACK adds: I do have 43.",
+        "set": { "buf": [{ "id": "b43", "text": "43" }], "vars": [{ "id": "next", "text": "next", "sub": "42" }, { "id": "ackv", "text": "ack sent", "sub": "42, sack 43" }] },
+        "hi": ["b43"],
+        "bad": ["next"],
+        "line": [6, 6]
+      },
+      {
+        "title": "44 and 45 wait too",
+        "text": "Two more arrive and wait behind the gap. Three duplicate ACKs have now told the sender that 42 is missing. The browser gets nothing new: head-of-line blocking.",
+        "set": { "buf": [{ "id": "b43", "text": "43" }, { "id": "b44", "text": "44" }, { "id": "b45", "text": "45" }], "vars": [{ "id": "next", "text": "next", "sub": "42" }, { "id": "ackv", "text": "ack sent", "sub": "42 (x3)" }] },
+        "hi": ["b44", "b45", "ackv"],
+        "line": [16, 19]
+      },
+      {
+        "title": "42 is resent and fills the gap",
+        "text": "The copy of 42 arrives a round trip later. Now 42, 43, 44 and 45 are all in order, and the loop hands them to the browser together.",
+        "set": { "buf": [], "app": [{ "id": "d41", "text": "41" }, { "id": "d42", "text": "42" }, { "id": "d43", "text": "43" }, { "id": "d44", "text": "44" }, { "id": "d45", "text": "45" }], "vars": [{ "id": "next", "text": "next", "sub": "46" }, { "id": "ackv", "text": "ack sent", "sub": "46" }] },
+        "hi": ["d42", "next"],
+        "line": [8, 12],
+        "flow": [{ "from": "buf", "to": "app", "label": "deliver 42 to 45", "kind": "answer" }]
+      },
+      {
+        "title": "A duplicate is ignored",
+        "text": "Sometimes both the original and the copy arrive. A packet below next is one the receiver already has, so it only sends the ACK again.",
+        "set": { "vars": [{ "id": "next", "text": "next", "sub": "46" }, { "id": "dup", "text": "arrived", "sub": "43 (again)" }] },
+        "hi": ["dup"],
+        "line": 5
+      }
+    ]
+  },
+  {
+    "id": "listen-queues",
+    "part": "web",
+    "title": "Inside the server: a listening socket",
+    "summary": "See where a TCP handshake waits on the server: the SYN queue, the accept queue, and the moment NGINX takes the connection.",
+    "level": "associate",
+    "boxes": [
+      { "id": "syn", "kind": "list", "label": "SYN queue: half-open", "ends": ["oldest", "newest"] },
+      { "id": "acc", "kind": "list", "label": "Accept queue: ready for NGINX", "ends": ["next", "last"] },
+      { "id": "conns", "kind": "table", "label": "Open connections", "cols": ["client", "state"] }
+    ],
+    "code": {
+      "title": "server.c (the system calls NGINX makes)",
+      "lang": "c",
+      "text": "int s = socket(AF_INET, SOCK_STREAM, 0);  /* TCP */\nbind(s, addr(\"0.0.0.0\", 443), len);\nlisten(s, 511);   /* accept queue: up to 511 */\n\nfor (;;) {\n  /* the kernel did the handshake already */\n  int c = accept(s, &peer, &plen);\n  handle(c);      /* TLS, then the request */\n}"
+    },
+    "real": {
+      "label": "nginx: the listen directive's backlog",
+      "url": "https://nginx.org/en/docs/http/ngx_http_core_module.html#listen",
+      "text": "NGINX's listen directive takes a backlog parameter, the length of the accept queue; on Linux it defaults to 511. The kernel completes handshakes before NGINX ever sees them."
+    },
+    "steps": [
+      {
+        "title": "Listening on port 443",
+        "text": "NGINX asks the kernel for a TCP socket on port 443 and calls listen. From now on the kernel answers handshakes by itself; NGINX only picks up finished connections.",
+        "set": { "conns": [{ "id": "c-old", "text": "198.51.100.77:61022", "sub": "ESTABLISHED" }] },
+        "line": [1, 3]
+      },
+      {
+        "title": "A SYN arrives",
+        "text": "Your home's SYN, from 198.51.100.7 port 51200, arrives. The kernel answers SYN-ACK and keeps a small half-open entry in the SYN queue.",
+        "set": { "syn": [{ "id": "s1", "text": "198.51.100.7:51200" }] },
+        "hi": ["s1"],
+        "line": 3
+      },
+      {
+        "title": "The ACK completes the handshake",
+        "text": "The laptop's ACK arrives one round trip later. The connection is complete and moves to the accept queue. NGINX has still done nothing.",
+        "set": { "syn": [], "acc": [{ "id": "a1", "text": "198.51.100.7:51200" }] },
+        "hi": ["a1"],
+        "flow": [{ "from": "syn", "to": "acc", "label": "ACK received", "kind": "answer" }],
+        "line": 6
+      },
+      {
+        "title": "NGINX accepts it",
+        "text": "accept returns the connection to NGINX, which starts TLS and then reads the request. The connection now has its own place in the server's table.",
+        "set": { "acc": [], "conns": [{ "id": "c-old", "text": "198.51.100.77:61022", "sub": "ESTABLISHED" }, { "id": "c1", "text": "198.51.100.7:51200", "sub": "ESTABLISHED" }] },
+        "hi": ["c1"],
+        "line": [7, 8]
+      },
+      {
+        "title": "A flood of half-open SYNs",
+        "text": "An attacker sends SYNs from fake addresses and never sends the ACK. The SYN queue fills with half-open entries that will never complete.",
+        "set": { "syn": [{ "id": "f1", "text": "fake 1" }, { "id": "f2", "text": "fake 2" }, { "id": "f3", "text": "fake 3" }, { "id": "f4", "text": "fake 4" }, { "id": "f5", "text": "fake 5" }] },
+        "bad": ["f1", "f2", "f3", "f4", "f5"],
+        "line": 3
+      },
+      {
+        "title": "SYN cookies keep the door open",
+        "text": "With the queue full, Linux switches to SYN cookies: it puts what it needs into the SYN-ACK's sequence number and keeps nothing. A real client's ACK brings it back, so real visitors still get in.",
+        "set": { "acc": [{ "id": "a2", "text": "198.51.100.7:51201" }] },
+        "hi": ["a2"],
+        "line": [6, 7]
+      }
+    ]
+  },
+  {
+    "id": "congestion-window",
+    "part": "web",
+    "title": "Inside TCP: the congestion window",
+    "summary": "Watch how much the server lets itself send per round trip: slow start doubles it, a loss cuts it, and then it grows again carefully.",
+    "level": "professional",
+    "boxes": [
+      { "id": "cwnd", "kind": "meter", "label": "Congestion window: packets in flight", "max": 120, "unit": "packets" },
+      { "id": "vars", "kind": "vars", "label": "Sender state" }
+    ],
+    "code": {
+      "title": "cwnd.js (Reno-style, simplified)",
+      "lang": "javascript",
+      "text": "let cwnd = 10        // packets per round trip\nlet ssthresh = Infinity\n\nfunction onRoundTripAcked() {\n  if (cwnd < ssthresh) cwnd *= 2   // slow start\n  else cwnd += 1                   // avoidance\n}\n\nfunction onThreeDupAcks() {\n  ssthresh = Math.floor(cwnd / 2)  // Reno: half\n  cwnd = ssthresh                  // CUBIC: 0.7\n}\n\nfunction onTimeout() {\n  ssthresh = Math.floor(cwnd / 2)\n  cwnd = 1                         // start over\n}"
+    },
+    "real": {
+      "label": "RFC 5681: TCP Congestion Control",
+      "url": "https://www.rfc-editor.org/rfc/rfc5681.html",
+      "text": "RFC 5681 defines slow start, congestion avoidance and fast retransmit. Linux uses CUBIC by default (RFC 9438), which cuts the window to 70% on a loss, not half."
+    },
+    "steps": [
+      {
+        "title": "Start with 10 packets",
+        "text": "The server does not know how fast the path is. It starts with a window of 10 packets, about 14 KB, and sends that much in the first round trip.",
+        "set": { "cwnd": 10, "vars": [{ "id": "cw", "text": "cwnd", "sub": "10" }, { "id": "ss", "text": "ssthresh", "sub": "none yet" }] },
+        "hi": ["cw"],
+        "line": 1
+      },
+      {
+        "title": "Each round trip, double it",
+        "text": "All 10 are acknowledged, so the window doubles to 20, then to 40. This is slow start: slow only at the very beginning, then fast.",
+        "set": { "cwnd": 40, "vars": [{ "id": "cw", "text": "cwnd", "sub": "40" }, { "id": "ss", "text": "ssthresh", "sub": "none yet" }] },
+        "hi": ["cw"],
+        "line": [4, 5]
+      },
+      {
+        "title": "80, then a loss",
+        "text": "At 80 packets in flight a router's queue overflows and a packet is dropped. Three duplicate ACKs tell the server: the path is full.",
+        "set": { "cwnd": 80, "vars": [{ "id": "cw", "text": "cwnd", "sub": "80" }, { "id": "ss", "text": "ssthresh", "sub": "none yet" }, { "id": "loss", "text": "event", "sub": "3 duplicate ACKs" }] },
+        "bad": ["loss"],
+        "line": 9
+      },
+      {
+        "title": "Cut the window",
+        "text": "Reno halves the window to 40 and remembers 40 as the threshold. CUBIC, Linux's default, cuts to 70% instead. Either way the sender backs off and the lost packet is resent.",
+        "set": { "cwnd": 40, "vars": [{ "id": "cw", "text": "cwnd", "sub": "40" }, { "id": "ss", "text": "ssthresh", "sub": "40" }] },
+        "hi": ["ss", "cw"],
+        "line": [10, 11]
+      },
+      {
+        "title": "Grow carefully",
+        "text": "Above the threshold the window grows by only one packet per round trip: 41, 42, 43. The sender probes for room instead of flooding the path again.",
+        "set": { "cwnd": 43, "vars": [{ "id": "cw", "text": "cwnd", "sub": "43" }, { "id": "ss", "text": "ssthresh", "sub": "40" }] },
+        "hi": ["cw"],
+        "line": 6
+      },
+      {
+        "title": "A timeout starts over",
+        "text": "If ACKs stop altogether, a timeout fires. That is a worse sign than a single gap, so the window drops to 1 packet and slow start begins again.",
+        "set": { "cwnd": 1, "vars": [{ "id": "cw", "text": "cwnd", "sub": "1" }, { "id": "ss", "text": "ssthresh", "sub": "21" }] },
+        "bad": ["cw"],
+        "line": [14, 16]
+      }
+    ]
+  }
+]

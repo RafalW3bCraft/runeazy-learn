@@ -1,0 +1,262 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "Three replicas, three clocks",
+        "subtitle": "A time daemon keeps pulling each one back towards the time server.",
+        "focus": ["replica-a", "replica-b", "replica-c", "ntp"],
+        "callouts": { "ntp": "the reference all three follow" },
+        "badges": { "replica-a": "+0.2 ms", "replica-b": "-0.3 ms", "replica-c": "+0.1 ms" },
+        "packets": [
+          { "path": ["replica-a", "ntp"], "label": "NTP request", "kind": "internal", "info": "Replica A asks the time server what time it is." },
+          { "path": ["ntp", "replica-a"], "label": "server time", "kind": "response", "info": "The answer shows that A is 0.2 ms fast." },
+          { "path": ["replica-b", "ntp"], "label": "NTP request", "kind": "internal", "info": "Replica B asks too." },
+          { "path": ["ntp", "replica-b"], "label": "server time", "kind": "response", "info": "B is 0.3 ms slow. The skew between A and B is half a millisecond." }
+        ]
+      },
+      {
+        "title": "B's clock falls 80 ms behind; nothing complains",
+        "subtitle": "The later write gets the earlier timestamp, and both are acknowledged.",
+        "focus": ["app", "replica-a", "replica-b", "ntp"],
+        "cut": [["ntp", "replica-b"]],
+        "callouts": { "replica-b": "stamps 'packed' earlier than 'paid'", "app": "got OK for both writes" },
+        "badges": { "replica-a": "paid @ 03.412000", "replica-b": "packed @ 03.362000" },
+        "packets": [
+          { "path": ["replica-b", "ntp"], "label": "NTP request", "kind": "internal", "drop": true, "info": "B's time requests no longer arrive, so its clock drifts to 80 ms behind." },
+          { "path": ["app", "replica-a"], "label": "status = 'paid'", "kind": "request", "info": "Order 6117 is paid. Replica A stamps the write 12:00:03.412." },
+          { "path": ["replica-a", "app"], "label": "OK", "kind": "response", "info": "Replica A acknowledges 'paid'." },
+          { "path": ["app", "replica-b"], "label": "status = 'packed'", "kind": "request", "info": "30 ms later the order is packed. B's slow clock stamps it 12:00:03.362." },
+          { "path": ["replica-b", "app"], "label": "OK", "kind": "response", "info": "B acknowledges 'packed', with a stamp 50 ms before 'paid'." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Drift and correction",
+    "steps": [
+      {
+        "title": "A small offset is slewed away",
+        "subtitle": "The clock runs slightly fast until it has caught up. It never jumps.",
+        "focus": ["replica-a", "replica-b", "ntp"],
+        "callouts": { "replica-b": "0.3 ms slow: slewed, not stepped", "replica-a": "quartz: 20 ppm is 1.7 s a day" },
+        "badges": { "replica-b": "-0.3 ms, slewing" },
+        "packets": [
+          { "path": ["replica-b", "ntp"], "label": "NTP request", "kind": "internal", "info": "Replica B asks the time server what time it is." },
+          { "path": ["ntp", "replica-b"], "label": "offset -0.3 ms: slew", "kind": "response", "info": "B is 0.3 ms slow, so its daemon speeds the clock up slightly." }
+        ]
+      },
+      {
+        "title": "A large offset is stepped: time jumps back",
+        "subtitle": "The write that came later now carries the smaller timestamp.",
+        "focus": ["app", "replica-c", "ntp"],
+        "callouts": { "replica-c": "300 ms fast: jumps back 300 ms", "app": "use a monotonic clock for durations" },
+        "badges": { "replica-c": "05.300 → 05.000" },
+        "packets": [
+          { "path": ["app", "replica-c"], "label": "status = 'paid'", "kind": "request", "info": "A write arrives at replica C, whose clock is 300 ms fast." },
+          { "path": ["replica-c", "app"], "label": "OK, stamped 05.290", "kind": "response", "info": "C stamps it with its own clock: 12:00:05.290." },
+          { "path": ["replica-c", "ntp"], "label": "NTP request", "kind": "internal", "info": "C's ntpd asks the time server what time it is." },
+          { "path": ["ntp", "replica-c"], "label": "offset +300 ms: step", "kind": "response", "info": "The offset is above 128 ms, so ntpd steps the clock back instead of slewing it." },
+          { "path": ["app", "replica-c"], "label": "status = 'packed'", "kind": "request", "info": "The next write arrives 20 ms after the first." },
+          { "path": ["replica-c", "app"], "label": "OK, stamped 05.010", "kind": "response", "info": "Its stamp is lower than the one before it. The time of day went backwards." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Last write wins",
+    "steps": [
+      {
+        "title": "Clocks 0.5 ms apart: the later write wins",
+        "subtitle": "The writes are 30 ms apart, far more than the skew, so the order is right.",
+        "focus": ["app", "replica-a", "replica-b", "replica-c"],
+        "callouts": { "replica-a": "03.442 > 03.412: 'packed' wins" },
+        "badges": { "replica-a": "packed", "replica-b": "packed @ 03.442000", "replica-c": "packed" },
+        "packets": [
+          { "path": ["app", "replica-a"], "label": "status = 'paid'", "kind": "request", "info": "Replica A stamps 'paid' with its clock: 12:00:03.412." },
+          { "path": ["app", "replica-b"], "label": "status = 'packed'", "kind": "request", "info": "30 ms later, replica B stamps 'packed' with its clock: 12:00:03.442." },
+          { "path": ["replica-b", "replica-a"], "label": "'packed' @ 03.442000", "kind": "internal", "info": "B sends the copy to A. Its stamp is higher, so A replaces 'paid'." },
+          { "path": ["replica-b", "replica-c"], "label": "'packed' @ 03.442000", "kind": "internal", "info": "C keeps the copy with the highest stamp too: 'packed'." }
+        ]
+      },
+      {
+        "title": "B is 80 ms behind: 'packed' is thrown away",
+        "subtitle": "The skew is larger than the 30 ms gap. No error is raised.",
+        "focus": ["app", "replica-a", "replica-b", "replica-c"],
+        "callouts": { "replica-a": ".412 > .362: keeps 'paid'", "replica-c": ".412 > .362: keeps 'paid'" },
+        "badges": { "replica-a": "paid", "replica-b": "-80 ms", "replica-c": "paid" },
+        "packets": [
+          { "path": ["app", "replica-b"], "label": "status = 'packed'", "kind": "request", "info": "The same write, but B's clock now reads 12:00:03.362." },
+          { "path": ["replica-b", "app"], "label": "OK", "kind": "response", "info": "B acknowledges it. The order service logs success." },
+          { "path": ["replica-b", "replica-a"], "label": "'packed' @ 03.362000", "kind": "internal", "drop": true, "info": "The copy reaches A with a stamp lower than 'paid', so A keeps 'paid'." },
+          { "path": ["replica-b", "replica-c"], "label": "'packed' @ 03.362000", "kind": "internal", "drop": true, "info": "C keeps 'paid' too. The newer status is lost." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Happens-before",
+    "steps": [
+      {
+        "title": "A chain of messages: 'paid' came before 'packed'",
+        "subtitle": "'packed' is sent only after the OK for 'paid' came back.",
+        "focus": ["app", "replica-a", "replica-b"],
+        "callouts": { "app": "sends 'packed' after the OK for 'paid'", "replica-b": "'paid' could have caused this write" },
+        "packets": [
+          { "path": ["app", "replica-a"], "label": "status = 'paid'", "kind": "request", "info": "The order service writes 'paid' to replica A." },
+          { "path": ["replica-a", "app"], "label": "OK", "kind": "response", "info": "This message links the write on A to what the order service does next." },
+          { "path": ["app", "replica-b"], "label": "status = 'packed'", "kind": "request", "info": "A second message carries the chain on to replica B." }
+        ]
+      },
+      {
+        "title": "No chain between them: concurrent",
+        "subtitle": "Neither write knew of the other, so neither could have caused it.",
+        "show": ["warehouse"],
+        "focus": ["app", "warehouse", "replica-b", "replica-c"],
+        "callouts": { "warehouse": "has not seen 'packed'", "app": "has not seen 'cancelled'" },
+        "badges": { "replica-b": "packed", "replica-c": "cancelled" },
+        "packets": [
+          { "path": ["app", "replica-b"], "label": "status = 'packed'", "kind": "request", "info": "The order service writes 'packed' to replica B." },
+          { "path": ["warehouse", "replica-c"], "label": "status = 'cancelled'", "kind": "request", "info": "At the same moment the warehouse cancels order 6117 on replica C." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Lamport clock",
+    "steps": [
+      {
+        "title": "A counter rides on every message",
+        "subtitle": "B's counter was 17. It receives 41, so it stamps 'packed' with 42.",
+        "focus": ["app", "replica-a", "replica-b"],
+        "callouts": { "app": "passes on the stamp it got back", "replica-b": "max(17, 41) + 1 = 42" },
+        "badges": { "replica-a": "paid · L 41", "replica-b": "packed · L 42" },
+        "packets": [
+          { "path": ["app", "replica-a"], "label": "'paid'", "kind": "request", "info": "The order service writes 'paid' to replica A." },
+          { "path": ["replica-a", "app"], "label": "OK · L 41", "kind": "response", "info": "A adds 1 to its counter and stamps the write 41." },
+          { "path": ["app", "replica-b"], "label": "'packed', after L 41", "kind": "request", "info": "The write of 'packed' carries the 41 with it." },
+          { "path": ["replica-b", "app"], "label": "OK · L 42", "kind": "response", "info": "'packed' is stamped above 'paid', however wrong B's wall clock is." }
+        ]
+      },
+      {
+        "title": "A higher number does not mean later",
+        "subtitle": "43 is above 42, yet the cancel is concurrent with 'packed'.",
+        "show": ["warehouse"],
+        "focus": ["warehouse", "replica-b", "replica-c"],
+        "callouts": { "warehouse": "has not seen 'packed'", "replica-c": "L 43, but not after 'packed'" },
+        "badges": { "replica-b": "packed · L 42", "replica-c": "cancelled · L 43" },
+        "packets": [
+          { "path": ["warehouse", "replica-c"], "label": "status = 'cancelled'", "kind": "request", "info": "The warehouse cancels order 6117 without knowing about 'packed'." },
+          { "path": ["replica-c", "warehouse"], "label": "OK · L 43", "kind": "response", "info": "C's counter gives 43. The number cannot say the two writes are concurrent." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Vector clock",
+    "steps": [
+      {
+        "title": "One counter per replica: [A, B, C]",
+        "subtitle": "Every counter of 'packed' is at least that of 'paid', so it came after.",
+        "focus": ["app", "replica-a", "replica-b"],
+        "callouts": { "replica-b": "[1,1,0] is ahead of [1,0,0]" },
+        "badges": { "replica-a": "paid · [1,0,0]", "replica-b": "packed · [1,1,0]" },
+        "packets": [
+          { "path": ["app", "replica-a"], "label": "'paid'", "kind": "request", "info": "The order service writes 'paid' to replica A." },
+          { "path": ["replica-a", "app"], "label": "OK · [1,0,0]", "kind": "response", "info": "A adds 1 to its own counter, the first of the three." },
+          { "path": ["app", "replica-b"], "label": "'packed', after [1,0,0]", "kind": "request", "info": "The write of 'packed' carries the vector of 'paid'." },
+          { "path": ["replica-b", "app"], "label": "OK · [1,1,0]", "kind": "response", "info": "B keeps A's 1 and adds 1 to its own counter." }
+        ]
+      },
+      {
+        "title": "Neither vector is ahead: keep both values",
+        "subtitle": "The store sees the conflict and lets the application decide.",
+        "show": ["warehouse"],
+        "focus": ["app", "warehouse", "replica-b", "replica-c"],
+        "callouts": { "replica-b": "[1,1,0] and [1,0,1]: concurrent", "warehouse": "has not seen 'packed'" },
+        "badges": { "replica-b": "2 values kept", "replica-c": "cancelled · [1,0,1]" },
+        "packets": [
+          { "path": ["warehouse", "replica-c"], "label": "status = 'cancelled'", "kind": "request", "info": "The warehouse cancels the order on C, which has seen only 'paid'." },
+          { "path": ["replica-c", "replica-b"], "label": "'cancelled' · [1,0,1]", "kind": "internal", "info": "C sends the copy to B. B's vector is higher in one place and lower in another." },
+          { "path": ["app", "replica-b"], "label": "SELECT order 6117", "kind": "request", "info": "The order service reads the order." },
+          { "path": ["replica-b", "app"], "label": "'packed' and 'cancelled'", "kind": "response", "info": "B returns both values. Nothing was thrown away without being seen." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Hybrid logical clock (HLC)",
+    "steps": [
+      {
+        "title": "The largest time seen, plus a counter",
+        "subtitle": "B's clock says .362, but it has received .412, so it stamps (.412, 1).",
+        "focus": ["app", "replica-a", "replica-b"],
+        "callouts": { "replica-b": "own clock .362 < .412: take .412, count 1" },
+        "badges": { "replica-a": "paid @ (03.412, 0)", "replica-b": "packed @ (03.412, 1)" },
+        "packets": [
+          { "path": ["app", "replica-a"], "label": "'paid'", "kind": "request", "info": "The order service writes 'paid' to replica A." },
+          { "path": ["replica-a", "app"], "label": "OK @ (03.412, 0)", "kind": "response", "info": "A stamps it with its wall time and a counter of 0." },
+          { "path": ["app", "replica-b"], "label": "'packed', after (03.412, 0)", "kind": "request", "info": "The write of 'packed' carries that stamp to B, whose clock is 80 ms behind." },
+          { "path": ["replica-b", "app"], "label": "OK @ (03.412, 1)", "kind": "response", "info": "B takes the later time and raises the counter, so 'packed' orders after 'paid'." }
+        ]
+      },
+      {
+        "title": "The stamp still reads as a time of day",
+        "subtitle": "B's stamp is 50 ms ahead of its own clock, never more than the skew.",
+        "focus": ["app", "replica-b"],
+        "callouts": { "app": "can still ask for 'as of 12:00:05'" },
+        "badges": { "replica-b": "HLC 50 ms ahead of clock" },
+        "packets": [
+          { "path": ["app", "replica-b"], "label": "SELECT as of 12:00:05", "kind": "request", "info": "Read order 6117 as it was at 12:00:05. A Lamport counter could not answer this." },
+          { "path": ["replica-b", "app"], "label": "'packed' @ (03.412, 1)", "kind": "response", "info": "The answer is 'packed', stamped 12:00:03.412 with logical counter 1." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Bounded uncertainty",
+    "steps": [
+      {
+        "title": "CockroachDB: a read in the window restarts",
+        "subtitle": "A value up to the maximum offset above the read may be in its past.",
+        "focus": ["app", "replica-a", "replica-b"],
+        "callouts": { "replica-a": "cancel commits at 05.000", "replica-b": "05.000 is inside my window: restart" },
+        "badges": { "replica-a": "+0 ms", "replica-b": "-60 ms" },
+        "packets": [
+          { "path": ["app", "replica-a"], "label": "UPDATE … 'cancelled'", "kind": "request", "info": "The order is cancelled through node A." },
+          { "path": ["replica-a", "app"], "label": "COMMIT @ 05.000", "kind": "response", "info": "Node A commits at 12:00:05.000." },
+          { "path": ["app", "replica-b"], "label": "SELECT order 6117", "kind": "request", "info": "A read through node B follows. B's slow clock stamps it 12:00:04.960." },
+          { "path": ["replica-b", "app"], "label": "restart: uncertain value", "kind": "error", "info": "The read meets a value stamped just above it, inside its uncertainty window." },
+          { "path": ["app", "replica-b"], "label": "SELECT, retried", "kind": "retry", "info": "The same read again, with its timestamp pushed above 05.000." },
+          { "path": ["replica-b", "app"], "label": "status: cancelled", "kind": "response", "info": "Now the read sees the cancel that finished before it began." }
+        ]
+      },
+      {
+        "title": "A clock past the bound: the node stops",
+        "subtitle": "420 ms is over 400 ms, 80% of the 500 ms maximum offset.",
+        "focus": ["replica-a", "replica-b", "replica-c", "ntp"],
+        "down": ["replica-b"],
+        "cut": [["ntp", "replica-b"]],
+        "callouts": { "replica-b": "420 ms off: shuts itself down" },
+        "badges": { "replica-b": "-420 ms · shut down" },
+        "packets": [
+          { "path": ["replica-a", "replica-b"], "label": "clock offset probe", "kind": "internal", "drop": true, "info": "Node A's heartbeat also measures B's clock offset. B has taken itself out." }
+        ]
+      },
+      {
+        "title": "Spanner: wait until the timestamp has passed",
+        "subtitle": "TrueTime gives an interval, and commit wait holds the answer back.",
+        "focus": ["app", "replica-a", "replica-b", "replica-c"],
+        "callouts": { "replica-a": "waits until s has surely passed", "app": "the answer comes after the wait" },
+        "badges": { "replica-a": "commit wait" },
+        "packets": [
+          { "path": ["app", "replica-a"], "label": "COMMIT", "kind": "request", "info": "The order service commits the cancel. The leader picks timestamp s." },
+          { "path": ["replica-a", "replica-b"], "label": "Paxos: commit @ s", "kind": "internal", "info": "The leader has a replica log the commit at timestamp s." },
+          { "path": ["replica-a", "replica-c"], "label": "Paxos: commit @ s", "kind": "internal", "info": "And the other replica." },
+          { "path": ["replica-c", "replica-a"], "label": "logged", "kind": "response", "info": "The commit is logged. Meanwhile the leader waits until s has surely passed." },
+          { "path": ["replica-a", "app"], "label": "committed @ s", "kind": "response", "info": "Only now does the answer go out: timestamp s has surely passed." }
+        ]
+      }
+    ]
+  }
+]

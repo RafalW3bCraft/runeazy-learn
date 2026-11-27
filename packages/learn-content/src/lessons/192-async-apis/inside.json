@@ -1,0 +1,502 @@
+[
+  {
+    "id": "job-row",
+    "part": "jobs",
+    "title": "Inside the jobs table: one row answers every poll",
+    "summary": "The worker moves the status forward; polls only read it.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "jobs",
+        "cols": [
+          "id",
+          "status"
+        ]
+      },
+      {
+        "id": "now",
+        "kind": "vars",
+        "label": "This moment"
+      }
+    ],
+    "code": {
+      "title": "schema.sql",
+      "lang": "sql",
+      "text": "CREATE TABLE jobs (\n  id         bigserial PRIMARY KEY,\n  status     text NOT NULL DEFAULT 'queued',\n  result_key text,\n  error      text,\n  updated_at timestamptz NOT NULL DEFAULT now()\n);\nUPDATE jobs SET status = 'running' WHERE id = $1;\nUPDATE jobs SET status = 'succeeded', result_key = $2\n  WHERE id = $1;\nSELECT status, result_key FROM jobs WHERE id = $1;"
+    },
+    "real": {
+      "label": "Azure Architecture Center: Asynchronous Request-Reply",
+      "url": "https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply",
+      "text": "The status endpoint reports the state of the work; the backend updates it as the work progresses."
+    },
+    "steps": [
+      {
+        "title": "t = 0: queued",
+        "text": "The API inserts the row and answers 202. The id it got back is the one in Location.",
+        "set": {
+          "rows": [
+            {
+              "id": "j42",
+              "text": "42",
+              "sub": "queued"
+            }
+          ],
+          "now": [
+            {
+              "id": "t",
+              "text": "t",
+              "sub": "0 s (202 sent)"
+            }
+          ]
+        },
+        "hi": [
+          "j42"
+        ],
+        "line": [
+          1,
+          7
+        ]
+      },
+      {
+        "title": "The worker starts",
+        "text": "Moments later the worker takes the job and moves the row to running.",
+        "set": {
+          "rows": [
+            {
+              "id": "j42",
+              "text": "42",
+              "sub": "running"
+            }
+          ],
+          "now": [
+            {
+              "id": "t",
+              "text": "t",
+              "sub": "just after 0 s"
+            }
+          ]
+        },
+        "hi": [
+          "j42"
+        ],
+        "line": 8
+      },
+      {
+        "title": "t = 2 s: first poll",
+        "text": "GET /jobs/42 runs one SELECT. The row says running, so the API answers 200 and Retry-After: 2.",
+        "set": {
+          "now": [
+            {
+              "id": "t",
+              "text": "t",
+              "sub": "2 s"
+            },
+            {
+              "id": "ans",
+              "text": "answer",
+              "sub": "200 running"
+            }
+          ]
+        },
+        "hi": [
+          "ans"
+        ],
+        "line": 11
+      },
+      {
+        "title": "t = 4 s: second poll",
+        "text": "Still running. Each poll is one cheap indexed read, but each one is a request the server must serve.",
+        "set": {
+          "now": [
+            {
+              "id": "t",
+              "text": "t",
+              "sub": "4 s"
+            },
+            {
+              "id": "ans",
+              "text": "answer",
+              "sub": "200 running"
+            }
+          ]
+        },
+        "hi": [
+          "ans"
+        ],
+        "line": 11
+      },
+      {
+        "title": "t = 6 s: the worker finishes",
+        "text": "The file is already in the bucket. Now the worker sets succeeded and the object key in one UPDATE.",
+        "set": {
+          "rows": [
+            {
+              "id": "j42",
+              "text": "42",
+              "sub": "succeeded"
+            }
+          ],
+          "now": [
+            {
+              "id": "t",
+              "text": "t",
+              "sub": "6 s"
+            },
+            {
+              "id": "key",
+              "text": "result_key",
+              "sub": "exports/42.csv"
+            }
+          ]
+        },
+        "hi": [
+          "j42",
+          "key"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "t = 6 s: third poll",
+        "text": "The SELECT returns succeeded, so the API answers 303 See Other with a presigned URL for exports/42.csv. 3 polls in all.",
+        "set": {
+          "now": [
+            {
+              "id": "t",
+              "text": "t",
+              "sub": "6 s"
+            },
+            {
+              "id": "key",
+              "text": "result_key",
+              "sub": "exports/42.csv"
+            },
+            {
+              "id": "ans",
+              "text": "answer",
+              "sub": "303 See Other"
+            }
+          ]
+        },
+        "hi": [
+          "ans"
+        ],
+        "line": 11
+      }
+    ]
+  },
+  {
+    "id": "poll-loop",
+    "part": "client",
+    "title": "Inside the client: a poll loop that obeys Retry-After",
+    "summary": "Keep the Location, wait as told, stop on 303 or failed.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Client state"
+      }
+    ],
+    "code": {
+      "title": "export_client.py",
+      "lang": "python",
+      "text": "r = s.post(f\"{API}/exports\", json=spec,\n           headers={\"Idempotency-Key\": key})\nassert r.status_code == 202\nstatus_url = API + r.headers[\"Location\"]\nwhile True:\n    time.sleep(int(r.headers.get(\"Retry-After\", 5)))\n    r = s.get(status_url, allow_redirects=False)\n    if r.status_code == 303:\n        break\n    if r.json()[\"status\"] == \"failed\":\n        raise ExportFailed(r.json()[\"error\"])\ncsv = s.get(r.headers[\"Location\"]).content"
+    },
+    "real": {
+      "label": "Microsoft Learn: Track asynchronous Azure operations",
+      "url": "https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/async-operations",
+      "text": "Clients read the status URL from the response headers and wait the number of seconds in Retry-After before checking again."
+    },
+    "steps": [
+      {
+        "title": "Submit with a key",
+        "text": "The POST carries an Idempotency-Key, so if the 202 is lost, the retry finds the same job.",
+        "set": {
+          "vars": [
+            {
+              "id": "key",
+              "text": "key",
+              "sub": "6f1c…"
+            }
+          ]
+        },
+        "hi": [
+          "key"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Keep the Location",
+        "text": "202 arrives. The client stores the status URL; it never resubmits the export to find out how it is going.",
+        "set": {
+          "vars": [
+            {
+              "id": "key",
+              "text": "key",
+              "sub": "6f1c…"
+            },
+            {
+              "id": "url",
+              "text": "status_url",
+              "sub": "/jobs/42"
+            }
+          ]
+        },
+        "hi": [
+          "url"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Wait as told",
+        "text": "Retry-After: 2, so sleep 2 s. Without the header the client falls back to its own default rather than hammering the API.",
+        "set": {
+          "vars": [
+            {
+              "id": "url",
+              "text": "status_url",
+              "sub": "/jobs/42"
+            },
+            {
+              "id": "wait",
+              "text": "sleep",
+              "sub": "2 s"
+            }
+          ]
+        },
+        "hi": [
+          "wait"
+        ],
+        "line": 6
+      },
+      {
+        "title": "Poll without following redirects",
+        "text": "allow_redirects=False lets the loop see the 303 itself instead of silently downloading the file inside the status call.",
+        "set": {
+          "vars": [
+            {
+              "id": "url",
+              "text": "status_url",
+              "sub": "/jobs/42"
+            },
+            {
+              "id": "code",
+              "text": "status",
+              "sub": "200 running"
+            }
+          ]
+        },
+        "hi": [
+          "code"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Stop on failure",
+        "text": "A failed job is a final answer. Raise its error instead of polling until a timeout.",
+        "set": {
+          "vars": [
+            {
+              "id": "code",
+              "text": "status",
+              "sub": "200 running"
+            }
+          ]
+        },
+        "hi": [
+          "code"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "303: fetch the file",
+        "text": "At 6 s the poll gets 303. The loop ends and the client downloads from the presigned URL in Location.",
+        "set": {
+          "vars": [
+            {
+              "id": "code",
+              "text": "status",
+              "sub": "303 See Other"
+            },
+            {
+              "id": "polls",
+              "text": "polls",
+              "sub": "3"
+            }
+          ]
+        },
+        "hi": [
+          "code",
+          "polls"
+        ],
+        "line": [
+          8,
+          12
+        ]
+      }
+    ]
+  },
+  {
+    "id": "idempotency-keys",
+    "part": "api",
+    "title": "Inside the API: one export per Idempotency-Key",
+    "summary": "A unique key turns a retried POST into a lookup.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "keys",
+        "kind": "table",
+        "label": "idempotency_keys",
+        "cols": [
+          "key",
+          "job_id"
+        ]
+      },
+      {
+        "id": "req",
+        "kind": "vars",
+        "label": "This POST"
+      }
+    ],
+    "code": {
+      "title": "exports/create.sql",
+      "lang": "sql",
+      "text": "INSERT INTO idempotency_keys (key, job_id)\nVALUES ($1, $2)\nON CONFLICT (key) DO NOTHING\nRETURNING job_id;\n-- no row returned: the key exists\nSELECT job_id FROM idempotency_keys WHERE key = $1;"
+    },
+    "real": {
+      "label": "IETF draft: The Idempotency-Key HTTP Header Field",
+      "url": "https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/",
+      "text": "A client-generated key lets the server recognise a retried request and return the original outcome."
+    },
+    "steps": [
+      {
+        "title": "First POST",
+        "text": "Key 6f1c… is new. In the same transaction as the job row, the key is stored against job 42.",
+        "set": {
+          "keys": [
+            {
+              "id": "k1",
+              "text": "6f1c…",
+              "sub": "42"
+            }
+          ],
+          "req": [
+            {
+              "id": "r",
+              "text": "result",
+              "sub": "202 /jobs/42"
+            }
+          ]
+        },
+        "hi": [
+          "k1"
+        ],
+        "line": [
+          1,
+          4
+        ]
+      },
+      {
+        "title": "The 202 is lost",
+        "text": "The client never sees the answer, so from its side the export may or may not exist.",
+        "set": {
+          "req": [
+            {
+              "id": "r",
+              "text": "client sees",
+              "sub": "timeout"
+            }
+          ]
+        },
+        "bad": [
+          "r"
+        ],
+        "line": 4
+      },
+      {
+        "title": "Retry, same key",
+        "text": "ON CONFLICT DO NOTHING inserts nothing and RETURNING gives no row: the key is known.",
+        "set": {
+          "req": [
+            {
+              "id": "r",
+              "text": "insert",
+              "sub": "0 rows"
+            }
+          ]
+        },
+        "hi": [
+          "r"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Return the original",
+        "text": "The SELECT finds job 42, and the API answers the same 202 with Location: /jobs/42. One export.",
+        "set": {
+          "req": [
+            {
+              "id": "r",
+              "text": "result",
+              "sub": "202 /jobs/42"
+            }
+          ]
+        },
+        "hi": [
+          "r",
+          "k1"
+        ],
+        "line": 6
+      },
+      {
+        "title": "A new export",
+        "text": "A different key is a different request and gets its own job. Keys are kept for a day or so, then deleted.",
+        "set": {
+          "keys": [
+            {
+              "id": "k1",
+              "text": "6f1c…",
+              "sub": "42"
+            },
+            {
+              "id": "k2",
+              "text": "9a07…",
+              "sub": "43"
+            }
+          ],
+          "req": [
+            {
+              "id": "r",
+              "text": "result",
+              "sub": "202 /jobs/43"
+            }
+          ]
+        },
+        "hi": [
+          "k2"
+        ],
+        "line": [
+          1,
+          4
+        ]
+      }
+    ]
+  }
+]

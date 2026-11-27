@@ -1,0 +1,925 @@
+[
+  {
+    "kind": "storyboard",
+    "title": "Commit the order and its event together",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "app",
+          "label": "Order service",
+          "shape": "service",
+          "at": [
+            106,
+            127
+          ],
+          "small": [
+            85,
+            89
+          ],
+          "detail": "Writes the order and its outbox row in the same transaction."
+        },
+        {
+          "id": "db",
+          "label": "Database",
+          "shape": "database",
+          "at": [
+            367,
+            127
+          ],
+          "small": [
+            306,
+            89
+          ],
+          "detail": "Keeps the order and outbox row together."
+        },
+        {
+          "id": "relay",
+          "label": "Event relay",
+          "shape": "worker",
+          "at": [
+            565,
+            273
+          ],
+          "small": [
+            306,
+            260
+          ],
+          "detail": "Publishes committed outbox rows and retries interrupted sends."
+        },
+        {
+          "id": "topic",
+          "label": "Orders topic",
+          "shape": "queue",
+          "at": [
+            786,
+            273
+          ],
+          "small": [
+            85,
+            260
+          ],
+          "detail": "Accepts the event for downstream consumers."
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Write the order and its event in one transaction",
+        "say": "Order 9122 and its outbox row are inserted into the same database. The commit saves both rows. If it rolls back, neither row is saved.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "db",
+            "label": "Commit order 9122 + event",
+            "tone": "ok"
+          }
+        ],
+        "states": {
+          "db": {
+            "text": "Order + event committed",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "The event waits while the broker is down",
+        "say": "The request can finish using its database commit. The relay attempts to publish, but the topic is unavailable. The committed outbox row remains available for a retry.",
+        "moves": [
+          {
+            "from": "db",
+            "to": "relay",
+            "label": "Read pending event"
+          },
+          {
+            "from": "relay",
+            "to": "topic",
+            "label": "Publish unavailable",
+            "tone": "bad"
+          }
+        ],
+        "states": {
+          "db": {
+            "text": "Pending outbox row",
+            "tone": "work"
+          },
+          "topic": {
+            "text": "Unavailable",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "When the broker returns, publish the saved event",
+        "say": "The relay retries with the same event ID. Once the broker confirms, the relay can mark that row sent.",
+        "moves": [
+          {
+            "from": "relay",
+            "to": "topic",
+            "label": "Publish event for order 9122",
+            "tone": "work"
+          },
+          {
+            "from": "topic",
+            "to": "relay",
+            "label": "Broker confirms",
+            "tone": "ok"
+          }
+        ],
+        "states": {
+          "topic": {
+            "text": "Event accepted",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "A crash can still cause a duplicate",
+        "say": "If the relay crashes after publishing but before marking the row sent, it will publish again. The outbox protects the recorded intent. The consumer should deduplicate by event ID.",
+        "moves": [
+          {
+            "from": "relay",
+            "to": "topic",
+            "label": "Republish same event ID",
+            "tone": "slow"
+          }
+        ],
+        "result": {
+          "label": "Possible topic deliveries",
+          "value": "More than one"
+        }
+      }
+    ],
+    "idea": "overview"
+  },
+  {
+    "idea": "dual-write",
+    "kind": "sequence",
+    "title": "COMMIT, then send, and a crash in between",
+    "setup": {
+      "actors": [
+        {
+          "id": "orders",
+          "label": "Orders"
+        },
+        {
+          "id": "db",
+          "label": "PostgreSQL"
+        },
+        {
+          "id": "kafka",
+          "label": "Kafka"
+        },
+        {
+          "id": "email",
+          "label": "Email"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "Order 9120 is placed and paid. The orders service commits it to PostgreSQL. Next it means to publish OrderPlaced to Kafka.",
+        "msgs": [
+          {
+            "from": "orders",
+            "to": "db",
+            "label": "INSERT 9120, COMMIT"
+          },
+          {
+            "from": "db",
+            "to": "orders",
+            "label": "committed",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "say": "A deploy restarts the service right between the two writes. The send never happens.",
+        "mark": {
+          "orders": "bad"
+        },
+        "note": {
+          "at": "orders",
+          "text": "exits between COMMIT and send"
+        }
+      },
+      {
+        "say": "Kafka never hears of 9120, so the email service never sends a confirmation. There is no error anywhere that anyone will read.",
+        "mark": {
+          "kafka": "off",
+          "email": "off"
+        },
+        "note": {
+          "at": "email",
+          "text": "no email for 9120"
+        }
+      },
+      {
+        "say": "Swap the order and the failure turns around. Order 9121's event is sent first, then the INSERT hits an error and rolls back.",
+        "msgs": [
+          {
+            "from": "orders",
+            "to": "kafka",
+            "label": "OrderPlaced 9121"
+          },
+          {
+            "from": "orders",
+            "to": "db",
+            "label": "INSERT 9121"
+          },
+          {
+            "from": "db",
+            "to": "orders",
+            "label": "ROLLBACK",
+            "tone": "bad"
+          }
+        ],
+        "mark": {
+          "orders": "plain",
+          "kafka": "plain",
+          "email": "plain"
+        }
+      },
+      {
+        "say": "Now the email goes out for an order that does not exist. PostgreSQL cannot make Kafka part of its transaction, so either order of two writes can leave them disagreeing.",
+        "msgs": [
+          {
+            "from": "kafka",
+            "to": "email",
+            "label": "OrderPlaced 9121",
+            "tone": "bad"
+          }
+        ],
+        "mark": {
+          "email": "bad"
+        },
+        "note": {
+          "at": "email",
+          "text": "email for an order that is not there"
+        }
+      }
+    ]
+  },
+  {
+    "idea": "outbox-table",
+    "kind": "slots",
+    "title": "The event is a row in the same commit",
+    "setup": {
+      "rows": [
+        {
+          "id": "orders",
+          "label": "orders table",
+          "size": 4
+        },
+        {
+          "id": "outbox",
+          "label": "outbox table",
+          "size": 4
+        },
+        {
+          "id": "kafka",
+          "label": "Kafka topic",
+          "size": 4
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "Order 9122 is placed. In the same transaction, the service inserts one extra row into the outbox table: event id, order id, type and a JSON payload.",
+        "rows": {
+          "orders": [
+            {
+              "t": "o-9122",
+              "tone": "now"
+            }
+          ],
+          "outbox": [
+            {
+              "t": "ev-9122",
+              "tone": "now"
+            }
+          ],
+          "kafka": []
+        },
+        "event": "BEGIN; 2 INSERTs; COMMIT"
+      },
+      {
+        "say": "Both rows commit together, or neither does. The event exists exactly when the order does.",
+        "rows": {
+          "orders": [
+            {
+              "t": "o-9122",
+              "tone": "ok"
+            }
+          ],
+          "outbox": [
+            {
+              "t": "ev-9122",
+              "tone": "ok"
+            }
+          ]
+        },
+        "event": {
+          "t": "both rows or neither",
+          "tone": "ok"
+        }
+      },
+      {
+        "say": "Kafka goes down. Orders 9123 and 9124 still succeed, because the request path no longer talks to Kafka at all. Their events wait in the outbox.",
+        "rows": {
+          "orders": [
+            "o-9122",
+            "o-9123",
+            "o-9124"
+          ],
+          "outbox": [
+            "ev-9122",
+            {
+              "t": "ev-9123",
+              "tone": "slow"
+            },
+            {
+              "t": "ev-9124",
+              "tone": "slow"
+            }
+          ]
+        },
+        "event": {
+          "t": "Kafka down",
+          "tone": "bad"
+        }
+      },
+      {
+        "say": "Kafka comes back. A separate process copies the waiting rows to the topic, in order, and clears them from the outbox.",
+        "rows": {
+          "outbox": [],
+          "kafka": [
+            {
+              "t": "ev-9122",
+              "tone": "ok"
+            },
+            {
+              "t": "ev-9123",
+              "tone": "ok"
+            },
+            {
+              "t": "ev-9124",
+              "tone": "ok"
+            }
+          ]
+        },
+        "event": {
+          "t": "relay publishes",
+          "tone": "ok"
+        }
+      },
+      {
+        "say": "The outbox turns two writes into one database commit, plus a copy that can be retried. No order is ever left without its event.",
+        "event": "one commit, then a copy"
+      }
+    ]
+  },
+  {
+    "idea": "polling-relay",
+    "kind": "timeline",
+    "title": "A relay that asks every 500 ms",
+    "setup": {
+      "lanes": [
+        {
+          "id": "rows",
+          "label": "Outbox rows"
+        },
+        {
+          "id": "relay",
+          "label": "Relay polls"
+        }
+      ],
+      "from": 0,
+      "to": 2000,
+      "unit": "ms"
+    },
+    "steps": [
+      {
+        "say": "The relay runs SELECT ... FROM outbox WHERE sent_at IS NULL every 500 ms. At 0 ms it finds nothing new.",
+        "events": [
+          {
+            "lane": "relay",
+            "at": 0,
+            "label": "poll: none",
+            "tone": "off"
+          }
+        ],
+        "now": 0
+      },
+      {
+        "say": "At 500 ms, nothing again. Every poll is a query on the database, even when there is nothing to send.",
+        "events": [
+          {
+            "lane": "relay",
+            "at": 500,
+            "label": "poll: none",
+            "tone": "off"
+          }
+        ],
+        "now": 500
+      },
+      {
+        "say": "At 620 ms order 9130 commits with its outbox row. The relay does not know yet: the row waits for the next poll.",
+        "events": [
+          {
+            "lane": "rows",
+            "at": 620,
+            "label": "ev-9130 saved"
+          },
+          {
+            "lane": "rows",
+            "at": 620,
+            "to": 1000,
+            "label": "waiting",
+            "tone": "slow"
+          }
+        ],
+        "now": 620
+      },
+      {
+        "say": "At 1000 ms the poll finds it. The relay publishes ev-9130, waits for Kafka's acknowledgement, then marks the row sent.",
+        "events": [
+          {
+            "lane": "relay",
+            "at": 1000,
+            "label": "poll: 1 row",
+            "tone": "ok"
+          },
+          {
+            "lane": "relay",
+            "at": 1000,
+            "to": 1080,
+            "label": "send, mark sent",
+            "tone": "work"
+          }
+        ],
+        "now": 1080
+      },
+      {
+        "say": "At 1500 and 2000 ms, more empty polls. A polling relay is plain SQL and works on any SQL database. The cost is a query on every poll and up to one interval of delay.",
+        "events": [
+          {
+            "lane": "relay",
+            "at": 1500,
+            "label": "poll: none",
+            "tone": "off"
+          },
+          {
+            "lane": "relay",
+            "at": 2000,
+            "label": "poll: none",
+            "tone": "off"
+          }
+        ],
+        "now": 2000
+      }
+    ]
+  },
+  {
+    "idea": "log-based-cdc",
+    "kind": "slots",
+    "title": "Debezium reads the WAL through a slot",
+    "setup": {
+      "rows": [
+        {
+          "id": "wal",
+          "label": "WAL",
+          "size": 6
+        },
+        {
+          "id": "kafka",
+          "label": "Kafka topic",
+          "size": 6
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "PostgreSQL writes every change to its write-ahead log before a commit returns. Three orders commit, and land in the WAL in commit order.",
+        "rows": {
+          "wal": [
+            "c-9140",
+            "c-9141",
+            "c-9142"
+          ],
+          "kafka": []
+        },
+        "event": "3 commits in the WAL"
+      },
+      {
+        "say": "With wal_level = logical, Debezium reads row changes from a replication slot. It never queries the orders table.",
+        "rows": {
+          "wal": [
+            {
+              "t": "c-9140",
+              "tone": "now"
+            },
+            "c-9141",
+            "c-9142"
+          ]
+        },
+        "event": "slot: reading"
+      },
+      {
+        "say": "Each change is published milliseconds after its commit, in commit order. The slot remembers how far Debezium has read.",
+        "rows": {
+          "wal": [
+            {
+              "t": "c-9140",
+              "tone": "ok"
+            },
+            {
+              "t": "c-9141",
+              "tone": "ok"
+            },
+            {
+              "t": "c-9142",
+              "tone": "now"
+            }
+          ],
+          "kafka": [
+            "c-9140",
+            "c-9141"
+          ]
+        },
+        "event": {
+          "t": "slot at c-9141",
+          "tone": "ok"
+        }
+      },
+      {
+        "say": "A new commit, c-9143, arrives by itself. Nothing had to ask for it: no polling, no empty queries.",
+        "rows": {
+          "wal": [
+            {
+              "t": "c-9140",
+              "tone": "ok"
+            },
+            {
+              "t": "c-9141",
+              "tone": "ok"
+            },
+            {
+              "t": "c-9142",
+              "tone": "ok"
+            },
+            {
+              "t": "c-9143",
+              "tone": "now"
+            }
+          ],
+          "kafka": [
+            "c-9140",
+            "c-9141",
+            "c-9142"
+          ]
+        },
+        "event": "new commit: c-9143"
+      },
+      {
+        "say": "Log-based CDC is faster and lighter than polling, and keeps commit order. With the outbox event router, the outbox rows become clean Kafka messages.",
+        "rows": {
+          "wal": [
+            {
+              "t": "c-9140",
+              "tone": "ok"
+            },
+            {
+              "t": "c-9141",
+              "tone": "ok"
+            },
+            {
+              "t": "c-9142",
+              "tone": "ok"
+            },
+            {
+              "t": "c-9143",
+              "tone": "ok"
+            }
+          ],
+          "kafka": [
+            "c-9140",
+            "c-9141",
+            "c-9142",
+            "c-9143"
+          ]
+        },
+        "event": {
+          "t": "ms after each commit",
+          "tone": "ok"
+        }
+      }
+    ]
+  },
+  {
+    "idea": "at-least-once",
+    "kind": "sequence",
+    "title": "Published, crashed, published again",
+    "setup": {
+      "actors": [
+        {
+          "id": "conn",
+          "label": "Connector"
+        },
+        {
+          "id": "kafka",
+          "label": "Kafka"
+        },
+        {
+          "id": "email",
+          "label": "Email"
+        },
+        {
+          "id": "search",
+          "label": "Search"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "The connector publishes OrderPlaced 7731. Kafka accepts it and both consumers handle it: one email, one search document.",
+        "msgs": [
+          {
+            "from": "conn",
+            "to": "kafka",
+            "label": "ev 7731",
+            "tone": "ok"
+          },
+          {
+            "from": "kafka",
+            "to": "email",
+            "label": "ev 7731"
+          },
+          {
+            "from": "kafka",
+            "to": "search",
+            "label": "ev 7731"
+          }
+        ]
+      },
+      {
+        "say": "Before the connector records that it sent 7731, it crashes. Its saved position still points before 7731.",
+        "mark": {
+          "conn": "bad"
+        },
+        "note": {
+          "at": "conn",
+          "text": "position not recorded"
+        }
+      },
+      {
+        "say": "It restarts from the last position it recorded, so it publishes 7731 again. Never zero times, sometimes twice.",
+        "msgs": [
+          {
+            "from": "conn",
+            "to": "kafka",
+            "label": "ev 7731 again",
+            "tone": "slow"
+          }
+        ],
+        "mark": {
+          "conn": "ok"
+        }
+      },
+      {
+        "say": "The email service has stored the event id. It sees 7731 again and skips it: no second email.",
+        "msgs": [
+          {
+            "from": "kafka",
+            "to": "email",
+            "label": "ev 7731 again",
+            "tone": "slow"
+          }
+        ],
+        "mark": {
+          "email": "ok"
+        },
+        "note": {
+          "at": "email",
+          "text": "id seen before: skip"
+        }
+      },
+      {
+        "say": "Search indexes order 7731 by its id, so writing it twice leaves the same document. Consumers must expect repeats: skip by id, or make the write safe to repeat.",
+        "msgs": [
+          {
+            "from": "kafka",
+            "to": "search",
+            "label": "ev 7731 again",
+            "tone": "slow"
+          }
+        ],
+        "mark": {
+          "search": "ok"
+        },
+        "note": {
+          "at": "search",
+          "text": "same id, same document"
+        }
+      }
+    ]
+  },
+  {
+    "idea": "order-per-key",
+    "kind": "slots",
+    "title": "Order 7731's events in partition 4",
+    "setup": {
+      "rows": [
+        {
+          "id": "outbox",
+          "label": "outbox",
+          "size": 4
+        },
+        {
+          "id": "p4",
+          "label": "Partition 4",
+          "size": 4
+        },
+        {
+          "id": "search",
+          "label": "Search shows",
+          "size": 1
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "Order 7731 is placed, then cancelled a moment later. Two rows in the outbox, in that order.",
+        "rows": {
+          "outbox": [
+            "pl-7731",
+            "cx-7731"
+          ],
+          "p4": [],
+          "search": []
+        },
+        "event": "placed, then cancelled"
+      },
+      {
+        "say": "Both events carry the order id 7731 as their Kafka key, so both go to the same partition, 4. Kafka keeps order inside a partition.",
+        "rows": {
+          "outbox": [],
+          "p4": [
+            "pl-7731",
+            "cx-7731"
+          ]
+        },
+        "event": "key 7731 -> partition 4"
+      },
+      {
+        "say": "The search consumer reads placed, then cancelled, and ends on the right answer.",
+        "rows": {
+          "search": [
+            {
+              "t": "cx-7731",
+              "tone": "ok"
+            }
+          ]
+        },
+        "event": {
+          "t": "7731: cancelled",
+          "tone": "ok"
+        }
+      },
+      {
+        "say": "Now run two relays on the same outbox. Relay 1 takes placed, relay 2 takes cancelled, and relay 1 is slower.",
+        "rows": {
+          "outbox": [
+            "pl-7731",
+            "cx-7731"
+          ],
+          "p4": [],
+          "search": []
+        },
+        "event": {
+          "t": "2 relays, 1 table",
+          "tone": "slow"
+        }
+      },
+      {
+        "say": "Cancelled reaches partition 4 first and placed lands after it. The key was right, but the order was lost before Kafka ever saw the events.",
+        "rows": {
+          "outbox": [],
+          "p4": [
+            {
+              "t": "cx-7731",
+              "tone": "bad"
+            },
+            {
+              "t": "pl-7731",
+              "tone": "bad"
+            }
+          ]
+        },
+        "event": {
+          "t": "arrived backwards",
+          "tone": "bad"
+        }
+      },
+      {
+        "say": "Search ends showing a cancelled order as placed. Keep one publisher per key, and key by the order id, so placed is always read before cancelled.",
+        "rows": {
+          "search": [
+            {
+              "t": "pl-7731",
+              "tone": "bad"
+            }
+          ]
+        },
+        "event": {
+          "t": "7731: placed (wrong)",
+          "tone": "bad"
+        }
+      }
+    ]
+  },
+  {
+    "idea": "what-to-watch",
+    "kind": "bars",
+    "title": "Two numbers, and the disk behind them",
+    "setup": {
+      "bars": [
+        {
+          "id": "waiting",
+          "label": "Waiting to publish",
+          "max": 50000
+        },
+        {
+          "id": "lag",
+          "label": "Consumer lag",
+          "max": 600,
+          "unit": "s"
+        },
+        {
+          "id": "wal",
+          "label": "WAL kept on disk",
+          "max": 100,
+          "unit": "GB"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "A healthy pipeline: 3 changes waiting to be published, consumers 2.3 s behind, and 1 GB of WAL kept.",
+        "values": {
+          "waiting": 3,
+          "lag": 2.3,
+          "wal": 1
+        },
+        "tones": {
+          "waiting": "ok",
+          "lag": "ok",
+          "wal": "ok"
+        },
+        "note": "Healthy: little waiting, little lag"
+      },
+      {
+        "say": "The Debezium connector goes down on Friday night. Changes pile up waiting, and consumers fall behind because nothing new reaches them.",
+        "values": {
+          "waiting": 12000,
+          "lag": 300,
+          "wal": 9
+        },
+        "tones": {
+          "waiting": "slow",
+          "lag": "slow",
+          "wal": "slow"
+        },
+        "note": "Connector down: nothing confirms progress"
+      },
+      {
+        "say": "The replication slot keeps every WAL file the connector has not confirmed. PostgreSQL cannot delete them, so the WAL keeps growing.",
+        "values": {
+          "waiting": 30000,
+          "lag": 600,
+          "wal": 35
+        },
+        "tones": {
+          "wal": "bad"
+        },
+        "note": "The slot holds the WAL for its reader"
+      },
+      {
+        "say": "By Monday it holds 61 GB. Left alone, a connector that stays down can fill the database's disk and stop every write.",
+        "values": {
+          "waiting": 48000,
+          "wal": 61
+        },
+        "tones": {
+          "waiting": "bad",
+          "lag": "bad"
+        },
+        "note": "61 GB of WAL kept"
+      },
+      {
+        "say": "So alert on what waits to be published and on consumer lag, and on the WAL a slot is holding. They warn you days before the disk does.",
+        "note": "Watch: waiting, lag, and WAL held by the slot"
+      }
+    ]
+  }
+]

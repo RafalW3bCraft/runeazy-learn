@@ -1,0 +1,1756 @@
+[
+  {
+    "id": "shed-by-wait",
+    "part": "app",
+    "title": "The shop server: refuse what waited too long",
+    "summary": "The first thing the server runs for every request: how long did it wait, what is it worth, and is it still worth doing?",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "line",
+        "kind": "list",
+        "label": "Gunicorn's backlog: waiting for a worker",
+        "ends": [
+          "first in",
+          "last in"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in handle"
+      },
+      {
+        "id": "shed",
+        "kind": "table",
+        "label": "Shed (503) this second, by priority",
+        "cols": [
+          "priority",
+          "count"
+        ]
+      },
+      {
+        "id": "workers",
+        "kind": "meter",
+        "label": "Workers busy",
+        "max": 4
+      }
+    ],
+    "code": {
+      "title": "shedding.ts",
+      "lang": "ts",
+      "text": "const LIMITS = [0.8, 0.4, 0.25]  // s in line, by priority\nlet recsOff = false              // the degrade switch\n\nfunction handle(req: Request): Response {\n  const stamp = req.headers['x-request-start'] // \"t=...\"\n  const waited = now() - Number(stamp.slice(2))\n  const prio = Number(req.headers['x-priority'] ?? 1)\n  if (waited > LIMITS[prio]) {\n    shed[prio]++                   // one header, one sum\n    return new Response(null, {\n      status: 503, headers: { 'Retry-After': '2' } })\n  }\n  return route(req)                // the real work\n}\n\nfunction recommendations(req: Request): Response {\n  if (recsOff) return json({ items: BESTSELLERS })\n  const items = recs.similar(req.query.product, 0.5)\n  return json({ items })\n}"
+    },
+    "steps": [
+      {
+        "title": "The sale: a line forms",
+        "text": "18 requests a second arrive for room for about 12.5. All 4 workers are busy, so new requests wait in the backlog. NGINX stamped each one with the time and a priority.",
+        "set": {
+          "line": [
+            {
+              "id": "q1",
+              "text": "GET /recommendations",
+              "sub": "prio 2, waited 0.31 s"
+            },
+            {
+              "id": "q2",
+              "text": "POST /checkout",
+              "sub": "prio 0, waited 0.30 s"
+            },
+            {
+              "id": "q3",
+              "text": "GET /products/17",
+              "sub": "prio 1, waited 0.22 s"
+            },
+            {
+              "id": "q4",
+              "text": "GET /recommendations",
+              "sub": "prio 2, waited 0.12 s"
+            }
+          ],
+          "vars": [],
+          "shed": [
+            {
+              "id": "s0",
+              "text": "priority 0",
+              "sub": "checkout: 0"
+            },
+            {
+              "id": "s1",
+              "text": "priority 1",
+              "sub": "pages: 0"
+            },
+            {
+              "id": "s2",
+              "text": "priority 2",
+              "sub": "box: 0"
+            }
+          ],
+          "workers": 4
+        },
+        "hi": [
+          "line"
+        ],
+        "line": 1
+      },
+      {
+        "title": "How long did it wait?",
+        "text": "A worker takes the first request, a \"you may also like\" box. It reads `X-Request-Start` and subtracts: the request has been in line for 0.31 s.",
+        "set": {
+          "line": [
+            {
+              "id": "q2",
+              "text": "POST /checkout",
+              "sub": "prio 0, waited 0.30 s"
+            },
+            {
+              "id": "q3",
+              "text": "GET /products/17",
+              "sub": "prio 1, waited 0.22 s"
+            },
+            {
+              "id": "q4",
+              "text": "GET /recommendations",
+              "sub": "prio 2, waited 0.12 s"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-wait",
+              "text": "waited",
+              "sub": "0.31 s"
+            }
+          ]
+        },
+        "hi": [
+          "v-wait"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "What is it worth?",
+        "text": "NGINX set `X-Priority: 2` from the path. 2 is an extra: its limit is the strictest, 0.25 s. The server does not have to guess what a request is for.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-wait",
+              "text": "waited",
+              "sub": "0.31 s"
+            },
+            {
+              "id": "v-prio",
+              "text": "prio",
+              "sub": "2"
+            },
+            {
+              "id": "v-lim",
+              "text": "LIMITS[prio]",
+              "sub": "0.25 s"
+            }
+          ]
+        },
+        "hi": [
+          "v-prio",
+          "v-lim"
+        ],
+        "line": 7
+      },
+      {
+        "title": "Refuse it in a millisecond",
+        "text": "0.31 is over 0.25, so the worker answers `503` with `Retry-After: 2` and does no other work. No recommendation call, no template: about 1 ms of a worker.",
+        "set": {
+          "shed": [
+            {
+              "id": "s0",
+              "text": "priority 0",
+              "sub": "checkout: 0"
+            },
+            {
+              "id": "s1",
+              "text": "priority 1",
+              "sub": "pages: 0"
+            },
+            {
+              "id": "s2",
+              "text": "priority 2",
+              "sub": "box: 1"
+            }
+          ]
+        },
+        "hi": [
+          "s2"
+        ],
+        "bad": [
+          "v-wait"
+        ],
+        "line": [
+          8,
+          11
+        ]
+      },
+      {
+        "title": "A checkout that waited as long",
+        "text": "The next request is a checkout, in line for 0.30 s. Its limit is 0.8 s, so it goes on to `route` and saves an order. Same wait, different worth.",
+        "set": {
+          "line": [
+            {
+              "id": "q3",
+              "text": "GET /products/17",
+              "sub": "prio 1, waited 0.22 s"
+            },
+            {
+              "id": "q4",
+              "text": "GET /recommendations",
+              "sub": "prio 2, waited 0.12 s"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-wait",
+              "text": "waited",
+              "sub": "0.30 s"
+            },
+            {
+              "id": "v-prio",
+              "text": "prio",
+              "sub": "0"
+            },
+            {
+              "id": "v-lim",
+              "text": "LIMITS[prio]",
+              "sub": "0.8 s"
+            }
+          ]
+        },
+        "hi": [
+          "v-prio",
+          "v-lim"
+        ],
+        "line": 13
+      },
+      {
+        "title": "Why 0.8 s for checkouts",
+        "text": "A request let in must still finish in time. 0.8 s in line plus the slowest checkout, about 0.6 s, stays under the 2 seconds NGINX waits. A higher limit would serve answers nobody gets.",
+        "hi": [
+          "v-lim"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Pull the switch on the box",
+        "text": "The engineer on call sets `recsOff`. The box is the costliest request, 0.5 s of a worker, and the least needed. Switching it off is degradation, not an outage.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-off",
+              "text": "recsOff",
+              "sub": "true"
+            }
+          ]
+        },
+        "hi": [
+          "v-off"
+        ],
+        "line": 2
+      },
+      {
+        "title": "The box now costs 0.02 s",
+        "text": "A box that waited 0.12 s passes its 0.25 s limit. `recommendations` returns the bestseller list from memory and never calls the recommendation service.",
+        "set": {
+          "line": [
+            {
+              "id": "q3",
+              "text": "GET /products/17",
+              "sub": "prio 1, waited 0.22 s"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-off",
+              "text": "recsOff",
+              "sub": "true"
+            },
+            {
+              "id": "v-wait",
+              "text": "waited",
+              "sub": "0.12 s"
+            },
+            {
+              "id": "v-prio",
+              "text": "prio",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "q4",
+          "v-off"
+        ],
+        "line": 17
+      },
+      {
+        "title": "The line shrinks",
+        "text": "With boxes this cheap, 4 workers can finish about 22 requests a second, more than the 18 arriving. The wait drops under 0.1 s and the limits stop refusing anything.",
+        "set": {
+          "line": [],
+          "workers": 3,
+          "shed": [
+            {
+              "id": "s0",
+              "text": "priority 0",
+              "sub": "checkout: 0"
+            },
+            {
+              "id": "s1",
+              "text": "priority 1",
+              "sub": "pages: 0"
+            },
+            {
+              "id": "s2",
+              "text": "priority 2",
+              "sub": "box: 0"
+            }
+          ]
+        },
+        "hi": [
+          "workers",
+          "shed"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-adaptive-queue",
+    "part": "app",
+    "title": "Build it: a queue that knows it is overloaded",
+    "summary": "For a server that keeps its own line: notice a line that never empties, then drop requests that are too late and serve the newest first.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "q",
+        "kind": "list",
+        "label": "The line of requests",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in next()"
+      },
+      {
+        "id": "since",
+        "kind": "meter",
+        "label": "Time since the line was last empty",
+        "max": 2000,
+        "unit": "ms"
+      }
+    ],
+    "code": {
+      "title": "adaptive-queue.ts",
+      "lang": "ts",
+      "text": "const INTERVAL = 1000 // ms busy without a break: overloaded\nconst TARGET = 250    // ms a request may wait when overloaded\nconst NORMAL = 2000   // ms: NGINX gives up after this\n\nclass AdaptiveQueue {\n  items: Req[] = []             // oldest first\n  lastEmpty = now()\n\n  push(req: Req) {\n    if (this.items.length === 0) this.lastEmpty = now()\n    this.items.push(req)\n  }\n\n  next(): Req | undefined {\n    const busy = now() - this.lastEmpty > INTERVAL\n    const limit = busy ? TARGET : NORMAL\n    // drop from the old end: too late to be useful\n    while (this.items.length > 0 &&\n           now() - this.items[0].arrived > limit) {\n      reject(this.items.shift()!, 503)\n    }\n    // busy: newest first, it can still be on time\n    const req = busy ? this.items.pop() : this.items.shift()\n    if (this.items.length === 0) this.lastEmpty = now()\n    return req\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "A quiet line",
+        "text": "At 12:00:00.950 request r1 arrives at an empty line. `push` notes that moment in `lastEmpty`. A line that empties now and then is healthy: it absorbs short bursts.",
+        "set": {
+          "q": [
+            {
+              "id": "r1",
+              "text": "r1",
+              "sub": "waited 0 ms"
+            }
+          ],
+          "vars": [
+            {
+              "id": "a-now",
+              "text": "now",
+              "sub": "00.950"
+            },
+            {
+              "id": "a-last",
+              "text": "lastEmpty",
+              "sub": "00.950"
+            }
+          ],
+          "since": 0
+        },
+        "hi": [
+          "a-last"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "Not busy: oldest first",
+        "text": "A worker calls `next()` 50 ms later. The line was empty 50 ms ago, so it is not overloaded: the limit is 2,000 ms and r1 is served first in, first out.",
+        "set": {
+          "q": [],
+          "vars": [
+            {
+              "id": "a-now",
+              "text": "now",
+              "sub": "01.000"
+            },
+            {
+              "id": "a-last",
+              "text": "lastEmpty",
+              "sub": "01.000"
+            },
+            {
+              "id": "a-busy",
+              "text": "busy",
+              "sub": "false"
+            },
+            {
+              "id": "a-limit",
+              "text": "limit",
+              "sub": "2000"
+            },
+            {
+              "id": "a-req",
+              "text": "req",
+              "sub": "r1"
+            }
+          ],
+          "since": 0
+        },
+        "hi": [
+          "a-busy",
+          "a-req"
+        ],
+        "line": [
+          15,
+          16
+        ]
+      },
+      {
+        "title": "The sale: the line never empties",
+        "text": "Traffic jumps. Since 12:00:01.700 there has always been someone waiting. A full second without a break is the sign of overload, not of a burst.",
+        "set": {
+          "q": [
+            {
+              "id": "r2",
+              "text": "r2",
+              "sub": "waited 1,600 ms"
+            },
+            {
+              "id": "r3",
+              "text": "r3",
+              "sub": "waited 1,100 ms"
+            },
+            {
+              "id": "r4",
+              "text": "r4",
+              "sub": "waited 600 ms"
+            },
+            {
+              "id": "r5",
+              "text": "r5",
+              "sub": "waited 200 ms"
+            },
+            {
+              "id": "r6",
+              "text": "r6",
+              "sub": "waited 30 ms"
+            }
+          ],
+          "vars": [
+            {
+              "id": "a-now",
+              "text": "now",
+              "sub": "03.000"
+            },
+            {
+              "id": "a-last",
+              "text": "lastEmpty",
+              "sub": "01.700"
+            }
+          ],
+          "since": 1300
+        },
+        "hi": [
+          "since"
+        ],
+        "bad": [
+          "r2",
+          "r3"
+        ],
+        "line": 15
+      },
+      {
+        "title": "Overloaded: a short limit",
+        "text": "The line has been busy 1,300 ms, more than `INTERVAL`. The limit drops from 2,000 ms to `TARGET`, 250 ms. A request that waited longer is unlikely to finish in time.",
+        "set": {
+          "vars": [
+            {
+              "id": "a-now",
+              "text": "now",
+              "sub": "03.000"
+            },
+            {
+              "id": "a-last",
+              "text": "lastEmpty",
+              "sub": "01.700"
+            },
+            {
+              "id": "a-busy",
+              "text": "busy",
+              "sub": "true"
+            },
+            {
+              "id": "a-limit",
+              "text": "limit",
+              "sub": "250"
+            }
+          ]
+        },
+        "hi": [
+          "a-busy",
+          "a-limit"
+        ],
+        "line": 16
+      },
+      {
+        "title": "Drop the old end at once",
+        "text": "r2, r3 and r4 waited 600 ms or more. Each gets a `503` now, while its client can still try again, instead of a late answer nobody reads.",
+        "set": {
+          "q": [
+            {
+              "id": "r5",
+              "text": "r5",
+              "sub": "waited 200 ms"
+            },
+            {
+              "id": "r6",
+              "text": "r6",
+              "sub": "waited 30 ms"
+            }
+          ]
+        },
+        "bad": [
+          "r2",
+          "r3",
+          "r4"
+        ],
+        "line": [
+          18,
+          21
+        ]
+      },
+      {
+        "title": "Serve the newest first",
+        "text": "Overloaded, the queue takes from the new end: r6, which waited only 30 ms, has the most time left before NGINX gives up. r5 waits for the next free worker.",
+        "set": {
+          "q": [
+            {
+              "id": "r5",
+              "text": "r5",
+              "sub": "waited 200 ms"
+            }
+          ],
+          "vars": [
+            {
+              "id": "a-now",
+              "text": "now",
+              "sub": "03.000"
+            },
+            {
+              "id": "a-last",
+              "text": "lastEmpty",
+              "sub": "01.700"
+            },
+            {
+              "id": "a-busy",
+              "text": "busy",
+              "sub": "true"
+            },
+            {
+              "id": "a-limit",
+              "text": "limit",
+              "sub": "250"
+            },
+            {
+              "id": "a-req",
+              "text": "req",
+              "sub": "r6"
+            }
+          ]
+        },
+        "hi": [
+          "r6",
+          "a-req"
+        ],
+        "line": 23
+      },
+      {
+        "title": "Why last in, first out",
+        "text": "First in, first out is fair when the line is short. In a standing line it serves the requests closest to timing out, so each answer is the one most likely to arrive too late.",
+        "hi": [
+          "r5"
+        ]
+      },
+      {
+        "title": "The line empties: back to normal",
+        "text": "Traffic falls and the line drains. When a worker takes the last request, r9, `lastEmpty` is reset. The next call finds `busy` false: oldest first, with the full 2,000 ms.",
+        "set": {
+          "q": [],
+          "vars": [
+            {
+              "id": "a-now",
+              "text": "now",
+              "sub": "04.200"
+            },
+            {
+              "id": "a-last",
+              "text": "lastEmpty",
+              "sub": "04.200"
+            },
+            {
+              "id": "a-req",
+              "text": "req",
+              "sub": "r9"
+            }
+          ],
+          "since": 0
+        },
+        "hi": [
+          "a-last"
+        ],
+        "line": 24
+      },
+      {
+        "title": "The same test as CoDel",
+        "text": "Network routers use this idea: CoDel (RFC 8289) acts when delay stays above a target for a whole interval, by default 5 ms and 100 ms. A web server needs larger numbers.",
+        "hi": [
+          "since"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gunicorn-backlog",
+    "part": "app",
+    "title": "Inside Gunicorn: work for a customer who has left",
+    "summary": "With no shedding, a sync worker takes the oldest connection from the kernel's line and runs it, even when NGINX gave up on it seconds ago.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "backlog",
+        "kind": "meter",
+        "label": "Listen backlog used (backlog = 2048)",
+        "max": 2048,
+        "unit": "connections"
+      },
+      {
+        "id": "line",
+        "kind": "list",
+        "label": "The kernel's line: accepted, waiting for a worker",
+        "ends": [
+          "next accept()",
+          "newest"
+        ]
+      },
+      {
+        "id": "w",
+        "kind": "list",
+        "label": "Worker 1 of 4: handling now"
+      },
+      {
+        "id": "orders",
+        "kind": "table",
+        "label": "PostgreSQL: orders",
+        "cols": [
+          "order",
+          "cart"
+        ]
+      }
+    ],
+    "code": {
+      "title": "gunicorn/workers/sync.py, in short",
+      "lang": "ts",
+      "text": "// gunicorn/workers/sync.py, in short\nfunction runForOne(listener) {\n  while (alive) {\n    notify()                       // tell the arbiter: alive\n    const [client, addr] = listener.accept() // the oldest\n    handle(listener, client, addr) // one at a time\n  }\n}\n\nfunction handle(listener, client, addr) {\n  try {\n    const parser = http.getParser(cfg, client, addr)\n    const req = parser.next()      // bytes NGINX sent earlier\n    handleRequest(listener, req, client, addr)\n  } catch (e) {\n    if ([EPIPE, ECONNRESET, ENOTCONN].includes(e.errno)) {\n      log.debug('Ignoring EPIPE')  // nobody was listening\n    } else log.exception('Socket error processing request.')\n  } finally {\n    closeGraceful(client)\n  }\n}\n\nfunction handleRequest(listener, req, client, addr) {\n  const requestStart = now()       // the wait is not in it\n  const respiter = wsgi(environ, resp.startResponse) // the app\n  for (const item of respiter) resp.write(item)\n  resp.close()\n  log.access(resp, req, environ, now() - requestStart)\n}"
+    },
+    "real": {
+      "label": "gunicorn/workers/sync.py",
+      "url": "https://github.com/benoitc/gunicorn/blob/master/gunicorn/workers/sync.py",
+      "text": "accept() takes the next connection and handle() parses and runs it: nothing checks that the client is still there. EPIPE, ECONNRESET and ENOTCONN are logged at debug level. The backlog setting, 2048 by default, is the most connections that may wait."
+    },
+    "steps": [
+      {
+        "title": "12:00:01: a line outside Gunicorn",
+        "text": "18 requests a second arrive and the 4 workers finish 12.5. The rest wait, but not inside Gunicorn: they are connections the kernel has already accepted for it, in the listen backlog. `backlog` is 2,048 by default.",
+        "set": {
+          "backlog": 5,
+          "line": [
+            {
+              "id": "r1",
+              "text": "GET /products/42",
+              "sub": "waited 0.4 s"
+            },
+            {
+              "id": "r2",
+              "text": "GET /recommendations",
+              "sub": "waited 0.3 s"
+            },
+            {
+              "id": "more1",
+              "text": "3 more requests",
+              "sub": "waited less"
+            }
+          ],
+          "w": [
+            {
+              "id": "r0",
+              "text": "GET /products/17",
+              "sub": "0.2 s of work"
+            }
+          ],
+          "orders": [
+            {
+              "id": "o1",
+              "text": "7739",
+              "sub": "cart 71"
+            }
+          ]
+        },
+        "hi": [
+          "backlog"
+        ],
+        "line": [
+          3,
+          6
+        ]
+      },
+      {
+        "title": "12:00:05: 27 waiting, and a checkout",
+        "text": "The line grows by 5.5 requests a second, and each one adds 0.08 s for everyone behind it. A customer taps Pay: `POST /checkout` for cart 88 joins at the back, behind 27 others. That is 2.2 s of waiting.",
+        "set": {
+          "backlog": 28,
+          "line": [
+            {
+              "id": "h1",
+              "text": "GET /products/17",
+              "sub": "waited 2.1 s"
+            },
+            {
+              "id": "more2",
+              "text": "26 more requests",
+              "sub": "waited less"
+            },
+            {
+              "id": "ck",
+              "text": "POST /checkout",
+              "sub": "cart 88, just arrived"
+            }
+          ],
+          "w": [
+            {
+              "id": "r9",
+              "text": "GET /recommendations",
+              "sub": "0.5 s of work"
+            }
+          ]
+        },
+        "hi": [
+          "ck"
+        ]
+      },
+      {
+        "title": "12:00:07.0: NGINX gives up",
+        "text": "NGINX has waited 2 seconds, its `proxy_read_timeout`. It sends the customer `504 Gateway Time-out` and closes its connection. In the kernel's line nothing changes: the request's bytes arrived long ago, and they stay.",
+        "set": {
+          "backlog": 40,
+          "line": [
+            {
+              "id": "h2",
+              "text": "GET /recommendations",
+              "sub": "waited 2.1 s"
+            },
+            {
+              "id": "ck",
+              "text": "POST /checkout",
+              "sub": "cart 88: 504 sent"
+            },
+            {
+              "id": "more3",
+              "text": "38 more requests",
+              "sub": "waited less"
+            }
+          ]
+        },
+        "bad": [
+          "ck"
+        ]
+      },
+      {
+        "title": "12:00:07.2: accept() returns it",
+        "text": "A worker is free and calls `accept`. The kernel hands over the oldest connection: the checkout, 2.2 s old. Nothing in what `accept` returns says that the other end has hung up.",
+        "set": {
+          "line": [
+            {
+              "id": "h3",
+              "text": "GET /products/9",
+              "sub": "waited 2.2 s"
+            },
+            {
+              "id": "more3",
+              "text": "39 more requests",
+              "sub": "waited less"
+            }
+          ],
+          "w": [
+            {
+              "id": "ck",
+              "text": "POST /checkout",
+              "sub": "cart 88, nobody waits"
+            }
+          ]
+        },
+        "hi": [
+          "ck"
+        ],
+        "line": 5
+      },
+      {
+        "title": "No check: the app runs the checkout",
+        "text": "The parser reads the whole request from the socket's buffer. The worker has no step that asks whether the client is still there, so it calls the app. 0.4 s later the order is saved: 7741, for cart 88.",
+        "set": {
+          "orders": [
+            {
+              "id": "o1",
+              "text": "7739",
+              "sub": "cart 71"
+            },
+            {
+              "id": "ck",
+              "text": "7741",
+              "sub": "cart 88"
+            }
+          ]
+        },
+        "hi": [
+          "ck"
+        ],
+        "line": 26
+      },
+      {
+        "title": "The answer goes to nobody",
+        "text": "`resp.write` sends the answer, `200 OK`, into a connection NGINX closed. The kernel may take the bytes all the same. If it reports the error, Gunicorn logs `Ignoring EPIPE` at debug level and moves on to the next connection.",
+        "set": {
+          "w": []
+        },
+        "line": [
+          16,
+          17
+        ]
+      },
+      {
+        "title": "The log shows a healthy 200",
+        "text": "`log.access` times a request from the moment the worker took it. So Gunicorn's log shows `200` in 0.41 s. The 2.2 s in the line is in nobody's log but NGINX's, and the server's dashboard looks busy and well.",
+        "set": {
+          "orders": [
+            {
+              "id": "o1",
+              "text": "7739",
+              "sub": "cart 71"
+            },
+            {
+              "id": "ck",
+              "text": "7741",
+              "sub": "cart 88: 200 in 0.41 s"
+            }
+          ]
+        },
+        "hi": [
+          "ck"
+        ],
+        "line": [
+          25,
+          29
+        ]
+      },
+      {
+        "title": "The customer taps Pay again",
+        "text": "The customer saw an error page, so they tap Pay once more. A second `POST /checkout` for cart 88 joins a line that is now 50 long: 4 seconds of waiting. NGINX will give up on this one too.",
+        "set": {
+          "backlog": 51,
+          "line": [
+            {
+              "id": "h4",
+              "text": "GET /products/17",
+              "sub": "waited 2.9 s"
+            },
+            {
+              "id": "more4",
+              "text": "49 more requests",
+              "sub": "waited less"
+            },
+            {
+              "id": "ck2",
+              "text": "POST /checkout",
+              "sub": "cart 88, second try"
+            }
+          ]
+        },
+        "hi": [
+          "ck2"
+        ]
+      },
+      {
+        "title": "12:00:13: a second order for one cart",
+        "text": "Four seconds later a worker accepts the second checkout and runs it like the first. PostgreSQL now holds orders 7741 and 7742 for one cart, and the customer has seen two errors. Idempotency keys stop the copy. Only refusing early stops the line.",
+        "set": {
+          "backlog": 72,
+          "line": [
+            {
+              "id": "h5",
+              "text": "GET /products/42",
+              "sub": "waited 4.1 s"
+            },
+            {
+              "id": "more5",
+              "text": "71 more requests",
+              "sub": "waited less"
+            }
+          ],
+          "orders": [
+            {
+              "id": "o1",
+              "text": "7739",
+              "sub": "cart 71"
+            },
+            {
+              "id": "ck",
+              "text": "7741",
+              "sub": "cart 88: 200 in 0.41 s"
+            },
+            {
+              "id": "ck2",
+              "text": "7742",
+              "sub": "cart 88: 200 in 0.40 s"
+            }
+          ]
+        },
+        "bad": [
+          "ck",
+          "ck2"
+        ],
+        "line": 26
+      },
+      {
+        "title": "12:06: the backlog is full",
+        "text": "After six minutes 2,048 connections wait: almost three minutes of work, all of it for customers who have left. Only now does the kernel start dropping new connections. A longer line would not have helped: every answer has been late since 12:00:07.",
+        "set": {
+          "backlog": 2048,
+          "line": [
+            {
+              "id": "h6",
+              "text": "GET /products/17",
+              "sub": "waited 164 s"
+            },
+            {
+              "id": "more6",
+              "text": "2,047 more requests",
+              "sub": "waited less"
+            }
+          ]
+        },
+        "hi": [
+          "backlog"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "nginx-limit-conn",
+    "part": "gateway",
+    "title": "Inside NGINX: limit_conn counts requests in flight",
+    "summary": "NGINX can cap how many requests are inside a site at once: a counter per key in a red-black tree in shared memory, and a 503 past the cap.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "tree",
+        "kind": "tree",
+        "label": "Zone edge: red-black tree, one node per key"
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in the handler"
+      },
+      {
+        "id": "conn",
+        "kind": "meter",
+        "label": "In flight to shop.example.com (limit 12)",
+        "max": 12
+      }
+    ],
+    "code": {
+      "title": "limit_conn, in short",
+      "lang": "ts",
+      "text": "// limit_conn_zone $server_name zone=edge:1m;\n// limit_conn edge 12;   (limit_conn_status: 503 by default)\n\n// ngx_http_limit_conn_handler, in short (preaccess phase)\nfunction handler(r) {\n  const key = evaluate(ctx.key, r)     // \"shop.example.com\"\n  if (key.length === 0) return DECLINED // not counted\n  const hash = crc32(key)\n  lock(shpool.mutex)                    // shared by all workers\n  let node = lookup(sh.rbtree, key, hash)\n  if (node === null) {\n    node = slabAlloc(shpool)            // first request for key\n    if (node === null) { unlock(); return statusCode }\n    node.conn = 1\n    rbtreeInsert(sh.rbtree, node)\n  } else {\n    if (node.conn >= limit) {\n      unlock()\n      log('limiting connections by zone \"edge\"')\n      return statusCode                 // 503\n    }\n    node.conn++\n  }\n  unlock()\n  r.pool.cleanup.add(() => cleanup(node)) // when r ends\n  return DECLINED                       // on to proxy_pass\n}\n\nfunction cleanup(node) {\n  lock(shpool.mutex)\n  node.conn--\n  if (node.conn === 0) { rbtreeDelete(node); slabFree(node) }\n  unlock(shpool.mutex)\n}"
+    },
+    "real": {
+      "label": "nginx/src/http/modules/ngx_http_limit_conn_module.c",
+      "url": "https://github.com/nginx/nginx/blob/master/src/http/modules/ngx_http_limit_conn_module.c",
+      "text": "ngx_http_limit_conn_handler() finds the key in a red-black tree in shared memory, by CRC32 hash, and returns limit_conn_status (503 by default) once conn reaches the limit. A pool cleanup handler takes 1 off when the request ends."
+    },
+    "steps": [
+      {
+        "title": "A cap on requests in flight",
+        "text": "The gateway keys a zone on `$server_name` and allows 12 requests at a time per site: 4 workers busy and 8 waiting. Every NGINX worker process shares the zone.",
+        "set": {
+          "tree": [
+            {
+              "id": "n-api",
+              "text": "api.example.com",
+              "sub": "conn 3"
+            },
+            {
+              "id": "n-admin",
+              "text": "admin.example.com",
+              "sub": "conn 1",
+              "parent": "n-api"
+            },
+            {
+              "id": "n-shop",
+              "text": "shop.example.com",
+              "sub": "conn 11",
+              "parent": "n-api"
+            }
+          ],
+          "vars": [],
+          "conn": 11
+        },
+        "hi": [
+          "n-shop"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "A request: work out the key",
+        "text": "Once its header is read, a request for the shop reaches the preaccess phase. The key evaluates to `shop.example.com`. A request whose key is empty is not counted at all.",
+        "set": {
+          "vars": [
+            {
+              "id": "l-key",
+              "text": "key",
+              "sub": "shop.example.com"
+            }
+          ]
+        },
+        "hi": [
+          "l-key"
+        ],
+        "line": [
+          5,
+          7
+        ]
+      },
+      {
+        "title": "Lock, hash, look up",
+        "text": "The key is hashed with CRC32, the zone mutex is taken, and the red-black tree is searched by hash, then by the key bytes. The node for the shop holds conn 11.",
+        "set": {
+          "vars": [
+            {
+              "id": "l-key",
+              "text": "key",
+              "sub": "shop.example.com"
+            },
+            {
+              "id": "l-hash",
+              "text": "hash",
+              "sub": "crc32(key)"
+            },
+            {
+              "id": "l-node",
+              "text": "node.conn",
+              "sub": "11"
+            }
+          ]
+        },
+        "hi": [
+          "n-shop",
+          "l-node"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "11 is under 12: count it",
+        "text": "The count goes up to 12 and the lock is released. A cleanup handler is added to the request's memory pool, so the count comes down however the request ends.",
+        "set": {
+          "tree": [
+            {
+              "id": "n-api",
+              "text": "api.example.com",
+              "sub": "conn 3"
+            },
+            {
+              "id": "n-admin",
+              "text": "admin.example.com",
+              "sub": "conn 1",
+              "parent": "n-api"
+            },
+            {
+              "id": "n-shop",
+              "text": "shop.example.com",
+              "sub": "conn 12",
+              "parent": "n-api"
+            }
+          ],
+          "vars": [
+            {
+              "id": "l-key",
+              "text": "key",
+              "sub": "shop.example.com"
+            },
+            {
+              "id": "l-hash",
+              "text": "hash",
+              "sub": "crc32(key)"
+            },
+            {
+              "id": "l-node",
+              "text": "node.conn",
+              "sub": "12"
+            },
+            {
+              "id": "l-res",
+              "text": "result",
+              "sub": "DECLINED"
+            }
+          ],
+          "conn": 12
+        },
+        "hi": [
+          "n-shop",
+          "l-node"
+        ],
+        "line": [
+          22,
+          26
+        ]
+      },
+      {
+        "title": "The 13th request is refused",
+        "text": "The next request finds conn at 12, the limit. NGINX logs `limiting connections by zone \"edge\"` and answers `503` without touching the shop server.",
+        "set": {
+          "vars": [
+            {
+              "id": "l-key",
+              "text": "key",
+              "sub": "shop.example.com"
+            },
+            {
+              "id": "l-hash",
+              "text": "hash",
+              "sub": "crc32(key)"
+            },
+            {
+              "id": "l-node",
+              "text": "node.conn",
+              "sub": "12"
+            },
+            {
+              "id": "l-res",
+              "text": "result",
+              "sub": "503"
+            }
+          ]
+        },
+        "hi": [
+          "n-shop"
+        ],
+        "bad": [
+          "l-res"
+        ],
+        "line": [
+          17,
+          20
+        ]
+      },
+      {
+        "title": "A request ends: one slot frees",
+        "text": "When the request is finished, its memory pool is destroyed and the cleanup runs under the lock: conn goes from 12 to 11. The next request gets in.",
+        "set": {
+          "tree": [
+            {
+              "id": "n-api",
+              "text": "api.example.com",
+              "sub": "conn 3"
+            },
+            {
+              "id": "n-admin",
+              "text": "admin.example.com",
+              "sub": "conn 1",
+              "parent": "n-api"
+            },
+            {
+              "id": "n-shop",
+              "text": "shop.example.com",
+              "sub": "conn 11",
+              "parent": "n-api"
+            }
+          ],
+          "vars": [],
+          "conn": 11
+        },
+        "hi": [
+          "n-shop"
+        ],
+        "line": [
+          29,
+          31
+        ]
+      },
+      {
+        "title": "Last request for a key: free the node",
+        "text": "The admin site's only request finishes. Its conn reaches 0, so the node leaves the tree and its memory goes back to the slab. Idle keys cost nothing.",
+        "set": {
+          "tree": [
+            {
+              "id": "n-api",
+              "text": "api.example.com",
+              "sub": "conn 3"
+            },
+            {
+              "id": "n-shop",
+              "text": "shop.example.com",
+              "sub": "conn 11",
+              "parent": "n-api"
+            }
+          ]
+        },
+        "bad": [
+          "n-admin"
+        ],
+        "line": 32
+      },
+      {
+        "title": "What it does not see",
+        "text": "It counts requests in flight, not how long they wait or what they are worth. It is a fixed number, chosen by hand, which is why the shop also sheds by wait and priority behind it.",
+        "hi": [
+          "conn"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-aimd-limit",
+    "part": "gateway",
+    "title": "Build it: a concurrency limit that finds itself",
+    "summary": "A limit that corrects itself: it adds 1 while answers come back in time, and cuts a tenth when one is late or dropped (additive increase, multiplicative decrease).",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "lim",
+        "kind": "meter",
+        "label": "limit: requests allowed in flight",
+        "max": 20
+      },
+      {
+        "id": "fl",
+        "kind": "meter",
+        "label": "inFlight: requests in flight now",
+        "max": 20
+      },
+      {
+        "id": "ans",
+        "kind": "list",
+        "label": "Answers from the shop server",
+        "ends": [
+          "newest",
+          "oldest"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "onDone, for the newest answer"
+      }
+    ],
+    "code": {
+      "title": "aimd-limit.ts",
+      "lang": "ts",
+      "text": "class AimdLimit {\n  limit = 12                   // start from the old guess\n  inFlight = 0\n  constructor(private min = 4, private max = 40,\n              private backoff = 0.9, private slow = 1100) {}\n\n  tryAcquire(): boolean {\n    if (this.inFlight >= this.limit) return false  // 503\n    this.inFlight++\n    return true                  // pass it to the server\n  }\n\n  // the answer came back, or NGINX stopped waiting\n  onDone(rttMs: number, dropped: boolean, wasInFlight: number) {\n    this.inFlight--\n    let next = this.limit\n    if (dropped || rttMs > this.slow) {\n      next = Math.floor(next * this.backoff)  // cut a tenth\n    } else if (wasInFlight * 2 >= next) {\n      next = next + 1                   // room for one more?\n    }\n    this.limit = Math.min(this.max, Math.max(this.min, next))\n  }\n}"
+    },
+    "real": {
+      "label": "Netflix concurrency-limits: AIMDLimit.java",
+      "url": "https://github.com/Netflix/concurrency-limits/blob/main/concurrency-limits-core/src/main/java/com/netflix/concurrency/limits/limit/AIMDLimit.java",
+      "text": "Netflix's AIMDLimit does this in _update: on a drop, or an answer slower than its timeout (5 s by default), the limit is multiplied by backoffRatio, 0.9. Otherwise it grows by 1 when inflight * 2 >= limit. By default it stays between 20 and 200."
+    },
+    "steps": [
+      {
+        "title": "Start from the old guess: 12",
+        "text": "A fixed `limit_conn 12` suited requests that take 0.32 s of work. This limiter, written for the gateway, starts at the same number but treats it as a guess to correct after every answer. An answer slower than 1,100 ms counts as late.",
+        "set": {
+          "lim": 12,
+          "fl": 9,
+          "ans": [],
+          "vars": [
+            {
+              "id": "v-slow",
+              "text": "slow",
+              "sub": "1,100 ms"
+            }
+          ]
+        },
+        "hi": [
+          "lim"
+        ],
+        "line": [
+          2,
+          5
+        ]
+      },
+      {
+        "title": "Admit while there is room",
+        "text": "A request arrives. 9 are in flight and the limit is 12, so it goes on to the shop server and `inFlight` is 10. The limiter keeps that number for the moment the answer comes back.",
+        "set": {
+          "fl": 10
+        },
+        "hi": [
+          "fl"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "In time, and busy: add 1",
+        "text": "The answer takes 0.68 s, so it is in time. It was sent with 10 in flight, and 10 × 2 is at least 12: the server did well with more than half the limit in use. The limit goes up to 13.",
+        "set": {
+          "lim": 13,
+          "fl": 9,
+          "ans": [
+            {
+              "id": "a1",
+              "text": "0.68 s",
+              "sub": "in time"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-slow",
+              "text": "slow",
+              "sub": "1,100 ms"
+            },
+            {
+              "id": "v-rtt",
+              "text": "rttMs",
+              "sub": "680"
+            },
+            {
+              "id": "v-drop",
+              "text": "dropped",
+              "sub": "false"
+            },
+            {
+              "id": "v-was",
+              "text": "wasInFlight",
+              "sub": "10"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "13"
+            }
+          ]
+        },
+        "hi": [
+          "a1",
+          "v-next"
+        ],
+        "line": [
+          19,
+          20
+        ]
+      },
+      {
+        "title": "Quiet traffic teaches nothing",
+        "text": "Late at night an answer comes back in 0.21 s, sent with 3 in flight. 3 × 2 is less than 13, so the limit stays. A fast answer from an idle server says nothing about what it can take when it is busy.",
+        "set": {
+          "fl": 2,
+          "ans": [
+            {
+              "id": "a2",
+              "text": "0.21 s",
+              "sub": "in time"
+            },
+            {
+              "id": "a1",
+              "text": "0.68 s",
+              "sub": "in time"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-slow",
+              "text": "slow",
+              "sub": "1,100 ms"
+            },
+            {
+              "id": "v-rtt",
+              "text": "rttMs",
+              "sub": "210"
+            },
+            {
+              "id": "v-drop",
+              "text": "dropped",
+              "sub": "false"
+            },
+            {
+              "id": "v-was",
+              "text": "wasInFlight",
+              "sub": "3"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "13"
+            }
+          ]
+        },
+        "hi": [
+          "v-was"
+        ],
+        "line": 19
+      },
+      {
+        "title": "Noon: the database slows down",
+        "text": "A slow query makes every request take 0.8 s of work. The 4 workers now finish 5 a second, not 12.5. In flight climbs to the limit, 13, and the 14th request gets `503` at once.",
+        "set": {
+          "fl": 13,
+          "ans": [],
+          "vars": [
+            {
+              "id": "v-slow",
+              "text": "slow",
+              "sub": "1,100 ms"
+            }
+          ]
+        },
+        "hi": [
+          "fl"
+        ],
+        "line": 8
+      },
+      {
+        "title": "A dropped answer: cut a tenth",
+        "text": "With 13 in flight, a new request waits 1.8 s for a worker. NGINX gives up on it after 2 s, so `dropped` is true. The limit is multiplied by 0.9 and rounded down: 13 becomes 11.",
+        "set": {
+          "lim": 11,
+          "fl": 11,
+          "ans": [
+            {
+              "id": "b1",
+              "text": "2.00 s",
+              "sub": "dropped"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-slow",
+              "text": "slow",
+              "sub": "1,100 ms"
+            },
+            {
+              "id": "v-rtt",
+              "text": "rttMs",
+              "sub": "2,000"
+            },
+            {
+              "id": "v-drop",
+              "text": "dropped",
+              "sub": "true"
+            },
+            {
+              "id": "v-was",
+              "text": "wasInFlight",
+              "sub": "13"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "11"
+            }
+          ]
+        },
+        "bad": [
+          "b1",
+          "v-drop"
+        ],
+        "line": [
+          17,
+          18
+        ]
+      },
+      {
+        "title": "Five more cuts: down to 5",
+        "text": "Answers sent with 11, 9, 8, 7 and 6 in flight come back late or not at all, and each one cuts the limit again: 9, 8, 7, 6, 5. The cuts are big while the limit is far too high, and small near the right number.",
+        "set": {
+          "lim": 5,
+          "fl": 5,
+          "ans": [
+            {
+              "id": "b6",
+              "text": "1.20 s",
+              "sub": "late"
+            },
+            {
+              "id": "b5",
+              "text": "1.40 s",
+              "sub": "late"
+            },
+            {
+              "id": "b4",
+              "text": "1.60 s",
+              "sub": "late"
+            },
+            {
+              "id": "b3",
+              "text": "1.80 s",
+              "sub": "late"
+            },
+            {
+              "id": "b2",
+              "text": "2.00 s",
+              "sub": "dropped"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-slow",
+              "text": "slow",
+              "sub": "1,100 ms"
+            },
+            {
+              "id": "v-rtt",
+              "text": "rttMs",
+              "sub": "1,200"
+            },
+            {
+              "id": "v-drop",
+              "text": "dropped",
+              "sub": "false"
+            },
+            {
+              "id": "v-was",
+              "text": "wasInFlight",
+              "sub": "6"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "5"
+            }
+          ]
+        },
+        "bad": [
+          "b6"
+        ],
+        "hi": [
+          "lim"
+        ],
+        "line": [
+          17,
+          18
+        ]
+      },
+      {
+        "title": "At 5, answers are in time again",
+        "text": "With 5 in flight a request waits 0.2 s and works 0.8 s: 1.0 s, in time. The server is busy, so the limit tries 6. That answer takes 1.2 s, and it is back to 5. One late answer now and then, not every answer late.",
+        "set": {
+          "lim": 6,
+          "ans": [
+            {
+              "id": "b7",
+              "text": "1.00 s",
+              "sub": "in time"
+            },
+            {
+              "id": "b6",
+              "text": "1.20 s",
+              "sub": "late"
+            },
+            {
+              "id": "b5",
+              "text": "1.40 s",
+              "sub": "late"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-slow",
+              "text": "slow",
+              "sub": "1,100 ms"
+            },
+            {
+              "id": "v-rtt",
+              "text": "rttMs",
+              "sub": "1,000"
+            },
+            {
+              "id": "v-drop",
+              "text": "dropped",
+              "sub": "false"
+            },
+            {
+              "id": "v-was",
+              "text": "wasInFlight",
+              "sub": "5"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "6"
+            }
+          ]
+        },
+        "hi": [
+          "b7",
+          "v-next"
+        ],
+        "line": [
+          19,
+          20
+        ]
+      },
+      {
+        "title": "The database recovers: up by 1s",
+        "text": "Requests take 0.32 s again. Every answer that is in time while the server is busy adds 1: from 5 to 13 in eight answers, in under a second. No one had to change a setting back.",
+        "set": {
+          "lim": 13,
+          "fl": 12,
+          "ans": [
+            {
+              "id": "d3",
+              "text": "0.96 s",
+              "sub": "in time"
+            },
+            {
+              "id": "d2",
+              "text": "0.80 s",
+              "sub": "in time"
+            },
+            {
+              "id": "d1",
+              "text": "0.64 s",
+              "sub": "in time"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-slow",
+              "text": "slow",
+              "sub": "1,100 ms"
+            },
+            {
+              "id": "v-rtt",
+              "text": "rttMs",
+              "sub": "960"
+            },
+            {
+              "id": "v-drop",
+              "text": "dropped",
+              "sub": "false"
+            },
+            {
+              "id": "v-was",
+              "text": "wasInFlight",
+              "sub": "12"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "13"
+            }
+          ]
+        },
+        "hi": [
+          "lim"
+        ],
+        "line": 20
+      },
+      {
+        "title": "A sawtooth around what the server can do",
+        "text": "At 14 an answer takes 1.12 s: late, and the limit is cut to 12. Then it climbs again. It moves between 12 and 14 for as long as traffic is heavy. The old guess was right for that day, and this limit stays right when the server changes.",
+        "set": {
+          "lim": 12,
+          "fl": 12,
+          "ans": [
+            {
+              "id": "d5",
+              "text": "1.12 s",
+              "sub": "late"
+            },
+            {
+              "id": "d4",
+              "text": "1.04 s",
+              "sub": "in time"
+            },
+            {
+              "id": "d3",
+              "text": "0.96 s",
+              "sub": "in time"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-slow",
+              "text": "slow",
+              "sub": "1,100 ms"
+            },
+            {
+              "id": "v-rtt",
+              "text": "rttMs",
+              "sub": "1,120"
+            },
+            {
+              "id": "v-drop",
+              "text": "dropped",
+              "sub": "false"
+            },
+            {
+              "id": "v-was",
+              "text": "wasInFlight",
+              "sub": "14"
+            },
+            {
+              "id": "v-next",
+              "text": "next",
+              "sub": "12"
+            }
+          ]
+        },
+        "bad": [
+          "d5"
+        ],
+        "hi": [
+          "lim"
+        ],
+        "line": [
+          17,
+          18
+        ]
+      }
+    ]
+  }
+]

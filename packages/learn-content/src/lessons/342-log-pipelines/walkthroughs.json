@@ -1,0 +1,795 @@
+[
+  {
+    "id": "baseline",
+    "title": "A sale-day burst against Loki’s limit",
+    "summary": "40 batches a second for a minute, Loki takes 20. The queue is full at 50 s and 200 batches are dropped.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "40 batches a second for a minute, Loki takes 20. The queue is full at 50 s and 200 batches are dropped. The OpenTelemetry Collector tails pod logs, batches them and sends them to Loki through a sending queue of 1,000 batches.",
+      "facts": [
+        [
+          "Batches in per second",
+          "40"
+        ],
+        [
+          "Loki takes per second",
+          "20"
+        ],
+        [
+          "Dropped",
+          "200"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Lines to stdout",
+        "subtitle": "40 batches of 1,000 lines a second.",
+        "show": [
+          "app",
+          "agent"
+        ],
+        "focus": [
+          "app",
+          "agent"
+        ],
+        "text": "A sale starts and the **checkout pods** log 40,000 lines a second to stdout for a minute. The kubelet writes them under /var/log/pods, and the **OpenTelemetry Collector** on each node tails the files with the filelog receiver and groups them into batches of 1,000: 40 batches a second.",
+        "callouts": {
+          "app": "40/s"
+        },
+        "facts": [
+          [
+            "Lines per second",
+            "40,000"
+          ],
+          [
+            "Batch size",
+            "1,000"
+          ]
+        ],
+        "artefact": {
+          "title": "A checkout log line",
+          "text": "{\"level\":\"info\",\"msg\":\"order placed\",\"order_id\":7101}"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "agent"
+            ],
+            "label": "stdout",
+            "kind": "request",
+            "info": "Tailed from the pod log file."
+          }
+        ]
+      },
+      {
+        "title": "Loki’s limit",
+        "subtitle": "20 batches a second accepted.",
+        "show": [
+          "loki",
+          "store",
+          "grafana"
+        ],
+        "focus": [
+          "agent",
+          "loki"
+        ],
+        "text": "The exporter posts batches to **Loki**’s /otlp endpoint. Loki accepts this tenant’s data up to its ingestion rate, 20 batches a second here, and answers **429** above it. Accepted lines go into compressed chunks that are flushed to **object storage**.",
+        "callouts": {
+          "loki": "20/s"
+        },
+        "facts": [
+          [
+            "Accepted per second",
+            "20"
+          ],
+          [
+            "Refused per second",
+            "20"
+          ]
+        ],
+        "artefact": {
+          "title": "Loki response, simplified",
+          "text": "429 Too Many Requests: Ingestion rate limit exceeded\n(limit: 4194304 bytes/sec)"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "POST /otlp",
+            "kind": "request",
+            "info": "A batch of 1,000 lines."
+          },
+          {
+            "path": [
+              "loki",
+              "agent"
+            ],
+            "label": "204",
+            "kind": "response",
+            "info": "Accepted by Loki."
+          },
+          {
+            "path": [
+              "loki",
+              "store"
+            ],
+            "label": "chunk",
+            "kind": "internal",
+            "info": "Flushed to storage."
+          }
+        ]
+      },
+      {
+        "title": "The sending queue",
+        "subtitle": "1,000 of 1,000 after the burst.",
+        "show": [],
+        "focus": [
+          "agent"
+        ],
+        "text": "Batches Loki has not taken wait in the exporter’s **sending queue**, 1,000 batches by default, while retry_on_failure retries the 429s with backoff. The queue grows by 20 a second and is full after **50 s**.",
+        "callouts": {
+          "agent": "1,000 queued"
+        },
+        "facts": [
+          [
+            "Queue size",
+            "1,000"
+          ],
+          [
+            "Queued at 60 s",
+            "1,000"
+          ]
+        ],
+        "artefact": {
+          "title": "Collector config",
+          "text": "exporters:\n  otlphttp/loki:\n    endpoint: http://loki-gateway/otlp\n    sending_queue:\n      enabled: true\n      queue_size: 1000        # batches\n      storage: file_storage\n    retry_on_failure:\n      max_elapsed_time: 300s"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "retry",
+            "kind": "retry",
+            "info": "Backoff from 5 s up to 30 s."
+          }
+        ]
+      },
+      {
+        "title": "Dropped",
+        "subtitle": "200 batches, 200,000 lines.",
+        "show": [],
+        "focus": [
+          "app",
+          "agent"
+        ],
+        "text": "With the queue full, every batch beyond what Loki takes is refused and dropped: **200** batches, 200,000 lines. The Collector logs each drop and counts it in otelcol_exporter_enqueue_failed_log_records, the metric to alert on. Those lines will never be searchable.",
+        "callouts": {
+          "agent": "200 dropped"
+        },
+        "facts": [
+          [
+            "Dropped batches",
+            "200"
+          ],
+          [
+            "Lines lost",
+            "200,000"
+          ]
+        ],
+        "artefact": {
+          "title": "Collector log, simplified",
+          "text": "error  Dropping data because sending_queue is full.\nTry increasing queue_size."
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "agent"
+            ],
+            "label": "batch",
+            "kind": "error",
+            "info": "Refused: the queue is full."
+          },
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "Loki is still over its limit."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Decouple, buffer, decide what happens when full.",
+        "text": "40 batches a second met a limit of 20. Loki stored 1,200, the queue held up to 1,000, and **200** were dropped. The app never waited: the pipeline absorbed what its buffers could hold, and its metrics say exactly how much was lost.",
+        "callouts": {
+          "agent": "200 dropped"
+        },
+        "facts": [
+          [
+            "Stored in the minute",
+            "1,200"
+          ],
+          [
+            "Dropped",
+            "200"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "grafana",
+              "loki"
+            ],
+            "label": "LogQL",
+            "kind": "request",
+            "info": "Search the checkout logs."
+          },
+          {
+            "path": [
+              "loki",
+              "grafana"
+            ],
+            "label": "lines",
+            "kind": "response",
+            "info": "Everything that arrived."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "raised",
+    "title": "Raise Loki’s limit, or shrink the burst",
+    "summary": "With Loki taking 30 a second the same burst peaks at 600 queued batches and loses nothing; the cost is a higher ingestion limit and more storage.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "With Loki taking 30 a second the same burst peaks at 600 queued batches and loses nothing; the cost is a higher ingestion limit and more storage. The OpenTelemetry Collector tails pod logs, batches them and sends them to Loki through a sending queue of 1,000 batches.",
+      "facts": [
+        [
+          "Batches in per second",
+          "40"
+        ],
+        [
+          "Loki takes per second",
+          "30"
+        ],
+        [
+          "Dropped",
+          "0"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Lines to stdout",
+        "subtitle": "40 batches of 1,000 lines a second.",
+        "show": [
+          "app",
+          "agent"
+        ],
+        "focus": [
+          "app",
+          "agent"
+        ],
+        "text": "A sale starts and the **checkout pods** log 40,000 lines a second to stdout for a minute. The kubelet writes them under /var/log/pods, and the **OpenTelemetry Collector** on each node tails the files with the filelog receiver and groups them into batches of 1,000: 40 batches a second.",
+        "callouts": {
+          "app": "40/s"
+        },
+        "facts": [
+          [
+            "Lines per second",
+            "40,000"
+          ],
+          [
+            "Batch size",
+            "1,000"
+          ]
+        ],
+        "artefact": {
+          "title": "A checkout log line",
+          "text": "{\"level\":\"info\",\"msg\":\"order placed\",\"order_id\":7101}"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "agent"
+            ],
+            "label": "stdout",
+            "kind": "request",
+            "info": "Tailed from the pod log file."
+          }
+        ]
+      },
+      {
+        "title": "Loki’s limit",
+        "subtitle": "30 batches a second accepted.",
+        "show": [
+          "loki",
+          "store",
+          "grafana"
+        ],
+        "focus": [
+          "agent",
+          "loki"
+        ],
+        "text": "The exporter posts batches to **Loki**’s /otlp endpoint. Loki accepts this tenant’s data up to its ingestion rate, 30 batches a second here, and answers **429** above it. Accepted lines go into compressed chunks that are flushed to **object storage**.",
+        "callouts": {
+          "loki": "30/s"
+        },
+        "facts": [
+          [
+            "Accepted per second",
+            "30"
+          ],
+          [
+            "Refused per second",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Loki response, simplified",
+          "text": "429 Too Many Requests: Ingestion rate limit exceeded\n(limit: 4194304 bytes/sec)"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "POST /otlp",
+            "kind": "request",
+            "info": "A batch of 1,000 lines."
+          },
+          {
+            "path": [
+              "loki",
+              "agent"
+            ],
+            "label": "204",
+            "kind": "response",
+            "info": "Accepted by Loki."
+          },
+          {
+            "path": [
+              "loki",
+              "store"
+            ],
+            "label": "chunk",
+            "kind": "internal",
+            "info": "Flushed to storage."
+          }
+        ]
+      },
+      {
+        "title": "The sending queue",
+        "subtitle": "600 of 1,000 after the burst.",
+        "show": [],
+        "focus": [
+          "agent"
+        ],
+        "text": "Batches Loki has not taken wait in the exporter’s **sending queue**, 1,000 batches by default, while retry_on_failure retries the 429s with backoff. The queue grows by 10 a second and peaks at **600**: it fits.",
+        "callouts": {
+          "agent": "600 queued"
+        },
+        "facts": [
+          [
+            "Queue size",
+            "1,000"
+          ],
+          [
+            "Queued at 60 s",
+            "600"
+          ]
+        ],
+        "artefact": {
+          "title": "Collector config",
+          "text": "exporters:\n  otlphttp/loki:\n    endpoint: http://loki-gateway/otlp\n    sending_queue:\n      enabled: true\n      queue_size: 1000        # batches\n      storage: file_storage\n    retry_on_failure:\n      max_elapsed_time: 300s"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "retry",
+            "kind": "retry",
+            "info": "Backoff from 5 s up to 30 s."
+          }
+        ]
+      },
+      {
+        "title": "Nothing lost",
+        "subtitle": "The queue drains after the burst.",
+        "show": [],
+        "focus": [
+          "agent",
+          "loki"
+        ],
+        "text": "The queue peaks at 600 batches, below its size of 1,000, so nothing is dropped. When the burst ends the input falls below 30 a second and the queue drains; the newest lines reach Loki a little late, which Grafana shows as lines appearing after the fact.",
+        "callouts": {
+          "agent": "draining"
+        },
+        "facts": [
+          [
+            "Dropped",
+            "0"
+          ],
+          [
+            "Peak queue",
+            "600"
+          ]
+        ],
+        "artefact": {
+          "title": "PromQL on the Collector’s metrics",
+          "text": "otelcol_exporter_queue_size{exporter=\"otlphttp/loki\"}"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "POST /otlp",
+            "kind": "request",
+            "info": "Draining the backlog."
+          },
+          {
+            "path": [
+              "loki",
+              "agent"
+            ],
+            "label": "204",
+            "kind": "response",
+            "info": "Accepted by Loki."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Decouple, buffer, decide what happens when full.",
+        "text": "40 batches a second met a limit of 30. Loki stored 1,800, the queue held up to 600, and **0** were dropped. The app never waited: the pipeline absorbed what its buffers could hold, and its metrics say exactly how much was lost.",
+        "callouts": {
+          "agent": "0 dropped"
+        },
+        "facts": [
+          [
+            "Stored in the minute",
+            "1,800"
+          ],
+          [
+            "Dropped",
+            "0"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "grafana",
+              "loki"
+            ],
+            "label": "LogQL",
+            "kind": "request",
+            "info": "Search the checkout logs."
+          },
+          {
+            "path": [
+              "loki",
+              "grafana"
+            ],
+            "label": "lines",
+            "kind": "response",
+            "info": "Everything that arrived."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "restart",
+    "title": "Loki down while the Collector restarts",
+    "summary": "A bigger burst, 60 a second, while Loki is limited to 20: 1,400 batches dropped, and a restart would lose the queue too unless it is on disk.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "A bigger burst, 60 a second, while Loki is limited to 20: 1,400 batches dropped, and a restart would lose the queue too unless it is on disk. The OpenTelemetry Collector tails pod logs, batches them and sends them to Loki through a sending queue of 1,000 batches.",
+      "facts": [
+        [
+          "Batches in per second",
+          "60"
+        ],
+        [
+          "Loki takes per second",
+          "20"
+        ],
+        [
+          "Dropped",
+          "1,400"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Lines to stdout",
+        "subtitle": "60 batches of 1,000 lines a second.",
+        "show": [
+          "app",
+          "agent"
+        ],
+        "focus": [
+          "app",
+          "agent"
+        ],
+        "text": "A sale starts and the **checkout pods** log 60,000 lines a second to stdout for a minute. The kubelet writes them under /var/log/pods, and the **OpenTelemetry Collector** on each node tails the files with the filelog receiver and groups them into batches of 1,000: 60 batches a second.",
+        "callouts": {
+          "app": "60/s"
+        },
+        "facts": [
+          [
+            "Lines per second",
+            "60,000"
+          ],
+          [
+            "Batch size",
+            "1,000"
+          ]
+        ],
+        "artefact": {
+          "title": "A checkout log line",
+          "text": "{\"level\":\"info\",\"msg\":\"order placed\",\"order_id\":7101}"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "agent"
+            ],
+            "label": "stdout",
+            "kind": "request",
+            "info": "Tailed from the pod log file."
+          }
+        ]
+      },
+      {
+        "title": "Loki’s limit",
+        "subtitle": "20 batches a second accepted.",
+        "show": [
+          "loki",
+          "store",
+          "grafana"
+        ],
+        "focus": [
+          "agent",
+          "loki"
+        ],
+        "text": "The exporter posts batches to **Loki**’s /otlp endpoint. Loki accepts this tenant’s data up to its ingestion rate, 20 batches a second here, and answers **429** above it. Accepted lines go into compressed chunks that are flushed to **object storage**.",
+        "callouts": {
+          "loki": "20/s"
+        },
+        "facts": [
+          [
+            "Accepted per second",
+            "20"
+          ],
+          [
+            "Refused per second",
+            "40"
+          ]
+        ],
+        "artefact": {
+          "title": "Loki response, simplified",
+          "text": "429 Too Many Requests: Ingestion rate limit exceeded\n(limit: 4194304 bytes/sec)"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "POST /otlp",
+            "kind": "request",
+            "info": "A batch of 1,000 lines."
+          },
+          {
+            "path": [
+              "loki",
+              "agent"
+            ],
+            "label": "204",
+            "kind": "response",
+            "info": "Accepted by Loki."
+          },
+          {
+            "path": [
+              "loki",
+              "store"
+            ],
+            "label": "chunk",
+            "kind": "internal",
+            "info": "Flushed to storage."
+          }
+        ]
+      },
+      {
+        "title": "The sending queue",
+        "subtitle": "1,000 of 1,000 after the burst.",
+        "show": [],
+        "focus": [
+          "agent"
+        ],
+        "text": "Batches Loki has not taken wait in the exporter’s **sending queue**, 1,000 batches by default, while retry_on_failure retries the 429s with backoff. The queue grows by 40 a second and is full after **25 s**.",
+        "callouts": {
+          "agent": "1,000 queued"
+        },
+        "facts": [
+          [
+            "Queue size",
+            "1,000"
+          ],
+          [
+            "Queued at 60 s",
+            "1,000"
+          ]
+        ],
+        "artefact": {
+          "title": "Collector config",
+          "text": "exporters:\n  otlphttp/loki:\n    endpoint: http://loki-gateway/otlp\n    sending_queue:\n      enabled: true\n      queue_size: 1000        # batches\n      storage: file_storage\n    retry_on_failure:\n      max_elapsed_time: 300s"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "retry",
+            "kind": "retry",
+            "info": "Backoff from 5 s up to 30 s."
+          }
+        ]
+      },
+      {
+        "title": "Dropped",
+        "subtitle": "1,400 batches, 1,400,000 lines.",
+        "show": [],
+        "focus": [
+          "app",
+          "agent"
+        ],
+        "text": "With the queue full, every batch beyond what Loki takes is refused and dropped: **1,400** batches, 1,400,000 lines. The Collector logs each drop and counts it in otelcol_exporter_enqueue_failed_log_records, the metric to alert on. Those lines will never be searchable.",
+        "callouts": {
+          "agent": "1,400 dropped"
+        },
+        "facts": [
+          [
+            "Dropped batches",
+            "1,400"
+          ],
+          [
+            "Lines lost",
+            "1,400,000"
+          ]
+        ],
+        "artefact": {
+          "title": "Collector log, simplified",
+          "text": "error  Dropping data because sending_queue is full.\nTry increasing queue_size."
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "agent"
+            ],
+            "label": "batch",
+            "kind": "error",
+            "info": "Refused: the queue is full."
+          },
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "429",
+            "kind": "error",
+            "info": "Loki is still over its limit."
+          }
+        ]
+      },
+      {
+        "title": "A restart mid-burst",
+        "subtitle": "Memory or file_storage.",
+        "show": [],
+        "focus": [
+          "agent"
+        ],
+        "text": "The node is drained and the Collector pod restarts with 1,000 batches queued. An in-memory queue loses them all. With **storage: file_storage** on the queue they are on the node’s disk and are resent after the restart, and the filelog receiver, storing its offsets there too, resumes where it stopped instead of skipping or re-reading files.",
+        "callouts": {
+          "agent": "on disk"
+        },
+        "facts": [
+          [
+            "In memory",
+            "1,000 lost"
+          ],
+          [
+            "With file_storage",
+            "0 lost"
+          ]
+        ],
+        "artefact": {
+          "title": "Collector config",
+          "text": "receivers:\n  filelog:\n    include: [/var/log/pods/*/*/*.log]\n    operators: [{type: container}]\n    storage: file_storage   # file offsets\nprocessors:\n  batch: {send_batch_size: 1000, timeout: 1s}\nextensions:\n  file_storage: {directory: /var/lib/otelcol}"
+        },
+        "packets": [
+          {
+            "path": [
+              "agent",
+              "loki"
+            ],
+            "label": "resend",
+            "kind": "request",
+            "info": "From the persistent queue."
+          },
+          {
+            "path": [
+              "loki",
+              "agent"
+            ],
+            "label": "204",
+            "kind": "response",
+            "info": "Accepted after the restart."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Decouple, buffer, decide what happens when full.",
+        "text": "60 batches a second met a limit of 20. Loki stored 1,200, the queue held up to 1,000, and **1,400** were dropped. The app never waited: the pipeline absorbed what its buffers could hold, and its metrics say exactly how much was lost.",
+        "callouts": {
+          "agent": "1,400 dropped"
+        },
+        "facts": [
+          [
+            "Stored in the minute",
+            "1,200"
+          ],
+          [
+            "Dropped",
+            "1,400"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "grafana",
+              "loki"
+            ],
+            "label": "LogQL",
+            "kind": "request",
+            "info": "Search the checkout logs."
+          },
+          {
+            "path": [
+              "loki",
+              "grafana"
+            ],
+            "label": "lines",
+            "kind": "response",
+            "info": "Everything that arrived."
+          }
+        ]
+      }
+    ]
+  }
+]

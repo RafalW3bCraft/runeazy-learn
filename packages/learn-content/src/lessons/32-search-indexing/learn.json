@@ -1,0 +1,265 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "The database reads every row to search",
+        "subtitle": "ILIKE '%mug%' cannot use a B-tree index, and the matches come unranked.",
+        "focus": ["shoppers", "api", "db"],
+        "callouts": { "db": "reads every row to find 1,875" },
+        "packets": [
+          { "path": ["shoppers", "api"], "label": "GET /search?q=mug", "kind": "request", "info": "A shopper searches for mug." },
+          { "path": ["api", "db"], "label": "SELECT … ILIKE '%mug%'", "kind": "request", "info": "The API asks the database for every name that contains mug." },
+          { "path": ["db", "api"], "label": "1,875 rows, 413 ms", "kind": "response", "info": "The database answers after reading all 2.4 million rows." },
+          { "path": ["api", "shoppers"], "label": "200 OK, 0.4 s", "kind": "response", "info": "The matches arrive, in no useful order." }
+        ]
+      },
+      {
+        "title": "A search engine looks the word up",
+        "subtitle": "Elasticsearch keeps a list of products for every word, so no row is read.",
+        "focus": ["shoppers", "api", "es"],
+        "callouts": { "es": "one lookup: the term mug" },
+        "badges": { "db": "not asked" },
+        "packets": [
+          { "path": ["shoppers", "api"], "label": "GET /search?q=mug", "kind": "request", "info": "The same search again." },
+          { "path": ["api", "es"], "label": "match name: mug", "kind": "request", "info": "This time the API asks Elasticsearch." },
+          { "path": ["es", "api"], "label": "1,604 hits, took 6 ms", "kind": "response", "info": "The hits come back in 6 ms, best first." },
+          { "path": ["api", "shoppers"], "label": "200 OK", "kind": "response", "info": "The shopper gets ranked results." }
+        ]
+      },
+      {
+        "title": "The index is a copy that must follow",
+        "subtitle": "Each change goes to the database first, then travels to the index.",
+        "callouts": { "db": "source of truth", "es": "a copy, about a second behind" },
+        "packets": [
+          { "path": ["api", "db"], "label": "UPDATE products … id = 42", "kind": "request", "info": "The mug's price drops to 11.00. The database is changed first." },
+          { "path": ["api", "queue"], "label": "product.changed 42", "kind": "internal", "info": "The API puts a message on the indexing queue." },
+          { "path": ["queue", "indexer"], "label": "product.changed 42", "kind": "request", "info": "The indexer takes the message." },
+          { "path": ["indexer", "db", "indexer"], "label": "row 42", "kind": "response", "info": "It reads the product's current row from the database." },
+          { "path": ["indexer", "es"], "label": "PUT products/_doc/42", "kind": "request", "info": "And writes it into Elasticsearch, a moment after the database." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Inverted index",
+    "steps": [
+      {
+        "title": "One lookup: the term mug",
+        "subtitle": "For each term the index holds the ids of the documents that contain it.",
+        "focus": ["api", "es"],
+        "callouts": { "es": "mug: products 42, 87, 311 and 1,601 more" },
+        "packets": [
+          { "path": ["api", "es"], "label": "match name: mug", "kind": "request", "info": "A match query for mug on the name field." },
+          { "path": ["es", "api"], "label": "1,604 hits, took 6 ms", "kind": "response", "info": "Elasticsearch finds the term in its sorted list and returns the ids kept there." }
+        ]
+      },
+      {
+        "title": "Then it ranks the matches",
+        "subtitle": "BM25 scores every match, so the best answer comes first.",
+        "focus": ["shoppers", "api", "es"],
+        "callouts": { "es": "blue: 42, 87. mug: 42, 311. Best: 42" },
+        "packets": [
+          { "path": ["shoppers", "api", "es"], "label": "q=blue mug", "kind": "request", "info": "A search for two words is two lookups: blue and mug." },
+          { "path": ["es", "api", "shoppers"], "label": "42 first (BM25)", "kind": "response", "info": "Product 42, Blue Ceramic Mug, has both terms, so it scores highest." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Analyzer",
+    "steps": [
+      {
+        "title": "standard: mugs finds no Mug",
+        "subtitle": "It splits and lowercases, so mugs and mug stay two different terms.",
+        "focus": ["shoppers", "api", "es"],
+        "callouts": { "es": "Blue Ceramic Mug: blue, ceramic, mug", "shoppers": "\"mugs\": no results" },
+        "packets": [
+          { "path": ["shoppers", "api"], "label": "GET /search?q=mugs", "kind": "request", "info": "A shopper searches for mugs." },
+          { "path": ["api", "es"], "label": "match name: mugs", "kind": "request", "info": "The query is analyzed too. With standard, the term is mugs." },
+          { "path": ["es", "api"], "label": "0 hits", "kind": "error", "info": "No document has the term mugs. They all have mug." },
+          { "path": ["api", "shoppers"], "label": "200 OK, no results", "kind": "response", "info": "The shopper finds nothing." }
+        ]
+      },
+      {
+        "title": "english: mugs becomes mug",
+        "subtitle": "It stems documents and queries alike, so the two meet. It needs a new index.",
+        "show": ["es2"],
+        "focus": ["shoppers", "api", "es2"],
+        "callouts": { "es2": "english analyzer: mugs is stemmed to mug" },
+        "badges": { "es": "analyzer cannot change" },
+        "packets": [
+          { "path": ["shoppers", "api"], "label": "GET /search?q=mugs", "kind": "request", "info": "The same search, against an index built with the english analyzer." },
+          { "path": ["api", "es2"], "label": "match name: mugs", "kind": "request", "info": "The query term is stemmed to mug, like the documents were." },
+          { "path": ["es2", "api"], "label": "1,822 hits", "kind": "response", "info": "Now mugs matches every Mug." },
+          { "path": ["api", "shoppers"], "label": "200 OK, 1,822 mugs", "kind": "response", "info": "The shopper gets the results." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Documents from the database",
+    "steps": [
+      {
+        "title": "The message names only the product",
+        "subtitle": "The indexer reads the current row and writes it as a whole document.",
+        "focus": ["queue", "indexer", "db", "es"],
+        "callouts": { "queue": "\"look at 42\", nothing more" },
+        "packets": [
+          { "path": ["queue", "indexer"], "label": "product.changed 42", "kind": "request", "info": "The message says product 42 changed. It does not carry the new price." },
+          { "path": ["indexer", "db"], "label": "SELECT … WHERE id = 42", "kind": "request", "info": "So the indexer reads the product's current row." },
+          { "path": ["db", "indexer"], "label": "row 42, version 17", "kind": "response", "info": "The row: 11.00, version 17." },
+          { "path": ["indexer", "es"], "label": "PUT products/_doc/42", "kind": "request", "info": "The whole document, with version 17 and version_type=external." },
+          { "path": ["es", "indexer"], "label": "200, updated, v17", "kind": "response", "info": "Elasticsearch stores it at version 17." }
+        ]
+      },
+      {
+        "title": "A late, older copy is refused",
+        "subtitle": "Only a newer version is accepted, so old data never overwrites new.",
+        "focus": ["indexer", "es"],
+        "callouts": { "es": "holds version 18, refuses 17" },
+        "packets": [
+          { "path": ["indexer", "es"], "label": "PUT _doc/42 v18", "kind": "request", "info": "The product changes again. Version 18 is written." },
+          { "path": ["es", "indexer"], "label": "200, updated, v18", "kind": "response", "info": "18 is newer than 17, so it is accepted." },
+          { "path": ["indexer", "es"], "label": "PUT _doc/42 v17 (late)", "kind": "retry", "info": "A copy read before that change arrives late, still at version 17." },
+          { "path": ["es", "indexer"], "label": "409, has v18", "kind": "error", "info": "17 is not newer than 18. Elasticsearch refuses it and keeps 18." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Near real-time",
+    "steps": [
+      {
+        "title": "Written is not yet searchable",
+        "subtitle": "A search before the next refresh still finds the old document.",
+        "focus": ["shoppers", "api", "es", "indexer"],
+        "callouts": { "es": "written, but not open to search yet" },
+        "badges": { "es": "next refresh in 0.6 s" },
+        "packets": [
+          { "path": ["indexer", "es"], "label": "PUT products/_doc/42", "kind": "request", "info": "The indexer writes the mug at its new price, 11.00." },
+          { "path": ["es", "indexer"], "label": "200, updated, v17", "kind": "response", "info": "Elasticsearch has the document." },
+          { "path": ["shoppers", "api", "es"], "label": "match name: mug", "kind": "request", "info": "A shopper searches a moment later." },
+          { "path": ["es", "api", "shoppers"], "label": "42 at 14.00 (old)", "kind": "retry", "info": "The old price: the new document is not in a searchable segment yet." }
+        ]
+      },
+      {
+        "title": "After the refresh, the new price shows",
+        "subtitle": "By default a refresh every 1 s opens a new segment to search.",
+        "focus": ["shoppers", "api", "es"],
+        "callouts": { "es": "refresh: the new segment is open" },
+        "badges": { "es": "refresh_interval 1s" },
+        "packets": [
+          { "path": ["shoppers", "api", "es"], "label": "match name: mug", "kind": "request", "info": "The next search comes after the refresh." },
+          { "path": ["es", "api", "shoppers"], "label": "42 at 11.00", "kind": "response", "info": "Now the search finds the new price." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Refresh costs indexing time",
+    "steps": [
+      {
+        "title": "Refresh every 1 s: room for 6 a second",
+        "subtitle": "During a sale 8 changes a second arrive, so the queue grows.",
+        "focus": ["queue", "indexer", "es"],
+        "callouts": { "es": "spends part of every second on refreshes" },
+        "badges": { "es": "refresh 1 s, room 6 / s", "queue": "waiting: + 2 a second" },
+        "packets": [
+          { "path": ["queue", "indexer"], "label": "8 changes / s", "kind": "request", "info": "The queue hands the indexer 8 changed products a second." },
+          { "path": ["indexer", "es"], "label": "8 writes / s", "kind": "request", "info": "The indexer sends them on to Elasticsearch." },
+          { "path": ["es", "indexer"], "label": "6 indexed / s", "kind": "retry", "info": "Each refresh writes a small new segment. That leaves room for 6 documents a second." }
+        ]
+      },
+      {
+        "title": "Refresh every 5 s: room for 9.2",
+        "subtitle": "Fewer refreshes leave more time to index, but each change waits up to 5 s.",
+        "focus": ["queue", "indexer", "es"],
+        "callouts": { "es": "fresher or faster: the interval picks one" },
+        "badges": { "es": "refresh 5 s, room 9.2 / s", "queue": "1 waiting" },
+        "packets": [
+          { "path": ["queue", "indexer"], "label": "8 changes / s", "kind": "request", "info": "The same 8 changes a second." },
+          { "path": ["indexer", "es"], "label": "8 writes / s", "kind": "request", "info": "The indexer sends them on." },
+          { "path": ["es", "indexer"], "label": "8 indexed / s", "kind": "response", "info": "Elasticsearch keeps up now. The queue stays empty, and search is up to 5 s behind." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Lag and lost updates",
+    "steps": [
+      {
+        "title": "A backlog shows up as lag",
+        "subtitle": "The messages wait, so nothing is lost. Shoppers see old prices for a while.",
+        "down": ["indexer"],
+        "callouts": { "queue": "the oldest message has waited 18 s" },
+        "badges": { "queue": "lag 18 s, growing" },
+        "packets": [
+          { "path": ["api", "queue"], "label": "product.changed 42", "kind": "internal", "info": "Changes keep arriving on the queue." },
+          { "path": ["queue", "indexer"], "label": "product.changed 42", "kind": "request", "drop": true, "info": "The indexer is down, so the message stays in the queue." },
+          { "path": ["shoppers", "api", "es"], "label": "match name: mug", "kind": "request", "info": "Search still works." },
+          { "path": ["es", "api", "shoppers"], "label": "42 at 14.00 (old)", "kind": "retry", "info": "No error, only an old price. The lag says how far behind the index is." }
+        ]
+      },
+      {
+        "title": "Failed, but acknowledged anyway",
+        "subtitle": "The queue is empty and the lag reads 0, yet the document stays wrong.",
+        "focus": ["queue", "indexer", "es"],
+        "callouts": { "es": "still has deleted product 7311", "queue": "empty: looks healthy" },
+        "badges": { "queue": "0 waiting, lag 0 s" },
+        "packets": [
+          { "path": ["queue", "indexer"], "label": "product.deleted 7311", "kind": "request", "info": "Product 7311 was deleted in the database." },
+          { "path": ["indexer", "es"], "label": "DELETE products/_doc/7311", "kind": "request", "info": "The indexer asks Elasticsearch to delete the document." },
+          { "path": ["es", "indexer"], "label": "429 Too Many Requests", "kind": "error", "info": "Elasticsearch cannot keep up and refuses." },
+          { "path": ["indexer", "queue"], "label": "ack 7311 (change lost)", "kind": "internal", "info": "The indexer acknowledges anyway, so the message is gone for good." }
+        ]
+      },
+      {
+        "title": "On a 429, wait and retry",
+        "subtitle": "Acknowledge only what was applied, and a busy moment loses nothing.",
+        "focus": ["queue", "indexer", "es"],
+        "callouts": { "indexer": "acknowledges only what was applied" },
+        "packets": [
+          { "path": ["indexer", "es"], "label": "DELETE products/_doc/7311", "kind": "request", "info": "The same delete, with an indexer that retries." },
+          { "path": ["es", "indexer"], "label": "429 Too Many Requests", "kind": "error", "info": "Refused again: Elasticsearch is busy." },
+          { "path": ["indexer", "es"], "label": "DELETE … 7311 (retry)", "kind": "retry", "info": "The indexer waits, then tries again. The message is still in the queue." },
+          { "path": ["es", "indexer"], "label": "200, deleted", "kind": "response", "info": "This time the document is deleted." },
+          { "path": ["indexer", "queue"], "label": "ack 7311", "kind": "internal", "info": "Only now does the indexer acknowledge the message." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Rebuild behind an alias",
+    "steps": [
+      {
+        "title": "Build products-v2 beside the live index",
+        "subtitle": "Searches keep going to products-v1 through the alias products.",
+        "show": ["es2"],
+        "callouts": { "es2": "built from the database, new mapping" },
+        "badges": { "es": "alias products", "es2": "loading" },
+        "packets": [
+          { "path": ["indexer", "db"], "label": "SELECT … LIMIT 1000", "kind": "request", "info": "A rebuild job reads the products from the database, 1,000 at a time." },
+          { "path": ["db", "indexer"], "label": "1,000 rows", "kind": "response", "info": "The database is the source of truth, so the new index is built from it." },
+          { "path": ["indexer", "es2"], "label": "_bulk 1,000", "kind": "request", "info": "Each batch goes into products-v2." },
+          { "path": ["shoppers", "api", "es"], "label": "match name: mug", "kind": "request", "info": "Meanwhile every search still goes to products-v1." },
+          { "path": ["es", "api", "shoppers"], "label": "hits from products-v1", "kind": "response", "info": "Shoppers notice nothing." }
+        ]
+      },
+      {
+        "title": "One request moves the alias",
+        "subtitle": "The move is atomic: searches see the old index or the new one, never neither.",
+        "focus": ["shoppers", "api", "es", "es2", "indexer"],
+        "callouts": { "es2": "products now points here", "es": "no longer searched" },
+        "badges": { "es2": "alias products" },
+        "packets": [
+          { "path": ["indexer", "es"], "label": "POST _aliases", "kind": "internal", "info": "One request removes the alias from products-v1 and adds it to products-v2." },
+          { "path": ["shoppers", "api"], "label": "GET /search?q=mugs", "kind": "request", "info": "The next search uses the same name, products." },
+          { "path": ["api", "es2"], "label": "match name: mugs", "kind": "request", "info": "The alias now leads to products-v2." },
+          { "path": ["es2", "api"], "label": "1,822 hits", "kind": "response", "info": "The new index answers, with the new mapping." },
+          { "path": ["api", "shoppers"], "label": "200 OK, 1,822 mugs", "kind": "response", "info": "No search failed during the switch." }
+        ]
+      }
+    ]
+  }
+]

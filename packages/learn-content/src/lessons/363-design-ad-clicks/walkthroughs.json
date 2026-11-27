@@ -1,0 +1,809 @@
+[
+  {
+    "id": "baseline",
+    "title": "Ten taps, four resends",
+    "summary": "10 people tap ad-42 and the network makes the app resend 4 events. The minute still reports 10.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "10 people tap ad-42 and the network makes the app resend 4 events. The minute still reports 10. Click events flow through ingest into Kafka; a Flink job deduplicates, counts per ad per minute and writes each aggregate once to Pinot and the budget service.",
+      "facts": [
+        [
+          "Taps",
+          "10"
+        ],
+        [
+          "Resent clicks",
+          "4"
+        ],
+        [
+          "Reported clicks",
+          "10"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Taps become events",
+        "subtitle": "10 taps on ad-42 at 10:01.",
+        "show": [
+          "app",
+          "ingest",
+          "kafka"
+        ],
+        "focus": [
+          "app",
+          "ingest",
+          "kafka"
+        ],
+        "text": "**10** people tap the sponsored restaurant ad-42 during the 10:01 minute. Each tap becomes a click event with an ID generated on the phone, sent to **event ingest**, which produces it to the ad-events topic in **Kafka**.",
+        "callouts": {
+          "app": "10 taps"
+        },
+        "facts": [
+          [
+            "Taps",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Click event",
+          "text": "{\"event_id\": \"e-7f301\", \"ad_id\": \"ad-42\",\n \"type\": \"click\", \"ts\": \"2026-11-23T10:01:07Z\"}"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "ingest",
+              "kafka"
+            ],
+            "label": "click",
+            "kind": "request",
+            "info": "One event per tap."
+          }
+        ]
+      },
+      {
+        "title": "4 sent twice",
+        "subtitle": "14 events in Kafka.",
+        "show": [],
+        "focus": [
+          "app",
+          "ingest",
+          "kafka"
+        ],
+        "text": "For **4** of the taps the write reached Kafka but the reply did not reach the phone, so the app resent the same event. Kafka now holds **14** events for 10 taps. This is normal on mobile networks, and nothing upstream can fix it without losing taps.",
+        "callouts": {
+          "kafka": "14 events"
+        },
+        "facts": [
+          [
+            "Resent clicks",
+            "4"
+          ],
+          [
+            "Events in Kafka",
+            "14"
+          ]
+        ],
+        "artefact": {
+          "title": "kafka-console-consumer (excerpt)",
+          "text": "88412  e-7f301 ad-42 click\n88419  e-7f301 ad-42 click   # resent"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "ingest",
+              "kafka"
+            ],
+            "label": "resend",
+            "kind": "error",
+            "info": "Same event ID again."
+          }
+        ]
+      },
+      {
+        "title": "Flink reads the topic",
+        "subtitle": "Dedup first, then count.",
+        "show": [
+          "flink"
+        ],
+        "focus": [
+          "kafka",
+          "flink"
+        ],
+        "text": "The **Flink aggregation job** keys events by event ID and keeps the IDs it has seen in keyed state with a time to live. The **4** repeated IDs are dropped; 10 unique clicks move on to the per-ad count, keyed by ad ID.",
+        "callouts": {
+          "flink": "4 dropped"
+        },
+        "facts": [
+          [
+            "Duplicates dropped",
+            "4"
+          ]
+        ],
+        "artefact": {
+          "title": "Flink job graph",
+          "text": "KafkaSource -> keyBy(eventId) -> dedup\n -> keyBy(adId) -> window(1 min) -> count"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "flink"
+            ],
+            "label": "event",
+            "kind": "request",
+            "info": "Read in offset order."
+          }
+        ]
+      },
+      {
+        "title": "The 10:01 window closes",
+        "subtitle": "ad-42: 10 clicks.",
+        "show": [
+          "pinot"
+        ],
+        "focus": [
+          "flink",
+          "pinot"
+        ],
+        "text": "The tumbling one-minute window for ad-42 fires when the watermark passes 10:02:00 and emits **10 clicks** with a record UUID. Pinot upserts the row on that UUID, so the advertiser dashboard shows **10**.",
+        "callouts": {
+          "pinot": "Reported clicks: 10"
+        },
+        "facts": [
+          [
+            "Reported clicks",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Pinot query",
+          "text": "SELECT SUM(clicks) FROM ad_minutes\n WHERE ad_id = 'ad-42' AND minute = '10:01'\n=> 10"
+        },
+        "packets": [
+          {
+            "path": [
+              "flink",
+              "pinot"
+            ],
+            "label": "10 clicks",
+            "kind": "response",
+            "info": "One row per ad per minute."
+          }
+        ]
+      },
+      {
+        "title": "The budget is charged",
+        "subtitle": "$5.00 at $0.50 a click.",
+        "show": [
+          "budget"
+        ],
+        "focus": [
+          "flink",
+          "budget"
+        ],
+        "text": "The same aggregate goes to the **ad budget service**, which charges 10 x $0.50 = **$5.00** and stores the record UUID as an idempotency key, so a resent aggregate is acknowledged without a second charge. The charge matches the taps.",
+        "callouts": {
+          "budget": "$5.00"
+        },
+        "facts": [
+          [
+            "Charged",
+            "$5.00"
+          ]
+        ],
+        "artefact": {
+          "title": "Budget request",
+          "text": "POST /charges\nIdempotency-Key: 9c1e2b70\n{\"ad_id\": \"ad-42\", \"clicks\": 10}"
+        },
+        "packets": [
+          {
+            "path": [
+              "flink",
+              "budget"
+            ],
+            "label": "charge",
+            "kind": "internal",
+            "info": "Keyed by the record UUID."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Duplicates in, one number out.",
+        "text": "10 taps became 14 events because the network made the app resend 4. The Flink job dropped them by event ID, counted 10 in the 10:01 window and committed one aggregate that Pinot and the budget service each applied once.",
+        "callouts": {
+          "pinot": "10 clicks"
+        },
+        "facts": [
+          [
+            "Events in Kafka",
+            "14"
+          ],
+          [
+            "Reported clicks",
+            "10"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "ingest",
+              "kafka"
+            ],
+            "label": "click",
+            "kind": "request",
+            "info": "The next minute begins."
+          },
+          {
+            "path": [
+              "kafka",
+              "flink"
+            ],
+            "label": "event",
+            "kind": "request",
+            "info": "The job keeps reading."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "no-dedup",
+    "title": "Counting every event",
+    "summary": "The same minute with a job that counts events instead of taps: 14 clicks reported and billed for 10 people.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "The same minute with a job that counts events instead of taps: 14 clicks reported and billed for 10 people. Click events flow through ingest into Kafka; a Flink job deduplicates, counts per ad per minute and writes each aggregate once to Pinot and the budget service.",
+      "facts": [
+        [
+          "Taps",
+          "10"
+        ],
+        [
+          "Resent clicks",
+          "4"
+        ],
+        [
+          "Reported clicks",
+          "14"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Taps become events",
+        "subtitle": "10 taps on ad-42 at 10:01.",
+        "show": [
+          "app",
+          "ingest",
+          "kafka"
+        ],
+        "focus": [
+          "app",
+          "ingest",
+          "kafka"
+        ],
+        "text": "**10** people tap the sponsored restaurant ad-42 during the 10:01 minute. Each tap becomes a click event with an ID generated on the phone, sent to **event ingest**, which produces it to the ad-events topic in **Kafka**.",
+        "callouts": {
+          "app": "10 taps"
+        },
+        "facts": [
+          [
+            "Taps",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Click event",
+          "text": "{\"event_id\": \"e-7f301\", \"ad_id\": \"ad-42\",\n \"type\": \"click\", \"ts\": \"2026-11-23T10:01:07Z\"}"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "ingest",
+              "kafka"
+            ],
+            "label": "click",
+            "kind": "request",
+            "info": "One event per tap."
+          }
+        ]
+      },
+      {
+        "title": "4 sent twice",
+        "subtitle": "14 events in Kafka.",
+        "show": [],
+        "focus": [
+          "app",
+          "ingest",
+          "kafka"
+        ],
+        "text": "For **4** of the taps the write reached Kafka but the reply did not reach the phone, so the app resent the same event. Kafka now holds **14** events for 10 taps. This is normal on mobile networks, and nothing upstream can fix it without losing taps.",
+        "callouts": {
+          "kafka": "14 events"
+        },
+        "facts": [
+          [
+            "Resent clicks",
+            "4"
+          ],
+          [
+            "Events in Kafka",
+            "14"
+          ]
+        ],
+        "artefact": {
+          "title": "kafka-console-consumer (excerpt)",
+          "text": "88412  e-7f301 ad-42 click\n88419  e-7f301 ad-42 click   # resent"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "ingest",
+              "kafka"
+            ],
+            "label": "resend",
+            "kind": "error",
+            "info": "Same event ID again."
+          }
+        ]
+      },
+      {
+        "title": "Flink reads the topic",
+        "subtitle": "No dedup: every event counts.",
+        "show": [
+          "flink"
+        ],
+        "focus": [
+          "kafka",
+          "flink"
+        ],
+        "text": "This job skips the deduplication step and keys straight by ad. All **14** events enter the count; the 4 copies are indistinguishable from real taps once they have been added into a per-minute number.",
+        "callouts": {
+          "flink": "0 dropped"
+        },
+        "facts": [
+          [
+            "Duplicates dropped",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "Flink job graph",
+          "text": "KafkaSource -> keyBy(adId)\n -> window(1 min) -> count"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "flink"
+            ],
+            "label": "event",
+            "kind": "request",
+            "info": "Read in offset order."
+          }
+        ]
+      },
+      {
+        "title": "The 10:01 window closes",
+        "subtitle": "ad-42: 14 clicks.",
+        "show": [
+          "pinot"
+        ],
+        "focus": [
+          "flink",
+          "pinot"
+        ],
+        "text": "The tumbling one-minute window for ad-42 fires when the watermark passes 10:02:00 and emits **14 clicks** with a record UUID. Pinot upserts the row on that UUID, so the advertiser dashboard shows **14**, 4 more than the people who tapped.",
+        "callouts": {
+          "pinot": "Reported clicks: 14"
+        },
+        "facts": [
+          [
+            "Reported clicks",
+            "14"
+          ]
+        ],
+        "artefact": {
+          "title": "Pinot query",
+          "text": "SELECT SUM(clicks) FROM ad_minutes\n WHERE ad_id = 'ad-42' AND minute = '10:01'\n=> 14"
+        },
+        "packets": [
+          {
+            "path": [
+              "flink",
+              "pinot"
+            ],
+            "label": "14 clicks",
+            "kind": "response",
+            "info": "One row per ad per minute."
+          }
+        ]
+      },
+      {
+        "title": "The budget is charged",
+        "subtitle": "$7.00 at $0.50 a click.",
+        "show": [
+          "budget"
+        ],
+        "focus": [
+          "flink",
+          "budget"
+        ],
+        "text": "The same aggregate goes to the **ad budget service**, which charges 14 x $0.50 = **$7.00** and stores the record UUID as an idempotency key, so a resent aggregate is acknowledged without a second charge. The advertiser pays $2.00 for clicks that never happened.",
+        "callouts": {
+          "budget": "$7.00"
+        },
+        "facts": [
+          [
+            "Charged",
+            "$7.00"
+          ]
+        ],
+        "artefact": {
+          "title": "Budget request",
+          "text": "POST /charges\nIdempotency-Key: 9c1e2b70\n{\"ad_id\": \"ad-42\", \"clicks\": 14}"
+        },
+        "packets": [
+          {
+            "path": [
+              "flink",
+              "budget"
+            ],
+            "label": "charge",
+            "kind": "internal",
+            "info": "Keyed by the record UUID."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Duplicates in, one number out.",
+        "text": "10 taps became 14 events because the network made the app resend 4. Without deduplication the job counted every one of them as a tap: 14 clicks reported on the dashboard and billed to the advertiser, for 10 people.",
+        "callouts": {
+          "pinot": "14 clicks"
+        },
+        "facts": [
+          [
+            "Events in Kafka",
+            "14"
+          ],
+          [
+            "Reported clicks",
+            "14"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "ingest",
+              "kafka"
+            ],
+            "label": "click",
+            "kind": "request",
+            "info": "The next minute begins."
+          },
+          {
+            "path": [
+              "kafka",
+              "flink"
+            ],
+            "label": "event",
+            "kind": "request",
+            "info": "The job keeps reading."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "crash-replay",
+    "title": "The job crashes mid-minute",
+    "summary": "With deduplication on, the Flink job is killed after writing the 10:01 aggregate but before its checkpoint completes. Exactly-once output means nobody sees or pays for it twice.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "With deduplication on, the Flink job is killed after writing the 10:01 aggregate but before its checkpoint completes. Exactly-once output means nobody sees or pays for it twice. Click events flow through ingest into Kafka; a Flink job deduplicates, counts per ad per minute and writes each aggregate once to Pinot and the budget service.",
+      "facts": [
+        [
+          "Taps",
+          "10"
+        ],
+        [
+          "Resent clicks",
+          "4"
+        ],
+        [
+          "Reported clicks",
+          "10"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Taps become events",
+        "subtitle": "10 taps on ad-42 at 10:01.",
+        "show": [
+          "app",
+          "ingest",
+          "kafka"
+        ],
+        "focus": [
+          "app",
+          "ingest",
+          "kafka"
+        ],
+        "text": "**10** people tap the sponsored restaurant ad-42 during the 10:01 minute. Each tap becomes a click event with an ID generated on the phone, sent to **event ingest**, which produces it to the ad-events topic in **Kafka**.",
+        "callouts": {
+          "app": "10 taps"
+        },
+        "facts": [
+          [
+            "Taps",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Click event",
+          "text": "{\"event_id\": \"e-7f301\", \"ad_id\": \"ad-42\",\n \"type\": \"click\", \"ts\": \"2026-11-23T10:01:07Z\"}"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "ingest",
+              "kafka"
+            ],
+            "label": "click",
+            "kind": "request",
+            "info": "One event per tap."
+          }
+        ]
+      },
+      {
+        "title": "4 sent twice",
+        "subtitle": "14 events in Kafka.",
+        "show": [],
+        "focus": [
+          "app",
+          "ingest",
+          "kafka"
+        ],
+        "text": "For **4** of the taps the write reached Kafka but the reply did not reach the phone, so the app resent the same event. Kafka now holds **14** events for 10 taps. This is normal on mobile networks, and nothing upstream can fix it without losing taps.",
+        "callouts": {
+          "kafka": "14 events"
+        },
+        "facts": [
+          [
+            "Resent clicks",
+            "4"
+          ],
+          [
+            "Events in Kafka",
+            "14"
+          ]
+        ],
+        "artefact": {
+          "title": "kafka-console-consumer (excerpt)",
+          "text": "88412  e-7f301 ad-42 click\n88419  e-7f301 ad-42 click   # resent"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "ingest",
+              "kafka"
+            ],
+            "label": "resend",
+            "kind": "error",
+            "info": "Same event ID again."
+          }
+        ]
+      },
+      {
+        "title": "Flink reads the topic",
+        "subtitle": "Dedup first, then count.",
+        "show": [
+          "flink"
+        ],
+        "focus": [
+          "kafka",
+          "flink"
+        ],
+        "text": "The **Flink aggregation job** keys events by event ID and keeps the IDs it has seen in keyed state with a time to live. The **4** repeated IDs are dropped; 10 unique clicks move on to the per-ad count, keyed by ad ID.",
+        "callouts": {
+          "flink": "4 dropped"
+        },
+        "facts": [
+          [
+            "Duplicates dropped",
+            "4"
+          ]
+        ],
+        "artefact": {
+          "title": "Flink job graph",
+          "text": "KafkaSource -> keyBy(eventId) -> dedup\n -> keyBy(adId) -> window(1 min) -> count"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "flink"
+            ],
+            "label": "event",
+            "kind": "request",
+            "info": "Read in offset order."
+          }
+        ]
+      },
+      {
+        "title": "The 10:01 window closes",
+        "subtitle": "ad-42: 10 clicks.",
+        "show": [
+          "pinot"
+        ],
+        "focus": [
+          "flink",
+          "pinot"
+        ],
+        "text": "The tumbling one-minute window for ad-42 fires when the watermark passes 10:02:00 and emits **10 clicks** with a record UUID. Pinot upserts the row on that UUID, so the advertiser dashboard shows **10**.",
+        "callouts": {
+          "pinot": "Reported clicks: 10"
+        },
+        "facts": [
+          [
+            "Reported clicks",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "Pinot query",
+          "text": "SELECT SUM(clicks) FROM ad_minutes\n WHERE ad_id = 'ad-42' AND minute = '10:01'\n=> 10"
+        },
+        "packets": [
+          {
+            "path": [
+              "flink",
+              "pinot"
+            ],
+            "label": "10 clicks",
+            "kind": "response",
+            "info": "One row per ad per minute."
+          }
+        ]
+      },
+      {
+        "title": "The budget is charged",
+        "subtitle": "$5.00 at $0.50 a click.",
+        "show": [
+          "budget"
+        ],
+        "focus": [
+          "flink",
+          "budget"
+        ],
+        "text": "The same aggregate goes to the **ad budget service**, which charges 10 x $0.50 = **$5.00** and stores the record UUID as an idempotency key, so a resent aggregate is acknowledged without a second charge. The charge matches the taps.",
+        "callouts": {
+          "budget": "$5.00"
+        },
+        "facts": [
+          [
+            "Charged",
+            "$5.00"
+          ]
+        ],
+        "artefact": {
+          "title": "Budget request",
+          "text": "POST /charges\nIdempotency-Key: 9c1e2b70\n{\"ad_id\": \"ad-42\", \"clicks\": 10}"
+        },
+        "packets": [
+          {
+            "path": [
+              "flink",
+              "budget"
+            ],
+            "label": "charge",
+            "kind": "internal",
+            "info": "Keyed by the record UUID."
+          }
+        ]
+      },
+      {
+        "title": "Crash before the commit",
+        "subtitle": "Uncommitted output is aborted.",
+        "show": [],
+        "focus": [
+          "kafka",
+          "flink",
+          "pinot"
+        ],
+        "text": "The TaskManager running ad-42 dies 40 seconds after the window fired. The aggregate was written inside a Kafka transaction that commits only when the next checkpoint completes, so read_committed consumers never saw it. Flink restores the last checkpoint, including the dedup state and input offsets, rereads the minute and emits the same aggregate, which is committed at the next checkpoint.",
+        "callouts": {
+          "flink": "restored"
+        },
+        "facts": [
+          [
+            "Checkpoint interval",
+            "2 min"
+          ],
+          [
+            "Visible copies",
+            "1"
+          ]
+        ],
+        "artefact": {
+          "title": "Flink log",
+          "text": "Restoring job from Checkpoint 4182\nAborting transaction ad-agg-3-17\nCommitting transaction ad-agg-3-18"
+        },
+        "packets": [
+          {
+            "path": [
+              "kafka",
+              "flink"
+            ],
+            "label": "replay",
+            "kind": "request",
+            "info": "From the checkpoint offsets."
+          },
+          {
+            "path": [
+              "flink",
+              "pinot"
+            ],
+            "label": "upsert 9c1e",
+            "kind": "response",
+            "info": "Replaces, never adds."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Duplicates in, one number out.",
+        "text": "10 taps became 14 events because the network made the app resend 4. The Flink job dropped them by event ID, counted 10 in the 10:01 window and committed one aggregate that Pinot and the budget service each applied once.",
+        "callouts": {
+          "pinot": "10 clicks"
+        },
+        "facts": [
+          [
+            "Events in Kafka",
+            "14"
+          ],
+          [
+            "Reported clicks",
+            "10"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "app",
+              "ingest",
+              "kafka"
+            ],
+            "label": "click",
+            "kind": "request",
+            "info": "The next minute begins."
+          },
+          {
+            "path": [
+              "kafka",
+              "flink"
+            ],
+            "label": "event",
+            "kind": "request",
+            "info": "The job keeps reading."
+          }
+        ]
+      }
+    ]
+  }
+]

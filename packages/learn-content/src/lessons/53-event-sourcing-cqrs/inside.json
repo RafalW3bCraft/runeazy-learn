@@ -1,0 +1,1129 @@
+[
+ {
+  "id": "load-decide-append",
+  "part": "cmd",
+  "title": "The handler: load, decide, append",
+  "summary": "How the command handler turns ReserveStock into one new event: start from the snapshot, replay the events after it, check the rule, append with the revision it read.",
+  "level": "associate",
+  "boxes": [
+   {
+    "id": "snap",
+    "kind": "table",
+    "label": "Snapshot of stock-kettle-42",
+    "cols": [
+     "revision",
+     "state"
+    ]
+   },
+   {
+    "id": "stream",
+    "kind": "list",
+    "label": "Stream stock-kettle-42, after the snapshot",
+    "ends": [
+     "older",
+     "newer"
+    ],
+    "arrows": true
+   },
+   {
+    "id": "vars",
+    "kind": "vars",
+    "label": "Variables in reserve"
+   }
+  ],
+  "code": {
+   "title": "stock-service/reserve.ts",
+   "lang": "ts",
+   "text": "async function reserve(sku: string, orderId: number) {\n  const stream = `stock-${sku}`\n  const snap = await loadSnapshot(stream)\n  let state = snap?.state ?? { available: 0 }\n  let revision = snap?.revision ?? NO_STREAM\n  const events = client.readStream(stream, {\n    fromRevision: snap ? snap.revision + 1n : START,\n  })\n  for await (const { event } of events) {\n    state = apply(state, event!)\n    revision = event!.revision\n  }\n  if (state.available < 1) throw new SoldOut(sku)\n  await client.appendToStream(stream, jsonEvent({\n    type: 'StockReserved',\n    data: { sku, qty: 1, orderId },\n  }), { streamState: revision })\n}\n\nfunction apply(s: Stock, e: StockEvent): Stock {\n  switch (e.type) {\n    case 'StockReceived':\n      return { available: s.available + e.data.qty }\n    case 'StockReserved':\n      return { available: s.available - e.data.qty }\n  }\n  return s\n}"
+  },
+  "real": {
+   "label": "Kurrent docs: appending events (Node.js client)",
+   "url": "https://docs.kurrent.io/clients/node/v1.0/appending-events",
+   "text": "Read the stream and keep its latest revision, then pass that revision when appending. If another writer appended in between, the append fails: this is how the client does optimistic concurrency."
+  },
+  "steps": [
+   {
+    "title": "A snapshot, and seven events after it",
+    "text": "The kettle's stream has 1,108 events, numbered 0 to 1107. A snapshot saved the state at revision 1100: 3 available. Only the seven events after it matter for this load.",
+    "set": {
+     "snap": [
+      {
+       "id": "s1100",
+       "text": "1100",
+       "sub": "available: 3"
+      }
+     ],
+     "stream": [
+      {
+       "id": "e1101",
+       "text": "1101 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1102",
+       "text": "1102 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1103",
+       "text": "1103 StockReceived",
+       "sub": "qty 4"
+      },
+      {
+       "id": "e1104",
+       "text": "1104 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1105",
+       "text": "1105 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1106",
+       "text": "1106 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1107",
+       "text": "1107 StockReserved",
+       "sub": "qty 1"
+      }
+     ],
+     "vars": []
+    },
+    "hi": [
+     "s1100"
+    ],
+    "line": [
+     1,
+     3
+    ]
+   },
+   {
+    "title": "Start from the snapshot's state",
+    "text": "The handler takes the snapshot as its starting point: `state` is 3 available and `revision` is 1100. Without a snapshot it would start from nothing at revision -1.",
+    "set": {
+     "vars": [
+      {
+       "id": "v-state",
+       "text": "state",
+       "sub": "{ available: 3 }"
+      },
+      {
+       "id": "v-rev",
+       "text": "revision",
+       "sub": "1100"
+      }
+     ]
+    },
+    "hi": [
+     "v-state",
+     "v-rev"
+    ],
+    "line": [
+     4,
+     5
+    ]
+   },
+   {
+    "title": "Read only what came after",
+    "text": "`readStream` starts at revision 1101, so EventStoreDB sends back seven events, not 1,108. That is the whole point of the snapshot.",
+    "hi": [
+     "e1101",
+     "e1102",
+     "e1103",
+     "e1104",
+     "e1105",
+     "e1106",
+     "e1107"
+    ],
+    "line": [
+     6,
+     8
+    ]
+   },
+   {
+    "title": "Fold each event into the state",
+    "text": "Each event changes the state the same way every time it is replayed: a delivery adds 4, each reservation takes 1. 3, 2, 1, 5, 4, 3, 2, 1: one kettle left at revision 1107.",
+    "set": {
+     "vars": [
+      {
+       "id": "v-state",
+       "text": "state",
+       "sub": "{ available: 1 }"
+      },
+      {
+       "id": "v-rev",
+       "text": "revision",
+       "sub": "1107"
+      }
+     ]
+    },
+    "hi": [
+     "v-state",
+     "v-rev",
+     "e1103"
+    ],
+    "line": [
+     9,
+     12
+    ]
+   },
+   {
+    "title": "apply: one case per event type",
+    "text": "`apply` is a pure function of the old state and one event. It must never call out or read the clock, or a replay next year would give a different answer.",
+    "line": [
+     20,
+     28
+    ]
+   },
+   {
+    "title": "Check the rule",
+    "text": "One kettle is left, so the reservation may go ahead. With 0 left the handler would throw `SoldOut`, the shopper would get 409, and no event would be written.",
+    "hi": [
+     "v-state"
+    ],
+    "line": 13
+   },
+   {
+    "title": "Append, expecting revision 1107",
+    "text": "The new event goes on the end with `streamState: 1107`. EventStoreDB stores it as 1108 only if the stream is still at 1107. If another append got in first, it refuses with WrongExpectedVersion and nothing is written.",
+    "set": {
+     "stream": [
+      {
+       "id": "e1101",
+       "text": "1101 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1102",
+       "text": "1102 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1103",
+       "text": "1103 StockReceived",
+       "sub": "qty 4"
+      },
+      {
+       "id": "e1104",
+       "text": "1104 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1105",
+       "text": "1105 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1106",
+       "text": "1106 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1107",
+       "text": "1107 StockReserved",
+       "sub": "qty 1"
+      },
+      {
+       "id": "e1108",
+       "text": "1108 StockReserved",
+       "sub": "order 9142"
+      }
+     ]
+    },
+    "hi": [
+     "e1108"
+    ],
+    "line": [
+     14,
+     17
+    ]
+   },
+   {
+    "title": "No row was updated",
+    "text": "Nothing else changed: there is no stock column to update. The new state, 0 kettles, exists only as the result of replaying 1,109 events, and the projectors will copy it into the views.",
+    "hi": [
+     "e1108"
+    ],
+    "bad": [
+     "v-state"
+    ],
+    "line": 14
+   }
+  ]
+ },
+ {
+  "id": "append-expected-version",
+  "part": "store",
+  "title": "Inside EventStoreDB: one append, one check",
+  "summary": "Every event goes on the end of one log, $all, and a stream index remembers each stream's last event number: the number an append's expected version is checked against.",
+  "level": "professional",
+  "boxes": [
+   {
+    "id": "all",
+    "kind": "list",
+    "label": "$all: one log of every stream",
+    "ends": [
+     "older",
+     "newer"
+    ]
+   },
+   {
+    "id": "index",
+    "kind": "table",
+    "label": "Stream index: last event number",
+    "cols": [
+     "stream",
+     "last event"
+    ]
+   },
+   {
+    "id": "req",
+    "kind": "vars",
+    "label": "The append being handled"
+   }
+  ],
+  "code": {
+   "title": "append (simplified)",
+   "lang": "ts",
+   "text": "// What the leader does with one append (simplified)\nfunction append(req: AppendReq): AppendResult {\n  const current = index.lastEventNumber(req.stream) // -1: none\n  const expected = req.expectedVersion\n  if (expected === ANY) {\n    // no check at all: whatever is there, write after it\n  } else if (expected === NO_STREAM && current !== -1) {\n    return wrongExpectedVersion(current)\n  } else if (expected >= 0 && expected !== current) {\n    return wrongExpectedVersion(current)\n  }\n  const number = current + 1\n  const position = log.append({ stream: req.stream, number,\n    type: req.type, data: req.data }) // flushed before ack\n  index.set(req.stream, number)\n  return { nextExpectedVersion: number, position }\n}"
+  },
+  "real": {
+   "label": "EventStoreDB docs: appending events, expected version",
+   "url": "https://docs.kurrent.io/clients/tcp/dotnet/21.2/appending",
+   "text": "An append can name the version it expects the stream to be at. EventStoreDB also treats an identical retry, same event id and stream, as idempotent; with ExpectedVersion.Any that is not guaranteed."
+  },
+  "steps": [
+   {
+    "title": "One log, many streams",
+    "text": "Events of every stream go on the end of one log, `$all`, each at a position. The stream index keeps each stream's last event number: the kettle is at 811, the mugs at 701.",
+    "set": {
+     "all": [
+      {
+       "id": "a34109",
+       "text": "34109 mug-08 #701",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "a34110",
+       "text": "34110 kettle-42 #810",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "a34111",
+       "text": "34111 kettle-42 #811",
+       "sub": "StockReceived"
+      }
+     ],
+     "index": [
+      {
+       "id": "i-k",
+       "text": "stock-kettle-42",
+       "sub": "811"
+      },
+      {
+       "id": "i-m",
+       "text": "stock-mug-08",
+       "sub": "701"
+      }
+     ],
+     "req": []
+    },
+    "hi": [
+     "i-k"
+    ],
+    "line": [
+     2,
+     3
+    ]
+   },
+   {
+    "title": "Handler A expects 811",
+    "text": "Handler A loaded the kettle at 811 and appends `StockReserved` with expected version 811. The leader looks up the stream's current number.",
+    "set": {
+     "req": [
+      {
+       "id": "r-from",
+       "text": "from",
+       "sub": "handler A"
+      },
+      {
+       "id": "r-exp",
+       "text": "expected",
+       "sub": "811"
+      },
+      {
+       "id": "r-cur",
+       "text": "current",
+       "sub": "811"
+      }
+     ]
+    },
+    "hi": [
+     "r-exp",
+     "r-cur"
+    ],
+    "line": [
+     3,
+     4
+    ]
+   },
+   {
+    "title": "It matches: write event 812",
+    "text": "811 is what the stream is at, so the event is written as number 812, at position 34112 of `$all`, and flushed to disk before anyone is told.",
+    "set": {
+     "all": [
+      {
+       "id": "a34109",
+       "text": "34109 mug-08 #701",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "a34110",
+       "text": "34110 kettle-42 #810",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "a34111",
+       "text": "34111 kettle-42 #811",
+       "sub": "StockReceived"
+      },
+      {
+       "id": "a34112",
+       "text": "34112 kettle-42 #812",
+       "sub": "StockReserved"
+      }
+     ],
+     "index": [
+      {
+       "id": "i-k",
+       "text": "stock-kettle-42",
+       "sub": "812"
+      },
+      {
+       "id": "i-m",
+       "text": "stock-mug-08",
+       "sub": "701"
+      }
+     ]
+    },
+    "hi": [
+     "a34112",
+     "i-k"
+    ],
+    "line": [
+     12,
+     15
+    ]
+   },
+   {
+    "title": "The ack names the new version",
+    "text": "Handler A is told the next expected version, 812, and the position. Writes to one stream are ordered by the leader, so only one append can ever find the stream at 811.",
+    "hi": [
+     "a34112"
+    ],
+    "line": 16
+   },
+   {
+    "title": "Handler B also expected 811",
+    "text": "Handler B loaded the kettle at the same moment as A and appends with expected version 811 too. But the stream is at 812 now.",
+    "set": {
+     "req": [
+      {
+       "id": "r-from",
+       "text": "from",
+       "sub": "handler B"
+      },
+      {
+       "id": "r-exp",
+       "text": "expected",
+       "sub": "811"
+      },
+      {
+       "id": "r-cur",
+       "text": "current",
+       "sub": "812"
+      }
+     ]
+    },
+    "bad": [
+     "r-exp"
+    ],
+    "line": 9
+   },
+   {
+    "title": "Refused: nothing is written",
+    "text": "The leader answers WrongExpectedVersion with the current number, 812. `$all` and the index are untouched. Handler B reloads, finds no kettle left and answers sold out.",
+    "bad": [
+     "r-exp"
+    ],
+    "line": 10
+   },
+   {
+    "title": "ANY skips the check",
+    "text": "Had handler B appended with `ANY`, the leader would write it as 813 without a check. The stream would hold two reservations for the one kettle: the stock is now -1.",
+    "set": {
+     "all": [
+      {
+       "id": "a34109",
+       "text": "34109 mug-08 #701",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "a34110",
+       "text": "34110 kettle-42 #810",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "a34111",
+       "text": "34111 kettle-42 #811",
+       "sub": "StockReceived"
+      },
+      {
+       "id": "a34112",
+       "text": "34112 kettle-42 #812",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "a34113",
+       "text": "34113 kettle-42 #813",
+       "sub": "StockReserved"
+      }
+     ],
+     "index": [
+      {
+       "id": "i-k",
+       "text": "stock-kettle-42",
+       "sub": "813"
+      },
+      {
+       "id": "i-m",
+       "text": "stock-mug-08",
+       "sub": "701"
+      }
+     ]
+    },
+    "bad": [
+     "a34113"
+    ],
+    "line": [
+     5,
+     6
+    ]
+   }
+  ]
+ },
+ {
+  "id": "projector-checkpoint",
+  "part": "proj",
+  "title": "The projector: apply and checkpoint together",
+  "summary": "A catch-up subscription to $all from the saved checkpoint, and why each event's change and the new checkpoint are saved in one PostgreSQL transaction.",
+  "level": "professional",
+  "boxes": [
+   {
+    "id": "all",
+    "kind": "list",
+    "label": "$all, from the checkpoint on",
+    "ends": [
+     "older",
+     "newer"
+    ]
+   },
+   {
+    "id": "rows",
+    "kind": "table",
+    "label": "PostgreSQL: stock_levels",
+    "cols": [
+     "sku",
+     "available"
+    ]
+   },
+   {
+    "id": "cp",
+    "kind": "table",
+    "label": "PostgreSQL: projection_checkpoints",
+    "cols": [
+     "name",
+     "position"
+    ]
+   }
+  ],
+  "code": {
+   "title": "projector/stock-levels.ts",
+   "lang": "ts",
+   "text": "const NAME = 'stock_levels'\nconst from = await loadCheckpoint(NAME) // e.g. 34110\nconst sub = client.subscribeToAll({\n  fromPosition: from ?? START,\n  filter: eventTypeFilter({ prefixes: ['Stock'] }),\n})\n\nfor await (const { event } of sub) {\n  if (!event) continue\n  await db.tx(async (t) => {\n    const qty = event.data.qty\n    const delta = event.type === 'StockReceived' ? qty : -qty\n    await t.none(\n      `INSERT INTO stock_levels (sku, available)\n       VALUES ($1, $2) ON CONFLICT (sku) DO UPDATE\n       SET available = stock_levels.available + $2`,\n      [event.data.sku, delta])\n    await t.none(\n      `UPDATE projection_checkpoints\n       SET position = $2 WHERE name = $1`,\n      [NAME, event.position.commit])\n  })\n}"
+  },
+  "real": {
+   "label": "Kurrent docs: catch-up subscriptions (Node.js client)",
+   "url": "https://docs.kurrent.io/clients/node/v1.0/subscriptions",
+   "text": "A checkpoint is the position in $all up to which your application has processed. Save it, and after a restart or a dropped subscription resume from it: positions are exclusive, so the next event is the first one handled."
+  },
+  "steps": [
+   {
+    "title": "Start after the saved checkpoint",
+    "text": "The projector reads its checkpoint, 34110, and subscribes to `$all` from there. Positions are exclusive, so the first event it gets is the one after 34110.",
+    "set": {
+     "all": [
+      {
+       "id": "p34111",
+       "text": "34111 kettle-42",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "p34112",
+       "text": "34112 mug-08",
+       "sub": "StockReceived 6"
+      }
+     ],
+     "rows": [
+      {
+       "id": "kettle",
+       "text": "kettle-42",
+       "sub": "2"
+      },
+      {
+       "id": "mug",
+       "text": "mug-08",
+       "sub": "5"
+      }
+     ],
+     "cp": [
+      {
+       "id": "cp",
+       "text": "stock_levels",
+       "sub": "34110"
+      }
+     ]
+    },
+    "hi": [
+     "cp"
+    ],
+    "line": [
+     1,
+     6
+    ]
+   },
+   {
+    "title": "Event 34111 arrives",
+    "text": "A kettle was reserved. The subscription first catches up on everything already stored, then keeps the connection open and gets new events as they are written.",
+    "hi": [
+     "p34111"
+    ],
+    "line": [
+     8,
+     9
+    ]
+   },
+   {
+    "title": "Work out the change",
+    "text": "A reservation takes the quantity away, a delivery adds it. The projector never asks the event store for the current stock: each event says enough on its own.",
+    "hi": [
+     "p34111"
+    ],
+    "line": [
+     11,
+     12
+    ]
+   },
+   {
+    "title": "Row and checkpoint, one commit",
+    "text": "The kettle's row goes from 2 to 1 and the checkpoint moves to 34111, inside one transaction. Either both are saved, or neither is.",
+    "set": {
+     "rows": [
+      {
+       "id": "kettle",
+       "text": "kettle-42",
+       "sub": "1"
+      },
+      {
+       "id": "mug",
+       "text": "mug-08",
+       "sub": "5"
+      }
+     ],
+     "cp": [
+      {
+       "id": "cp",
+       "text": "stock_levels",
+       "sub": "34111"
+      }
+     ]
+    },
+    "hi": [
+     "kettle",
+     "cp"
+    ],
+    "line": [
+     13,
+     21
+    ]
+   },
+   {
+    "title": "A crash before COMMIT",
+    "text": "Now event 34112 is being applied when the process is killed. PostgreSQL rolls back the open transaction: the mugs stay at 5 and the checkpoint stays at 34111.",
+    "hi": [
+     "p34112"
+    ],
+    "bad": [
+     "mug"
+    ],
+    "line": 10
+   },
+   {
+    "title": "Restart: 34112 once, not twice",
+    "text": "On restart the projector resumes after 34111 and applies 34112 again. Because the change and the checkpoint commit together, the delivery of 6 mugs is counted exactly once.",
+    "set": {
+     "rows": [
+      {
+       "id": "kettle",
+       "text": "kettle-42",
+       "sub": "1"
+      },
+      {
+       "id": "mug",
+       "text": "mug-08",
+       "sub": "11"
+      }
+     ],
+     "cp": [
+      {
+       "id": "cp",
+       "text": "stock_levels",
+       "sub": "34112"
+      }
+     ]
+    },
+    "hi": [
+     "mug",
+     "cp"
+    ],
+    "line": [
+     13,
+     21
+    ]
+   },
+   {
+    "title": "Why not save it every 32 events?",
+    "text": "A checkpoint saved apart from the data, every 32 events say, would replay up to 32 events after a crash, and `available + $2` would count each twice. Save it with the data, or make every write safe to repeat.",
+    "bad": [
+     "mug"
+    ],
+    "line": [
+     18,
+     21
+    ]
+   }
+  ]
+ },
+ {
+  "id": "rebuild-alias",
+  "part": "es",
+  "title": "Inside Elasticsearch: rebuild beside, then swap",
+  "summary": "How the search view gets a new field: build products_v2 from the whole event history next to products_v1, then move the products alias in one request.",
+  "level": "professional",
+  "boxes": [
+   {
+    "id": "idx",
+    "kind": "table",
+    "label": "Indices",
+    "cols": [
+     "index",
+     "checkpoint"
+    ]
+   },
+   {
+    "id": "alias",
+    "kind": "table",
+    "label": "Alias products points at",
+    "cols": [
+     "alias",
+     "index"
+    ]
+   },
+   {
+    "id": "done",
+    "kind": "meter",
+    "label": "products_v2: events replayed",
+    "max": 34112,
+    "unit": "events"
+   }
+  ],
+  "code": {
+   "title": "Elasticsearch requests",
+   "lang": "http",
+   "text": "PUT /products_v2\n{ \"mappings\": { \"properties\": {\n    \"sku\":       { \"type\": \"keyword\" },\n    \"name\":      { \"type\": \"text\" },\n    \"in_stock\":  { \"type\": \"boolean\" },\n    \"warehouse\": { \"type\": \"keyword\" } } } }\n\n# the rebuild: replay $all from position 0, 500 at a time\nPOST /_bulk\n{ \"index\": { \"_index\": \"products_v2\", \"_id\": \"kettle-42\" } }\n{ \"sku\": \"kettle-42\", \"in_stock\": true, \"warehouse\": \"leeds\" }\n\n# caught up: move the alias in one atomic request\nPOST /_aliases\n{ \"actions\": [\n  { \"remove\": { \"index\": \"products_v1\", \"alias\": \"products\" } },\n  { \"add\":    { \"index\": \"products_v2\", \"alias\": \"products\" } }\n] }\n\n# a day later, once nobody needs to switch back\nDELETE /products_v1"
+  },
+  "real": {
+   "label": "Elastic docs: aliases",
+   "url": "https://www.elastic.co/docs/manage-data/data-store/aliases",
+   "text": "The aliases API can perform several actions in one atomic operation, so a swap from one index to another has no downtime and the alias never points at both."
+  },
+  "steps": [
+   {
+    "title": "products_v1 serves every search",
+    "text": "Searches go to the alias `products`, never to an index by name. Today it points at `products_v1`, which the projector keeps up to date at position 34110.",
+    "set": {
+     "idx": [
+      {
+       "id": "v1",
+       "text": "products_v1",
+       "sub": "34110"
+      }
+     ],
+     "alias": [
+      {
+       "id": "al",
+       "text": "products",
+       "sub": "products_v1"
+      }
+     ],
+     "done": 0
+    },
+    "hi": [
+     "al"
+    ],
+    "line": [
+     14,
+     14
+    ]
+   },
+   {
+    "title": "Create products_v2",
+    "text": "The search team wants to filter by warehouse. A new index gets the new mapping. Nothing searches it yet, so it can be empty for as long as it needs.",
+    "set": {
+     "idx": [
+      {
+       "id": "v1",
+       "text": "products_v1",
+       "sub": "34110"
+      },
+      {
+       "id": "v2",
+       "text": "products_v2",
+       "sub": "0"
+      }
+     ]
+    },
+    "hi": [
+     "v2"
+    ],
+    "line": [
+     1,
+     6
+    ]
+   },
+   {
+    "title": "Replay $all from position 0",
+    "text": "A second projection reads every event from the very first, 500 at a time, and writes them with the bulk API. Old events go through the upcaster on the way, so they get a warehouse too.",
+    "set": {
+     "idx": [
+      {
+       "id": "v1",
+       "text": "products_v1",
+       "sub": "34111"
+      },
+      {
+       "id": "v2",
+       "text": "products_v2",
+       "sub": "12000"
+      }
+     ],
+     "done": 12000
+    },
+    "hi": [
+     "v2"
+    ],
+    "line": [
+     9,
+     11
+    ]
+   },
+   {
+    "title": "Catching up with live events",
+    "text": "The rebuild does not stop at the events that existed when it began. It reads on until it is as close to the head of `$all` as the live projection is.",
+    "set": {
+     "idx": [
+      {
+       "id": "v1",
+       "text": "products_v1",
+       "sub": "34112"
+      },
+      {
+       "id": "v2",
+       "text": "products_v2",
+       "sub": "34112"
+      }
+     ],
+     "done": 34112
+    },
+    "hi": [
+     "v1",
+     "v2"
+    ]
+   },
+   {
+    "title": "Move the alias in one request",
+    "text": "One `_aliases` call removes `products_v1` and adds `products_v2`. It is atomic: every search sees either the old index or the new one, never neither.",
+    "set": {
+     "alias": [
+      {
+       "id": "al",
+       "text": "products",
+       "sub": "products_v2"
+      }
+     ]
+    },
+    "hi": [
+     "al"
+    ],
+    "line": [
+     14,
+     18
+    ]
+   },
+   {
+    "title": "Keep v1 for a day, then drop it",
+    "text": "If the new index turns out wrong, moving the alias back takes one request. Once it is trusted, `products_v1` is deleted.",
+    "set": {
+     "idx": [
+      {
+       "id": "v2",
+       "text": "products_v2",
+       "sub": "34120"
+      }
+     ]
+    },
+    "bad": [
+     "al"
+    ],
+    "line": 21
+   }
+  ]
+ },
+ {
+  "id": "build-upcaster",
+  "part": "proj",
+  "title": "Build it: an upcaster for old events",
+  "summary": "Old StockReserved events have no warehouse. Instead of rewriting history, the projector upgrades each old event to the current shape as it reads it.",
+  "level": "expert",
+  "boxes": [
+   {
+    "id": "stored",
+    "kind": "list",
+    "label": "Events as stored, never changed",
+    "ends": [
+     "older",
+     "newer"
+    ]
+   },
+   {
+    "id": "seen",
+    "kind": "list",
+    "label": "Events as the projector sees them",
+    "ends": [
+     "older",
+     "newer"
+    ]
+   },
+   {
+    "id": "vars",
+    "kind": "vars",
+    "label": "Variables in upcast"
+   }
+  ],
+  "code": {
+   "title": "projector/upcast.ts",
+   "lang": "ts",
+   "text": "type ReservedV1 = { sku: string; qty: number }\ntype ReservedV2 = ReservedV1 & { warehouse: string }\n\nconst upcasters: Record<string, (d: any) => any> = {\n  // v1 to v2: before March everything shipped from main\n  'StockReserved.v1': (d: ReservedV1): ReservedV2 =>\n    ({ ...d, warehouse: 'main' }),\n}\n\nfunction upcast(e: RecordedEvent) {\n  let data = e.data\n  let v = Number(e.metadata?.schema ?? 1)\n  while (upcasters[`${e.type}.v${v}`]) {\n    data = upcasters[`${e.type}.v${v}`](data)\n    v++\n  }\n  return { ...e, data, schema: v }\n}\n\nfor await (const { event } of sub) {\n  if (event) await project(upcast(event))\n}"
+  },
+  "real": {
+   "label": "Marten docs: events versioning, upcasting",
+   "url": "https://martendb.io/events/versioning.html",
+   "text": "Marten describes upcasting as transforming an old event payload into the new shape. It is performed on the fly each time the event is read, and the stored event is left as it was."
+  },
+  "steps": [
+   {
+    "title": "Two shapes in one stream",
+    "text": "Since March `StockReserved` carries a `warehouse` and is marked schema 2 in its metadata. Events from before have schema 1 and no warehouse. Both kinds are in the kettle's stream for good.",
+    "set": {
+     "stored": [
+      {
+       "id": "s1",
+       "text": "1090 v1",
+       "sub": "sku, qty"
+      },
+      {
+       "id": "s2",
+       "text": "1101 v1",
+       "sub": "sku, qty"
+      },
+      {
+       "id": "s3",
+       "text": "1180 v2",
+       "sub": "sku, qty, warehouse"
+      }
+     ],
+     "seen": [],
+     "vars": []
+    },
+    "hi": [
+     "s1",
+     "s2"
+    ],
+    "bad": [],
+    "line": [
+     1,
+     2
+    ]
+   },
+   {
+    "title": "Read the schema version",
+    "text": "Event 1090 arrives. Its metadata has no schema, so it counts as version 1, the shape every event had before versions were written down.",
+    "set": {
+     "vars": [
+      {
+       "id": "v-type",
+       "text": "type",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "v-v",
+       "text": "v",
+       "sub": "1"
+      }
+     ]
+    },
+    "hi": [
+     "s1",
+     "v-v"
+    ],
+    "line": [
+     10,
+     12
+    ]
+   },
+   {
+    "title": "There is an upcaster for v1",
+    "text": "The table has an entry for `StockReserved.v1`. It returns the same data with `warehouse: 'main'`, because before March every order shipped from there.",
+    "hi": [
+     "v-v"
+    ],
+    "line": [
+     4,
+     8
+    ]
+   },
+   {
+    "title": "v1 becomes v2",
+    "text": "The loop applies it and moves on to version 2. There is no `StockReserved.v2` upcaster, so the loop stops: this is the current shape.",
+    "set": {
+     "vars": [
+      {
+       "id": "v-type",
+       "text": "type",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "v-v",
+       "text": "v",
+       "sub": "2"
+      }
+     ],
+     "seen": [
+      {
+       "id": "x1",
+       "text": "1090 v2",
+       "sub": "warehouse: main"
+      }
+     ]
+    },
+    "hi": [
+     "x1"
+    ],
+    "line": [
+     13,
+     17
+    ]
+   },
+   {
+    "title": "The same for every old event",
+    "text": "Event 1101 takes the same path. A future v3 adds one more upcaster from v2 to v3, and a v1 event simply goes through both, one after the other.",
+    "set": {
+     "seen": [
+      {
+       "id": "x1",
+       "text": "1090 v2",
+       "sub": "warehouse: main"
+      },
+      {
+       "id": "x2",
+       "text": "1101 v2",
+       "sub": "warehouse: main"
+      }
+     ]
+    },
+    "hi": [
+     "x2"
+    ],
+    "line": [
+     13,
+     16
+    ]
+   },
+   {
+    "title": "A new event passes straight through",
+    "text": "Event 1180 is schema 2 already, so no upcaster matches and it is projected as it is, with its real warehouse, leeds.",
+    "set": {
+     "seen": [
+      {
+       "id": "x1",
+       "text": "1090 v2",
+       "sub": "warehouse: main"
+      },
+      {
+       "id": "x2",
+       "text": "1101 v2",
+       "sub": "warehouse: main"
+      },
+      {
+       "id": "x3",
+       "text": "1180 v2",
+       "sub": "warehouse: leeds"
+      }
+     ],
+     "vars": [
+      {
+       "id": "v-type",
+       "text": "type",
+       "sub": "StockReserved"
+      },
+      {
+       "id": "v-v",
+       "text": "v",
+       "sub": "2"
+      }
+     ]
+    },
+    "hi": [
+     "x3"
+    ],
+    "line": [
+     20,
+     22
+    ]
+   },
+   {
+    "title": "The store is unchanged",
+    "text": "The projector only knows one shape, yet nothing in the store was rewritten. Upcasters must never fail and never guess: a default that is not true belongs in a new event.",
+    "hi": [
+     "s1",
+     "s2",
+     "s3"
+    ],
+    "line": 21
+   }
+  ]
+ }
+]

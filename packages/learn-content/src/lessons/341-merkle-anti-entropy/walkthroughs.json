@@ -1,0 +1,773 @@
+[
+  {
+    "id": "baseline",
+    "title": "A replica that missed two leaves of writes",
+    "summary": "Node 10.0.0.22 was down past the hint window. Its tree differs in 2 of 8 leaves: 7 comparisons, 256 partitions streamed.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "Node 10.0.0.22 was down past the hint window. Its tree differs in 2 of 8 leaves: 7 comparisons, 256 partitions streamed. Cassandra builds a Merkle tree per replica of each token range, compares them from the root down and streams only the differing leaves.",
+      "facts": [
+        [
+          "Differing leaves",
+          "2"
+        ],
+        [
+          "Tree depth",
+          "3"
+        ],
+        [
+          "Comparisons",
+          "7"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Start the session",
+        "subtitle": "nodetool on the coordinator.",
+        "show": [
+          "ops",
+          "coord"
+        ],
+        "focus": [
+          "ops",
+          "coord"
+        ],
+        "text": "An operator runs **nodetool repair --full shop orders** on **10.0.0.21**. It becomes the coordinator of a repair session for the token ranges it replicates, with 10.0.0.22 and 10.0.0.23 as the other replicas. Each range is repaired separately, and this one holds 1,024 partitions.",
+        "callouts": {
+          "coord": "session"
+        },
+        "facts": [
+          [
+            "Replicas",
+            "3"
+          ],
+          [
+            "Partitions in range",
+            "1,024"
+          ]
+        ],
+        "artefact": {
+          "title": "Shell",
+          "text": "nodetool repair --full shop orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "ops",
+              "coord"
+            ],
+            "label": "repair",
+            "kind": "request",
+            "info": "Start a full repair of shop.orders."
+          }
+        ]
+      },
+      {
+        "title": "Build the trees",
+        "subtitle": "Depth 3, 8 leaves.",
+        "show": [
+          "stale",
+          "peer"
+        ],
+        "focus": [
+          "coord",
+          "stale",
+          "peer"
+        ],
+        "text": "The coordinator sends a validation request to every replica. Each reads its data for the range and builds a **Merkle tree** of depth 3: 8 leaves, each the hash of the partitions in one slice of the range, and parents that hash their children up to a root. Only the trees go back to the coordinator.",
+        "callouts": {
+          "stale": "tree"
+        },
+        "facts": [
+          [
+            "Depth",
+            "3"
+          ],
+          [
+            "Leaves",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "10.0.0.21 system.log, simplified",
+          "text": "[repair #4f1c] Received merkle tree for orders from /10.0.0.22\n[repair #4f1c] Received merkle tree for orders from /10.0.0.23"
+        },
+        "packets": [
+          {
+            "path": [
+              "coord",
+              "stale"
+            ],
+            "label": "validate",
+            "kind": "internal",
+            "info": "Build a tree of the range."
+          },
+          {
+            "path": [
+              "stale",
+              "coord"
+            ],
+            "label": "tree",
+            "kind": "response",
+            "info": "The finished Merkle tree."
+          }
+        ]
+      },
+      {
+        "title": "Walk the trees",
+        "subtitle": "7 hash comparisons.",
+        "show": [],
+        "focus": [
+          "coord"
+        ],
+        "text": "The coordinator compares the trees from the root. Where two hashes match, the whole subtree is equal and skipped; where they differ, both children are compared. With the first **2** leaves of 10.0.0.22 different, the walk makes **7** comparisons and finds **2** leaf ranges out of sync. 10.0.0.21 and 10.0.0.23 match: one comparison, the roots.",
+        "callouts": {
+          "coord": "7 compared"
+        },
+        "facts": [
+          [
+            "Comparisons",
+            "7"
+          ],
+          [
+            "Ranges out of sync",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "10.0.0.21 system.log, simplified",
+          "text": "Endpoints /10.0.0.21 and /10.0.0.22 have 2 range(s) out of sync for orders\nEndpoints /10.0.0.21 and /10.0.0.23 are consistent for orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "peer",
+              "coord"
+            ],
+            "label": "tree",
+            "kind": "response",
+            "info": "Matches the coordinator’s root."
+          }
+        ]
+      },
+      {
+        "title": "Stream whole leaves",
+        "subtitle": "256 of 1,024 partitions.",
+        "show": [],
+        "focus": [
+          "coord",
+          "peer",
+          "stale"
+        ],
+        "text": "For each range out of sync, the replicas stream each other that leaf’s data. A leaf here covers **128** partitions, so 2 leaves stream **256**, even if only a few rows in them were missing. 10.0.0.22 merges what it receives by timestamp, like any other write.",
+        "callouts": {
+          "stale": "256 streamed"
+        },
+        "facts": [
+          [
+            "Per leaf",
+            "128"
+          ],
+          [
+            "Streamed",
+            "256"
+          ]
+        ],
+        "artefact": {
+          "title": "nodetool netstats, simplified",
+          "text": "Repair 4f1c\n  /10.0.0.23  Receiving 2 ranges, 256 partitions"
+        },
+        "packets": [
+          {
+            "path": [
+              "peer",
+              "stale"
+            ],
+            "label": "stream",
+            "kind": "internal",
+            "info": "The differing leaf ranges."
+          },
+          {
+            "path": [
+              "coord",
+              "stale"
+            ],
+            "label": "stream",
+            "kind": "internal",
+            "info": "From the coordinator too."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Hash, compare from the top, stream what differs.",
+        "text": "Three trees of 8 leaves crossed the network instead of the range. **7** comparisons found 2 differing leaves, and **256** partitions were streamed to bring 10.0.0.22 up to date. Fewer differences and smaller leaves mean less work; run it over every range within gc_grace_seconds so deletes are never undone.",
+        "callouts": {
+          "coord": "7 compared"
+        },
+        "facts": [
+          [
+            "Comparisons",
+            "7"
+          ],
+          [
+            "Streamed",
+            "256"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "ops",
+              "coord"
+            ],
+            "label": "next range",
+            "kind": "request",
+            "info": "The scheduler moves on."
+          },
+          {
+            "path": [
+              "coord",
+              "peer"
+            ],
+            "label": "validate",
+            "kind": "internal",
+            "info": "The next range’s tree."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "deeper",
+    "title": "A deeper tree for the same damage",
+    "summary": "The same 2 differences in a depth-5 tree: 11 comparisons instead of 7, and 64 partitions streamed instead of 256.",
+    "level": "professional",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The same 2 differences in a depth-5 tree: 11 comparisons instead of 7, and 64 partitions streamed instead of 256. Cassandra builds a Merkle tree per replica of each token range, compares them from the root down and streams only the differing leaves.",
+      "facts": [
+        [
+          "Differing leaves",
+          "2"
+        ],
+        [
+          "Tree depth",
+          "5"
+        ],
+        [
+          "Comparisons",
+          "11"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Start the session",
+        "subtitle": "nodetool on the coordinator.",
+        "show": [
+          "ops",
+          "coord"
+        ],
+        "focus": [
+          "ops",
+          "coord"
+        ],
+        "text": "An operator runs **nodetool repair --full shop orders** on **10.0.0.21**. It becomes the coordinator of a repair session for the token ranges it replicates, with 10.0.0.22 and 10.0.0.23 as the other replicas. Each range is repaired separately, and this one holds 1,024 partitions.",
+        "callouts": {
+          "coord": "session"
+        },
+        "facts": [
+          [
+            "Replicas",
+            "3"
+          ],
+          [
+            "Partitions in range",
+            "1,024"
+          ]
+        ],
+        "artefact": {
+          "title": "Shell",
+          "text": "nodetool repair --full shop orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "ops",
+              "coord"
+            ],
+            "label": "repair",
+            "kind": "request",
+            "info": "Start a full repair of shop.orders."
+          }
+        ]
+      },
+      {
+        "title": "Build the trees",
+        "subtitle": "Depth 5, 32 leaves.",
+        "show": [
+          "stale",
+          "peer"
+        ],
+        "focus": [
+          "coord",
+          "stale",
+          "peer"
+        ],
+        "text": "The coordinator sends a validation request to every replica. Each reads its data for the range and builds a **Merkle tree** of depth 5: 32 leaves, each the hash of the partitions in one slice of the range, and parents that hash their children up to a root. Only the trees go back to the coordinator.",
+        "callouts": {
+          "stale": "tree"
+        },
+        "facts": [
+          [
+            "Depth",
+            "5"
+          ],
+          [
+            "Leaves",
+            "32"
+          ]
+        ],
+        "artefact": {
+          "title": "10.0.0.21 system.log, simplified",
+          "text": "[repair #4f1c] Received merkle tree for orders from /10.0.0.22\n[repair #4f1c] Received merkle tree for orders from /10.0.0.23"
+        },
+        "packets": [
+          {
+            "path": [
+              "coord",
+              "stale"
+            ],
+            "label": "validate",
+            "kind": "internal",
+            "info": "Build a tree of the range."
+          },
+          {
+            "path": [
+              "stale",
+              "coord"
+            ],
+            "label": "tree",
+            "kind": "response",
+            "info": "The finished Merkle tree."
+          }
+        ]
+      },
+      {
+        "title": "Walk the trees",
+        "subtitle": "11 hash comparisons.",
+        "show": [],
+        "focus": [
+          "coord"
+        ],
+        "text": "The coordinator compares the trees from the root. Where two hashes match, the whole subtree is equal and skipped; where they differ, both children are compared. With the first **2** leaves of 10.0.0.22 different, the walk makes **11** comparisons and finds **2** leaf ranges out of sync. 10.0.0.21 and 10.0.0.23 match: one comparison, the roots.",
+        "callouts": {
+          "coord": "11 compared"
+        },
+        "facts": [
+          [
+            "Comparisons",
+            "11"
+          ],
+          [
+            "Ranges out of sync",
+            "2"
+          ]
+        ],
+        "artefact": {
+          "title": "10.0.0.21 system.log, simplified",
+          "text": "Endpoints /10.0.0.21 and /10.0.0.22 have 2 range(s) out of sync for orders\nEndpoints /10.0.0.21 and /10.0.0.23 are consistent for orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "peer",
+              "coord"
+            ],
+            "label": "tree",
+            "kind": "response",
+            "info": "Matches the coordinator’s root."
+          }
+        ]
+      },
+      {
+        "title": "Stream whole leaves",
+        "subtitle": "64 of 1,024 partitions.",
+        "show": [],
+        "focus": [
+          "coord",
+          "peer",
+          "stale"
+        ],
+        "text": "For each range out of sync, the replicas stream each other that leaf’s data. A leaf here covers **32** partitions, so 2 leaves stream **64**, even if only a few rows in them were missing. 10.0.0.22 merges what it receives by timestamp, like any other write.",
+        "callouts": {
+          "stale": "64 streamed"
+        },
+        "facts": [
+          [
+            "Per leaf",
+            "32"
+          ],
+          [
+            "Streamed",
+            "64"
+          ]
+        ],
+        "artefact": {
+          "title": "nodetool netstats, simplified",
+          "text": "Repair 4f1c\n  /10.0.0.23  Receiving 2 ranges, 64 partitions"
+        },
+        "packets": [
+          {
+            "path": [
+              "peer",
+              "stale"
+            ],
+            "label": "stream",
+            "kind": "internal",
+            "info": "The differing leaf ranges."
+          },
+          {
+            "path": [
+              "coord",
+              "stale"
+            ],
+            "label": "stream",
+            "kind": "internal",
+            "info": "From the coordinator too."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Hash, compare from the top, stream what differs.",
+        "text": "Three trees of 32 leaves crossed the network instead of the range. **11** comparisons found 2 differing leaves, and **64** partitions were streamed to bring 10.0.0.22 up to date. Fewer differences and smaller leaves mean less work; run it over every range within gc_grace_seconds so deletes are never undone.",
+        "callouts": {
+          "coord": "11 compared"
+        },
+        "facts": [
+          [
+            "Comparisons",
+            "11"
+          ],
+          [
+            "Streamed",
+            "64"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "ops",
+              "coord"
+            ],
+            "label": "next range",
+            "kind": "request",
+            "info": "The scheduler moves on."
+          },
+          {
+            "path": [
+              "coord",
+              "peer"
+            ],
+            "label": "validate",
+            "kind": "internal",
+            "info": "The next range’s tree."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rebuilt",
+    "title": "Every leaf differs after a long outage",
+    "summary": "10.0.0.22 was down for days and differs everywhere. The trees cannot save anything: 15 comparisons and the whole range streams.",
+    "level": "expert",
+    "kind": "failure",
+    "overview": {
+      "text": "10.0.0.22 was down for days and differs everywhere. The trees cannot save anything: 15 comparisons and the whole range streams. Cassandra builds a Merkle tree per replica of each token range, compares them from the root down and streams only the differing leaves.",
+      "facts": [
+        [
+          "Differing leaves",
+          "8"
+        ],
+        [
+          "Tree depth",
+          "3"
+        ],
+        [
+          "Comparisons",
+          "15"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Start the session",
+        "subtitle": "nodetool on the coordinator.",
+        "show": [
+          "ops",
+          "coord"
+        ],
+        "focus": [
+          "ops",
+          "coord"
+        ],
+        "text": "An operator runs **nodetool repair --full shop orders** on **10.0.0.21**. It becomes the coordinator of a repair session for the token ranges it replicates, with 10.0.0.22 and 10.0.0.23 as the other replicas. Each range is repaired separately, and this one holds 1,024 partitions.",
+        "callouts": {
+          "coord": "session"
+        },
+        "facts": [
+          [
+            "Replicas",
+            "3"
+          ],
+          [
+            "Partitions in range",
+            "1,024"
+          ]
+        ],
+        "artefact": {
+          "title": "Shell",
+          "text": "nodetool repair --full shop orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "ops",
+              "coord"
+            ],
+            "label": "repair",
+            "kind": "request",
+            "info": "Start a full repair of shop.orders."
+          }
+        ]
+      },
+      {
+        "title": "Build the trees",
+        "subtitle": "Depth 3, 8 leaves.",
+        "show": [
+          "stale",
+          "peer"
+        ],
+        "focus": [
+          "coord",
+          "stale",
+          "peer"
+        ],
+        "text": "The coordinator sends a validation request to every replica. Each reads its data for the range and builds a **Merkle tree** of depth 3: 8 leaves, each the hash of the partitions in one slice of the range, and parents that hash their children up to a root. Only the trees go back to the coordinator.",
+        "callouts": {
+          "stale": "tree"
+        },
+        "facts": [
+          [
+            "Depth",
+            "3"
+          ],
+          [
+            "Leaves",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "10.0.0.21 system.log, simplified",
+          "text": "[repair #4f1c] Received merkle tree for orders from /10.0.0.22\n[repair #4f1c] Received merkle tree for orders from /10.0.0.23"
+        },
+        "packets": [
+          {
+            "path": [
+              "coord",
+              "stale"
+            ],
+            "label": "validate",
+            "kind": "internal",
+            "info": "Build a tree of the range."
+          },
+          {
+            "path": [
+              "stale",
+              "coord"
+            ],
+            "label": "tree",
+            "kind": "response",
+            "info": "The finished Merkle tree."
+          }
+        ]
+      },
+      {
+        "title": "Walk the trees",
+        "subtitle": "15 hash comparisons.",
+        "show": [],
+        "focus": [
+          "coord"
+        ],
+        "text": "The coordinator compares the trees from the root. Where two hashes match, the whole subtree is equal and skipped; where they differ, both children are compared. With the first **8** leaves of 10.0.0.22 different, the walk makes **15** comparisons and finds **8** leaf ranges out of sync. 10.0.0.21 and 10.0.0.23 match: one comparison, the roots.",
+        "callouts": {
+          "coord": "15 compared"
+        },
+        "facts": [
+          [
+            "Comparisons",
+            "15"
+          ],
+          [
+            "Ranges out of sync",
+            "8"
+          ]
+        ],
+        "artefact": {
+          "title": "10.0.0.21 system.log, simplified",
+          "text": "Endpoints /10.0.0.21 and /10.0.0.22 have 8 range(s) out of sync for orders\nEndpoints /10.0.0.21 and /10.0.0.23 are consistent for orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "peer",
+              "coord"
+            ],
+            "label": "tree",
+            "kind": "response",
+            "info": "Matches the coordinator’s root."
+          }
+        ]
+      },
+      {
+        "title": "Stream whole leaves",
+        "subtitle": "1024 of 1,024 partitions.",
+        "show": [],
+        "focus": [
+          "coord",
+          "peer",
+          "stale"
+        ],
+        "text": "For each range out of sync, the replicas stream each other that leaf’s data. A leaf here covers **128** partitions, so 8 leaves stream **1024**, even if only a few rows in them were missing. 10.0.0.22 merges what it receives by timestamp, like any other write.",
+        "callouts": {
+          "stale": "1024 streamed"
+        },
+        "facts": [
+          [
+            "Per leaf",
+            "128"
+          ],
+          [
+            "Streamed",
+            "1024"
+          ]
+        ],
+        "artefact": {
+          "title": "nodetool netstats, simplified",
+          "text": "Repair 4f1c\n  /10.0.0.23  Receiving 8 ranges, 1024 partitions"
+        },
+        "packets": [
+          {
+            "path": [
+              "peer",
+              "stale"
+            ],
+            "label": "stream",
+            "kind": "internal",
+            "info": "The differing leaf ranges."
+          },
+          {
+            "path": [
+              "coord",
+              "stale"
+            ],
+            "label": "stream",
+            "kind": "internal",
+            "info": "From the coordinator too."
+          }
+        ]
+      },
+      {
+        "title": "Past gc_grace_seconds?",
+        "subtitle": "10 days by default.",
+        "show": [],
+        "focus": [
+          "ops",
+          "coord",
+          "stale"
+        ],
+        "text": "If the node was away longer than **gc_grace_seconds**, 864000 by default, its peers may already have dropped tombstones for rows it still holds, and repair would bring those rows back. The usual guidance is not to repair it in place: replace or rebuild the node, for example with **-Dcassandra.replace_address_first_boot**, then run repair on schedule.",
+        "callouts": {
+          "stale": "too old"
+        },
+        "facts": [
+          [
+            "gc_grace_seconds",
+            "864000"
+          ],
+          [
+            "Instead",
+            "replace node"
+          ]
+        ],
+        "artefact": {
+          "title": "jvm-server.options",
+          "text": "-Dcassandra.replace_address_first_boot=10.0.0.22"
+        },
+        "packets": [
+          {
+            "path": [
+              "ops",
+              "coord"
+            ],
+            "label": "status",
+            "kind": "request",
+            "info": "Check how long it was down."
+          },
+          {
+            "path": [
+              "peer",
+              "stale"
+            ],
+            "label": "stream",
+            "kind": "internal",
+            "info": "Streams the whole range."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Hash, compare from the top, stream what differs.",
+        "text": "Three trees of 8 leaves crossed the network instead of the range. **15** comparisons found 8 differing leaves, and **1024** partitions were streamed to bring 10.0.0.22 up to date. Fewer differences and smaller leaves mean less work; run it over every range within gc_grace_seconds so deletes are never undone.",
+        "callouts": {
+          "coord": "15 compared"
+        },
+        "facts": [
+          [
+            "Comparisons",
+            "15"
+          ],
+          [
+            "Streamed",
+            "1024"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "ops",
+              "coord"
+            ],
+            "label": "next range",
+            "kind": "request",
+            "info": "The scheduler moves on."
+          },
+          {
+            "path": [
+              "coord",
+              "peer"
+            ],
+            "label": "validate",
+            "kind": "internal",
+            "info": "The next range’s tree."
+          }
+        ]
+      }
+    ]
+  }
+]

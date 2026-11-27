@@ -1,0 +1,1451 @@
+[
+  {
+    "id": "payment-handler",
+    "part": "api",
+    "title": "The payment API: store the key, then charge",
+    "summary": "The handler that stores the key with one INSERT before it charges the card, and replays the stored answer when the same key comes back.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in createPayment"
+      },
+      {
+        "id": "keys",
+        "kind": "table",
+        "label": "PostgreSQL: idempotency_keys",
+        "cols": [
+          "key",
+          "stored answer"
+        ]
+      },
+      {
+        "id": "pay",
+        "kind": "table",
+        "label": "PostgreSQL: payments",
+        "cols": [
+          "id",
+          "row"
+        ]
+      },
+      {
+        "id": "bank",
+        "kind": "list",
+        "label": "Charges made at the payment provider"
+      }
+    ],
+    "code": {
+      "title": "payments.ts",
+      "lang": "ts",
+      "text": "async function createPayment(req: Req) {\n  const key = req.headers['idempotency-key']\n  const hash = sha256(req.rawBody)     // to spot a reused key\n  const ins = await db.query(\n    `INSERT INTO idempotency_keys (key, request_hash)\n     VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`,\n    [key, hash])\n  if (ins.rowCount === 0) {            // INSERT 0 0: seen\n    const old = await db.one(\n      `SELECT status_code, body FROM idempotency_keys\n       WHERE key = $1`, [key])\n    if (old.status_code === null) return reply(409)\n    return reply(old.status_code, old.body)  // replay\n  }\n  const { order_id, amount } = req.body\n  await bank.charge(amount, key)        // the only charge\n  const body = await db.tx(async (t) => {\n    const p = await t.insert('payments', { order_id,\n      amount_cents: amount, status: 'succeeded' })\n    const out = { id: p.id, amount, status: p.status }\n    await t.query(\n      `UPDATE idempotency_keys SET status_code = 201,\n       body = $2 WHERE key = $1`, [key, out])\n    return out\n  })\n  return reply(201, body)\n}"
+    },
+    "real": {
+      "label": "PostgreSQL docs: INSERT, ON CONFLICT",
+      "url": "https://www.postgresql.org/docs/current/sql-insert.html",
+      "text": "ON CONFLICT names an action to take instead of raising a unique violation error. DO NOTHING simply inserts no row. The command tag INSERT oid count gives the rows inserted: INSERT 0 0 means none."
+    },
+    "steps": [
+      {
+        "title": "A payment arrives with a key",
+        "text": "The phone sends `POST /v1/payments` for order 6117, 2500 cents, with `Idempotency-Key: 3f6c1c8e…`. The API reads the key and hashes the body, so a key sent later with a different body can be caught.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "f2ca1bb6"
+            }
+          ],
+          "keys": [
+            {
+              "id": "k-old",
+              "text": "a91d07c2…",
+              "sub": "201, payment 8999"
+            }
+          ],
+          "pay": [
+            {
+              "id": "p8999",
+              "text": "8999",
+              "sub": "order 6102, 1200, succeeded"
+            }
+          ],
+          "bank": [
+            {
+              "id": "c8999",
+              "text": "12.00",
+              "sub": "order 6102"
+            }
+          ]
+        },
+        "hi": [
+          "v-key"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "Store the key before any work",
+        "text": "One `INSERT ... ON CONFLICT (key) DO NOTHING`. The key is the primary key, so PostgreSQL lets it in only once. Here it is new: `rowCount` is 1, and the row has no answer yet.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "f2ca1bb6"
+            },
+            {
+              "id": "v-ins",
+              "text": "ins.rowCount",
+              "sub": "1"
+            }
+          ],
+          "keys": [
+            {
+              "id": "k-old",
+              "text": "a91d07c2…",
+              "sub": "201, payment 8999"
+            },
+            {
+              "id": "k1",
+              "text": "3f6c1c8e…",
+              "sub": "NULL: no answer yet"
+            }
+          ]
+        },
+        "hi": [
+          "k1",
+          "v-ins"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "A new key: charge the card once",
+        "text": "Only a request that stored the key gets this far. The API asks the provider to charge 25.00 and passes the same key along, so the provider can spot a repeat too.",
+        "set": {
+          "bank": [
+            {
+              "id": "c8999",
+              "text": "12.00",
+              "sub": "order 6102"
+            },
+            {
+              "id": "c9001",
+              "text": "25.00",
+              "sub": "order 6117, key 3f6c1c8e…"
+            }
+          ]
+        },
+        "hi": [
+          "c9001"
+        ],
+        "line": 16
+      },
+      {
+        "title": "Save payment and answer together",
+        "text": "One transaction adds payment `9001` and writes the answer, `201` and its body, into the key's row. The local row and response commit together. A provider charge may already exist if the API crashed before this transaction.",
+        "set": {
+          "pay": [
+            {
+              "id": "p8999",
+              "text": "8999",
+              "sub": "order 6102, 1200, succeeded"
+            },
+            {
+              "id": "p9001",
+              "text": "9001",
+              "sub": "order 6117, 2500, succeeded"
+            }
+          ],
+          "keys": [
+            {
+              "id": "k-old",
+              "text": "a91d07c2…",
+              "sub": "201, payment 8999"
+            },
+            {
+              "id": "k1",
+              "text": "3f6c1c8e…",
+              "sub": "201, payment 9001"
+            }
+          ]
+        },
+        "hi": [
+          "p9001",
+          "k1"
+        ],
+        "line": [
+          17,
+          25
+        ]
+      },
+      {
+        "title": "The answer is lost",
+        "text": "The API sends `201 Created`, but the phone is in a tunnel and never gets it. After 10 seconds it gives up and sends the same request again, with the same key.",
+        "hi": [
+          "k1"
+        ],
+        "line": 26
+      },
+      {
+        "title": "The retry: INSERT 0 0",
+        "text": "The same `INSERT` runs again. This time the key is already there, so no row goes in and `rowCount` is 0. The API now knows this is a repeat.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "f2ca1bb6"
+            },
+            {
+              "id": "v-ins",
+              "text": "ins.rowCount",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "v-ins",
+          "k1"
+        ],
+        "line": [
+          4,
+          8
+        ]
+      },
+      {
+        "title": "Send the stored answer",
+        "text": "The API reads the key's row and sends what it sent the first time: `201`, payment `9001`. The provider is not asked again. Still one charge.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "f2ca1bb6"
+            },
+            {
+              "id": "v-ins",
+              "text": "ins.rowCount",
+              "sub": "0"
+            },
+            {
+              "id": "v-old",
+              "text": "old",
+              "sub": "201, payment 9001"
+            }
+          ]
+        },
+        "hi": [
+          "v-old",
+          "c9001"
+        ],
+        "line": [
+          9,
+          13
+        ]
+      },
+      {
+        "title": "A copy that comes too early",
+        "text": "Had the retry come while the provider was still working, `status_code` would still be NULL. The API answers `409`: try again shortly. It never starts a second charge.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "f2ca1bb6"
+            },
+            {
+              "id": "v-ins",
+              "text": "ins.rowCount",
+              "sub": "0"
+            },
+            {
+              "id": "v-old",
+              "text": "old",
+              "sub": "status_code NULL"
+            }
+          ]
+        },
+        "bad": [
+          "v-old"
+        ],
+        "line": 12
+      }
+    ]
+  },
+  {
+    "id": "worker-seen-messages",
+    "part": "worker",
+    "title": "The points worker: skip a message it has seen",
+    "summary": "The worker dies after adding points and before its ack, RabbitMQ delivers the message again, and a table of handled ids keeps the points from being added twice.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "ready",
+        "kind": "list",
+        "label": "RabbitMQ: ready to deliver",
+        "ends": [
+          "next",
+          "last"
+        ]
+      },
+      {
+        "id": "unacked",
+        "kind": "list",
+        "label": "RabbitMQ: delivered, waiting for an ack"
+      },
+      {
+        "id": "seen",
+        "kind": "table",
+        "label": "PostgreSQL: processed_messages",
+        "cols": [
+          "message_id",
+          "handled at"
+        ]
+      },
+      {
+        "id": "points",
+        "kind": "table",
+        "label": "PostgreSQL: customers",
+        "cols": [
+          "id",
+          "points"
+        ]
+      }
+    ],
+    "code": {
+      "title": "points-worker.ts",
+      "lang": "ts",
+      "text": "channel.consume('payments', async (msg) => {\n  const { messageId } = msg.properties    // set by the API\n  const { customer, points } = JSON.parse(String(msg.content))\n  await db.tx(async (t) => {\n    const ins = await t.query(\n      `INSERT INTO processed_messages (message_id)\n       VALUES ($1) ON CONFLICT (message_id) DO NOTHING`,\n      [messageId])\n    if (ins.rowCount === 0) return        // seen: skip\n    await t.query(\n      `UPDATE customers SET points = points + $2\n       WHERE id = $1`, [customer, points])\n  })                                      // both, or neither\n  channel.ack(msg)                        // only now\n}, { noAck: false })                      // manual acks"
+    },
+    "real": {
+      "label": "RabbitMQ docs: consumer acknowledgements",
+      "url": "https://www.rabbitmq.com/docs/confirms",
+      "text": "When a channel or connection closes, any delivery that was not acked is automatically requeued. A redelivery has its redeliver flag set to true, and the docs say consumers must be prepared to handle redeliveries."
+    },
+    "steps": [
+      {
+        "title": "One message for each payment",
+        "text": "The API put a message on the queue for each payment that succeeded: 25 points for customer 318, 40 for customer 402. Each message has an id of its own. The worker has handled nothing yet.",
+        "set": {
+          "ready": [
+            {
+              "id": "m1",
+              "text": "5b1d6a0e…",
+              "sub": "318: +25"
+            },
+            {
+              "id": "m2",
+              "text": "c7a90f32…",
+              "sub": "402: +40"
+            }
+          ],
+          "unacked": [],
+          "seen": [],
+          "points": [
+            {
+              "id": "c318",
+              "text": "318",
+              "sub": "100 points"
+            },
+            {
+              "id": "c402",
+              "text": "402",
+              "sub": "60 points"
+            }
+          ]
+        },
+        "hi": [
+          "m1",
+          "m2"
+        ],
+        "line": 15
+      },
+      {
+        "title": "Delivered, but not gone",
+        "text": "RabbitMQ sends the first message to the worker. With manual acks it does not delete it yet: the message waits as unacked until the worker says it is done.",
+        "set": {
+          "ready": [
+            {
+              "id": "m2",
+              "text": "c7a90f32…",
+              "sub": "402: +40"
+            }
+          ],
+          "unacked": [
+            {
+              "id": "m1",
+              "text": "5b1d6a0e…",
+              "sub": "318: +25"
+            }
+          ]
+        },
+        "hi": [
+          "m1"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "One transaction: the id and the points",
+        "text": "The worker inserts the message id and adds the points in one transaction. The insert reports 1 row, so the id is new. Customer 318 goes from 100 to 125 points, and the transaction commits.",
+        "set": {
+          "seen": [
+            {
+              "id": "k1",
+              "text": "5b1d6a0e…",
+              "sub": "12:00:04"
+            }
+          ],
+          "points": [
+            {
+              "id": "c318",
+              "text": "318",
+              "sub": "125 points"
+            },
+            {
+              "id": "c402",
+              "text": "402",
+              "sub": "60 points"
+            }
+          ]
+        },
+        "hi": [
+          "k1",
+          "c318"
+        ],
+        "line": [
+          5,
+          12
+        ]
+      },
+      {
+        "title": "The worker dies before its ack",
+        "text": "Before `channel.ack` runs, the worker is killed. The points are in the database, but RabbitMQ never hears that the message was handled. Its connection to the worker is gone.",
+        "bad": [
+          "m1"
+        ],
+        "line": 14
+      },
+      {
+        "title": "RabbitMQ puts the message back",
+        "text": "A delivery that was not acked when its connection closes is put back on the queue. It will go out again, marked as a redelivery. This is what **at least once** means.",
+        "set": {
+          "unacked": [],
+          "ready": [
+            {
+              "id": "m1",
+              "text": "5b1d6a0e…",
+              "sub": "318: +25, again"
+            },
+            {
+              "id": "m2",
+              "text": "c7a90f32…",
+              "sub": "402: +40"
+            }
+          ]
+        },
+        "hi": [
+          "m1"
+        ]
+      },
+      {
+        "title": "The same message, a second time",
+        "text": "A new worker starts and gets `5b1d6a0e…` again. Nothing in the message says the points were already added. Without the table it would add 25 more: 150 points for one payment.",
+        "set": {
+          "ready": [
+            {
+              "id": "m2",
+              "text": "c7a90f32…",
+              "sub": "402: +40"
+            }
+          ],
+          "unacked": [
+            {
+              "id": "m1",
+              "text": "5b1d6a0e…",
+              "sub": "318: +25, again"
+            }
+          ]
+        },
+        "hi": [
+          "m1"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "INSERT 0 0: skip the work",
+        "text": "This time the insert finds the id and adds no row: `rowCount` is 0. The worker returns before the `UPDATE` and commits nothing new. Customer 318 keeps 125 points.",
+        "hi": [
+          "k1",
+          "c318"
+        ],
+        "line": 9
+      },
+      {
+        "title": "Ack it anyway, and take the next",
+        "text": "The worker still acks: a message it has seen before needs its ack too, or RabbitMQ keeps it and delivers it again. Now RabbitMQ deletes it for good and sends the next message.",
+        "set": {
+          "ready": [],
+          "unacked": [
+            {
+              "id": "m2",
+              "text": "c7a90f32…",
+              "sub": "402: +40"
+            }
+          ]
+        },
+        "hi": [
+          "m2"
+        ],
+        "line": 14
+      },
+      {
+        "title": "The next message is new",
+        "text": "The id `c7a90f32…` is not in the table, so the insert reports 1 row and customer 402 goes from 60 to 100 points. The worker acks, and the queue is empty.",
+        "set": {
+          "unacked": [],
+          "seen": [
+            {
+              "id": "k1",
+              "text": "5b1d6a0e…",
+              "sub": "12:00:04"
+            },
+            {
+              "id": "k2",
+              "text": "c7a90f32…",
+              "sub": "12:00:09"
+            }
+          ],
+          "points": [
+            {
+              "id": "c318",
+              "text": "318",
+              "sub": "125 points"
+            },
+            {
+              "id": "c402",
+              "text": "402",
+              "sub": "100 points"
+            }
+          ]
+        },
+        "hi": [
+          "k2",
+          "c402"
+        ],
+        "line": [
+          5,
+          12
+        ]
+      },
+      {
+        "title": "Why one transaction",
+        "text": "Had the worker stored the id first and died before the points, the redelivery would be skipped and the points lost. Id and work must commit together, which is easy here: both tables are in the same database.",
+        "hi": [
+          "k1",
+          "c318"
+        ],
+        "line": [
+          4,
+          13
+        ]
+      }
+    ]
+  },
+  {
+    "id": "build-key-store",
+    "part": "api",
+    "title": "Build it: a key store with states and expiry",
+    "summary": "The middleware you would write in an interview: one entry per key with a state, a hash of the body, the stored answer and an expiry time.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in once"
+      },
+      {
+        "id": "entries",
+        "kind": "table",
+        "label": "entries: key to entry",
+        "cols": [
+          "key",
+          "state, answer, hash"
+        ]
+      },
+      {
+        "id": "out",
+        "kind": "list",
+        "label": "Answers sent, in order",
+        "ends": [
+          "first",
+          "latest"
+        ]
+      }
+    ],
+    "code": {
+      "title": "idempotency.ts",
+      "lang": "ts",
+      "text": "type Entry = { hash: string, state: 'running' | 'done',\n  status?: number, body?: string, expires: number }\nconst entries = new Map<string, Entry>()\nconst DAY = 24 * 60 * 60 * 1000\n\nasync function once(key: string, req: Req, run: Handler) {\n  const hash = sha256(req.rawBody)\n  const e = entries.get(key)\n  if (e && e.expires > Date.now()) {\n    if (e.hash !== hash) return reply(422)  // other body\n    if (e.state === 'running') return reply(409) // wait\n    return reply(e.status, e.body)          // replay\n  }\n  entries.set(key, { hash, state: 'running',\n    expires: Date.now() + DAY })          // claim the key\n  try {\n    const res = await run(req)\n    entries.set(key, { hash, state: 'done',\n      status: res.status, body: res.body,\n      expires: Date.now() + DAY })\n    return res\n  } catch (err) {\n    entries.delete(key)       // nothing done: may try again\n    throw err\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "One entry per key",
+        "text": "Each key gets an entry: `running` or `done`, a hash of the body, the answer once there is one, and an expiry time. The store starts empty.",
+        "set": {
+          "vars": [],
+          "entries": [],
+          "out": []
+        },
+        "line": [
+          1,
+          4
+        ]
+      },
+      {
+        "title": "A new key: claim it",
+        "text": "Key `3f6c1c8e…` is not in the map, so the request claims it as `running` before any work. There is no `await` between `get` and `set`, so in one Node process nothing can slip in between.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "f2ca1bb6"
+            },
+            {
+              "id": "v-e",
+              "text": "e",
+              "sub": "undefined"
+            }
+          ],
+          "entries": [
+            {
+              "id": "e1",
+              "text": "3f6c1c8e…",
+              "sub": "running, f2ca1bb6"
+            }
+          ]
+        },
+        "hi": [
+          "e1"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "A copy arrives while it runs",
+        "text": "The phone gave up early and sent the same request again. The entry says `running`, so the copy gets `409`: try again in a moment. Only one copy does the work.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "f2ca1bb6"
+            },
+            {
+              "id": "v-e",
+              "text": "e.state",
+              "sub": "running"
+            }
+          ],
+          "out": [
+            {
+              "id": "a1",
+              "text": "409",
+              "sub": "copy of 3f6c1c8e…"
+            }
+          ]
+        },
+        "hi": [
+          "e1",
+          "a1"
+        ],
+        "line": 11
+      },
+      {
+        "title": "The work ends: keep the answer",
+        "text": "The handler charges the card and returns `201`, payment 9001. The entry becomes `done` and holds that answer, with a fresh expiry 24 hours ahead.",
+        "set": {
+          "entries": [
+            {
+              "id": "e1",
+              "text": "3f6c1c8e…",
+              "sub": "done, 201, f2ca1bb6"
+            }
+          ],
+          "out": [
+            {
+              "id": "a1",
+              "text": "409",
+              "sub": "copy of 3f6c1c8e…"
+            },
+            {
+              "id": "a2",
+              "text": "201",
+              "sub": "first try: payment 9001"
+            }
+          ]
+        },
+        "hi": [
+          "e1",
+          "a2"
+        ],
+        "line": [
+          17,
+          20
+        ]
+      },
+      {
+        "title": "A retry gets the same answer",
+        "text": "The answer was lost, and the phone sends the request again. The entry is `done` and the hash matches, so the stored `201` goes back. The handler does not run.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "f2ca1bb6"
+            },
+            {
+              "id": "v-e",
+              "text": "e.state",
+              "sub": "done"
+            }
+          ],
+          "out": [
+            {
+              "id": "a1",
+              "text": "409",
+              "sub": "copy of 3f6c1c8e…"
+            },
+            {
+              "id": "a2",
+              "text": "201",
+              "sub": "first try: payment 9001"
+            },
+            {
+              "id": "a3",
+              "text": "201",
+              "sub": "replayed: payment 9001"
+            }
+          ]
+        },
+        "hi": [
+          "e1",
+          "a3"
+        ],
+        "line": 12
+      },
+      {
+        "title": "Same key, different body",
+        "text": "A buggy app sends the same key with 5000 cents instead of 2500. The hash is `9b1e0c44`, not `f2ca1bb6`. Replaying the old answer would hide the bug, so the API says `422`.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "9b1e0c44"
+            },
+            {
+              "id": "v-e",
+              "text": "e.hash",
+              "sub": "f2ca1bb6"
+            }
+          ],
+          "out": [
+            {
+              "id": "a1",
+              "text": "409",
+              "sub": "copy of 3f6c1c8e…"
+            },
+            {
+              "id": "a2",
+              "text": "201",
+              "sub": "first try: payment 9001"
+            },
+            {
+              "id": "a3",
+              "text": "201",
+              "sub": "replayed: payment 9001"
+            },
+            {
+              "id": "a4",
+              "text": "422",
+              "sub": "same key, other body"
+            }
+          ]
+        },
+        "bad": [
+          "v-hash",
+          "a4"
+        ],
+        "line": 10
+      },
+      {
+        "title": "A failure frees the key",
+        "text": "Key `7d20a5f1…` is claimed, but the database is down before any charge, and `run` throws. The entry is deleted so a retry can start fresh. Do this only when the failed run changed nothing.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "7d20a5f1…"
+            },
+            {
+              "id": "v-hash",
+              "text": "hash",
+              "sub": "0c41d9e7"
+            }
+          ],
+          "entries": [
+            {
+              "id": "e1",
+              "text": "3f6c1c8e…",
+              "sub": "done, 201, f2ca1bb6"
+            }
+          ],
+          "out": [
+            {
+              "id": "a1",
+              "text": "409",
+              "sub": "copy of 3f6c1c8e…"
+            },
+            {
+              "id": "a2",
+              "text": "201",
+              "sub": "first try: payment 9001"
+            },
+            {
+              "id": "a3",
+              "text": "201",
+              "sub": "replayed: payment 9001"
+            },
+            {
+              "id": "a4",
+              "text": "422",
+              "sub": "same key, other body"
+            },
+            {
+              "id": "a5",
+              "text": "503",
+              "sub": "7d20a5f1…: failed"
+            }
+          ]
+        },
+        "bad": [
+          "a5"
+        ],
+        "line": [
+          22,
+          24
+        ]
+      },
+      {
+        "title": "A day later the key expires",
+        "text": "After 24 hours `e.expires` is in the past, so the key counts as new again. The phone stopped retrying long ago. A real store also deletes old entries, or it grows for ever.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-key",
+              "text": "key",
+              "sub": "3f6c1c8e…"
+            },
+            {
+              "id": "v-e",
+              "text": "e.expires",
+              "sub": "passed"
+            }
+          ]
+        },
+        "hi": [
+          "e1"
+        ],
+        "line": 9
+      },
+      {
+        "title": "Why one Map is not enough",
+        "text": "This Map lives in one server. With three API servers, a retry can land on another one, which has never seen the key. Keep the entries in a shared store with one atomic claim, like the `INSERT ... ON CONFLICT` of the payment handler.",
+        "hi": [
+          "entries"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "postgres-on-conflict",
+    "part": "db",
+    "title": "Inside PostgreSQL: two inserts, one winner",
+    "summary": "How INSERT ... ON CONFLICT DO NOTHING lets exactly one of two copies in, with no error and without aborting the other transaction.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "who",
+        "kind": "vars",
+        "label": "Two sessions, inserting the same key"
+      },
+      {
+        "id": "heap",
+        "kind": "table",
+        "label": "idempotency_keys: row versions in the heap",
+        "cols": [
+          "ctid",
+          "row"
+        ]
+      },
+      {
+        "id": "idx",
+        "kind": "table",
+        "label": "Primary key B-tree: key to row",
+        "cols": [
+          "key",
+          "points to"
+        ]
+      }
+    ],
+    "code": {
+      "title": "speculative insertion, in short",
+      "lang": "ts",
+      "text": "// ExecInsert, for INSERT ... ON CONFLICT DO NOTHING\nfunction insertOrNothing(row: Row) {\n  while (true) {\n    // pre-check: waits if the key's inserter is still running\n    if (indexHasKey(row.key)) return 'INSERT 0 0'\n    const token = speculativeLockAcquire(myXid)\n    const tid = heapInsertSpeculative(row, token)\n    // the B-tree checks and adds the key in one atomic step\n    const ok = btreeInsert(row.key, tid, 'partial') // no wait\n    completeSpeculative(tid, ok)  // keep the row, or kill it\n    speculativeLockRelease(myXid) // wake anyone waiting on us\n    if (ok) return 'INSERT 0 1'\n    // lost the race: go round, the pre-check now waits\n  }\n}"
+    },
+    "real": {
+      "label": "postgres/src/backend/executor/nodeModifyTable.c",
+      "url": "https://github.com/postgres/postgres/blob/master/src/backend/executor/nodeModifyTable.c",
+      "text": "ExecInsert() does a pre-check with ExecCheckIndexConstraints(), inserts the row with a speculative token, then calls ExecInsertIndexTuples(). On a conflict it backs the row out and loops back to the pre-check."
+    },
+    "steps": [
+      {
+        "title": "Two copies at the same moment",
+        "text": "Two API servers got the same payment at once. Session A and session B both run `INSERT ... ON CONFLICT (key) DO NOTHING` for key `3f6c1c8e…`.",
+        "set": {
+          "who": [
+            {
+              "id": "sA",
+              "text": "A (xid 701)",
+              "sub": "INSERT starts"
+            },
+            {
+              "id": "sB",
+              "text": "B (xid 702)",
+              "sub": "INSERT starts"
+            }
+          ],
+          "heap": [
+            {
+              "id": "h6",
+              "text": "(0,6)",
+              "sub": "a91d07c2…, committed"
+            }
+          ],
+          "idx": [
+            {
+              "id": "i6",
+              "text": "a91d07c2…",
+              "sub": "(0,6)"
+            }
+          ]
+        },
+        "hi": [
+          "sA",
+          "sB"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Both pre-checks find nothing",
+        "text": "Each looks the key up in the index first. Neither row is in yet, so both go on. The source calls this check non-conclusive: it takes no lock, it only saves work in the common case.",
+        "set": {
+          "who": [
+            {
+              "id": "sA",
+              "text": "A (xid 701)",
+              "sub": "pre-check: no key"
+            },
+            {
+              "id": "sB",
+              "text": "B (xid 702)",
+              "sub": "pre-check: no key"
+            }
+          ]
+        },
+        "line": 5
+      },
+      {
+        "title": "Both add a speculative row",
+        "text": "Each session takes a speculative insertion lock, so others can wait for its decision, and writes its row into the heap marked with a token. Both rows exist for a moment.",
+        "set": {
+          "heap": [
+            {
+              "id": "h6",
+              "text": "(0,6)",
+              "sub": "a91d07c2…, committed"
+            },
+            {
+              "id": "h7",
+              "text": "(0,7)",
+              "sub": "3f6c1c8e…, speculative"
+            },
+            {
+              "id": "h8",
+              "text": "(0,8)",
+              "sub": "3f6c1c8e…, speculative"
+            }
+          ]
+        },
+        "hi": [
+          "h7",
+          "h8"
+        ],
+        "line": [
+          6,
+          7
+        ]
+      },
+      {
+        "title": "The B-tree lets A in",
+        "text": "A adds `3f6c1c8e…` to the primary key index. The index checks for a duplicate and inserts in one atomic step, so only one of two racing inserts can be first.",
+        "set": {
+          "idx": [
+            {
+              "id": "i6",
+              "text": "a91d07c2…",
+              "sub": "(0,6)"
+            },
+            {
+              "id": "i7",
+              "text": "3f6c1c8e…",
+              "sub": "(0,7)"
+            }
+          ],
+          "who": [
+            {
+              "id": "sA",
+              "text": "A (xid 701)",
+              "sub": "index: unique"
+            },
+            {
+              "id": "sB",
+              "text": "B (xid 702)",
+              "sub": "pre-check: no key"
+            }
+          ]
+        },
+        "hi": [
+          "i7",
+          "sA"
+        ],
+        "line": 9
+      },
+      {
+        "title": "B sees A's key, and does not wait",
+        "text": "B's insert finds A's entry. In this `partial` mode the B-tree neither waits nor raises an error: it adds B's entry and reports a possible duplicate.",
+        "set": {
+          "idx": [
+            {
+              "id": "i6",
+              "text": "a91d07c2…",
+              "sub": "(0,6)"
+            },
+            {
+              "id": "i7",
+              "text": "3f6c1c8e…",
+              "sub": "(0,7)"
+            },
+            {
+              "id": "i8",
+              "text": "3f6c1c8e…",
+              "sub": "(0,8)"
+            }
+          ],
+          "who": [
+            {
+              "id": "sA",
+              "text": "A (xid 701)",
+              "sub": "index: unique"
+            },
+            {
+              "id": "sB",
+              "text": "B (xid 702)",
+              "sub": "index: conflict"
+            }
+          ]
+        },
+        "bad": [
+          "i8",
+          "sB"
+        ],
+        "line": 9
+      },
+      {
+        "title": "A keeps its row, B kills its own",
+        "text": "A confirms its row and returns `INSERT 0 1`. B marks its row dead, without aborting its transaction, and releases its lock. Anyone waiting on B now sees the row is gone.",
+        "set": {
+          "heap": [
+            {
+              "id": "h6",
+              "text": "(0,6)",
+              "sub": "a91d07c2…, committed"
+            },
+            {
+              "id": "h7",
+              "text": "(0,7)",
+              "sub": "3f6c1c8e…, A, not committed"
+            },
+            {
+              "id": "h8",
+              "text": "(0,8)",
+              "sub": "3f6c1c8e…, dead"
+            }
+          ],
+          "who": [
+            {
+              "id": "sA",
+              "text": "A (xid 701)",
+              "sub": "INSERT 0 1"
+            },
+            {
+              "id": "sB",
+              "text": "B (xid 702)",
+              "sub": "backed out"
+            }
+          ]
+        },
+        "hi": [
+          "h7"
+        ],
+        "bad": [
+          "h8"
+        ],
+        "line": [
+          10,
+          12
+        ]
+      },
+      {
+        "title": "B goes round, and waits for A",
+        "text": "B starts again at the pre-check. Now it finds A's key, but A's transaction has not committed. B waits on A's transaction id: A could still roll back.",
+        "set": {
+          "who": [
+            {
+              "id": "sA",
+              "text": "A (xid 701)",
+              "sub": "INSERT 0 1"
+            },
+            {
+              "id": "sB",
+              "text": "B (xid 702)",
+              "sub": "waits for xid 701"
+            }
+          ]
+        },
+        "hi": [
+          "sB",
+          "i7"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "A commits, B does nothing",
+        "text": "A commits. B wakes up, checks again and finds a committed row with the same key. ON CONFLICT DO NOTHING applies: B returns `INSERT 0 0`, and its API server replays the stored answer.",
+        "set": {
+          "heap": [
+            {
+              "id": "h6",
+              "text": "(0,6)",
+              "sub": "a91d07c2…, committed"
+            },
+            {
+              "id": "h7",
+              "text": "(0,7)",
+              "sub": "3f6c1c8e…, committed"
+            },
+            {
+              "id": "h8",
+              "text": "(0,8)",
+              "sub": "3f6c1c8e…, dead"
+            }
+          ],
+          "who": [
+            {
+              "id": "sA",
+              "text": "A (xid 701)",
+              "sub": "committed"
+            },
+            {
+              "id": "sB",
+              "text": "B (xid 702)",
+              "sub": "INSERT 0 0"
+            }
+          ]
+        },
+        "hi": [
+          "sB",
+          "h7"
+        ],
+        "line": 5
+      },
+      {
+        "title": "Why not a plain INSERT?",
+        "text": "A plain `INSERT` would raise a unique violation and abort B's whole transaction. Here B gets 0 rows and carries on. The dead row (0,8) and its index entry are cleaned up later by VACUUM.",
+        "hi": [
+          "h8",
+          "i8"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "crash-after-charge",
+    "part": "api",
+    "title": "A crash after the charge: take over a dead claim",
+    "summary": "An API server dies between charging the card and saving the answer, and a retry has to finish the payment without charging twice or waiting for ever.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "keys",
+        "kind": "table",
+        "label": "PostgreSQL: idempotency_keys",
+        "cols": [
+          "key",
+          "answer, locked_at"
+        ]
+      },
+      {
+        "id": "age",
+        "kind": "meter",
+        "label": "Age of the claim (stale past 30 s)",
+        "max": 30,
+        "unit": "s"
+      },
+      {
+        "id": "bank",
+        "kind": "list",
+        "label": "Charges made at the payment provider"
+      },
+      {
+        "id": "pay",
+        "kind": "table",
+        "label": "PostgreSQL: payments",
+        "cols": [
+          "id",
+          "row"
+        ]
+      }
+    ],
+    "code": {
+      "title": "payments.ts",
+      "lang": "ts",
+      "text": "async function createPayment(req: Req) {\n  const key = req.headers['idempotency-key']\n  const ins = await db.query(\n    `INSERT INTO idempotency_keys (key, request_hash, locked_at)\n     VALUES ($1, $2, now()) ON CONFLICT (key) DO NOTHING`,\n    [key, sha256(req.rawBody)])\n  if (ins.rowCount === 0) {            // not the first copy\n    const old = await db.one(\n      `SELECT status_code, body FROM idempotency_keys\n       WHERE key = $1`, [key])\n    if (old.status_code !== null)      // finished: replay\n      return reply(old.status_code, old.body)\n    const took = await db.query(       // unfinished: stale?\n      `UPDATE idempotency_keys SET locked_at = now()\n       WHERE key = $1 AND status_code IS NULL\n       AND locked_at < now() - interval '30 seconds'`, [key])\n    if (took.rowCount === 0) return reply(409) // still fresh\n  }\n  const { order_id, amount } = req.body\n  const ch = await bank.charge(amount, key)  // same key\n  const body = await savePaymentAndAnswer(key, order_id, ch)\n  return reply(201, body)\n}"
+    },
+    "steps": [
+      {
+        "title": "Claim the key, and note the time",
+        "text": "API server 1 gets the payment for order 6117 at 12:00:03. It stores key `3f6c1c8e…` with one `INSERT`, as before, and now also the time of the claim: `locked_at`. The row has no answer yet.",
+        "set": {
+          "keys": [
+            {
+              "id": "k1",
+              "text": "3f6c1c8e…",
+              "sub": "none yet, 12:00:03"
+            }
+          ],
+          "age": 0,
+          "bank": [],
+          "pay": []
+        },
+        "hi": [
+          "k1"
+        ],
+        "line": [
+          3,
+          6
+        ]
+      },
+      {
+        "title": "The card is charged",
+        "text": "The key was new, so the server asks the provider to charge 25.00 and passes the key along. The provider approves the charge and remembers which key it came with.",
+        "set": {
+          "bank": [
+            {
+              "id": "c1",
+              "text": "charge 25.00",
+              "sub": "key 3f6c1c8e…"
+            }
+          ],
+          "age": 1
+        },
+        "hi": [
+          "c1"
+        ],
+        "line": 20
+      },
+      {
+        "title": "The server dies before it saves",
+        "text": "At 12:00:04 API server 1 runs out of memory and is killed. The card is charged, but no payment row and no answer were saved. The key row still says: someone is working on this.",
+        "bad": [
+          "k1"
+        ]
+      },
+      {
+        "title": "A retry is told to wait",
+        "text": "The phone times out and tries again at 12:00:13. The `INSERT` adds no row, the row has no answer, and the claim is only 10 seconds old. The first try may still be running, so the retry gets `409`.",
+        "set": {
+          "age": 10
+        },
+        "hi": [
+          "age"
+        ],
+        "line": 17
+      },
+      {
+        "title": "12:00:35: the claim is stale",
+        "text": "The next retry lands on API server 2. The claim is 32 seconds old, and no charge takes that long here: whoever made it is gone. The old handler would say `409` again, and to every retry after this one.",
+        "set": {
+          "age": 32
+        },
+        "bad": [
+          "age"
+        ],
+        "line": [
+          8,
+          10
+        ]
+      },
+      {
+        "title": "Take it over, in one UPDATE",
+        "text": "One `UPDATE` sets `locked_at` to now, but only where the row is unfinished and stale. It reports 1 row: this retry owns the payment. A second retry at the same moment finds the claim fresh, gets 0 rows and `409`.",
+        "set": {
+          "age": 0,
+          "keys": [
+            {
+              "id": "k1",
+              "text": "3f6c1c8e…",
+              "sub": "none yet, 12:00:35"
+            }
+          ]
+        },
+        "hi": [
+          "k1"
+        ],
+        "line": [
+          13,
+          16
+        ]
+      },
+      {
+        "title": "Charge again: same key, same charge",
+        "text": "The new owner cannot know whether the card was charged. So it asks again, with the same key. The provider has seen `3f6c1c8e…`: it makes no second charge and returns the first one.",
+        "set": {
+          "bank": [
+            {
+              "id": "c1",
+              "text": "charge 25.00",
+              "sub": "asked twice, made once"
+            }
+          ]
+        },
+        "hi": [
+          "c1"
+        ],
+        "line": 20
+      },
+      {
+        "title": "Save the payment and the answer",
+        "text": "One transaction adds payment `9001` and writes `201` and its body into the key row. The phone gets its answer 32 seconds late, and the card was charged once.",
+        "set": {
+          "pay": [
+            {
+              "id": "p1",
+              "text": "9001",
+              "sub": "order 6117, 25.00"
+            }
+          ],
+          "keys": [
+            {
+              "id": "k1",
+              "text": "3f6c1c8e…",
+              "sub": "201, payment 9001"
+            }
+          ]
+        },
+        "hi": [
+          "p1",
+          "k1"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      },
+      {
+        "title": "Every step must be safe to repeat",
+        "text": "A takeover runs the steps after the claim a second time. That is safe only because each of them is idempotent: the provider knows the key, and the save writes an answer only into a row that has none. A server that was just slow finds the answer there and saves nothing.",
+        "hi": [
+          "k1",
+          "c1",
+          "p1"
+        ]
+      }
+    ]
+  }
+]

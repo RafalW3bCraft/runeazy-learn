@@ -1,0 +1,1010 @@
+[
+  {
+    "id": "defaults",
+    "title": "Twenty requests, five connections",
+    "summary": "A pool of 5 serves a burst of 20 in four rounds: 15 requests wait, the slowest for 80 ms.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "A pool of 5 serves a burst of 20 in four rounds: 15 requests wait, the slowest for 80 ms. A Spring Boot orders API borrows HikariCP connections to PostgreSQL, where the orders role has a connection limit, for one 20 ms query per request.",
+      "facts": [
+        [
+          "Concurrent requests",
+          "20"
+        ],
+        [
+          "maximumPoolSize, limit",
+          "5, 10"
+        ],
+        [
+          "Queued clients",
+          "15"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A burst arrives",
+        "subtitle": "20 requests at once.",
+        "show": [
+          "requests",
+          "app",
+          "hikari",
+          "pg"
+        ],
+        "focus": [
+          "requests",
+          "app"
+        ],
+        "text": "20 GET /orders requests reach the Spring Boot orders API within a few milliseconds. Tomcat gives each one a thread, and each thread’s first database call asks HikariCP for a connection. Every request needs the connection for one SELECT of about 20 ms, then gives it back.",
+        "callouts": {
+          "app": "20 threads"
+        },
+        "facts": [
+          [
+            "Concurrent requests",
+            "20"
+          ],
+          [
+            "Query time",
+            "20 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Load test",
+          "text": "hey -n 20 -c 20 \\\n  http://orders:8080/orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "requests",
+              "app"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "The burst arrives."
+          }
+        ]
+      },
+      {
+        "title": "The pool fills",
+        "subtitle": "5 of 5 open.",
+        "show": [],
+        "focus": [
+          "hikari",
+          "pg"
+        ],
+        "text": "maximumPoolSize is 5 and the orders role may open 10 connections. Hikari opens all 5 at start-up and keeps them open, so no request ever waits for a TCP handshake, authentication or a new backend process.",
+        "callouts": {
+          "pg": "Connections: 5"
+        },
+        "facts": [
+          [
+            "Open",
+            "5"
+          ],
+          [
+            "Refused",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "pg_stat_activity",
+          "text": "SELECT count(*) FROM pg_stat_activity\n WHERE usename = 'orders';\n count\n-------\n    5"
+        },
+        "packets": [
+          {
+            "path": [
+              "hikari",
+              "pg"
+            ],
+            "label": "connect",
+            "kind": "internal",
+            "info": "Opened once, at start-up."
+          }
+        ]
+      },
+      {
+        "title": "Borrow and query",
+        "subtitle": "5 run at once.",
+        "show": [],
+        "focus": [
+          "app",
+          "hikari",
+          "pg"
+        ],
+        "text": "5 threads borrow a connection at once and send their queries. The other **15** find no free connection and wait in Hikari’s queue; they are not refused, and they keep their Tomcat threads while they wait.",
+        "callouts": {
+          "hikari": "Active 5, waiting 15"
+        },
+        "facts": [
+          [
+            "Active",
+            "5"
+          ],
+          [
+            "Queued clients",
+            "15"
+          ]
+        ],
+        "artefact": {
+          "title": "HikariCP debug log",
+          "text": "HikariPool-1 - Pool stats (total=5, active=5, idle=0, waiting=15)"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "hikari",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "internal",
+            "info": "A borrowed connection runs the query."
+          }
+        ]
+      },
+      {
+        "title": "Rounds",
+        "subtitle": "4 of 20 ms.",
+        "show": [],
+        "focus": [
+          "hikari"
+        ],
+        "text": "When a request finishes, `close()` returns its connection to the pool, still open, and Hikari hands it straight to a waiting thread. 20 requests through 5 connections take **4 rounds** of 20 ms. No connection is opened or closed during the burst; the same sockets carry every query.",
+        "callouts": {
+          "hikari": "4 rounds"
+        },
+        "facts": [
+          [
+            "Rounds",
+            "4"
+          ],
+          [
+            "Reused",
+            "every connection"
+          ]
+        ],
+        "artefact": {
+          "title": "OrderRepository.java",
+          "text": "try (Connection c = dataSource.getConnection();\n     PreparedStatement ps = c.prepareStatement(SQL)) {\n  return map(ps.executeQuery());\n} // close() returns c to the pool"
+        },
+        "packets": [
+          {
+            "path": [
+              "hikari",
+              "pg"
+            ],
+            "label": "reused conn",
+            "kind": "internal",
+            "info": "The same connection, the next request."
+          }
+        ]
+      },
+      {
+        "title": "The slowest request",
+        "subtitle": "Answered at 80 ms.",
+        "show": [],
+        "focus": [
+          "requests",
+          "app"
+        ],
+        "text": "The last request gets its answer after **80 ms**: 20 ms of query and 60 ms waiting for a connection. That waiting shows up in Hikari’s acquire-time metric, not in PostgreSQL, which looks perfectly healthy throughout.",
+        "callouts": {
+          "requests": "Slowest request: 80 ms"
+        },
+        "facts": [
+          [
+            "Slowest request",
+            "80 ms"
+          ],
+          [
+            "Waiting",
+            "60 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Metrics",
+          "text": "hikaricp_connections_pending 15\nhikaricp_connections_active 5\nhttp_server_requests_seconds_max 0.080"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "requests"
+            ],
+            "label": "80 ms",
+            "kind": "response",
+            "info": "The last answer."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "15 queued, 0 refused.",
+        "text": "The pool turned 20 simultaneous requests into 4 rounds of at most 5 queries, so PostgreSQL never saw more than 5 backends from this service. Result: **15 queued clients**, slowest 80 ms.",
+        "callouts": {
+          "hikari": "pool 5",
+          "pg": "limit 10"
+        },
+        "facts": [
+          [
+            "Queued clients",
+            "15"
+          ],
+          [
+            "Slowest request",
+            "80 ms"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "requests",
+              "app"
+            ],
+            "label": "next burst",
+            "kind": "request",
+            "info": "The next burst finds the pool warm."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "quiet",
+    "title": "A quiet moment",
+    "summary": "Only 3 requests: everyone gets a connection at once and 2 stay idle.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "Only 3 requests: everyone gets a connection at once and 2 stay idle. A Spring Boot orders API borrows HikariCP connections to PostgreSQL, where the orders role has a connection limit, for one 20 ms query per request.",
+      "facts": [
+        [
+          "Concurrent requests",
+          "3"
+        ],
+        [
+          "maximumPoolSize, limit",
+          "5, 10"
+        ],
+        [
+          "Queued clients",
+          "0"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A burst arrives",
+        "subtitle": "3 requests at once.",
+        "show": [
+          "requests",
+          "app",
+          "hikari",
+          "pg"
+        ],
+        "focus": [
+          "requests",
+          "app"
+        ],
+        "text": "3 GET /orders requests reach the Spring Boot orders API within a few milliseconds. Tomcat gives each one a thread, and each thread’s first database call asks HikariCP for a connection. Every request needs the connection for one SELECT of about 20 ms, then gives it back.",
+        "callouts": {
+          "app": "3 threads"
+        },
+        "facts": [
+          [
+            "Concurrent requests",
+            "3"
+          ],
+          [
+            "Query time",
+            "20 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Load test",
+          "text": "hey -n 3 -c 3 \\\n  http://orders:8080/orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "requests",
+              "app"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "The burst arrives."
+          }
+        ]
+      },
+      {
+        "title": "The pool fills",
+        "subtitle": "5 of 5 open.",
+        "show": [],
+        "focus": [
+          "hikari",
+          "pg"
+        ],
+        "text": "maximumPoolSize is 5 and the orders role may open 10 connections. Hikari opens all 5 at start-up and keeps them open, so no request ever waits for a TCP handshake, authentication or a new backend process.",
+        "callouts": {
+          "pg": "Connections: 5"
+        },
+        "facts": [
+          [
+            "Open",
+            "5"
+          ],
+          [
+            "Refused",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "pg_stat_activity",
+          "text": "SELECT count(*) FROM pg_stat_activity\n WHERE usename = 'orders';\n count\n-------\n    5"
+        },
+        "packets": [
+          {
+            "path": [
+              "hikari",
+              "pg"
+            ],
+            "label": "connect",
+            "kind": "internal",
+            "info": "Opened once, at start-up."
+          }
+        ]
+      },
+      {
+        "title": "Borrow and query",
+        "subtitle": "3 run at once.",
+        "show": [],
+        "focus": [
+          "app",
+          "hikari",
+          "pg"
+        ],
+        "text": "3 threads borrow a connection at once and send their queries. Nobody waits, and 2 connections stay idle, open and authenticated, ready for the next burst. An idle pooled connection costs PostgreSQL a backend process, but no CPU.",
+        "callouts": {
+          "hikari": "Active 3, waiting 0"
+        },
+        "facts": [
+          [
+            "Active",
+            "3"
+          ],
+          [
+            "Queued clients",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "HikariCP debug log",
+          "text": "HikariPool-1 - Pool stats (total=5, active=3, idle=2, waiting=0)"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "hikari",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "internal",
+            "info": "A borrowed connection runs the query."
+          }
+        ]
+      },
+      {
+        "title": "Rounds",
+        "subtitle": "1 of 20 ms.",
+        "show": [],
+        "focus": [
+          "hikari"
+        ],
+        "text": "When a request finishes, `close()` returns its connection to the pool, still open, and Hikari hands it straight to a waiting thread. 3 requests through 5 connections take **1 round** of 20 ms. No connection is opened or closed during the burst; the same sockets carry every query.",
+        "callouts": {
+          "hikari": "1 rounds"
+        },
+        "facts": [
+          [
+            "Rounds",
+            "1"
+          ],
+          [
+            "Reused",
+            "every connection"
+          ]
+        ],
+        "artefact": {
+          "title": "OrderRepository.java",
+          "text": "try (Connection c = dataSource.getConnection();\n     PreparedStatement ps = c.prepareStatement(SQL)) {\n  return map(ps.executeQuery());\n} // close() returns c to the pool"
+        },
+        "packets": [
+          {
+            "path": [
+              "hikari",
+              "pg"
+            ],
+            "label": "reused conn",
+            "kind": "internal",
+            "info": "The same connection, the next request."
+          }
+        ]
+      },
+      {
+        "title": "The slowest request",
+        "subtitle": "Answered at 20 ms.",
+        "show": [],
+        "focus": [
+          "requests",
+          "app"
+        ],
+        "text": "The last request gets its answer after **20 ms**: 20 ms of query and 0 ms waiting for a connection. With no waiting, response time is just the query, and the pool has spare capacity for the next burst.",
+        "callouts": {
+          "requests": "Slowest request: 20 ms"
+        },
+        "facts": [
+          [
+            "Slowest request",
+            "20 ms"
+          ],
+          [
+            "Waiting",
+            "0 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Metrics",
+          "text": "hikaricp_connections_pending 0\nhikaricp_connections_active 3\nhttp_server_requests_seconds_max 0.020"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "requests"
+            ],
+            "label": "20 ms",
+            "kind": "response",
+            "info": "The last answer."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "0 queued, 0 refused.",
+        "text": "The pool turned 3 simultaneous requests into 1 round of at most 5 queries, so PostgreSQL never saw more than 5 backends from this service. Result: **0 queued clients**, slowest 20 ms.",
+        "callouts": {
+          "hikari": "pool 5",
+          "pg": "limit 10"
+        },
+        "facts": [
+          [
+            "Queued clients",
+            "0"
+          ],
+          [
+            "Slowest request",
+            "20 ms"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "requests",
+              "app"
+            ],
+            "label": "next burst",
+            "kind": "request",
+            "info": "The next burst finds the pool warm."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "pool-ten",
+    "title": "A pool of ten",
+    "summary": "Ten connections halve the queue and the wait: 10 queued, slowest 40 ms.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "Ten connections halve the queue and the wait: 10 queued, slowest 40 ms. A Spring Boot orders API borrows HikariCP connections to PostgreSQL, where the orders role has a connection limit, for one 20 ms query per request.",
+      "facts": [
+        [
+          "Concurrent requests",
+          "20"
+        ],
+        [
+          "maximumPoolSize, limit",
+          "10, 10"
+        ],
+        [
+          "Queued clients",
+          "10"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A burst arrives",
+        "subtitle": "20 requests at once.",
+        "show": [
+          "requests",
+          "app",
+          "hikari",
+          "pg"
+        ],
+        "focus": [
+          "requests",
+          "app"
+        ],
+        "text": "20 GET /orders requests reach the Spring Boot orders API within a few milliseconds. Tomcat gives each one a thread, and each thread’s first database call asks HikariCP for a connection. Every request needs the connection for one SELECT of about 20 ms, then gives it back.",
+        "callouts": {
+          "app": "20 threads"
+        },
+        "facts": [
+          [
+            "Concurrent requests",
+            "20"
+          ],
+          [
+            "Query time",
+            "20 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Load test",
+          "text": "hey -n 20 -c 20 \\\n  http://orders:8080/orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "requests",
+              "app"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "The burst arrives."
+          }
+        ]
+      },
+      {
+        "title": "The pool fills",
+        "subtitle": "10 of 10 open.",
+        "show": [],
+        "focus": [
+          "hikari",
+          "pg"
+        ],
+        "text": "maximumPoolSize is 10 and the orders role may open 10 connections. Hikari opens all 10 at start-up and keeps them open, so no request ever waits for a TCP handshake, authentication or a new backend process.",
+        "callouts": {
+          "pg": "Connections: 10"
+        },
+        "facts": [
+          [
+            "Open",
+            "10"
+          ],
+          [
+            "Refused",
+            "0"
+          ]
+        ],
+        "artefact": {
+          "title": "pg_stat_activity",
+          "text": "SELECT count(*) FROM pg_stat_activity\n WHERE usename = 'orders';\n count\n-------\n    10"
+        },
+        "packets": [
+          {
+            "path": [
+              "hikari",
+              "pg"
+            ],
+            "label": "connect",
+            "kind": "internal",
+            "info": "Opened once, at start-up."
+          }
+        ]
+      },
+      {
+        "title": "Borrow and query",
+        "subtitle": "10 run at once.",
+        "show": [],
+        "focus": [
+          "app",
+          "hikari",
+          "pg"
+        ],
+        "text": "10 threads borrow a connection at once and send their queries. The other **10** find no free connection and wait in Hikari’s queue; they are not refused, and they keep their Tomcat threads while they wait.",
+        "callouts": {
+          "hikari": "Active 10, waiting 10"
+        },
+        "facts": [
+          [
+            "Active",
+            "10"
+          ],
+          [
+            "Queued clients",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "HikariCP debug log",
+          "text": "HikariPool-1 - Pool stats (total=10, active=10, idle=0, waiting=10)"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "hikari",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "internal",
+            "info": "A borrowed connection runs the query."
+          }
+        ]
+      },
+      {
+        "title": "Rounds",
+        "subtitle": "2 of 20 ms.",
+        "show": [],
+        "focus": [
+          "hikari"
+        ],
+        "text": "When a request finishes, `close()` returns its connection to the pool, still open, and Hikari hands it straight to a waiting thread. 20 requests through 10 connections take **2 rounds** of 20 ms. No connection is opened or closed during the burst; the same sockets carry every query.",
+        "callouts": {
+          "hikari": "2 rounds"
+        },
+        "facts": [
+          [
+            "Rounds",
+            "2"
+          ],
+          [
+            "Reused",
+            "every connection"
+          ]
+        ],
+        "artefact": {
+          "title": "OrderRepository.java",
+          "text": "try (Connection c = dataSource.getConnection();\n     PreparedStatement ps = c.prepareStatement(SQL)) {\n  return map(ps.executeQuery());\n} // close() returns c to the pool"
+        },
+        "packets": [
+          {
+            "path": [
+              "hikari",
+              "pg"
+            ],
+            "label": "reused conn",
+            "kind": "internal",
+            "info": "The same connection, the next request."
+          }
+        ]
+      },
+      {
+        "title": "The slowest request",
+        "subtitle": "Answered at 40 ms.",
+        "show": [],
+        "focus": [
+          "requests",
+          "app"
+        ],
+        "text": "The last request gets its answer after **40 ms**: 20 ms of query and 20 ms waiting for a connection. That waiting shows up in Hikari’s acquire-time metric, not in PostgreSQL, which looks perfectly healthy throughout.",
+        "callouts": {
+          "requests": "Slowest request: 40 ms"
+        },
+        "facts": [
+          [
+            "Slowest request",
+            "40 ms"
+          ],
+          [
+            "Waiting",
+            "20 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Metrics",
+          "text": "hikaricp_connections_pending 10\nhikaricp_connections_active 10\nhttp_server_requests_seconds_max 0.040"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "requests"
+            ],
+            "label": "40 ms",
+            "kind": "response",
+            "info": "The last answer."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "10 queued, 0 refused.",
+        "text": "The pool turned 20 simultaneous requests into 2 rounds of at most 10 queries, so PostgreSQL never saw more than 10 backends from this service. Result: **10 queued clients**, slowest 40 ms.",
+        "callouts": {
+          "hikari": "pool 10",
+          "pg": "limit 10"
+        },
+        "facts": [
+          [
+            "Queued clients",
+            "10"
+          ],
+          [
+            "Slowest request",
+            "40 ms"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "requests",
+              "app"
+            ],
+            "label": "next burst",
+            "kind": "request",
+            "info": "The next burst finds the pool warm."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "pool-twenty",
+    "title": "A pool bigger than the database allows",
+    "summary": "maximumPoolSize 20 against a role limit of 10: 10 connections refused and no request is faster.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "maximumPoolSize 20 against a role limit of 10: 10 connections refused and no request is faster. A Spring Boot orders API borrows HikariCP connections to PostgreSQL, where the orders role has a connection limit, for one 20 ms query per request.",
+      "facts": [
+        [
+          "Concurrent requests",
+          "20"
+        ],
+        [
+          "maximumPoolSize, limit",
+          "20, 10"
+        ],
+        [
+          "Queued clients",
+          "10"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A burst arrives",
+        "subtitle": "20 requests at once.",
+        "show": [
+          "requests",
+          "app",
+          "hikari",
+          "pg"
+        ],
+        "focus": [
+          "requests",
+          "app"
+        ],
+        "text": "20 GET /orders requests reach the Spring Boot orders API within a few milliseconds. Tomcat gives each one a thread, and each thread’s first database call asks HikariCP for a connection. Every request needs the connection for one SELECT of about 20 ms, then gives it back.",
+        "callouts": {
+          "app": "20 threads"
+        },
+        "facts": [
+          [
+            "Concurrent requests",
+            "20"
+          ],
+          [
+            "Query time",
+            "20 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Load test",
+          "text": "hey -n 20 -c 20 \\\n  http://orders:8080/orders"
+        },
+        "packets": [
+          {
+            "path": [
+              "requests",
+              "app"
+            ],
+            "label": "GET /orders",
+            "kind": "request",
+            "info": "The burst arrives."
+          }
+        ]
+      },
+      {
+        "title": "The pool fills",
+        "subtitle": "10 of 20 open.",
+        "show": [],
+        "focus": [
+          "hikari",
+          "pg"
+        ],
+        "text": "maximumPoolSize is 20 and the orders role may open 10 connections. Hikari opens 10; its other 10 attempts are refused by PostgreSQL with FATAL: too many connections for role \"orders\", and Hikari keeps retrying them in the background, filling the logs.",
+        "callouts": {
+          "pg": "Connections: 10"
+        },
+        "facts": [
+          [
+            "Open",
+            "10"
+          ],
+          [
+            "Refused",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "pg_stat_activity",
+          "text": "SELECT count(*) FROM pg_stat_activity\n WHERE usename = 'orders';\n count\n-------\n    10"
+        },
+        "packets": [
+          {
+            "path": [
+              "hikari",
+              "pg"
+            ],
+            "label": "connect",
+            "kind": "error",
+            "info": "Refused: role limit."
+          }
+        ]
+      },
+      {
+        "title": "Borrow and query",
+        "subtitle": "10 run at once.",
+        "show": [],
+        "focus": [
+          "app",
+          "hikari",
+          "pg"
+        ],
+        "text": "10 threads borrow a connection at once and send their queries. The other **10** find no free connection and wait in Hikari’s queue; they are not refused, and they keep their Tomcat threads while they wait.",
+        "callouts": {
+          "hikari": "Active 10, waiting 10"
+        },
+        "facts": [
+          [
+            "Active",
+            "10"
+          ],
+          [
+            "Queued clients",
+            "10"
+          ]
+        ],
+        "artefact": {
+          "title": "HikariCP debug log",
+          "text": "HikariPool-1 - Pool stats (total=10, active=10, idle=0, waiting=10)"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "hikari",
+              "pg"
+            ],
+            "label": "SELECT",
+            "kind": "internal",
+            "info": "A borrowed connection runs the query."
+          }
+        ]
+      },
+      {
+        "title": "Rounds",
+        "subtitle": "2 of 20 ms.",
+        "show": [],
+        "focus": [
+          "hikari"
+        ],
+        "text": "When a request finishes, `close()` returns its connection to the pool, still open, and Hikari hands it straight to a waiting thread. 20 requests through 10 connections take **2 rounds** of 20 ms. No connection is opened or closed during the burst; the same sockets carry every query.",
+        "callouts": {
+          "hikari": "2 rounds"
+        },
+        "facts": [
+          [
+            "Rounds",
+            "2"
+          ],
+          [
+            "Reused",
+            "every connection"
+          ]
+        ],
+        "artefact": {
+          "title": "OrderRepository.java",
+          "text": "try (Connection c = dataSource.getConnection();\n     PreparedStatement ps = c.prepareStatement(SQL)) {\n  return map(ps.executeQuery());\n} // close() returns c to the pool"
+        },
+        "packets": [
+          {
+            "path": [
+              "hikari",
+              "pg"
+            ],
+            "label": "reused conn",
+            "kind": "internal",
+            "info": "The same connection, the next request."
+          }
+        ]
+      },
+      {
+        "title": "The slowest request",
+        "subtitle": "Answered at 40 ms.",
+        "show": [],
+        "focus": [
+          "requests",
+          "app"
+        ],
+        "text": "The last request gets its answer after **40 ms**: 20 ms of query and 20 ms waiting for a connection. That waiting shows up in Hikari’s acquire-time metric, not in PostgreSQL, which looks perfectly healthy throughout.",
+        "callouts": {
+          "requests": "Slowest request: 40 ms"
+        },
+        "facts": [
+          [
+            "Slowest request",
+            "40 ms"
+          ],
+          [
+            "Waiting",
+            "20 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Metrics",
+          "text": "hikaricp_connections_pending 10\nhikaricp_connections_active 10\nhttp_server_requests_seconds_max 0.040"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "requests"
+            ],
+            "label": "40 ms",
+            "kind": "response",
+            "info": "The last answer."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "10 queued, 10 refused.",
+        "text": "The pool turned 20 simultaneous requests into 2 rounds of at most 10 queries, so PostgreSQL never saw more than 10 backends from this service. The pool asked for more than the role allows and 10 attempts failed for nothing. Result: **10 queued clients**, slowest 40 ms.",
+        "callouts": {
+          "hikari": "pool 20",
+          "pg": "limit 10"
+        },
+        "facts": [
+          [
+            "Queued clients",
+            "10"
+          ],
+          [
+            "Slowest request",
+            "40 ms"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "requests",
+              "app"
+            ],
+            "label": "next burst",
+            "kind": "request",
+            "info": "The next burst finds the pool warm."
+          }
+        ]
+      }
+    ]
+  }
+]

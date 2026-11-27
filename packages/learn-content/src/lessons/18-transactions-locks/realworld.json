@@ -1,0 +1,568 @@
+{
+  "parts": [
+    "server2",
+    "db"
+  ],
+  "where": "Transactions and locks sit between the app servers and the database: they decide what happens when two requests change the same row at once.",
+  "company": "Shopify",
+  "system": "Oversell protection: inventory reservations in MySQL",
+  "headline": "Shopify reserves stock during payment by locking one MySQL row per unit, so two checkouts cannot claim the same last item.",
+  "story": "When a buyer pays, Shopify's **oversell protection** reserves the items for a short hold, and deducts them from the inventory ledger once payment succeeds. For years the reservations lived in Redis and the ledger in MySQL, so the two could not change in one atomic step. Shopify moved the reservations into MySQL: one row per sellable unit, picked with `SELECT ... FOR UPDATE SKIP LOCKED`, in the same database as the ledger.",
+  "facts": [
+    [
+      "Peak sales, Black Friday 2025",
+      "$5.1 million a minute"
+    ],
+    [
+      "Reservation rows",
+      "one per unit, at most 1,000 per item and location"
+    ],
+    [
+      "Isolation level for reservations",
+      "READ COMMITTED"
+    ],
+    [
+      "Writer CPU in flash sales",
+      "under 50%"
+    ]
+  ],
+  "takeaway": "Keep rows that must change together in one database, hold each lock for as short a time as you can, and take locks in the same order everywhere.",
+  "sources": [
+    {
+      "label": "shopify.engineering: We replaced Redis with MySQL for inventory reservations (2026)",
+      "url": "https://shopify.engineering/scaling-inventory-reservations"
+    },
+    {
+      "label": "dev.mysql.com: locking reads, NOWAIT and SKIP LOCKED",
+      "url": "https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html"
+    }
+  ],
+  "asOf": "2025",
+  "scene": {
+    "nodes": [
+      {
+        "id": "buyer1",
+        "type": "client",
+        "pos": [
+          -7.5,
+          0,
+          -2.5
+        ],
+        "label": "A BUYER",
+        "tech": "chrome",
+        "info": "A buyer on a Shopify store who has just clicked Complete purchase for an item that is nearly sold out."
+      },
+      {
+        "id": "buyer2",
+        "type": "client",
+        "pos": [
+          -7.5,
+          0,
+          2.5
+        ],
+        "label": "ANOTHER BUYER",
+        "tech": "ios",
+        "info": "A second buyer who clicks Complete purchase for the same item at the same moment."
+      },
+      {
+        "id": "checkout",
+        "type": "server",
+        "pos": [
+          -3,
+          0,
+          0
+        ],
+        "label": "SHOPIFY CHECKOUT",
+        "tech": "shopify",
+        "info": "Shopify's checkout code. Its oversell protection reserves the items when payment starts and claims them when payment succeeds."
+      },
+      {
+        "id": "payment",
+        "type": "service",
+        "pos": [
+          -2,
+          0,
+          -4.5
+        ],
+        "label": "PAYMENT PROCESSING",
+        "info": "While the buyer's payment is processed, the reservation holds the items for a short time: several minutes, for example."
+      },
+      {
+        "id": "redis",
+        "type": "cache",
+        "pos": [
+          1.5,
+          0,
+          4.5
+        ],
+        "label": "REDIS (THE OLD WAY)",
+        "tech": "redis",
+        "info": "Where the reservations ran for years: one quantity key per item, DECR to reserve and INCR to release. It was a separate cluster to maintain."
+      },
+      {
+        "id": "proxysql",
+        "type": "gateway",
+        "pos": [
+          1,
+          0,
+          0
+        ],
+        "label": "PROXYSQL",
+        "info": "ProxySQL sits between Shopify's application and its MySQL backends. Shopify added tracking here that measures how long each caller holds a connection."
+      },
+      {
+        "id": "mysql",
+        "type": "database",
+        "pos": [
+          5.5,
+          0,
+          0
+        ],
+        "label": "MYSQL",
+        "tech": "mysql",
+        "info": "MySQL 8 with the InnoDB storage engine. It holds the inventory ledger, the source of truth, and now the reservation rows too."
+      }
+    ],
+    "edges": [
+      [
+        "buyer1",
+        "checkout"
+      ],
+      [
+        "buyer2",
+        "checkout"
+      ],
+      [
+        "checkout",
+        "payment"
+      ],
+      [
+        "checkout",
+        "redis"
+      ],
+      [
+        "checkout",
+        "proxysql"
+      ],
+      [
+        "proxysql",
+        "mysql"
+      ]
+    ]
+  },
+  "walk": {
+    "id": "real",
+    "title": "How Shopify stops the last unit selling twice",
+    "level": "associate",
+    "summary": "Follow a reservation through Shopify's oversell protection: why it left Redis, how SKIP LOCKED keeps buyers from waiting on each other, and what the team learned about deadlocks and long transactions.",
+    "steps": [
+      {
+        "title": "The last unit, and two buyers",
+        "subtitle": "Every sale on Shopify touches inventory",
+        "show": [
+          "buyer1",
+          "buyer2",
+          "checkout"
+        ],
+        "text": "When a buyer clicks **Complete purchase**, Shopify has to be sure the items are still available. If it gets this wrong one way, two buyers purchase the same last unit, and the merchant must cancel an order and apologise. If it gets it wrong the other way, a buyer is told an item is sold out when it is not, and the merchant loses a sale.\n\nThe volume makes both mistakes expensive. On Black Friday 2025, merchants on Shopify reached a record $5.1 million in sales a minute at the peak.",
+        "facts": [
+          [
+            "Peak sales, Black Friday 2025",
+            "$5.1 million a minute"
+          ],
+          [
+            "Up on the year before",
+            "11% at the peak"
+          ],
+          [
+            "Share of U.S. ecommerce",
+            "over 14%, as stated by Shopify"
+          ]
+        ],
+        "callouts": {
+          "checkout": "must not sell one unit twice"
+        },
+        "packets": [
+          {
+            "path": [
+              "buyer1",
+              "checkout"
+            ],
+            "label": "Complete purchase",
+            "kind": "request",
+            "info": "A buyer → Shopify checkout: Complete purchase, one unit of a nearly sold-out item"
+          },
+          {
+            "path": [
+              "buyer2",
+              "checkout"
+            ],
+            "label": "Complete purchase",
+            "kind": "request",
+            "info": "Another buyer → Shopify checkout: Complete purchase, the same item, the same moment"
+          }
+        ]
+      },
+      {
+        "title": "Reserve when payment starts, claim when it succeeds",
+        "subtitle": "The two operations of oversell protection",
+        "show": [
+          "payment",
+          "redis"
+        ],
+        "focus": [
+          "checkout",
+          "payment",
+          "redis"
+        ],
+        "text": "Shopify calls the system **oversell protection**. It has two operations. **Reserve**: when payment starts, the items are marked as reserved for a short hold, for example several minutes. **Claim**: when payment succeeds, the quantity is deducted for good from the inventory ledger, which is the source of truth.\n\nFor years the reservations ran on Redis. Each item had a quantity key: reserving was a `DECR`, releasing an `INCR`. Redis coped with the concurrency. The trouble was somewhere else.",
+        "facts": [
+          [
+            "Reserve",
+            "when payment starts: a short hold"
+          ],
+          [
+            "Claim",
+            "when payment succeeds: deduct from the ledger"
+          ],
+          [
+            "In Redis",
+            "DECR to reserve, INCR to release"
+          ]
+        ],
+        "callouts": {
+          "redis": "one quantity key per item",
+          "payment": "the hold lasts while this runs"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "redis"
+            ],
+            "label": "DECR (reserve)",
+            "kind": "request",
+            "info": "Shopify checkout → Redis: DECR the item's quantity key, to reserve one unit"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "process payment",
+            "kind": "request",
+            "info": "Shopify checkout → payment processing: charge the buyer while the unit is held"
+          },
+          {
+            "path": [
+              "payment",
+              "checkout"
+            ],
+            "label": "payment succeeded",
+            "kind": "response",
+            "info": "Payment processing → Shopify checkout: the payment succeeded, so the unit can be claimed"
+          }
+        ]
+      },
+      {
+        "title": "Two systems cannot change in one step",
+        "subtitle": "The claim had to touch MySQL and Redis",
+        "show": [
+          "proxysql",
+          "mysql"
+        ],
+        "focus": [
+          "checkout",
+          "redis",
+          "proxysql",
+          "mysql"
+        ],
+        "text": "The reservations were in Redis and the ledger was in MySQL. A claim had to update MySQL **and** clean up Redis, and those two changes could not be wrapped in one atomic step.\n\nIf the work stopped between them, the numbers went wrong. Depending on the order, an item was sold but never deducted from the ledger (overselling), or deducted and still marked as reserved (underselling). It is the half-finished transfer from this topic's first example, with no transaction that could span both systems.",
+        "facts": [
+          [
+            "A claim changed",
+            "MySQL and Redis"
+          ],
+          [
+            "One atomic step across both",
+            "not possible"
+          ],
+          [
+            "If it stopped halfway",
+            "overselling or underselling"
+          ]
+        ],
+        "callouts": {
+          "mysql": "ledger: deducted",
+          "redis": "still says: reserved"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "proxysql",
+              "mysql"
+            ],
+            "label": "claim: deduct from ledger",
+            "kind": "request",
+            "info": "Shopify checkout → MySQL: deduct the unit from the inventory ledger"
+          },
+          {
+            "path": [
+              "checkout",
+              "redis"
+            ],
+            "label": "clean up reservation",
+            "kind": "error",
+            "info": "Shopify checkout → Redis: remove the reservation. If this step is lost, the unit stays reserved",
+            "drop": true
+          }
+        ]
+      },
+      {
+        "title": "One row per unit, and SKIP LOCKED",
+        "subtitle": "Reservations move into the same database as the ledger",
+        "focus": [
+          "checkout",
+          "proxysql",
+          "mysql"
+        ],
+        "text": "Shopify moved the reservations into the MySQL database that holds the ledger, so reserve and claim became ordinary transactions. An earlier attempt, one row per item with a quantity column, could not handle the contention: every buyer of a popular item wants the same row.\n\nThe design that worked has **one row per sellable unit**. A reservation picks the rows it needs with `SELECT ... FOR UPDATE SKIP LOCKED`. Rows that another transaction has locked are skipped, not waited for, so two buyers lock different rows. The reservation moves its rows to a reserved table and commits. The pool of available rows is capped at 1,000 per item and location, and refilled from the ledger.",
+        "facts": [
+          [
+            "Rows",
+            "one per sellable unit"
+          ],
+          [
+            "Rows another buyer has locked",
+            "skipped, not waited for"
+          ],
+          [
+            "Pool per item and location",
+            "at most 1,000 rows"
+          ]
+        ],
+        "callouts": {
+          "mysql": "each buyer locks different rows"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "proxysql",
+              "mysql"
+            ],
+            "label": "SELECT … SKIP LOCKED (A)",
+            "kind": "request",
+            "info": "Shopify checkout → MySQL: lock one available unit row for the first buyer"
+          },
+          {
+            "path": [
+              "mysql",
+              "proxysql",
+              "checkout"
+            ],
+            "label": "1 unit row, locked",
+            "kind": "response",
+            "info": "MySQL → Shopify checkout: one unit row, now locked by this transaction"
+          },
+          {
+            "path": [
+              "checkout",
+              "proxysql",
+              "mysql"
+            ],
+            "label": "SELECT … SKIP LOCKED (B)",
+            "kind": "request",
+            "info": "Shopify checkout → MySQL: the same query for the second buyer, at the same moment"
+          },
+          {
+            "path": [
+              "mysql",
+              "proxysql",
+              "checkout"
+            ],
+            "label": "a different unit row",
+            "kind": "response",
+            "info": "MySQL → Shopify checkout: the locked row was skipped. This buyer gets another one, without waiting"
+          }
+        ],
+        "artefact": {
+          "title": "The reserve flow, shortened from the simplified example in Shopify's post",
+          "text": "BEGIN;                               -- at READ COMMITTED\nSELECT id FROM available_units\n  WHERE shop_id = ? AND inventory_item_id = ? AND inventory_group_id = ?\n  ORDER BY shop_id, inventory_item_id, inventory_group_id, id\n  LIMIT 3\n  FOR UPDATE SKIP LOCKED;            -- skip rows others have locked\n-- move those rows to the reserved table, with an expires_at, then:\nCOMMIT;"
+        }
+      },
+      {
+        "title": "Deadlocks, until every path locked in one order",
+        "subtitle": "Three decisions about locks",
+        "focus": [
+          "checkout",
+          "proxysql",
+          "mysql"
+        ],
+        "text": "Testing brought out the costs of locking. Shopify **hit deadlocks** when reserve and claim touched two tables in different orders: transactions could lock them in opposite orders and wait in a circle. The fix was one order for every path. Reserve always deletes from the units table first and then inserts the reservation, and claim touches only the reservation table.\n\nTwo more changes cut the locking down. Under MySQL's default level, REPEATABLE READ, the locking read on an empty table took extra locks that blocked the refill, so these transactions run at READ COMMITTED. And putting the filtered columns into the primary key brought each reservation from two row locks to one.",
+        "facts": [
+          [
+            "Cause of the deadlocks",
+            "two tables locked in different orders"
+          ],
+          [
+            "Fix",
+            "the units table first, on every path"
+          ],
+          [
+            "Isolation level",
+            "READ COMMITTED, not MySQL's default"
+          ],
+          [
+            "Locks per reserved row",
+            "1, down from 2"
+          ]
+        ],
+        "callouts": {
+          "mysql": "one lock order for every path"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "proxysql",
+              "mysql"
+            ],
+            "label": "reserve: DELETE, then INSERT",
+            "kind": "request",
+            "info": "Shopify checkout → MySQL: reserve deletes from the units table first, then inserts the reservation"
+          },
+          {
+            "path": [
+              "checkout",
+              "proxysql",
+              "mysql"
+            ],
+            "label": "claim: DELETE reservation",
+            "kind": "request",
+            "info": "Shopify checkout → MySQL: claim touches only the reservation table"
+          }
+        ]
+      },
+      {
+        "title": "The real limit: connections held too long",
+        "subtitle": "Low CPU, fast queries, and still a ceiling",
+        "focus": [
+          "checkout",
+          "proxysql"
+        ],
+        "text": "In production, throughput hit a ceiling well below the target, although the CPU was not maxed out and the queries were already optimised. Load tests showed threads queuing in MySQL and ProxySQL running out of connections to it.\n\nSo Shopify tagged every SQL statement with a comment that names its business process, and had ProxySQL measure how long each caller held a connection. The reservations were not the only heavy user: other parts of checkout held connections across **long transactions**. Cleaning those up removed 50% of the reads and 33% of the transactions on the primary database.",
+        "facts": [
+          [
+            "Tag on every statement",
+            "/* conn_tag:checkout_completion */"
+          ],
+          [
+            "Removed from the primary",
+            "50% of reads, 33% of transactions"
+          ],
+          [
+            "CPU in flash sales afterwards",
+            "writer under 50%, reader under 16%"
+          ]
+        ],
+        "callouts": {
+          "proxysql": "who holds a connection, and how long?"
+        },
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "proxysql"
+            ],
+            "label": "/* conn_tag:… */ SELECT …",
+            "kind": "request",
+            "info": "Shopify checkout → ProxySQL: a statement tagged with the business process that sent it"
+          },
+          {
+            "path": [
+              "proxysql",
+              "mysql"
+            ],
+            "label": "one of a limited pool",
+            "kind": "internal",
+            "info": "ProxySQL → MySQL: the statement uses one of a limited number of connections"
+          }
+        ]
+      },
+      {
+        "title": "Short transactions are good neighbours",
+        "subtitle": "What Shopify took from the project",
+        "text": "The switch was careful. For a while every reservation was written to both Redis and MySQL, with Redis still in charge, so the two could be compared on real traffic. Then MySQL took over pod by pod, with a kill switch back to Redis.\n\nShopify's own conclusion is this topic's last rule. Reservations share a database with cart updates, payment processing and order creation, and the goal was to make them \"safe neighbors\": a system that holds locks too long or uses up the connections puts all the others at risk.",
+        "facts": [
+          [
+            "Rollout",
+            "both systems in parallel, then pod by pod"
+          ],
+          [
+            "Way back",
+            "a kill switch to Redis"
+          ],
+          [
+            "The bar",
+            "no harm to the database's other work"
+          ]
+        ],
+        "callouts": {
+          "mysql": "ledger and reservations: one transaction",
+          "checkout": "reserve, pay, then claim"
+        },
+        "packets": [
+          {
+            "path": [
+              "buyer1",
+              "checkout"
+            ],
+            "label": "Complete purchase",
+            "kind": "request",
+            "info": "A buyer → Shopify checkout: Complete purchase"
+          },
+          {
+            "path": [
+              "checkout",
+              "proxysql",
+              "mysql"
+            ],
+            "label": "reserve (short transaction)",
+            "kind": "request",
+            "info": "Shopify checkout → MySQL: lock unit rows, move them to the reserved table, COMMIT"
+          },
+          {
+            "path": [
+              "checkout",
+              "payment"
+            ],
+            "label": "process payment",
+            "kind": "request",
+            "info": "Shopify checkout → payment processing: charge the buyer. The units are held as rows, with no lock"
+          },
+          {
+            "path": [
+              "checkout",
+              "proxysql",
+              "mysql"
+            ],
+            "label": "claim",
+            "kind": "request",
+            "info": "Shopify checkout → MySQL: payment succeeded, so deduct the units from the ledger for good"
+          },
+          {
+            "path": [
+              "checkout",
+              "buyer1"
+            ],
+            "label": "order confirmed",
+            "kind": "response",
+            "info": "Shopify checkout → the buyer: the order is confirmed, and the unit cannot be sold again"
+          }
+        ]
+      }
+    ]
+  }
+}

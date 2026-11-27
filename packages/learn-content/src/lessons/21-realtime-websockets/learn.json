@@ -1,0 +1,231 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "The server knows, and cannot say so",
+        "subtitle": "Order 1042 ships at 12:00:07. The server never speaks first.",
+        "callouts": { "orders": "12:00:07: order 1042 is shipped", "bus": "has the news. Nobody is asking" },
+        "badges": { "client": "page shows: packed" },
+        "packets": [
+          { "path": ["orders", "bus"], "label": "HSET order:1042 … shipped", "kind": "internal", "info": "The order service writes the new status to Redis. No browser hears of it." }
+        ]
+      },
+      {
+        "title": "Real-time: the news reaches the page",
+        "subtitle": "It costs an open connection for every customer who is watching.",
+        "callouts": { "app1": "holds browser A's open connection", "client": "shows shipped at once" },
+        "badges": { "app1": "1 open connection" },
+        "packets": [
+          { "path": ["orders", "bus"], "label": "PUBLISH order:1042", "kind": "internal", "info": "The order service publishes the change once." },
+          { "path": ["bus", "app1"], "label": "message: shipped", "kind": "internal", "info": "Redis passes it to the app server." },
+          { "path": ["app1", "lb", "client"], "label": "frame: shipped", "kind": "response", "info": "The server writes to the open connection. The browser sent no request." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Polling",
+    "steps": [
+      {
+        "title": "The page asks on a timer",
+        "subtitle": "Most answers say nothing new: 11 polls in 12 are wasted.",
+        "focus": ["client", "lb", "app1", "app2"],
+        "callouts": { "client": "asks every 5 s: anything new?" },
+        "badges": { "client": "12 requests a minute" },
+        "packets": [
+          { "path": ["client", "lb", "app1"], "label": "GET /api/orders/1042", "kind": "request", "info": "12:00:00: browser A asks for order 1042, sending the version it has in If-None-Match." },
+          { "path": ["app1", "lb", "client"], "label": "304 Not Modified", "kind": "response", "info": "Same version: nothing new, and no body." },
+          { "path": ["client", "lb", "app2"], "label": "GET /api/orders/1042", "kind": "request", "info": "12:00:05: it asks again. Any server can answer a poll." },
+          { "path": ["app2", "lb", "client"], "label": "304 Not Modified", "kind": "response", "info": "Still nothing new." }
+        ]
+      },
+      {
+        "title": "An update waits for the next poll",
+        "subtitle": "Shipped at 12:00:07, seen at 12:00:10: three seconds late.",
+        "callouts": { "bus": "has the news since 12:00:07", "client": "next poll is due at 12:00:10" },
+        "packets": [
+          { "path": ["orders", "bus"], "label": "HSET order:1042 … shipped", "kind": "internal", "info": "12:00:07: the order ships. The page still shows packed." },
+          { "path": ["client", "lb", "app2"], "label": "GET /api/orders/1042", "kind": "request", "info": "12:00:10: the next poll." },
+          { "path": ["app2", "bus"], "label": "HGETALL order:1042", "kind": "request", "info": "The app server reads the status from Redis." },
+          { "path": ["bus", "app2"], "label": "shipped · version 4", "kind": "response", "info": "Version 4: that is new." },
+          { "path": ["app2", "lb", "client"], "label": "200 OK · shipped", "kind": "response", "info": "The first answer that is not empty. The page shows shipped." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Long polling",
+    "steps": [
+      {
+        "title": "The server holds the request open",
+        "subtitle": "It answers when it has news, or after about 30 seconds.",
+        "focus": ["client", "lb", "app1"],
+        "callouts": { "app1": "no news yet: does not answer", "client": "waits for the answer" },
+        "badges": { "app1": "1 waiting request" },
+        "packets": [
+          { "path": ["client", "lb", "app1"], "label": "GET /api/orders/1042", "kind": "request", "info": "Browser A asks. App server 1 has nothing new, so it keeps the request waiting." }
+        ]
+      },
+      {
+        "title": "News arrives, and the answer goes out",
+        "subtitle": "Almost no delay. Then the browser asks again at once.",
+        "callouts": { "app1": "answers the waiting request now" },
+        "packets": [
+          { "path": ["orders", "bus"], "label": "PUBLISH order:1042", "kind": "internal", "info": "12:00:07: the order ships." },
+          { "path": ["bus", "app1"], "label": "message: shipped", "kind": "internal", "info": "App server 1 hears of it while the request is still waiting." },
+          { "path": ["app1", "lb", "client"], "label": "200 OK · shipped", "kind": "response", "info": "It answers the held request. The page shows shipped at 12:00:07." },
+          { "path": ["client", "lb", "app2"], "label": "GET /api/orders/1042", "kind": "request", "info": "The browser asks again at once. This request waits on app server 2." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Server-sent events (SSE)",
+    "steps": [
+      {
+        "title": "One HTTP response that does not end",
+        "subtitle": "The server answers 200 and keeps the response open.",
+        "focus": ["client", "lb", "app1"],
+        "callouts": { "client": "listens. It cannot send here", "app1": "keeps the response open, writes events" },
+        "packets": [
+          { "path": ["client", "lb", "app1"], "label": "GET /api/orders/1042/events", "kind": "request", "info": "Browser A opens the stream with one ordinary request." },
+          { "path": ["app1", "lb", "client"], "label": "200 · text/event-stream", "kind": "response", "info": "200 OK, Content-Type: text/event-stream. The response stays open." }
+        ]
+      },
+      {
+        "title": "Each event is a few more lines on it",
+        "subtitle": "One way only, server to browser, and no new request.",
+        "callouts": { "client": "sends nothing" },
+        "packets": [
+          { "path": ["orders", "bus", "app1"], "label": "message: shipped", "kind": "internal", "info": "Order 1042 is shipped. The news reaches app server 1 through Redis." },
+          { "path": ["app1", "lb", "client"], "label": "data: {\"status\":\"shipped\"}", "kind": "response", "info": "The server writes one event on the open response." },
+          { "path": ["orders", "bus", "app1"], "label": "message: delivered", "kind": "internal", "info": "Later the order is delivered." },
+          { "path": ["app1", "lb", "client"], "label": "data: {\"status\":\"delivered\"}", "kind": "response", "info": "One more event, on the same response." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "WebSocket",
+    "steps": [
+      {
+        "title": "A normal GET asks to upgrade",
+        "subtitle": "101 is the last HTTP response this connection carries.",
+        "focus": ["client2", "lb", "app2"],
+        "callouts": { "client2": "one request: please upgrade", "app2": "sees Upgrade: answers 101" },
+        "packets": [
+          { "path": ["client2", "lb", "app2"], "label": "GET /ws · Upgrade: websocket", "kind": "request", "info": "Browser B sends a normal GET with the header Upgrade: websocket." },
+          { "path": ["app2", "lb", "client2"], "label": "101 Switching Protocols", "kind": "response", "info": "The server agrees. The same connection is now a WebSocket." }
+        ]
+      },
+      {
+        "title": "Frames go both ways, at any time",
+        "subtitle": "A support chat: either side writes, and no request is needed.",
+        "focus": ["client2", "lb", "app2"],
+        "callouts": { "client2": "sends and receives on one line", "app2": "holds the chat's connection" },
+        "packets": [
+          { "path": ["client2", "lb", "app2"], "label": "frame: typing", "kind": "request", "info": "Browser to server, on the open connection: the customer is typing." },
+          { "path": ["client2", "lb", "app2"], "label": "frame: where is my order?", "kind": "request", "info": "Browser to server: a chat message." },
+          { "path": ["app2", "lb", "client2"], "label": "frame: agent is typing", "kind": "response", "info": "Server to browser, on the same connection, with no request before it." },
+          { "path": ["app2", "lb", "client2"], "label": "frame: it shipped today", "kind": "response", "info": "Server to browser: the agent's answer." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Connections are state",
+    "steps": [
+      {
+        "title": "Each connection lives on one server",
+        "subtitle": "The load balancer chose that server once, at connect time.",
+        "callouts": { "app1": "keeps browser A in memory", "app2": "keeps browser B in memory" },
+        "badges": { "app1": "1 open connection", "app2": "1 open connection" },
+        "packets": [
+          { "path": ["app1", "lb", "client"], "label": "frame: shipped", "kind": "response", "info": "Only app server 1 can write to browser A. It holds that connection." },
+          { "path": ["app2", "lb", "client2"], "label": "frame: packed", "kind": "response", "info": "Only app server 2 can write to browser B." }
+        ]
+      },
+      {
+        "title": "The server restarts: its connections close",
+        "subtitle": "All of them at the same moment. The other server's stay open.",
+        "down": ["app1"],
+        "callouts": { "app1": "restarting: its connections are gone", "client": "sees: closed, code 1006" },
+        "badges": { "app1": "0 connections", "app2": "1 open connection" },
+        "packets": [
+          { "path": ["app1", "lb", "client"], "label": "connection closed", "kind": "error", "info": "Browser A's connection ends, with no closing frame." },
+          { "path": ["app2", "lb", "client2"], "label": "frame: shipped", "kind": "response", "info": "Browser B is on app server 2 and notices nothing." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Reconnect and heartbeat",
+    "steps": [
+      {
+        "title": "Everyone reconnects in the same second",
+        "subtitle": "20,000 handshakes at once bury the one server that is left.",
+        "focus": ["client", "client2", "lb", "app2"],
+        "down": ["app1"],
+        "callouts": { "client": "retries right now", "app2": "20,000 in line, 1,500 a second" },
+        "badges": { "app2": "handshakes waiting" },
+        "packets": [
+          { "path": ["lb", "app2"], "label": "GET /ws ×20,000", "kind": "retry", "info": "App server 1 restarted. All its 20,000 browsers connect to app server 2 at once." },
+          { "path": ["client", "lb", "app2"], "label": "GET /ws (again)", "kind": "retry", "drop": true, "info": "Browser A gives up after 5 s and tries again, which makes the line longer." }
+        ]
+      },
+      {
+        "title": "Backoff with jitter spreads them out",
+        "subtitle": "Each browser waits a random time, longer after each failure.",
+        "focus": ["client", "client2", "lb", "app2"],
+        "down": ["app1"],
+        "callouts": { "client": "waits 2.4 s", "client2": "waits 11.7 s", "app2": "1,300 a second: it keeps up" },
+        "packets": [
+          { "path": ["client", "lb", "app2"], "label": "GET /ws (after 2.4 s)", "kind": "request", "info": "One browser reconnects 2.4 seconds after the close." },
+          { "path": ["app2", "lb", "client"], "label": "101 Switching Protocols", "kind": "response", "info": "Connected again." },
+          { "path": ["client2", "lb", "app2"], "label": "GET /ws (after 11.7 s)", "kind": "request", "info": "Another browser picks a different moment: 11.7 seconds." },
+          { "path": ["app2", "lb", "client2"], "label": "101 Switching Protocols", "kind": "response", "info": "Connected again. The server was never buried." }
+        ]
+      },
+      {
+        "title": "Heartbeat: a ping must get a pong",
+        "subtitle": "It finds a connection that died without saying so.",
+        "focus": ["client", "client2", "lb", "app2"],
+        "callouts": { "client": "answers each ping with a pong", "client2": "gone without a word: no pong" },
+        "badges": { "app2": "closes the dead one" },
+        "packets": [
+          { "path": ["app2", "lb", "client"], "label": "ping", "kind": "internal", "info": "App server 2 asks browser A: are you still there?" },
+          { "path": ["client", "lb", "app2"], "label": "pong", "kind": "internal", "info": "The browser answers by itself. This connection is alive." },
+          { "path": ["app2", "lb", "client2"], "label": "ping", "kind": "internal", "drop": true, "info": "No pong comes back from browser B. The server closes that connection." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "A shared channel between servers",
+    "steps": [
+      {
+        "title": "Published once, heard by every server",
+        "subtitle": "The order service does not know which server holds browser A.",
+        "callouts": { "app1": "holds browser A: passes it on", "app2": "holds nobody for order 1042" },
+        "packets": [
+          { "path": ["orders", "bus"], "label": "PUBLISH order:1042", "kind": "internal", "info": "Order 1042 is shipped. The order service publishes it once, to Redis." },
+          { "path": ["bus", "app1"], "label": "message: shipped", "kind": "internal", "info": "App server 1 gets the message." },
+          { "path": ["bus", "app2"], "label": "message: shipped", "kind": "internal", "info": "App server 2 gets it too, and has no connection to pass it to." },
+          { "path": ["app1", "lb", "client"], "label": "frame: shipped", "kind": "response", "info": "App server 1 holds browser A's connection, so it delivers." }
+        ]
+      },
+      {
+        "title": "Another order, the other server delivers",
+        "subtitle": "Same channel. Whichever server holds the customer passes it on.",
+        "callouts": { "app2": "holds browser B: passes it on", "app1": "holds nobody for order 1043" },
+        "packets": [
+          { "path": ["orders", "bus"], "label": "PUBLISH order:1043", "kind": "internal", "info": "Order 1043 is packed. It is published the same way." },
+          { "path": ["bus", "app1"], "label": "message: packed", "kind": "internal", "info": "App server 1 gets the message and has nobody to tell." },
+          { "path": ["bus", "app2"], "label": "message: packed", "kind": "internal", "info": "App server 2 gets it too." },
+          { "path": ["app2", "lb", "client2"], "label": "frame: packed", "kind": "response", "info": "App server 2 holds browser B's connection, so this time it delivers." }
+        ]
+      }
+    ]
+  }
+]

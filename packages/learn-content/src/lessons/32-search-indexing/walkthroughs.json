@@ -1,0 +1,1633 @@
+[
+ {
+  "id": "price-change-to-search",
+  "title": "From a price change to a search result",
+  "level": "professional",
+  "kind": "normal",
+  "summary": "Follow one price change from the database, through a queue and an indexer, into Elasticsearch, and see why it becomes searchable about a second later.",
+  "overview": {
+   "text": "The shop sells 2.4 million products, and its first search box asked PostgreSQL directly. You start with why that cannot work, and what Elasticsearch keeps instead: an inverted index.\n\nThen you follow one change. At 12:00:03 a member of staff lowers the blue ceramic mug, product 42, from 14.00 to 11.00. You watch the database take the change, a message name the product, the indexer copy the row into Elasticsearch, and a refresh make it searchable.",
+   "facts": [
+    [
+     "Catalogue",
+     "2.4 million products in PostgreSQL"
+    ],
+    [
+     "Search engine",
+     "Elasticsearch, alias products"
+    ],
+    [
+     "The change",
+     "product 42: 14.00 to 11.00"
+    ],
+    [
+     "Searchable after",
+     "about one second"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "LIKE '%mug%' reads every row, every time",
+    "subtitle": "The first search box asked the database",
+    "show": [
+     "shoppers",
+     "api",
+     "db"
+    ],
+    "focus": [
+     "shoppers",
+     "api",
+     "db"
+    ],
+    "text": "The shop's first search sent `WHERE name ILIKE '%mug%'` to PostgreSQL. Each search read all 2.4 million rows and took about 400 ms.\n\nThe `name` column has a B-tree index, and it does not help. PostgreSQL can use a B-tree for `LIKE` only when the pattern is fixed at the start, such as `'mug%'`: those names sit together in sorted order. Names that merely contain `mug` are spread over the whole tree. While each scan runs it holds a connection, so a few dozen searches a second would hold the whole pool (see Indexes and slow queries).\n\nThe answers are poor too. There is no ranking, `'%mugs%'` misses \"Mug\", and \"blue mug\" as one pattern misses \"Mug, blue\". A trigram index (`pg_trgm`) can speed up the scan, but not fix the answers.",
+    "facts": [
+     [
+      "Rows read per search",
+      "2.4 million"
+     ],
+     [
+      "Time per search",
+      "about 413 ms"
+     ],
+     [
+      "B-tree helps",
+      "'mug%', not '%mug%'"
+     ],
+     [
+      "Ranking, word forms",
+      "none"
+     ]
+    ],
+    "callouts": {
+     "db": "reads every row to find 1,875",
+     "api": "holds a connection for 413 ms"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "api"
+      ],
+      "label": "GET /search?q=mug",
+      "kind": "request",
+      "info": "Shopper → API: search for mug"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "SELECT … ILIKE '%mug%'",
+      "kind": "request",
+      "info": "API → database: every product whose name contains mug"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "1,875 rows · 413 ms",
+      "kind": "response",
+      "info": "Database → API: 1,875 rows, after reading all 2.4 million"
+     },
+     {
+      "path": [
+       "api",
+       "shoppers"
+      ],
+      "label": "200 OK · 0.4 s",
+      "kind": "response",
+      "info": "API → shopper: the matches, in no useful order"
+     }
+    ],
+    "artefact": {
+     "title": "psql shop   (trimmed)",
+     "text": "shop=> EXPLAIN (ANALYZE, COSTS OFF)\nshop->   SELECT id, name, price FROM products WHERE name ILIKE '%mug%';\n Gather (actual time=1.021..412.770 rows=1875 loops=1)\n   Workers Planned: 2\n   ->  Parallel Seq Scan on products\n         (actual time=0.614..401.302 rows=625 loops=3)\n         Filter: (name ~~* '%mug%'::text)\n         Rows Removed by Filter: 799375\n Execution Time: 413.104 ms"
+    }
+   },
+   {
+    "title": "An inverted index: from each word to its products",
+    "subtitle": "What Elasticsearch keeps, and how text becomes terms",
+    "show": [
+     "es"
+    ],
+    "focus": [
+     "api",
+     "es"
+    ],
+    "text": "Elasticsearch stores each product as a JSON document and builds an **inverted index** for the `name` field: every term in sorted order, and for each term the ids of the documents that contain it. A search for `mug` is one lookup, and the matches are then ranked, by default with BM25.\n\nAn **analyzer** turns text into terms. The shop's index uses the `standard` analyzer: it splits on word boundaries and lowercases, so \"Blue Ceramic Mug, 350 ml\" becomes five terms. The same analyzer runs on the query, so \"MUG\" and \"Mug\" meet.\n\nIt does not reduce words to a stem: \"mugs\" stays `mugs` and finds no mug. The third example changes that, and it is not a small change.",
+    "facts": [
+     [
+      "Term",
+      "mug"
+     ],
+     [
+      "Posting list",
+      "ids of every product named mug"
+     ],
+     [
+      "Analyzer",
+      "standard: split, lowercase"
+     ],
+     [
+      "Ranking",
+      "BM25, the default"
+     ]
+    ],
+    "callouts": {
+     "es": "one lookup: the term mug"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "es"
+      ],
+      "label": "match name: mug",
+      "kind": "request",
+      "info": "API → Elasticsearch: a match query for mug on the name field"
+     },
+     {
+      "path": [
+       "es",
+       "api"
+      ],
+      "label": "1,604 hits · took 6 ms",
+      "kind": "response",
+      "info": "Elasticsearch → API: 1,604 hits, best first, in 6 ms"
+     }
+    ],
+    "artefact": {
+     "title": "POST _analyze   (the type field left out)",
+     "text": "{\"analyzer\": \"standard\", \"text\": \"Blue Ceramic Mug, 350 ml\"}\n\n{\"tokens\": [\n  {\"token\": \"blue\",    \"start_offset\": 0,  \"end_offset\": 4,  \"position\": 0},\n  {\"token\": \"ceramic\", \"start_offset\": 5,  \"end_offset\": 12, \"position\": 1},\n  {\"token\": \"mug\",     \"start_offset\": 13, \"end_offset\": 16, \"position\": 2},\n  {\"token\": \"350\",     \"start_offset\": 18, \"end_offset\": 21, \"position\": 3},\n  {\"token\": \"ml\",      \"start_offset\": 22, \"end_offset\": 24, \"position\": 4}]}"
+    }
+   },
+   {
+    "title": "The database changes first",
+    "subtitle": "12:00:03.200: the mug drops to 11.00",
+    "show": [
+     "staff"
+    ],
+    "focus": [
+     "staff",
+     "api",
+     "db"
+    ],
+    "text": "A member of the staff lowers product 42 from 14.00 to 11.00. The API changes the row in PostgreSQL and adds one to its `version` column, which is now 17.\n\nThe database is the **source of truth**. The product page and the checkout read it, so from 12:00:03.200 they show 11.00. Elasticsearch still holds 14.00, and will until the change reaches it.\n\nThat is the normal state of a search index: a copy that is a little behind. The rest of this example is how little.",
+    "facts": [
+     [
+      "Product",
+      "42, Blue Ceramic Mug, 350 ml"
+     ],
+     [
+      "Price",
+      "14.00 to 11.00"
+     ],
+     [
+      "Row version",
+      "16 to 17"
+     ],
+     [
+      "Search still shows",
+      "14.00"
+     ]
+    ],
+    "callouts": {
+     "db": "source of truth: now 11.00",
+     "es": "still 14.00"
+    },
+    "packets": [
+     {
+      "path": [
+       "staff",
+       "api"
+      ],
+      "label": "PATCH /v1/products/42",
+      "kind": "request",
+      "info": "Staff → API: set the price of product 42 to 11.00"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "UPDATE products … id = 42",
+      "kind": "request",
+      "info": "API → database: new price, version + 1"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "UPDATE 1 · version 17",
+      "kind": "response",
+      "info": "Database → API: one row changed, now at version 17"
+     }
+    ],
+    "artefact": {
+     "title": "What the API sends to PostgreSQL",
+     "text": "BEGIN;\nUPDATE products\n   SET price = 11.00, version = version + 1, updated_at = now()\n WHERE id = 42\nRETURNING version;      -- 17\nCOMMIT;"
+    }
+   },
+   {
+    "title": "A message names the product, not the new price",
+    "subtitle": "12:00:03.214: one message on the indexing queue",
+    "show": [
+     "queue"
+    ],
+    "focus": [
+     "api",
+     "queue"
+    ],
+    "text": "After the commit the API puts a message on the RabbitMQ queue `search-index`. It says which product changed, and nothing about the change: `{\"product_id\": 42}`.\n\nThat is deliberate. A queue may deliver a message late, twice, or after a later one (see Message queues). A message that said \"price 14.00\" could arrive after the 11.00 one and undo it. A message that says \"look at 42\" can only lead to a read of the current row.\n\nThe API makes two writes here, the row and the message, and a crash between them loses the message. Making those two writes succeed or fail together is the subject of Outbox and change data capture.",
+    "facts": [
+     [
+      "Queue",
+      "search-index (RabbitMQ)"
+     ],
+     [
+      "Message",
+      "{\"product_id\": 42}"
+     ],
+     [
+      "Carries",
+      "which product, not its data"
+     ],
+     [
+      "Delivered",
+      "at least once, maybe out of order"
+     ]
+    ],
+    "callouts": {
+     "queue": "\"look at 42\", nothing more"
+    },
+    "packets": [
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "product.changed 42",
+      "kind": "internal",
+      "info": "API → indexing queue: product 42 changed"
+     }
+    ]
+   },
+   {
+    "title": "The indexer copies the current row",
+    "subtitle": "12:00:03.258: written with the row's own version",
+    "show": [
+     "indexer"
+    ],
+    "focus": [
+     "queue",
+     "indexer",
+     "db",
+     "es"
+    ],
+    "text": "The indexer takes the message, reads row 42 from PostgreSQL and writes the whole product into Elasticsearch: `PUT products/_doc/42`. `products` is an alias that points at the real index, `products-v1`, which is why the answer names that index.\n\nIt passes the row's version as an **external version**. Elasticsearch accepts a write only if its version is higher than the one it holds, and answers `409` otherwise. So if an older copy of product 42 turns up later, from a slow retry, it cannot overwrite 11.00.\n\nOnly after the `200` does the indexer acknowledge the message. If it crashed before that, RabbitMQ would deliver the message again, and the second write would be harmless.",
+    "facts": [
+     [
+      "Read",
+      "row 42, version 17"
+     ],
+     [
+      "Write",
+      "PUT products/_doc/42, version 17"
+     ],
+     [
+      "Older version later",
+      "refused with 409"
+     ],
+     [
+      "Acknowledged",
+      "after the 200, not before"
+     ]
+    ],
+    "callouts": {
+     "indexer": "reads the row, then writes the document",
+     "es": "keeps the highest version"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "indexer"
+      ],
+      "label": "product.changed 42",
+      "kind": "request",
+      "info": "Indexing queue → indexer: product 42 changed"
+     },
+     {
+      "path": [
+       "indexer",
+       "db"
+      ],
+      "label": "SELECT … WHERE id = 42",
+      "kind": "request",
+      "info": "Indexer → database: the current row of product 42"
+     },
+     {
+      "path": [
+       "db",
+       "indexer"
+      ],
+      "label": "row 42 · version 17",
+      "kind": "response",
+      "info": "Database → indexer: 11.00, version 17"
+     },
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "PUT products/_doc/42",
+      "kind": "request",
+      "info": "Indexer → Elasticsearch: the whole document, version 17, external"
+     },
+     {
+      "path": [
+       "es",
+       "indexer"
+      ],
+      "label": "200 · updated · v17",
+      "kind": "response",
+      "info": "Elasticsearch → indexer: updated, _version 17"
+     }
+    ],
+    "artefact": {
+     "title": "The indexer's request and Elasticsearch's answer",
+     "text": "PUT products/_doc/42?version=17&version_type=external\n{\"name\": \"Blue Ceramic Mug, 350 ml\", \"price\": 11.00, \"in_stock\": true}\n\n{\"_index\": \"products-v1\", \"_id\": \"42\", \"_version\": 17,\n \"result\": \"updated\", \"_seq_no\": 3851, \"_primary_term\": 1,\n \"_shards\": {\"total\": 2, \"successful\": 2, \"failed\": 0}}"
+    }
+   },
+   {
+    "title": "Written is not yet searchable: the refresh",
+    "subtitle": "12:00:03.5 still 14.00, 12:00:04.1 shows 11.00",
+    "focus": [
+     "shoppers",
+     "api",
+     "es"
+    ],
+    "text": "A shopper searches for mug at 12:00:03.5 and still sees 14.00. Elasticsearch has the new document, but not yet in a part of the index that searches read.\n\nA **refresh** writes the recent documents into a new segment and opens it to search. By default Elasticsearch refreshes every second (`index.refresh_interval: 1s`), but only on indices that have had a search in the last 30 seconds; an idle one refreshes when the next search arrives. This is why Elastic calls its search **near real-time**.\n\nAt 12:00:04.1 the same search shows 11.00. A client that must read its own write at once can index with `?refresh=wait_for`, which waits for the next refresh before it answers.",
+    "facts": [
+     [
+      "Refresh interval",
+      "1s, the default"
+     ],
+     [
+      "Only if searched",
+      "in the last 30 s"
+     ],
+     [
+      "Wait for it",
+      "?refresh=wait_for"
+     ],
+     [
+      "Mug searchable",
+      "12:00:04.1"
+     ]
+    ],
+    "callouts": {
+     "es": "written at .258, searchable at the refresh",
+     "shoppers": "14.00 at .5, 11.00 at 4.1"
+    },
+    "badges": {
+     "es": "next refresh in 0.6 s"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "api"
+      ],
+      "label": "GET /search?q=mug",
+      "kind": "request",
+      "info": "Shopper → API: search for mug, at 12:00:03.5"
+     },
+     {
+      "path": [
+       "api",
+       "es"
+      ],
+      "label": "match name: mug",
+      "kind": "request",
+      "info": "API → Elasticsearch: the same match query"
+     },
+     {
+      "path": [
+       "es",
+       "api"
+      ],
+      "label": "42 at 14.00 (no refresh yet)",
+      "kind": "response",
+      "info": "Elasticsearch → API: the old document, the new one is not open yet"
+     },
+     {
+      "path": [
+       "api",
+       "es"
+      ],
+      "label": "match name: mug",
+      "kind": "request",
+      "info": "API → Elasticsearch: the next search, at 12:00:04.1"
+     },
+     {
+      "path": [
+       "es",
+       "api"
+      ],
+      "label": "42 at 11.00",
+      "kind": "response",
+      "info": "Elasticsearch → API: the new price, after the refresh"
+     },
+     {
+      "path": [
+       "api",
+       "shoppers"
+      ],
+      "label": "200 OK · mug 11.00",
+      "kind": "response",
+      "info": "API → shopper: the mug at 11.00"
+     }
+    ],
+    "artefact": {
+     "title": "GET products/_settings/index.refresh_interval?include_defaults=true",
+     "text": "{\"products-v1\": {\n  \"settings\": {},\n  \"defaults\": {\"index\": {\"refresh_interval\": \"1s\"}}}}"
+    }
+   },
+   {
+    "title": "About one second behind, on a good day",
+    "subtitle": "The whole trip of one change",
+    "text": "From the commit at 12:00:03.200 to a searchable document at about 12:00:04.1 took under a second: about 60 ms through the queue and the indexer, and the rest waiting for the refresh. That gap is the **indexing lag**, and in a healthy pipeline it is about the refresh interval.\n\nThree choices made it safe. The database stays the source of truth, and the index is only ever built from it. Messages name products, so the indexer always copies the current row. And the row's version goes with every write, so an old copy can never win.\n\nThe next example is the same pipeline on the day that second became twenty minutes, and some changes never arrived at all.",
+    "facts": [
+     [
+      "Committed",
+      "12:00:03.200"
+     ],
+     [
+      "Indexed",
+      "12:00:03.258"
+     ],
+     [
+      "Searchable",
+      "about 12:00:04.1"
+     ],
+     [
+      "Indexing lag",
+      "under 1 s"
+     ]
+    ],
+    "callouts": {
+     "db": "source of truth",
+     "indexer": "copies the current row, with its version",
+     "es": "a copy, about a second behind"
+    },
+    "artefact": {
+     "title": "indexer.log",
+     "text": "2026-11-13T12:00:03.214Z received product=42 queue=search-index\n2026-11-13T12:00:03.231Z read product=42 version=17 3ms\n2026-11-13T12:00:03.258Z PUT products/_doc/42 version=17 200 updated\n2026-11-13T12:00:03.259Z ack product=42 lag_ms=59"
+    }
+   }
+  ]
+ },
+ {
+  "id": "sale-import-stale-search",
+  "title": "Deleted and repriced, still found in search",
+  "level": "professional",
+  "kind": "failure",
+  "summary": "A sale import changes 180,000 products at once. The indexer falls behind, drops updates while Elasticsearch pushes back, and search shows wrong prices and deleted products long after the queue is empty.",
+  "overview": {
+   "text": "On Black Friday morning the shop's import job sets new prices on 180,000 products and deletes 312 that are discontinued. The database takes it in three minutes. The indexer, which sends one request per product, does not.\n\nYou follow what shoppers see, what the operators try, and how one line in the indexer's error handling turns a slow afternoon into 2,113 products that stay wrong in search with no alarm at all. Then the fix, and the repair.",
+   "facts": [
+    [
+     "Import",
+     "180,000 new prices, 312 deletions"
+    ],
+    [
+     "Indexer",
+     "one request per product, 120/s"
+    ],
+    [
+     "Worst indexing lag",
+     "over 10 minutes"
+    ],
+    [
+     "Updates lost",
+     "2,113"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "A sale import changes 180,000 products",
+    "subtitle": "09:00 to 09:03: about 1,000 changes a second",
+    "show": [
+     "staff",
+     "api",
+     "db",
+     "queue"
+    ],
+    "focus": [
+     "staff",
+     "api",
+     "db",
+     "queue"
+    ],
+    "text": "At 09:00 the import job sends the Black Friday prices: 180,000 changed products in three minutes, and 312 discontinued products deleted. PostgreSQL handles about 1,000 updates a second without trouble.\n\nFor every change the API puts one message on the `search-index` queue, exactly as in the first example. So the queue receives about 1,000 messages a second for three minutes, 180,312 in all.\n\nNothing has gone wrong yet. A queue exists to absorb a burst like this.",
+    "facts": [
+     [
+      "Price changes",
+      "180,000 in 3 minutes"
+     ],
+     [
+      "Deletions",
+      "312"
+     ],
+     [
+      "Messages",
+      "about 1,000 a second"
+     ],
+     [
+      "Database",
+      "fine"
+     ]
+    ],
+    "callouts": {
+     "staff": "the Black Friday price import",
+     "queue": "1,000 messages a second arrive"
+    },
+    "packets": [
+     {
+      "path": [
+       "staff",
+       "api"
+      ],
+      "label": "POST /v1/prices/import",
+      "kind": "request",
+      "info": "Import job → API: a batch of new prices"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "UPDATE products … × 1,000",
+      "kind": "request",
+      "info": "API → database: about 1,000 price changes a second"
+     },
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "product.changed × 1,000/s",
+      "kind": "internal",
+      "info": "API → indexing queue: one message per changed product"
+     },
+     {
+      "path": [
+       "staff",
+       "api"
+      ],
+      "label": "DELETE /v1/products/7311",
+      "kind": "request",
+      "info": "Import job → API: delete a discontinued product"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "DELETE … id = 7311",
+      "kind": "request",
+      "info": "API → database: product 7311 is gone"
+     },
+     {
+      "path": [
+       "api",
+       "queue"
+      ],
+      "label": "product.deleted 7311",
+      "kind": "internal",
+      "info": "API → indexing queue: product 7311 was deleted"
+     }
+    ],
+    "artefact": {
+     "title": "import.log",
+     "text": "2026-11-13T09:00:00.112Z import black-friday started rows=180312\n2026-11-13T09:03:01.540Z import black-friday done updated=180000\n    deleted=312 errors=0"
+    }
+   },
+   {
+    "title": "The indexer falls behind",
+    "subtitle": "120 a second out, 1,000 a second in",
+    "show": [
+     "indexer",
+     "es"
+    ],
+    "focus": [
+     "queue",
+     "indexer",
+     "es"
+    ],
+    "text": "The indexer handles one message at a time: one read, one `PUT`, about 8 ms, so about **120 products a second**. On a normal day the shop changes a few a second, and that is plenty.\n\nToday 1,000 a second arrive. The queue grows by about 880 a second, and at 09:03 holds over 158,000 messages. At 120 a second, draining them would take until about 09:25. By 09:12 the age of the oldest waiting message, the **indexing lag**, is over 10 minutes.\n\nElasticsearch is not the problem. It is barely busy, because it receives one small request at a time.",
+    "facts": [
+     [
+      "Arriving",
+      "about 1,000 a second"
+     ],
+     [
+      "Indexed",
+      "about 120 a second"
+     ],
+     [
+      "Waiting at 09:03",
+      "158,204 messages"
+     ],
+     [
+      "Lag at 09:12",
+      "over 10 minutes"
+     ]
+    ],
+    "callouts": {
+     "queue": "158,204 waiting",
+     "indexer": "one product at a time: 120/s"
+    },
+    "badges": {
+     "queue": "lag 10 min"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "indexer"
+      ],
+      "label": "product.changed 1904",
+      "kind": "request",
+      "info": "Indexing queue → indexer: one message, of 158,204"
+     },
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "PUT products/_doc/1904",
+      "kind": "request",
+      "info": "Indexer → Elasticsearch: one document"
+     },
+     {
+      "path": [
+       "es",
+       "indexer"
+      ],
+      "label": "200 · updated",
+      "kind": "response",
+      "info": "Elasticsearch → indexer: done, 8 ms later"
+     }
+    ],
+    "artefact": {
+     "title": "rabbitmqctl list_queues name messages consumers",
+     "text": "Timeout: 60.0 seconds ...\nListing queues for vhost / ...\nname            messages    consumers\nsearch-index    158204      1"
+    }
+   },
+   {
+    "title": "Shoppers see old prices, and products that are gone",
+    "subtitle": "09:10: search says one thing, the product page another",
+    "show": [
+     "shoppers"
+    ],
+    "focus": [
+     "shoppers",
+     "api",
+     "es",
+     "db"
+    ],
+    "text": "Until the queue is empty, search and the database disagree. Search lists last week's prices, and the product page, which reads the database, shows the new ones. A price that went down looks like a pleasant surprise. A price that went up looks like a bait and switch.\n\nDeleted products are worse. A shopper finds product 7311 in search at 9.00, clicks, and the product page answers `404`: the row is gone, the document is not.\n\nNo part reports an error. Search answers `200` in a few milliseconds, the database is fine, and the indexer is working as fast as it can.",
+    "facts": [
+     [
+      "Search shows",
+      "product 7311 at 9.00"
+     ],
+     [
+      "Product page",
+      "404 Not Found"
+     ],
+     [
+      "Errors in any log",
+      "none"
+     ],
+     [
+      "Shoppers affected",
+      "everyone who searched"
+     ]
+    ],
+    "callouts": {
+     "es": "still has deleted product 7311",
+     "db": "7311: 0 rows"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "api"
+      ],
+      "label": "GET /search?q=mug",
+      "kind": "request",
+      "info": "Shopper → API: search for mug"
+     },
+     {
+      "path": [
+       "api",
+       "es"
+      ],
+      "label": "match name: mug",
+      "kind": "request",
+      "info": "API → Elasticsearch: match query for mug"
+     },
+     {
+      "path": [
+       "es",
+       "api"
+      ],
+      "label": "hits incl. 7311 at 9.00",
+      "kind": "response",
+      "info": "Elasticsearch → API: hits, including deleted product 7311"
+     },
+     {
+      "path": [
+       "shoppers",
+       "api"
+      ],
+      "label": "GET /products/7311",
+      "kind": "request",
+      "info": "Shopper → API: open product 7311"
+     },
+     {
+      "path": [
+       "api",
+       "db"
+      ],
+      "label": "SELECT … WHERE id = 7311",
+      "kind": "request",
+      "info": "API → database: read product 7311"
+     },
+     {
+      "path": [
+       "db",
+       "api"
+      ],
+      "label": "0 rows",
+      "kind": "response",
+      "info": "Database → API: no such product"
+     },
+     {
+      "path": [
+       "api",
+       "shoppers"
+      ],
+      "label": "404 Not Found",
+      "kind": "error",
+      "info": "API → shopper: the product does not exist"
+     }
+    ],
+    "artefact": {
+     "title": "/var/log/nginx/access.log",
+     "text": "198.51.100.24 - - [13/Nov/2026:09:10:02 +0000] \"GET /search?q=mug\n    HTTP/1.1\" 200 rt=0.011\n198.51.100.24 - - [13/Nov/2026:09:10:09 +0000] \"GET /products/7311\n    HTTP/1.1\" 404 rt=0.004"
+    }
+   },
+   {
+    "title": "More indexers, a 429, and an update thrown away",
+    "subtitle": "09:12 to 09:14: Elasticsearch pushes back",
+    "focus": [
+     "queue",
+     "indexer",
+     "es"
+    ],
+    "text": "At 09:12 an operator starts 8 copies of the indexer. Now about 1,000 single-document requests a second reach Elasticsearch. Its write queue fills, and some writes are refused with `429 Too Many Requests`: Elastic's documented way of saying it cannot keep up, and asking the client to pause and retry with backoff.\n\nThe indexer's error handler does not retry. It logs a warning and **acknowledges the message anyway**, because it was written so that one bad product could never block the queue. Each 429 throws a change away.\n\nBetween 09:12 and 09:14, 2,113 changes are lost this way, 37 of them deletions. The queue empties in two minutes, and everyone is relieved.",
+    "facts": [
+     [
+      "Indexer copies",
+      "8"
+     ],
+     [
+      "Answer to some writes",
+      "429, es_rejected_execution_exception"
+     ],
+     [
+      "Elastic's advice",
+      "pause, retry with backoff"
+     ],
+     [
+      "Changes thrown away",
+      "2,113, 37 of them deletions"
+     ]
+    ],
+    "callouts": {
+     "es": "429: cannot keep up, try later",
+     "indexer": "logs it, and acknowledges anyway"
+    },
+    "badges": {
+     "indexer": "8 copies"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "indexer"
+      ],
+      "label": "product.deleted 7311",
+      "kind": "request",
+      "info": "Indexing queue → indexer: product 7311 was deleted"
+     },
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "DELETE products/_doc/7311",
+      "kind": "request",
+      "info": "Indexer → Elasticsearch: delete the document"
+     },
+     {
+      "path": [
+       "es",
+       "indexer"
+      ],
+      "label": "429 Too Many Requests",
+      "kind": "error",
+      "info": "Elasticsearch → indexer: refused, too busy"
+     },
+     {
+      "path": [
+       "indexer",
+       "queue"
+      ],
+      "label": "ack 7311 (change lost)",
+      "kind": "internal",
+      "info": "Indexer → indexing queue: acknowledged, so the message is gone for good"
+     }
+    ],
+    "artefact": {
+     "title": "src/indexer.js   (the error handling)",
+     "text": "try {\n  await writeToIndex(product)        // PUT or DELETE products/_doc/:id\n} catch (err) {\n  log.warn({ id, status: err.meta?.statusCode }, 'index write failed')\n}\nchannel.ack(msg)   // acknowledged whether or not the write worked"
+    }
+   },
+   {
+    "title": "An empty queue, and an index that is still wrong",
+    "subtitle": "09:14: every graph is green again",
+    "focus": [
+     "queue",
+     "indexer",
+     "es"
+    ],
+    "text": "By 09:14 the queue is empty and the lag graph is back at zero. The alert on queue length clears. From the pipeline's point of view, the incident is over.\n\nIt is not. 2,113 products show the wrong price in search, and 37 deleted products can still be found. Each will stay wrong until it changes again, and a deleted product never changes again. Nothing in the queue or the lag can show this: the lost changes left no trace there.\n\nIt is found the next morning from support tickets, and measured with a reconciliation job, run on the indexer's machine: read the id and version of every row in the database, read the same from the index, and compare.",
+    "facts": [
+     [
+      "Queue at 09:14",
+      "0 messages, lag 0 s"
+     ],
+     [
+      "Wrong price in search",
+      "2,076 products"
+     ],
+     [
+      "Deleted, still found",
+      "37 products"
+     ],
+     [
+      "Found by",
+      "support tickets, then a reconcile"
+     ]
+    ],
+    "callouts": {
+     "queue": "empty: looks healthy",
+     "es": "2,113 documents out of step"
+    },
+    "badges": {
+     "queue": "0 waiting · lag 0 s",
+     "es": "2,113 out of step"
+    },
+    "packets": [
+     {
+      "path": [
+       "indexer",
+       "db"
+      ],
+      "label": "SELECT id, version …",
+      "kind": "request",
+      "info": "Reconcile job → database: id and version of every product, in batches"
+     },
+     {
+      "path": [
+       "db",
+       "indexer"
+      ],
+      "label": "2,400,118 rows",
+      "kind": "response",
+      "info": "Database → reconcile job: every product's version"
+     },
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "_mget versions",
+      "kind": "request",
+      "info": "Reconcile job → Elasticsearch: the version of each document"
+     },
+     {
+      "path": [
+       "es",
+       "indexer"
+      ],
+      "label": "2,113 differ",
+      "kind": "response",
+      "info": "Elasticsearch → reconcile job: 2,113 documents disagree with the database"
+     }
+    ],
+    "artefact": {
+     "title": "node scripts/reconcile.js --index products",
+     "text": "compared 2,400,118 products in 38 min\nolder version in index:      2,076\ndeleted in db, still in index:  37\nmissing from index:              0"
+    }
+   },
+   {
+    "title": "The fix: never acknowledge a failed write",
+    "subtitle": "Retry with backoff, send in bulk, watch the age",
+    "focus": [
+     "queue",
+     "indexer",
+     "es"
+    ],
+    "text": "The fix is in the indexer. A message is acknowledged only when Elasticsearch has applied the write, or answered `409`, which with external versions means a newer copy is already there. A `429` or a `5xx` sends the message to a retry queue with a growing, randomised delay, and after a few tries to a dead-letter queue that pages someone.\n\nThe indexer also sends `_bulk` requests of 500 products instead of one request each, which Elastic recommends for speed. One indexer now does several thousand products a second.\n\nAnd the alerts change: on the **age** of the oldest message, and on any message in the dead-letter queue, not on queue length alone.",
+    "facts": [
+     [
+      "Acknowledge on",
+      "2xx, or 409 (newer already there)"
+     ],
+     [
+      "On 429 or 5xx",
+      "retry later, with backoff"
+     ],
+     [
+      "After 5 tries",
+      "dead-letter queue, and a page"
+     ],
+     [
+      "Requests",
+      "_bulk, 500 products each"
+     ]
+    ],
+    "callouts": {
+     "indexer": "acknowledges only what was applied",
+     "queue": "retries wait, nothing is dropped"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "indexer"
+      ],
+      "label": "500 messages",
+      "kind": "request",
+      "info": "Indexing queue → indexer: a batch of 500 messages"
+     },
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "POST _bulk · 500 products",
+      "kind": "request",
+      "info": "Indexer → Elasticsearch: 500 writes in one request"
+     },
+     {
+      "path": [
+       "es",
+       "indexer"
+      ],
+      "label": "488 ok · 12 × 429",
+      "kind": "error",
+      "info": "Elasticsearch → indexer: 12 of the 500 were refused"
+     },
+     {
+      "path": [
+       "indexer",
+       "queue"
+      ],
+      "label": "12 to retry, 488 acked",
+      "kind": "retry",
+      "info": "Indexer → indexing queue: acknowledge 488, send 12 to the retry queue"
+     }
+    ],
+    "artefact": {
+     "title": "src/indexer.js   (fixed)",
+     "text": "const res = await es.bulk({ operations })          // 500 products\nres.items.forEach((item, i) => {\n  const { status } = Object.values(item)[0]\n  if (status < 300 || status === 409) channel.ack(msgs[i])\n  else channel.nack(msgs[i], false, false)       // to the retry queue\n})"
+    }
+   },
+   {
+    "title": "Repair from the database, and keep checking",
+    "subtitle": "The 2,113 are indexed again; reconcile runs every night",
+    "text": "To repair, the 2,113 ids from the reconcile go back on the queue. The indexer reads each current row, so changed products get their new price, and the 37 with no row are deleted from the index. The next run of the reconcile finds nothing.\n\nThe reconcile now runs every night. A pipeline that copies data will lose some of it one day, through a bug, a restart or a bad deploy, and only a comparison with the source of truth can tell.\n\n**The lesson:** lag is visible and heals by itself. A lost update is invisible and does not heal. When the drift is large, or the mapping must change, rebuild the whole index from the database: the next example.",
+    "facts": [
+     [
+      "Repaired",
+      "2,113 ids, re-queued"
+     ],
+     [
+      "Reconcile",
+      "every night, against the database"
+     ],
+     [
+      "Alert",
+      "oldest message older than 60 s"
+     ],
+     [
+      "Also alert",
+      "any dead-lettered message"
+     ]
+    ],
+    "callouts": {
+     "indexer": "re-reads 2,113 rows from the database",
+     "es": "back in step"
+    },
+    "badges": {
+     "es": "0 out of step"
+    },
+    "packets": [
+     {
+      "path": [
+       "queue",
+       "indexer"
+      ],
+      "label": "product.changed × 2,113",
+      "kind": "retry",
+      "info": "Indexing queue → indexer: the 2,113 ids, again"
+     },
+     {
+      "path": [
+       "indexer",
+       "db"
+      ],
+      "label": "SELECT … current rows",
+      "kind": "request",
+      "info": "Indexer → database: the current rows"
+     },
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "_bulk: 2,076 PUT, 37 DELETE",
+      "kind": "request",
+      "info": "Indexer → Elasticsearch: new prices, and the deleted products removed"
+     }
+    ],
+    "artefact": {
+     "title": "alerts/search-index.yml   (Prometheus rules)",
+     "text": "- alert: SearchIndexLagging\n  expr: max(search_indexer_oldest_message_age_seconds) > 60\n  for: 5m\n- alert: SearchIndexDeadLetters\n  expr: increase(search_indexer_dead_letters_total[10m]) > 0"
+    }
+   }
+  ]
+ },
+ {
+  "id": "reindex-alias-swap",
+  "title": "Rebuild the index without going dark",
+  "level": "professional",
+  "kind": "tradeoff",
+  "summary": "Searches for mugs find no Mug. Fixing that means a new analyzer and a full reindex. Compare rebuilding in place with building a second index and moving an alias, and the refresh settings for each.",
+  "overview": {
+   "text": "Shoppers who type \"mugs\" find nothing, because the `standard` analyzer does not reduce words to a stem. The `english` analyzer would, but the analyzer of an existing field cannot be changed: every product has to be indexed again.\n\nThere are two ways to do it. Rebuild the live index in place, or build a second index beside it and switch an alias. You see what each costs, how the build keeps up with live changes, and why the refresh interval is set differently while the new index is built.",
+   "facts": [
+    [
+     "Problem",
+     "\"mugs\" finds no \"Mug\""
+    ],
+    [
+     "Change",
+     "standard analyzer to english"
+    ],
+    [
+     "Products to index",
+     "2.4 million"
+    ],
+    [
+     "Switch",
+     "one atomic _aliases request"
+    ]
+   ]
+  },
+  "steps": [
+   {
+    "title": "\"mugs\" finds no Mug, and the mapping cannot change",
+    "subtitle": "The analyzer of an existing field is fixed",
+    "show": [
+     "shoppers",
+     "api",
+     "es"
+    ],
+    "focus": [
+     "shoppers",
+     "api",
+     "es"
+    ],
+    "text": "Shoppers search for \"mugs\" and get no results. The `standard` analyzer stored \"Mug\" as the term `mug`, and the query became `mugs`, a different term.\n\nThe `english` analyzer stems both to `mug`. But Elastic's documentation is plain: the `analyzer` setting cannot be updated on existing fields. Every document was analyzed when it was written, so changing the rule means writing every document again.\n\nThe shop has 2.4 million products, and the search box must keep working while they are written again.",
+    "facts": [
+     [
+      "Query term",
+      "mugs"
+     ],
+     [
+      "Stored term",
+      "mug"
+     ],
+     [
+      "Change the analyzer",
+      "not possible on an existing field"
+     ],
+     [
+      "So",
+      "index every product again"
+     ]
+    ],
+    "callouts": {
+     "es": "mugs and mug are different terms",
+     "shoppers": "\"mugs\": no results"
+    },
+    "packets": [
+     {
+      "path": [
+       "shoppers",
+       "api"
+      ],
+      "label": "GET /search?q=mugs",
+      "kind": "request",
+      "info": "Shopper → API: search for mugs"
+     },
+     {
+      "path": [
+       "api",
+       "es"
+      ],
+      "label": "match name: mugs",
+      "kind": "request",
+      "info": "API → Elasticsearch: match query for mugs"
+     },
+     {
+      "path": [
+       "es",
+       "api"
+      ],
+      "label": "0 hits",
+      "kind": "response",
+      "info": "Elasticsearch → API: no document has the term mugs"
+     },
+     {
+      "path": [
+       "api",
+       "shoppers"
+      ],
+      "label": "200 OK · no results",
+      "kind": "response",
+      "info": "API → shopper: nothing found"
+     }
+    ],
+    "artefact": {
+     "title": "PUT products-v1/_mapping   (trimmed)",
+     "text": "{\"properties\": {\"name\": {\"type\": \"text\", \"analyzer\": \"english\"}}}\n\n{\"error\": {\"type\": \"illegal_argument_exception\",\n  \"reason\": \"Mapper for [name] conflicts with existing mapper: ...\"},\n \"status\": 400}"
+    }
+   },
+   {
+    "title": "Option one: rebuild the live index in place",
+    "subtitle": "Delete it, create it again, reload it",
+    "show": [
+     "indexer",
+     "db"
+    ],
+    "focus": [
+     "indexer",
+     "es",
+     "db"
+    ],
+    "text": "The simple way: delete `products-v1`, create it again with the new mapping, and have the indexer reload every product from the database.\n\nFrom the delete until the reload finishes, search answers from a partial index: nothing at first, then only the products written so far. At the shop's loading speed that is about 15 minutes of missing results, and longer if the load fails halfway.\n\nAnd there is no way back. If the new analyzer turns out worse, for example stemming two product names into one term, the old index is already gone. The shop rejects this.",
+    "facts": [
+     [
+      "Search during the load",
+      "empty, then partial"
+     ],
+     [
+      "Load time",
+      "about 15 minutes"
+     ],
+     [
+      "If the load fails",
+      "search stays partial"
+     ],
+     [
+      "Way back",
+      "none"
+     ]
+    ],
+    "callouts": {
+     "es": "deleted: search answers from nothing",
+     "indexer": "reloads 2.4 million products"
+    },
+    "badges": {
+     "es": "loading · 0.3 m of 2.4 m"
+    },
+    "packets": [
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "DELETE products-v1",
+      "kind": "internal",
+      "info": "Indexer → Elasticsearch: delete the live index"
+     },
+     {
+      "path": [
+       "shoppers",
+       "api"
+      ],
+      "label": "GET /search?q=mug",
+      "kind": "request",
+      "info": "Shopper → API: search for mug"
+     },
+     {
+      "path": [
+       "api",
+       "es"
+      ],
+      "label": "match name: mug",
+      "kind": "request",
+      "info": "API → Elasticsearch: match query, on a half-built index"
+     },
+     {
+      "path": [
+       "es",
+       "api"
+      ],
+      "label": "212 hits (of 1,822)",
+      "kind": "error",
+      "info": "Elasticsearch → API: only the mugs loaded so far"
+     }
+    ]
+   },
+   {
+    "title": "Option two: build products-v2 beside it",
+    "subtitle": "No refresh and no replica while it loads",
+    "show": [
+     "es2"
+    ],
+    "focus": [
+     "indexer",
+     "es2"
+    ],
+    "text": "The other way leaves `products-v1` alone and creates `products-v2` with the new mapping. Searches go to the alias `products`, which still points at v1.\n\nNobody searches v2 yet, so it can be tuned for loading. Elastic's guidance for a large load is to turn refresh off (`refresh_interval: -1`) and to set `number_of_replicas` to 0, then bring both back before the index is used. No refresh means no new segment every second, and no replica means every document is written once instead of twice.\n\nThis is the refresh trade-off in its plainest form: a live index refreshes every second because people search it; an index nobody searches yet does not need to.",
+    "facts": [
+     [
+      "New index",
+      "products-v2, english analyzer"
+     ],
+     [
+      "Refresh while loading",
+      "-1: off"
+     ],
+     [
+      "Replicas while loading",
+      "0"
+     ],
+     [
+      "Alias products",
+      "still on products-v1"
+     ]
+    ],
+    "callouts": {
+     "es2": "new mapping, tuned for loading",
+     "es": "still answers every search"
+    },
+    "packets": [
+     {
+      "path": [
+       "indexer",
+       "es2"
+      ],
+      "label": "PUT products-v2",
+      "kind": "request",
+      "info": "Indexer → Elasticsearch: create products-v2 with the new mapping"
+     },
+     {
+      "path": [
+       "es2",
+       "indexer"
+      ],
+      "label": "acknowledged",
+      "kind": "response",
+      "info": "Elasticsearch → indexer: index created"
+     }
+    ],
+    "artefact": {
+     "title": "PUT products-v2",
+     "text": "{\"settings\": {\"index\": {\"refresh_interval\": \"-1\",\n                        \"number_of_replicas\": 0}},\n \"mappings\": {\"properties\": {\n   \"name\":     {\"type\": \"text\", \"analyzer\": \"english\"},\n   \"price\":    {\"type\": \"scaled_float\", \"scaling_factor\": 100},\n   \"in_stock\": {\"type\": \"boolean\"}}}}"
+    }
+   },
+   {
+    "title": "Backfill from the database, and keep up with changes",
+    "subtitle": "Two writers on one index: the version decides",
+    "focus": [
+     "db",
+     "indexer",
+     "es",
+     "es2"
+    ],
+    "text": "A backfill job reads the products table in id order, 1,000 rows at a time, and sends each batch to v2 with `_bulk`. It reads the database, not v1: the database is the source of truth, and v1 may hold the drift from the last example.\n\nPrices keep changing during the load. So for now the indexer writes every live change to **both** indexes. That makes two writers on v2, and a race: the backfill reads product 42 at version 17, a change makes it 18, the indexer writes 18, and then the backfill's batch arrives with 17.\n\nExternal versions settle it. v2 refuses 17 with `409`, and keeps 18. Whichever arrives first, the newer row wins.",
+    "facts": [
+     [
+      "Backfill reads",
+      "the database, 1,000 rows a batch"
+     ],
+     [
+      "Live changes",
+      "written to v1 and v2"
+     ],
+     [
+      "Late older copy",
+      "409, ignored"
+     ],
+     [
+      "Load time",
+      "about 7 minutes"
+     ]
+    ],
+    "callouts": {
+     "es2": "refuses version 17: it has 18",
+     "indexer": "backfill plus live changes to both"
+    },
+    "badges": {
+     "es2": "loading · 1.1 m of 2.4 m"
+    },
+    "packets": [
+     {
+      "path": [
+       "indexer",
+       "db"
+      ],
+      "label": "SELECT … id > 41000 LIMIT 1000",
+      "kind": "request",
+      "info": "Backfill → database: the next 1,000 products in id order"
+     },
+     {
+      "path": [
+       "db",
+       "indexer"
+      ],
+      "label": "1,000 rows (42 at v17)",
+      "kind": "response",
+      "info": "Database → backfill: 1,000 rows, product 42 at version 17"
+     },
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "PUT _doc/42 v18 (live)",
+      "kind": "request",
+      "info": "Indexer → products-v1: the live change, version 18"
+     },
+     {
+      "path": [
+       "indexer",
+       "es2"
+      ],
+      "label": "PUT _doc/42 v18 (live)",
+      "kind": "request",
+      "info": "Indexer → products-v2: the same live change"
+     },
+     {
+      "path": [
+       "indexer",
+       "es2"
+      ],
+      "label": "_bulk 1,000 (42 at v17)",
+      "kind": "request",
+      "info": "Backfill → products-v2: the batch read before the change"
+     },
+     {
+      "path": [
+       "es2",
+       "indexer"
+      ],
+      "label": "409 for 42: has v18",
+      "kind": "error",
+      "info": "products-v2 → backfill: version 17 refused, 18 stays"
+     }
+    ],
+    "artefact": {
+     "title": "POST products-v2/_bulk   (and part of the answer)",
+     "text": "{\"index\":{\"_id\":\"41\",\"version\":9,\"version_type\":\"external\"}}\n{\"name\":\"Espresso Cup, 90 ml\",\"price\":6.50,\"in_stock\":true}\n{\"index\":{\"_id\":\"42\",\"version\":17,\"version_type\":\"external\"}}\n{\"name\":\"Blue Ceramic Mug, 350 ml\",\"price\":11.00,\"in_stock\":true}\n\n{\"errors\": true, \"items\": [{\"index\": {\"_id\": \"41\", \"status\": 201}},\n  {\"index\": {\"_id\": \"42\", \"status\": 409, \"error\": {\"type\":\n    \"version_conflict_engine_exception\", ...}}}]}"
+    }
+   },
+   {
+    "title": "Before the switch: refresh and replicas back",
+    "subtitle": "Make v2 look like a live index, then check it",
+    "focus": [
+     "es2"
+    ],
+    "text": "With refresh off and no replica, the load took about 7 minutes. A test run with the live settings took about 15.\n\nBefore v2 serves anyone, it gets live settings back. `number_of_replicas` returns to 1, and the shop waits for the cluster to report v2 green: every shard has its copy. `refresh_interval` is reset to `null`, the default, rather than set to `\"1s\"`: only the default skips refreshes on an index nobody is searching.\n\nThen a refresh opens all 2.4 million documents to search, and two checks run: the document count matches the database, and a set of saved test queries, \"mugs\" among them, give the expected results.",
+    "facts": [
+     [
+      "Load with refresh off",
+      "about 7 minutes"
+     ],
+     [
+      "Load with live settings",
+      "about 15 minutes"
+     ],
+     [
+      "Replicas",
+      "back to 1, wait for green"
+     ],
+     [
+      "refresh_interval",
+      "null: back to the default"
+     ]
+    ],
+    "callouts": {
+     "es2": "green, refreshed, 2,400,118 documents"
+    },
+    "packets": [
+     {
+      "path": [
+       "indexer",
+       "es2"
+      ],
+      "label": "PUT products-v2/_settings",
+      "kind": "request",
+      "info": "Indexer → products-v2: replicas back to 1, refresh back to the default"
+     },
+     {
+      "path": [
+       "indexer",
+       "es2"
+      ],
+      "label": "POST products-v2/_refresh",
+      "kind": "request",
+      "info": "Indexer → products-v2: open everything to search"
+     },
+     {
+      "path": [
+       "es2",
+       "indexer"
+      ],
+      "label": "count 2,400,118",
+      "kind": "response",
+      "info": "products-v2 → indexer: the same count as the database"
+     }
+    ],
+    "artefact": {
+     "title": "Kibana Dev Tools",
+     "text": "PUT products-v2/_settings\n{\"index\": {\"number_of_replicas\": 1, \"refresh_interval\": null}}\n\nGET _cluster/health/products-v2?wait_for_status=green&timeout=5m\nPOST products-v2/_refresh\nGET products-v2/_count          # {\"count\": 2400118, ...}"
+    }
+   },
+   {
+    "title": "The alias moves in one atomic step",
+    "subtitle": "Searches see v1 or v2, never neither",
+    "focus": [
+     "indexer",
+     "api",
+     "es",
+     "es2"
+    ],
+    "text": "The switch is one request to `_aliases` with two actions: remove `products` from v1, add it to v2. Elasticsearch applies the actions of one request as a single atomic operation, so there is no moment when `products` points at no index, or at both.\n\nThe API never changes. It always searches `products`, and from the next request its searches land on v2. The indexer, which writes through the alias too, now writes to v2 only.\n\nThe first search for \"mugs\" finds 1,822 products.",
+    "facts": [
+     [
+      "Request",
+      "POST _aliases, remove + add"
+     ],
+     [
+      "Applied",
+      "atomically, in one step"
+     ],
+     [
+      "API changes",
+      "none: it searches products"
+     ],
+     [
+      "\"mugs\" now finds",
+      "1,822 products"
+     ]
+    ],
+    "callouts": {
+     "es2": "products now points here",
+     "es": "no longer searched"
+    },
+    "badges": {
+     "es2": "alias products"
+    },
+    "packets": [
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "POST _aliases",
+      "kind": "internal",
+      "info": "Rebuild job on the indexer → Elasticsearch: remove the alias from v1, add it to v2"
+     },
+     {
+      "path": [
+       "shoppers",
+       "api"
+      ],
+      "label": "GET /search?q=mugs",
+      "kind": "request",
+      "info": "Shopper → API: search for mugs"
+     },
+     {
+      "path": [
+       "api",
+       "es2"
+      ],
+      "label": "match name: mugs",
+      "kind": "request",
+      "info": "API → products-v2, through the alias products"
+     },
+     {
+      "path": [
+       "es2",
+       "api"
+      ],
+      "label": "1,822 hits",
+      "kind": "response",
+      "info": "products-v2 → API: mugs now matches every Mug"
+     },
+     {
+      "path": [
+       "api",
+       "shoppers"
+      ],
+      "label": "200 OK · 1,822 mugs",
+      "kind": "response",
+      "info": "API → shopper: the results"
+     }
+    ],
+    "artefact": {
+     "title": "POST _aliases, then GET _alias/products",
+     "text": "{\"actions\": [\n  {\"remove\": {\"index\": \"products-v1\", \"alias\": \"products\"}},\n  {\"add\":    {\"index\": \"products-v2\", \"alias\": \"products\"}}]}\n\n{\"products-v2\": {\"aliases\": {\"products\": {}}}}"
+    }
+   },
+   {
+    "title": "Keep the old index a day, then let it go",
+    "subtitle": "What the safe way costs, and what it buys",
+    "text": "v1 stays for a day. If the new analyzer misbehaves, moving the alias back takes one request. The next day `DELETE products-v1` frees its disk.\n\nThe cost is real: twice the disk and twice the indexing during the build, dual writes in the indexer, and a job that must be run and watched. In return: no empty search box, a way back, and a full rebuild that also mends any drift, like the 2,113 lost updates of the last example.\n\n**The trade-off:** refresh often where people search, rarely or never where they do not yet. And rebuild beside the live index, not on top of it. Many teams rebuild this way on a schedule, so that the procedure is routine when they need it.",
+    "facts": [
+     [
+      "Old index kept",
+      "1 day, then deleted"
+     ],
+     [
+      "Rollback",
+      "move the alias back"
+     ],
+     [
+      "Cost during the build",
+      "2 × disk, 2 × writes"
+     ],
+     [
+      "Bonus",
+      "drift from lost updates mended"
+     ]
+    ],
+    "callouts": {
+     "es": "kept a day as the way back",
+     "es2": "live: english analyzer",
+     "db": "the source both were built from"
+    },
+    "packets": [
+     {
+      "path": [
+       "indexer",
+       "es"
+      ],
+      "label": "DELETE products-v1",
+      "kind": "internal",
+      "info": "Indexer → Elasticsearch: the next day, delete the old index"
+     },
+     {
+      "path": [
+       "es",
+       "indexer"
+      ],
+      "label": "acknowledged",
+      "kind": "response",
+      "info": "Elasticsearch → indexer: products-v1 is deleted"
+     }
+    ],
+    "artefact": {
+     "title": "Kibana Dev Tools   (the next day)",
+     "text": "GET _cat/indices/products-*?v&h=index,health,docs.count,store.size\nindex       health docs.count store.size\nproducts-v1 green     2400118      3.1gb\nproducts-v2 green     2400131      3.3gb\n\nDELETE products-v1      # {\"acknowledged\": true}"
+    }
+   }
+  ]
+ }
+]

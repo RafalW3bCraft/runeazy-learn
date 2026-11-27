@@ -1,0 +1,604 @@
+[
+  {
+    "id": "upload-check",
+    "part": "api",
+    "title": "Inside the upload API: new photo or a re-send?",
+    "level": "beginner",
+    "summary": "The original is stored first; the row insert decides, through its unique index, whether this is a new photo.",
+    "boxes": [
+      {
+        "id": "req",
+        "kind": "vars",
+        "label": "This upload"
+      },
+      {
+        "id": "rows",
+        "kind": "table",
+        "label": "PostgreSQL: assets (owner 42)",
+        "cols": [
+          "id",
+          "checksum"
+        ]
+      }
+    ],
+    "code": {
+      "title": "upload.ts",
+      "lang": "ts",
+      "text": "async function upload(user, file, checksum) {\n  const path = await store.put(file)   // original, untouched\n  try {\n    const a = await db.insertAsset({ owner: user.id,\n      checksum, originalPath: path })        // unique index\n    await queue.add(\"metadata\", { id: a.id })\n    return { id: a.id, status: \"created\" }  // 201\n  } catch (err) {\n    await store.delete(path)                  // drop the copy\n    if (!isChecksumConflict(err)) throw err\n    const id = await db.assetIdByChecksum(user.id, checksum)\n    return { id, status: \"duplicate\" }        // 200\n  }\n}"
+    },
+    "steps": [
+      {
+        "title": "An upload arrives",
+        "text": "IMG_4120.HEIC arrives with SHA-1 3f9a1c... The original is written to storage before anything else.",
+        "set": {
+          "req": [
+            {
+              "id": "file",
+              "text": "file",
+              "sub": "IMG_4120.HEIC"
+            },
+            {
+              "id": "sum",
+              "text": "checksum",
+              "sub": "3f9a1c..."
+            }
+          ],
+          "rows": [
+            {
+              "id": "ra08",
+              "text": "a08",
+              "sub": "b20e77..."
+            },
+            {
+              "id": "ra09",
+              "text": "a09",
+              "sub": "9d41f0..."
+            },
+            {
+              "id": "ra10",
+              "text": "a10",
+              "sub": "61ac2e..."
+            }
+          ]
+        },
+        "hi": [
+          "sum"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "The insert succeeds",
+        "text": "No row for owner 42 has this checksum, so the insert works and a metadata job is queued.",
+        "set": {
+          "rows": [
+            {
+              "id": "ra07",
+              "text": "a07",
+              "sub": "3f9a1c..."
+            },
+            {
+              "id": "ra08",
+              "text": "a08",
+              "sub": "b20e77..."
+            },
+            {
+              "id": "ra09",
+              "text": "a09",
+              "sub": "9d41f0..."
+            },
+            {
+              "id": "ra10",
+              "text": "a10",
+              "sub": "61ac2e..."
+            }
+          ]
+        },
+        "hi": [
+          "ra07"
+        ],
+        "line": [
+          4,
+          6
+        ],
+        "flow": [
+          {
+            "from": "req",
+            "to": "rows",
+            "label": "INSERT",
+            "kind": "ask"
+          }
+        ]
+      },
+      {
+        "title": "Answer 201",
+        "text": "The phone hears \"created\" and moves on. No resizing has happened.",
+        "set": {
+          "req": [
+            {
+              "id": "file",
+              "text": "file",
+              "sub": "IMG_4120.HEIC"
+            },
+            {
+              "id": "sum",
+              "text": "checksum",
+              "sub": "3f9a1c..."
+            },
+            {
+              "id": "ans",
+              "text": "answer",
+              "sub": "201 created"
+            }
+          ]
+        },
+        "hi": [
+          "ans"
+        ],
+        "line": 7
+      },
+      {
+        "title": "A re-send",
+        "text": "Now IMG_4093.HEIC arrives with checksum 9d41f0..., which row a09 already has.",
+        "set": {
+          "req": [
+            {
+              "id": "file",
+              "text": "file",
+              "sub": "IMG_4093.HEIC"
+            },
+            {
+              "id": "sum",
+              "text": "checksum",
+              "sub": "9d41f0..."
+            }
+          ]
+        },
+        "hi": [
+          "sum",
+          "ra09"
+        ],
+        "line": [
+          4,
+          5
+        ],
+        "flow": [
+          {
+            "from": "req",
+            "to": "rows",
+            "label": "INSERT",
+            "kind": "ask"
+          }
+        ]
+      },
+      {
+        "title": "Refused, cleaned up, answered",
+        "text": "The unique index refuses the row. The API deletes the stored copy and answers \"duplicate\" with id a09.",
+        "set": {
+          "req": [
+            {
+              "id": "file",
+              "text": "file",
+              "sub": "IMG_4093.HEIC"
+            },
+            {
+              "id": "sum",
+              "text": "checksum",
+              "sub": "9d41f0..."
+            },
+            {
+              "id": "ans",
+              "text": "answer",
+              "sub": "duplicate a09"
+            }
+          ]
+        },
+        "hi": [
+          "ans"
+        ],
+        "bad": [
+          "sum"
+        ],
+        "line": [
+          8,
+          12
+        ]
+      }
+    ]
+  },
+  {
+    "id": "make-sizes",
+    "part": "worker",
+    "title": "Inside a thumbnail job: decode once, write each size",
+    "level": "associate",
+    "summary": "One job per photo reads the original once and writes every configured size by its short edge.",
+    "boxes": [
+      {
+        "id": "job",
+        "kind": "vars",
+        "label": "This job"
+      },
+      {
+        "id": "out",
+        "kind": "table",
+        "label": "Files written",
+        "cols": [
+          "size",
+          "pixels"
+        ]
+      }
+    ],
+    "code": {
+      "title": "thumbnails.ts",
+      "lang": "ts",
+      "text": "async function makeSizes(job) {\n  const a = await db.asset(job.id)\n  const img = await decode(a.originalPath)   // once\n  const paths = {}\n  for (const s of config.sizes) {            // short edge\n    const out = resize(img, { height: s.size })\n    paths[s.name] = await store.put(encode(out, s.format))\n  }\n  await db.updateAsset(a.id, paths)\n}"
+    },
+    "steps": [
+      {
+        "title": "Load the photo",
+        "text": "The job for a07 reads its row to find the original.",
+        "set": {
+          "job": [
+            {
+              "id": "id",
+              "text": "asset",
+              "sub": "a07"
+            }
+          ]
+        },
+        "hi": [
+          "id"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Decode once",
+        "text": "The HEIC is decoded into 4032 x 3024 = 12,192,768 pixels. Decoding is the expensive part, so it happens once per job, not once per size.",
+        "set": {
+          "job": [
+            {
+              "id": "id",
+              "text": "asset",
+              "sub": "a07"
+            },
+            {
+              "id": "img",
+              "text": "decoded",
+              "sub": "4032 x 3024"
+            }
+          ]
+        },
+        "hi": [
+          "img"
+        ],
+        "line": 3
+      },
+      {
+        "title": "The thumbnail",
+        "text": "Resize to a 360-pixel short edge: 480 x 360, 172,800 pixels, encoded as WebP.",
+        "set": {
+          "out": [
+            {
+              "id": "s0",
+              "text": "360p webp",
+              "sub": "172,800"
+            }
+          ]
+        },
+        "hi": [
+          "s0"
+        ],
+        "line": [
+          5,
+          7
+        ]
+      },
+      {
+        "title": "The preview",
+        "text": "Then a 1440-pixel short edge: 1920 x 1440, 2,764,800 pixels, as JPEG for the single-photo view.",
+        "set": {
+          "out": [
+            {
+              "id": "s0",
+              "text": "360p webp",
+              "sub": "172,800"
+            },
+            {
+              "id": "s1",
+              "text": "1440p jpeg",
+              "sub": "2,764,800"
+            }
+          ]
+        },
+        "hi": [
+          "s1"
+        ],
+        "line": [
+          5,
+          7
+        ]
+      },
+      {
+        "title": "Point the row at the sizes",
+        "text": "With 2 sizes written the job updates the row. Until this moment the grid shows a placeholder for this photo.",
+        "set": {
+          "job": [
+            {
+              "id": "id",
+              "text": "asset",
+              "sub": "a07"
+            },
+            {
+              "id": "done",
+              "text": "files",
+              "sub": "2"
+            }
+          ]
+        },
+        "hi": [
+          "done"
+        ],
+        "line": 9
+      }
+    ]
+  },
+  {
+    "id": "queue-waves",
+    "part": "queue",
+    "title": "Inside the queue: jobs drained three at a time",
+    "level": "associate",
+    "summary": "A worker process takes 3 thumbnail jobs at once; a backlog drains in waves.",
+    "boxes": [
+      {
+        "id": "wait",
+        "kind": "list",
+        "label": "Redis: waiting jobs",
+        "ends": [
+          "next",
+          "last"
+        ]
+      },
+      {
+        "id": "run",
+        "kind": "list",
+        "label": "Running now",
+        "ends": [
+          "first",
+          "last"
+        ]
+      },
+      {
+        "id": "stat",
+        "kind": "vars",
+        "label": "Progress"
+      }
+    ],
+    "code": {
+      "title": "worker.ts",
+      "lang": "ts",
+      "text": "const worker = new Worker(\"thumbnails\", makeSizes, {\n  concurrency: 3,             // jobs at once\n  connection: redis,\n})\nworker.on(\"failed\", (job, err) =>\n  log.warn(job.id, err.message))      // retried later"
+    },
+    "steps": [
+      {
+        "title": "Ten jobs waiting",
+        "text": "A phone backed up ten photos. Ten thumbnail jobs wait in Redis, oldest first.",
+        "set": {
+          "wait": [
+            {
+              "id": "j0",
+              "text": "a07"
+            },
+            {
+              "id": "j1",
+              "text": "a08"
+            },
+            {
+              "id": "j2",
+              "text": "a09"
+            },
+            {
+              "id": "j3",
+              "text": "a10"
+            },
+            {
+              "id": "j4",
+              "text": "a11"
+            },
+            {
+              "id": "j5",
+              "text": "a12"
+            },
+            {
+              "id": "j6",
+              "text": "a13"
+            },
+            {
+              "id": "j7",
+              "text": "a14"
+            },
+            {
+              "id": "j8",
+              "text": "a15"
+            },
+            {
+              "id": "j9",
+              "text": "a16"
+            }
+          ],
+          "stat": [
+            {
+              "id": "done",
+              "text": "done",
+              "sub": "0 of 10"
+            }
+          ]
+        },
+        "hi": [
+          "j0"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Wave 1",
+        "text": "The worker runs 3 at once, no more: decoding photos is CPU-heavy and more jobs than cores only makes each slower.",
+        "set": {
+          "wait": [
+            {
+              "id": "j3",
+              "text": "a10"
+            },
+            {
+              "id": "j4",
+              "text": "a11"
+            },
+            {
+              "id": "j5",
+              "text": "a12"
+            },
+            {
+              "id": "j6",
+              "text": "a13"
+            },
+            {
+              "id": "j7",
+              "text": "a14"
+            },
+            {
+              "id": "j8",
+              "text": "a15"
+            },
+            {
+              "id": "j9",
+              "text": "a16"
+            }
+          ],
+          "run": [
+            {
+              "id": "r0",
+              "text": "a07"
+            },
+            {
+              "id": "r1",
+              "text": "a08"
+            },
+            {
+              "id": "r2",
+              "text": "a09"
+            }
+          ],
+          "stat": [
+            {
+              "id": "done",
+              "text": "done",
+              "sub": "0 of 10"
+            }
+          ]
+        },
+        "hi": [
+          "r0",
+          "r1",
+          "r2"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Waves 2 and 3",
+        "text": "As jobs finish, the next ones start. After three waves nine are done.",
+        "set": {
+          "wait": [
+            {
+              "id": "j9",
+              "text": "a16"
+            }
+          ],
+          "run": [
+            {
+              "id": "r6",
+              "text": "a13"
+            },
+            {
+              "id": "r7",
+              "text": "a14"
+            },
+            {
+              "id": "r8",
+              "text": "a15"
+            }
+          ],
+          "stat": [
+            {
+              "id": "done",
+              "text": "done",
+              "sub": "6 of 10"
+            }
+          ]
+        },
+        "hi": [
+          "r6"
+        ],
+        "line": 2
+      },
+      {
+        "title": "A job fails",
+        "text": "a14 has a corrupt file and throws. The failure is logged and the job is retried later; the other jobs carry on.",
+        "set": {
+          "run": [
+            {
+              "id": "r6",
+              "text": "a13"
+            },
+            {
+              "id": "r7",
+              "text": "a14"
+            },
+            {
+              "id": "r8",
+              "text": "a15"
+            }
+          ]
+        },
+        "bad": [
+          "r7"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "Wave 4",
+        "text": "The last job runs alone. Ten jobs at 3 at a time took ceil(10 / 3) = 4 waves.",
+        "set": {
+          "wait": [],
+          "run": [
+            {
+              "id": "r9",
+              "text": "a16"
+            }
+          ],
+          "stat": [
+            {
+              "id": "done",
+              "text": "done",
+              "sub": "9 of 10"
+            },
+            {
+              "id": "w",
+              "text": "waves",
+              "sub": "4"
+            }
+          ]
+        },
+        "hi": [
+          "w"
+        ],
+        "line": 2
+      }
+    ]
+  }
+]

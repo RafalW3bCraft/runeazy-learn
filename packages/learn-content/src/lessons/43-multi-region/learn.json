@@ -1,0 +1,234 @@
+[
+  {
+    "idea": "Overview",
+    "steps": [
+      {
+        "title": "One region is too far for half the customers",
+        "subtitle": "Berlin to Virginia and back takes about 100 ms, whatever the servers do.",
+        "focus": ["custEu", "appUs", "dbUs"],
+        "callouts": { "custEu": "every click crosses the Atlantic and back" },
+        "packets": [
+          { "path": ["custEu", "appUs"], "label": "GET /cart", "kind": "request", "info": "A customer in Berlin opens her cart. The only region is Virginia." },
+          { "path": ["appUs", "custEu"], "label": "200 OK (101 ms)", "kind": "response", "info": "The answer arrives one Atlantic round trip later." }
+        ]
+      },
+      {
+        "title": "Two regions, each with a full copy",
+        "subtitle": "Berlin is served from Frankfurt, and every write is copied across.",
+        "callouts": { "dbEu": "a moment behind Virginia" },
+        "packets": [
+          { "path": ["custEu", "appEu"], "label": "GET /cart", "kind": "request", "info": "Now the same customer reaches Frankfurt, about 15 ms away." },
+          { "path": ["appEu", "dbEu", "appEu", "custEu"], "label": "200 OK, read locally", "kind": "response", "info": "Frankfurt has its own copy of the data. Nothing crosses the ocean." },
+          { "path": ["custUs", "appUs", "dbUs"], "label": "POST /v1/orders", "kind": "request", "info": "An order from New York is written in Virginia." },
+          { "path": ["dbUs", "dbEu"], "label": "order 7720 (copy)", "kind": "internal", "info": "Virginia sends the order to Frankfurt too. It lands a moment later." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Routing to the nearest region",
+    "steps": [
+      {
+        "title": "DNS answers with the nearest region",
+        "subtitle": "One name, two addresses: each customer gets the closer one.",
+        "show": ["dns"],
+        "focus": ["custUs", "custEu", "dns"],
+        "callouts": { "dns": "latency-based routing" },
+        "packets": [
+          { "path": ["custEu", "dns"], "label": "A shop.example.com?", "kind": "request", "info": "A customer in Berlin asks for the shop's address." },
+          { "path": ["dns", "custEu"], "label": "203.0.113.20", "kind": "response", "info": "Frankfurt: the lowest latency from Berlin." },
+          { "path": ["custUs", "dns"], "label": "A shop.example.com?", "kind": "request", "info": "A customer in New York asks for the same name." },
+          { "path": ["dns", "custUs"], "label": "203.0.113.10", "kind": "response", "info": "Virginia: the lowest latency from New York." }
+        ]
+      },
+      {
+        "title": "A region that fails its checks is left out",
+        "subtitle": "US customers get Frankfurt's address once their old answer expires.",
+        "down": ["appUs", "dbUs"],
+        "callouts": { "dns": "Virginia unhealthy: answers Frankfurt", "custUs": "anycast would not wait for DNS to expire" },
+        "packets": [
+          { "path": ["custUs", "appUs"], "label": "POST /v1/orders", "kind": "error", "drop": true, "info": "Virginia is dark. The old address still points there, so the order fails." },
+          { "path": ["custUs", "dns"], "label": "A shop.example.com?", "kind": "request", "info": "The cached answer expires, so the customer asks again." },
+          { "path": ["dns", "custUs"], "label": "203.0.113.20", "kind": "response", "info": "DNS now gives out Frankfurt only, the one healthy region." },
+          { "path": ["custUs", "appEu"], "label": "POST /v1/orders", "kind": "request", "info": "The order crosses the Atlantic to Frankfurt." },
+          { "path": ["appEu", "custUs"], "label": "201 Created (128 ms)", "kind": "response", "info": "It is confirmed, more slowly than before." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Active-passive",
+    "steps": [
+      {
+        "title": "Virginia takes every write",
+        "subtitle": "Frankfurt keeps an asynchronous copy, here about 4 seconds behind.",
+        "badges": { "appUs": "active", "appEu": "passive: standing by", "dbUs": "≈ 600 orders not copied" },
+        "packets": [
+          { "path": ["custUs", "appUs", "dbUs"], "label": "POST /v1/orders", "kind": "request", "info": "An order from the US is written in Virginia." },
+          { "path": ["custEu", "appUs", "dbUs"], "label": "POST /v1/orders", "kind": "request", "info": "An order from Europe is also written in Virginia, the one active region." },
+          { "path": ["appUs", "custUs"], "label": "201 Created (31 ms)", "kind": "response", "info": "Orders are confirmed without waiting for Frankfurt." },
+          { "path": ["dbUs", "dbEu"], "label": "copies, 4 s behind", "kind": "internal", "info": "The copies follow, about 4 seconds behind during a busy sale." }
+        ]
+      },
+      {
+        "title": "Virginia fails: what is lost, and how long",
+        "subtitle": "RPO is the writes never copied. RTO is the time to move the traffic.",
+        "down": ["appUs", "dbUs"],
+        "cut": [["dbUs", "dbEu"]],
+        "badges": { "dbEu": "≈ 600 orders missing", "appEu": "now active" },
+        "callouts": { "dbEu": "RPO: the last 4 s of orders", "custUs": "RTO: about 2.5 minutes with no shop" },
+        "packets": [
+          { "path": ["dbUs", "dbEu"], "label": "orders 88411 to 89010", "kind": "internal", "drop": true, "info": "The last copies never leave the dark region: about 600 confirmed orders." },
+          { "path": ["custUs", "appUs"], "label": "POST /v1/orders", "kind": "error", "drop": true, "info": "Orders fail until health checks fail and DNS answers expire." },
+          { "path": ["custUs", "appEu"], "label": "POST /v1/orders", "kind": "request", "info": "About 2.5 minutes later, US customers reach Frankfurt." },
+          { "path": ["appEu", "dbEu", "appEu", "custUs"], "label": "201 Created (128 ms)", "kind": "response", "info": "Frankfurt has taken over the writes." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Active-active",
+    "steps": [
+      {
+        "title": "Both regions take writes, at local speed",
+        "subtitle": "Each customer is answered by the nearest region in about 30 ms.",
+        "badges": { "appUs": "active", "appEu": "active" },
+        "packets": [
+          { "path": ["custEu", "appEu"], "label": "POST /v1/orders", "kind": "request", "info": "A customer in Berlin orders in Frankfurt." },
+          { "path": ["appEu", "dbEu"], "label": "INSERT order 7713", "kind": "request", "info": "The order is written in Frankfurt." },
+          { "path": ["appEu", "custEu"], "label": "201 Created (28 ms)", "kind": "response", "info": "Confirmed in 28 ms. Nobody waited for Virginia." },
+          { "path": ["custUs", "appUs"], "label": "POST /v1/orders", "kind": "request", "info": "A customer in New York orders in Virginia." },
+          { "path": ["appUs", "dbUs"], "label": "INSERT order 7720", "kind": "request", "info": "That order is written in Virginia." },
+          { "path": ["appUs", "custUs"], "label": "201 Created (31 ms)", "kind": "response", "info": "Confirmed in 31 ms. Nobody waited for Frankfurt." }
+        ]
+      },
+      {
+        "title": "Copies cross in both directions, later",
+        "subtitle": "The RPO is still however far behind the copies are.",
+        "focus": ["dbUs", "dbEu"],
+        "callouts": { "dbUs": "a moment behind Frankfurt", "dbEu": "a moment behind Virginia" },
+        "packets": [
+          { "path": ["dbEu", "dbUs"], "label": "order 7713 (copy)", "kind": "internal", "info": "Frankfurt's order reaches Virginia after the customer has her answer." },
+          { "path": ["dbUs", "dbEu"], "label": "order 7720 (copy)", "kind": "internal", "info": "Virginia's order reaches Frankfurt the same way." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Conflicts and last writer wins",
+    "steps": [
+      {
+        "title": "Ana and Ben spend the same 100.00",
+        "subtitle": "0.4 seconds apart, each region checks only its own copy.",
+        "badges": { "dbEu": "credit 40.00", "dbUs": "credit 30.00" },
+        "packets": [
+          { "path": ["custEu", "appEu"], "label": "buy lamp, 60.00", "kind": "request", "info": "Ana in Berlin buys a 60.00 lamp with the store credit of account 318." },
+          { "path": ["appEu", "dbEu"], "label": "UPDATE credit = 40.00", "kind": "request", "info": "Frankfurt reads 100.00 and writes 40.00." },
+          { "path": ["custUs", "appUs"], "label": "buy jacket, 70.00", "kind": "request", "info": "Ben in New York buys a 70.00 jacket with the same credit." },
+          { "path": ["appUs", "dbUs"], "label": "UPDATE credit = 30.00", "kind": "request", "info": "Virginia also reads 100.00, and writes 30.00." },
+          { "path": ["appEu", "custEu"], "label": "201 Created", "kind": "response", "info": "Ana's purchase is confirmed." },
+          { "path": ["appUs", "custUs"], "label": "201 Created", "kind": "response", "info": "Ben's purchase is confirmed too." }
+        ]
+      },
+      {
+        "title": "The copies cross, and the later write wins",
+        "subtitle": "No error anywhere, and 130.00 spent from 100.00.",
+        "focus": ["dbUs", "dbEu"],
+        "badges": { "dbEu": "credit 30.00", "dbUs": "credit 30.00" },
+        "callouts": { "dbEu": "replaces 40.00 with the later 30.00", "dbUs": "keeps 30.00: Ana's 40.00 is older" },
+        "packets": [
+          { "path": ["dbEu", "dbUs"], "label": "40.00 @ 18:40:12.10", "kind": "internal", "drop": true, "info": "Ana's write is older than Virginia's own, so Virginia drops it." },
+          { "path": ["dbUs", "dbEu"], "label": "30.00 @ 18:40:12.50", "kind": "internal", "info": "Ben's write is newer, so it replaces Ana's in Frankfurt." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Writes that cannot conflict",
+    "steps": [
+      {
+        "title": "Each spend is its own new row",
+        "subtitle": "An insert under a unique key changes nothing that already exists.",
+        "callouts": { "dbEu": "a new row, not a new balance", "dbUs": "a new row, not a new balance" },
+        "packets": [
+          { "path": ["custEu", "appEu"], "label": "buy lamp, 60.00", "kind": "request", "info": "Ana buys the same lamp." },
+          { "path": ["appEu", "dbEu"], "label": "INSERT spend 60.00", "kind": "request", "info": "Frankfurt adds a row for her spend." },
+          { "path": ["custUs", "appUs"], "label": "buy jacket, 70.00", "kind": "request", "info": "Ben buys the same jacket, 0.4 seconds later." },
+          { "path": ["appUs", "dbUs"], "label": "INSERT spend 70.00", "kind": "request", "info": "Virginia adds a row for his spend." }
+        ]
+      },
+      {
+        "title": "The copies cross, and both rows stay",
+        "subtitle": "Neither write is lost. The overspend still happens, but it shows.",
+        "focus": ["dbUs", "dbEu"],
+        "badges": { "dbEu": "balance −30.00", "dbUs": "balance −30.00" },
+        "callouts": { "dbEu": "both spends kept", "dbUs": "both spends kept" },
+        "packets": [
+          { "path": ["dbEu", "dbUs"], "label": "spend 60.00 (copy)", "kind": "internal", "info": "Ana's row reaches Virginia. It collides with nothing." },
+          { "path": ["dbUs", "dbEu"], "label": "spend 70.00 (copy)", "kind": "internal", "info": "Ben's row reaches Frankfurt. It collides with nothing." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Home region",
+    "steps": [
+      {
+        "title": "Ben's spend is forwarded to Frankfurt",
+        "subtitle": "Account 318 is homed there, and only its home region may change it.",
+        "badges": { "dbEu": "credit 40.00", "appEu": "home of account 318" },
+        "callouts": { "appUs": "not homed here: forward to Frankfurt" },
+        "packets": [
+          { "path": ["custUs", "appUs"], "label": "buy jacket, 70.00", "kind": "request", "info": "Ben in New York buys a 70.00 jacket with the credit of account 318." },
+          { "path": ["appUs", "appEu"], "label": "forward: spend 70.00", "kind": "request", "info": "Virginia does not write it. It sends the request across the ocean." },
+          { "path": ["appEu", "dbEu"], "label": "UPDATE … IF credit = 100.00", "kind": "request", "info": "Frankfurt writes only if the credit is still 100.00." },
+          { "path": ["dbEu", "appEu"], "label": "[applied] False", "kind": "response", "info": "It is not: Ana already spent 60.00 here, and the credit is 40.00." },
+          { "path": ["appEu", "appUs", "custUs"], "label": "409 not enough credit", "kind": "error", "info": "Ben is refused. One region saw both spends, so there is no conflict." }
+        ]
+      },
+      {
+        "title": "The price: distance, and a wait on failure",
+        "subtitle": "With Frankfurt down, account 318 cannot change until it is re-homed.",
+        "down": ["appEu", "dbEu"],
+        "focus": ["custUs", "appUs", "appEu"],
+        "callouts": { "custUs": "on a good day: about 120 ms, not 30", "appUs": "may not write account 318 itself" },
+        "packets": [
+          { "path": ["custUs", "appUs"], "label": "buy jacket, 70.00", "kind": "request", "info": "Ben tries again while the Frankfurt region is down." },
+          { "path": ["appUs", "appEu"], "label": "forward: spend 70.00", "kind": "error", "drop": true, "info": "The forward gets no answer from the home region." },
+          { "path": ["appUs", "custUs"], "label": "account unavailable", "kind": "error", "info": "Virginia is healthy, but this account has to wait." }
+        ]
+      }
+    ]
+  },
+  {
+    "idea": "Synchronous across regions",
+    "steps": [
+      {
+        "title": "The write waits for the other region",
+        "subtitle": "The RPO is zero, and every write pays about 90 ms of ocean.",
+        "badges": { "dbUs": "order 7714 stored", "dbEu": "order 7714 stored" },
+        "callouts": { "appEu": "EACH_QUORUM: wait for both regions" },
+        "packets": [
+          { "path": ["custEu", "appEu"], "label": "POST /v1/orders", "kind": "request", "info": "A customer in Berlin places order 7714." },
+          { "path": ["appEu", "dbEu"], "label": "INSERT, EACH_QUORUM", "kind": "request", "info": "The app asks for a majority of replicas in every region." },
+          { "path": ["dbEu", "dbUs"], "label": "order 7714", "kind": "internal", "info": "The write crosses to Virginia, and this time the app waits for it." },
+          { "path": ["dbUs", "dbEu"], "label": "2 of 3 stored", "kind": "response", "info": "Two Virginia replicas have stored the order." },
+          { "path": ["dbEu", "appEu"], "label": "ok (93 ms)", "kind": "response", "info": "Both regions have it, 93 ms after the INSERT." },
+          { "path": ["appEu", "custEu"], "label": "201 Created (≈120 ms)", "kind": "response", "info": "The customer waits about 120 ms, not 28." }
+        ]
+      },
+      {
+        "title": "With one region down, no write completes",
+        "subtitle": "Two regions cannot agree when one is gone. Three can: two still agree.",
+        "down": ["dbUs"],
+        "callouts": { "dbEu": "healthy, but may not confirm alone" },
+        "packets": [
+          { "path": ["custEu", "appEu"], "label": "POST /v1/orders", "kind": "request", "info": "A customer in Berlin orders while Virginia's database is down." },
+          { "path": ["appEu", "dbEu"], "label": "INSERT, EACH_QUORUM", "kind": "request", "info": "The write still needs both regions." },
+          { "path": ["dbEu", "dbUs"], "label": "order 7715", "kind": "error", "drop": true, "info": "Virginia cannot be reached, so the write cannot complete." },
+          { "path": ["dbEu", "appEu", "custEu"], "label": "write failed", "kind": "error", "info": "The order fails in Frankfurt, although Frankfurt is healthy." }
+        ]
+      }
+    ]
+  }
+]

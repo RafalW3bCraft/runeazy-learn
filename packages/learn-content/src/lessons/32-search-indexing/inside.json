@@ -1,0 +1,1642 @@
+[
+  {
+    "id": "indexer-loop",
+    "part": "indexer",
+    "title": "The indexer: copy the current row, safely",
+    "summary": "The worker that takes a message naming a product, reads its row and writes it into Elasticsearch, and decides when a message is really done.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "RabbitMQ queue search-index",
+        "ends": [
+          "next",
+          "last"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables in the handler"
+      },
+      {
+        "id": "db",
+        "kind": "table",
+        "label": "PostgreSQL: products",
+        "cols": [
+          "id",
+          "row"
+        ]
+      },
+      {
+        "id": "es",
+        "kind": "table",
+        "label": "Elasticsearch: products",
+        "cols": [
+          "_id",
+          "document"
+        ]
+      }
+    ],
+    "code": {
+      "title": "indexer.ts",
+      "lang": "ts",
+      "text": "channel.consume('search-index', async (msg) => {\n  const { product_id: id } = JSON.parse(msg.content.toString())\n  const row = await db.oneOrNone(\n    'SELECT * FROM products WHERE id = $1', [id])\n  try {\n    if (row) {\n      await es.index({\n        index: 'products', id: String(id),\n        document: { name: row.name, price: row.price },\n        version: row.version, version_type: 'external',\n      })\n    } else {\n      await es.delete({ index: 'products', id: String(id) })\n    }\n    channel.ack(msg)                   // applied: done\n  } catch (err) {\n    const status = err.meta?.statusCode\n    if (status === 409 || status === 404) {\n      channel.ack(msg)          // newer copy there, or gone\n    } else {\n      channel.nack(msg, false, false) // 429, 5xx: retry\n    }\n  }\n})"
+    },
+    "real": {
+      "label": "Elasticsearch docs: the index API, versioning",
+      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-index",
+      "text": "With version_type external, Elasticsearch indexes a document only if the given version is strictly higher than the version it holds. An older or equal one is refused as a version conflict."
+    },
+    "steps": [
+      {
+        "title": "Three messages wait",
+        "text": "The queue holds three messages. Each names a product and nothing else. Search still shows the mug at 14.00, and product 7311 is gone from the database but not from the index.",
+        "set": {
+          "queue": [
+            {
+              "id": "m1",
+              "text": "{\"product_id\": 42}",
+              "sub": "delivered 12:00:03.214"
+            },
+            {
+              "id": "m2",
+              "text": "{\"product_id\": 7311}",
+              "sub": "product deleted"
+            },
+            {
+              "id": "m3",
+              "text": "{\"product_id\": 42}",
+              "sub": "delivered again"
+            }
+          ],
+          "vars": [],
+          "db": [
+            {
+              "id": "d13",
+              "text": "13",
+              "sub": "Blue Teapot, 22.00, v4"
+            },
+            {
+              "id": "d42",
+              "text": "42",
+              "sub": "Blue Ceramic Mug, 11.00, v17"
+            }
+          ],
+          "es": [
+            {
+              "id": "e13",
+              "text": "13",
+              "sub": "24.00, _version 3"
+            },
+            {
+              "id": "e42",
+              "text": "42",
+              "sub": "14.00, _version 16"
+            },
+            {
+              "id": "e7311",
+              "text": "7311",
+              "sub": "9.00, _version 5"
+            }
+          ]
+        },
+        "bad": [
+          "e42",
+          "e7311"
+        ],
+        "line": 1
+      },
+      {
+        "title": "Read the id from the message",
+        "text": "RabbitMQ delivers the first message. The handler takes the id out of it: 42. The message does not say what changed, so it cannot be out of date.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "42"
+            }
+          ]
+        },
+        "hi": [
+          "m1",
+          "v-id"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Read the row as it is now",
+        "text": "The indexer asks PostgreSQL for row 42. It gets the current price, 11.00, and the row version, 17. Whatever happened before, this is the truth.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "42"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "11.00, version 17"
+            }
+          ]
+        },
+        "hi": [
+          "d42",
+          "v-row"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Write it with the row version",
+        "text": "It writes the whole document with `version: 17` and `version_type: external`. 17 is higher than the 16 that Elasticsearch holds, so the write is accepted.",
+        "set": {
+          "es": [
+            {
+              "id": "e13",
+              "text": "13",
+              "sub": "24.00, _version 3"
+            },
+            {
+              "id": "e42",
+              "text": "42",
+              "sub": "11.00, _version 17"
+            },
+            {
+              "id": "e7311",
+              "text": "7311",
+              "sub": "9.00, _version 5"
+            }
+          ]
+        },
+        "hi": [
+          "e42"
+        ],
+        "line": [
+          7,
+          10
+        ]
+      },
+      {
+        "title": "Only now, acknowledge",
+        "text": "The write worked, so the handler acks the message and RabbitMQ forgets it. Had the worker crashed before this line, the message would come back.",
+        "set": {
+          "queue": [
+            {
+              "id": "m2",
+              "text": "{\"product_id\": 7311}",
+              "sub": "product deleted"
+            },
+            {
+              "id": "m3",
+              "text": "{\"product_id\": 42}",
+              "sub": "delivered again"
+            }
+          ]
+        },
+        "line": 15
+      },
+      {
+        "title": "No row: delete the document",
+        "text": "Message 7311 arrives. The row is gone, so `row` is null and the handler deletes the document. Shoppers stop finding a product they cannot buy.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "7311"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "null"
+            }
+          ],
+          "es": [
+            {
+              "id": "e13",
+              "text": "13",
+              "sub": "24.00, _version 3"
+            },
+            {
+              "id": "e42",
+              "text": "42",
+              "sub": "11.00, _version 17"
+            }
+          ],
+          "queue": [
+            {
+              "id": "m3",
+              "text": "{\"product_id\": 42}",
+              "sub": "delivered again"
+            }
+          ]
+        },
+        "hi": [
+          "m2",
+          "v-row"
+        ],
+        "line": [
+          12,
+          13
+        ]
+      },
+      {
+        "title": "A repeat is refused, and that is fine",
+        "text": "Message 42 comes again, a redelivery. The row is still version 17, and Elasticsearch already holds 17, so it answers `409`. A copy as new is already there, so the handler acks.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "42"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "11.00, version 17"
+            },
+            {
+              "id": "v-st",
+              "text": "status",
+              "sub": "409"
+            }
+          ],
+          "queue": []
+        },
+        "hi": [
+          "m3",
+          "e42"
+        ],
+        "line": [
+          18,
+          19
+        ]
+      },
+      {
+        "title": "A 429 is not done: retry later",
+        "text": "During a sale Elasticsearch answers product 13 with `429 Too Many Requests`. The handler nacks it without requeue, and the queue's dead-letter exchange routes it to a retry queue. It is never acked, so the change is not lost.",
+        "set": {
+          "queue": [
+            {
+              "id": "m4",
+              "text": "{\"product_id\": 13}",
+              "sub": "price change"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-id",
+              "text": "id",
+              "sub": "13"
+            },
+            {
+              "id": "v-row",
+              "text": "row",
+              "sub": "22.00, version 4"
+            },
+            {
+              "id": "v-st",
+              "text": "status",
+              "sub": "429"
+            }
+          ]
+        },
+        "bad": [
+          "m4",
+          "e13"
+        ],
+        "line": 21
+      }
+    ]
+  },
+  {
+    "id": "build-inverted-index",
+    "part": "es",
+    "title": "Build it: an inverted index",
+    "summary": "The structure inside every search engine: an analyzer that turns text into terms, and a map from each term to the ids of the documents that hold it.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "docs",
+        "kind": "table",
+        "label": "Documents",
+        "cols": [
+          "id",
+          "name"
+        ]
+      },
+      {
+        "id": "post",
+        "kind": "table",
+        "label": "Inverted index: term to doc ids",
+        "cols": [
+          "term",
+          "doc ids"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "Variables"
+      },
+      {
+        "id": "hits",
+        "kind": "list",
+        "label": "Hits"
+      }
+    ],
+    "code": {
+      "title": "inverted-index.ts",
+      "lang": "ts",
+      "text": "function analyze(text: string): string[] {\n  return text.toLowerCase().split(/[^a-z0-9]+/)\n    .filter((t) => t.length > 0)\n}\n\nconst postings = new Map<string, Set<number>>() // term -> ids\n\nfunction addDoc(id: number, name: string) {\n  for (const term of analyze(name)) {\n    if (!postings.has(term)) postings.set(term, new Set())\n    postings.get(term)!.add(id)\n  }\n}\n\nfunction removeDoc(id: number, name: string) {\n  for (const term of analyze(name)) {\n    postings.get(term)?.delete(id)\n  }\n}\n\nfunction search(query: string): number[] {\n  const lists = analyze(query)\n    .map((t) => postings.get(t) ?? new Set<number>())\n  lists.sort((a, b) => a.size - b.size)   // rarest first\n  let hits = [...(lists[0] ?? [])]\n  for (const list of lists.slice(1)) {\n    hits = hits.filter((id) => list.has(id)) // AND\n  }\n  return hits\n}"
+    },
+    "steps": [
+      {
+        "title": "Text becomes terms",
+        "text": "The analyzer lowercases the name and splits it on anything that is not a letter or a digit. \"Blue Ceramic Mug\" becomes three terms: `blue`, `ceramic`, `mug`.",
+        "set": {
+          "docs": [
+            {
+              "id": "n42",
+              "text": "42",
+              "sub": "Blue Ceramic Mug"
+            }
+          ],
+          "post": [],
+          "vars": [
+            {
+              "id": "v-terms",
+              "text": "terms",
+              "sub": "blue, ceramic, mug"
+            }
+          ],
+          "hits": []
+        },
+        "hi": [
+          "n42",
+          "v-terms"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "Each term points at the doc",
+        "text": "`addDoc(42)` adds 42 to the set of every term it holds. A term seen for the first time gets a new, empty set.",
+        "set": {
+          "post": [
+            {
+              "id": "t-blue",
+              "text": "blue",
+              "sub": "42"
+            },
+            {
+              "id": "t-ceramic",
+              "text": "ceramic",
+              "sub": "42"
+            },
+            {
+              "id": "t-mug",
+              "text": "mug",
+              "sub": "42"
+            }
+          ]
+        },
+        "hi": [
+          "t-blue",
+          "t-ceramic",
+          "t-mug"
+        ],
+        "line": [
+          10,
+          11
+        ]
+      },
+      {
+        "title": "Four more products",
+        "text": "Products 7, 13, 88 and 5 go in the same way. The index now has one row per distinct word, not per product. A real one keeps the terms sorted, as here.",
+        "set": {
+          "docs": [
+            {
+              "id": "n42",
+              "text": "42",
+              "sub": "Blue Ceramic Mug"
+            },
+            {
+              "id": "n7",
+              "text": "7",
+              "sub": "Travel Mug"
+            },
+            {
+              "id": "n13",
+              "text": "13",
+              "sub": "Blue Teapot"
+            },
+            {
+              "id": "n88",
+              "text": "88",
+              "sub": "Mug, blue"
+            },
+            {
+              "id": "n5",
+              "text": "5",
+              "sub": "Blue Bowl"
+            }
+          ],
+          "post": [
+            {
+              "id": "t-blue",
+              "text": "blue",
+              "sub": "5, 13, 42, 88"
+            },
+            {
+              "id": "t-bowl",
+              "text": "bowl",
+              "sub": "5"
+            },
+            {
+              "id": "t-ceramic",
+              "text": "ceramic",
+              "sub": "42"
+            },
+            {
+              "id": "t-mug",
+              "text": "mug",
+              "sub": "7, 42, 88"
+            },
+            {
+              "id": "t-teapot",
+              "text": "teapot",
+              "sub": "13"
+            },
+            {
+              "id": "t-travel",
+              "text": "travel",
+              "sub": "7"
+            }
+          ],
+          "vars": []
+        },
+        "line": 8
+      },
+      {
+        "title": "A search is analyzed the same way",
+        "text": "A shopper types \"Blue MUG\". The query goes through the same analyzer, so it becomes `blue` and `mug`, and meets the terms written at index time.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-q",
+              "text": "query",
+              "sub": "Blue MUG"
+            },
+            {
+              "id": "v-terms",
+              "text": "terms",
+              "sub": "blue, mug"
+            }
+          ]
+        },
+        "hi": [
+          "v-terms"
+        ],
+        "line": [
+          22,
+          23
+        ]
+      },
+      {
+        "title": "Start from the rarest term",
+        "text": "The lists are sorted by size. `mug` has 3 ids and `blue` has 4, so the search starts from `mug`. The fewer ids to start with, the less work.",
+        "set": {
+          "hits": [
+            {
+              "id": "h7",
+              "text": "7"
+            },
+            {
+              "id": "h42",
+              "text": "42"
+            },
+            {
+              "id": "h88",
+              "text": "88"
+            }
+          ]
+        },
+        "hi": [
+          "t-mug"
+        ],
+        "line": [
+          24,
+          25
+        ]
+      },
+      {
+        "title": "Keep the ids in every list",
+        "text": "Each hit must also be in `blue`. 7 is not, so it goes. 42 and 88 stay. \"Mug, blue\" is found too: word order does not matter.",
+        "set": {
+          "hits": [
+            {
+              "id": "h42",
+              "text": "42"
+            },
+            {
+              "id": "h88",
+              "text": "88"
+            }
+          ]
+        },
+        "hi": [
+          "t-blue",
+          "n88"
+        ],
+        "bad": [
+          "h7"
+        ],
+        "line": [
+          26,
+          27
+        ]
+      },
+      {
+        "title": "\"mugs\" finds nothing",
+        "text": "Now a search for \"mugs\". The analyzer makes `mugs`, and no product holds that term. It only lowercases: a stemming analyzer would turn it into `mug`.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-q",
+              "text": "query",
+              "sub": "mugs"
+            },
+            {
+              "id": "v-terms",
+              "text": "terms",
+              "sub": "mugs"
+            }
+          ],
+          "hits": []
+        },
+        "bad": [
+          "v-terms"
+        ],
+        "line": 23
+      },
+      {
+        "title": "Removing needs the old text",
+        "text": "Product 13 is deleted. To take it out, `removeDoc` must know its old terms, `blue` and `teapot`. That is one reason real engines mark a doc deleted instead.",
+        "set": {
+          "post": [
+            {
+              "id": "t-blue",
+              "text": "blue",
+              "sub": "5, 42, 88"
+            },
+            {
+              "id": "t-bowl",
+              "text": "bowl",
+              "sub": "5"
+            },
+            {
+              "id": "t-ceramic",
+              "text": "ceramic",
+              "sub": "42"
+            },
+            {
+              "id": "t-mug",
+              "text": "mug",
+              "sub": "7, 42, 88"
+            },
+            {
+              "id": "t-teapot",
+              "text": "teapot",
+              "sub": "(empty)"
+            },
+            {
+              "id": "t-travel",
+              "text": "travel",
+              "sub": "7"
+            }
+          ],
+          "docs": [
+            {
+              "id": "n42",
+              "text": "42",
+              "sub": "Blue Ceramic Mug"
+            },
+            {
+              "id": "n7",
+              "text": "7",
+              "sub": "Travel Mug"
+            },
+            {
+              "id": "n88",
+              "text": "88",
+              "sub": "Mug, blue"
+            },
+            {
+              "id": "n5",
+              "text": "5",
+              "sub": "Blue Bowl"
+            }
+          ]
+        },
+        "hi": [
+          "t-blue",
+          "t-teapot"
+        ],
+        "bad": [
+          "n13"
+        ],
+        "line": [
+          15,
+          17
+        ]
+      }
+    ]
+  },
+  {
+    "id": "rebuild-behind-alias",
+    "part": "es2",
+    "title": "Build it: a new index behind an alias",
+    "summary": "The job that fills products-v2 from the database while prices keep changing, and the one request that moves every search over to it.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "db",
+        "kind": "table",
+        "label": "PostgreSQL: products, the truth",
+        "cols": [
+          "id",
+          "row"
+        ]
+      },
+      {
+        "id": "v1",
+        "kind": "table",
+        "label": "products-v1 (standard analyzer)",
+        "cols": [
+          "id",
+          "doc"
+        ]
+      },
+      {
+        "id": "v2",
+        "kind": "table",
+        "label": "products-v2 (english analyzer)",
+        "cols": [
+          "id",
+          "doc"
+        ]
+      },
+      {
+        "id": "job",
+        "kind": "vars",
+        "label": "Alias, and the rebuild job"
+      }
+    ],
+    "code": {
+      "title": "rebuild.ts",
+      "lang": "ts",
+      "text": "const BATCH = 2                    // 1,000 in a real job\n\nasync function rebuild() {\n  await http.put('/products-v2', englishMapping)\n  await indexer.setTargets(['products-v1', 'products-v2'])\n\n  let lastId = 0\n  while (true) {\n    const rows = await db.query(\n      `SELECT * FROM products WHERE id > $1\n        ORDER BY id LIMIT $2`, [lastId, BATCH])\n    if (rows.length === 0) break\n    for (const row of rows) await copy('products-v2', row)\n    lastId = rows[rows.length - 1].id\n  }\n\n  await http.post('/_aliases', { actions: [\n    { remove: { index: 'products-v1', alias: 'products' } },\n    { add: { index: 'products-v2', alias: 'products' } },\n  ] })\n  await indexer.setTargets(['products-v2'])\n}\n\nasync function copy(index: string, row: Product) {\n  const res = await http.put(\n    `/${index}/_doc/${row.id}` +\n    `?version=${row.version}&version_type=external`,\n    { name: row.name, price: row.price })\n  if (res.status === 409) return   // a newer copy is there\n  if (!res.ok) throw new Error(`copy failed: ${res.status}`)\n}"
+    },
+    "real": {
+      "label": "Elasticsearch docs: aliases",
+      "url": "https://www.elastic.co/docs/manage-data/data-store/aliases",
+      "text": "The aliases API performs several actions in a single atomic operation. In the docs' own swap example, the alias has no downtime and never points to both targets at the same time."
+    },
+    "steps": [
+      {
+        "title": "The index has drifted from the truth",
+        "text": "Search reads the alias `products`, which points at `products-v1`. v1 still has product 42 at 14.00, a lost update, and 7311, which was deleted from the database. It also cannot match \"mugs\" to Mug.",
+        "set": {
+          "db": [
+            {
+              "id": "p7",
+              "text": "7",
+              "sub": "Mug 9.00 v3"
+            },
+            {
+              "id": "p13",
+              "text": "13",
+              "sub": "Blue teapot 24.00 v8"
+            },
+            {
+              "id": "p42",
+              "text": "42",
+              "sub": "Ceramic mug 11.00 v17"
+            },
+            {
+              "id": "p88",
+              "text": "88",
+              "sub": "Mug, blue 12.50 v5"
+            }
+          ],
+          "v1": [
+            {
+              "id": "p7",
+              "text": "7",
+              "sub": "Mug 9.00 v3"
+            },
+            {
+              "id": "p13",
+              "text": "13",
+              "sub": "Blue teapot 24.00 v8"
+            },
+            {
+              "id": "p42",
+              "text": "42",
+              "sub": "Ceramic mug 14.00 v16"
+            },
+            {
+              "id": "p88",
+              "text": "88",
+              "sub": "Mug, blue 12.50 v5"
+            },
+            {
+              "id": "g7311",
+              "text": "7311",
+              "sub": "Old kettle 9.00 v2"
+            }
+          ],
+          "v2": [],
+          "job": [
+            {
+              "id": "a-alias",
+              "text": "products",
+              "sub": "products-v1"
+            },
+            {
+              "id": "a-targets",
+              "text": "indexer writes to",
+              "sub": "v1"
+            }
+          ]
+        },
+        "hi": [
+          "p42"
+        ],
+        "bad": [
+          "g7311"
+        ]
+      },
+      {
+        "title": "A second index, and writes to both",
+        "text": "The job creates `products-v2` with the `english` analyzer. Nobody searches it yet. From now on the indexer sends every live change to both indexes, so v2 cannot fall behind while it is being filled.",
+        "set": {
+          "job": [
+            {
+              "id": "a-alias",
+              "text": "products",
+              "sub": "products-v1"
+            },
+            {
+              "id": "a-targets",
+              "text": "indexer writes to",
+              "sub": "v1 and v2"
+            },
+            {
+              "id": "a-last",
+              "text": "lastId",
+              "sub": "0"
+            }
+          ]
+        },
+        "hi": [
+          "a-targets"
+        ],
+        "line": [
+          4,
+          5
+        ]
+      },
+      {
+        "title": "Backfill: two rows at a time, by id",
+        "text": "The job reads the table in id order, `BATCH` rows after `lastId`: products 7 and 13. Each goes to v2 with its row version as an external version. It reads the database, never v1, so v1's mistakes are not copied.",
+        "set": {
+          "v2": [
+            {
+              "id": "p7",
+              "text": "7",
+              "sub": "Mug 9.00 v3"
+            },
+            {
+              "id": "p13",
+              "text": "13",
+              "sub": "Blue teapot 24.00 v8"
+            }
+          ],
+          "job": [
+            {
+              "id": "a-alias",
+              "text": "products",
+              "sub": "products-v1"
+            },
+            {
+              "id": "a-targets",
+              "text": "indexer writes to",
+              "sub": "v1 and v2"
+            },
+            {
+              "id": "a-last",
+              "text": "lastId",
+              "sub": "13"
+            }
+          ]
+        },
+        "hi": [
+          "p7",
+          "p13"
+        ],
+        "line": [
+          9,
+          14
+        ]
+      },
+      {
+        "title": "A price changes in the middle",
+        "text": "The job reads the next batch: 42 at version 17, and 88. Before it writes them, staff lower 42 to 10.00. The row becomes version 18, and the indexer writes it to v1 and to v2 straight away.",
+        "set": {
+          "db": [
+            {
+              "id": "p7",
+              "text": "7",
+              "sub": "Mug 9.00 v3"
+            },
+            {
+              "id": "p13",
+              "text": "13",
+              "sub": "Blue teapot 24.00 v8"
+            },
+            {
+              "id": "p42",
+              "text": "42",
+              "sub": "Ceramic mug 10.00 v18"
+            },
+            {
+              "id": "p88",
+              "text": "88",
+              "sub": "Mug, blue 12.50 v5"
+            }
+          ],
+          "v1": [
+            {
+              "id": "p7",
+              "text": "7",
+              "sub": "Mug 9.00 v3"
+            },
+            {
+              "id": "p13",
+              "text": "13",
+              "sub": "Blue teapot 24.00 v8"
+            },
+            {
+              "id": "p42",
+              "text": "42",
+              "sub": "Ceramic mug 10.00 v18"
+            },
+            {
+              "id": "p88",
+              "text": "88",
+              "sub": "Mug, blue 12.50 v5"
+            },
+            {
+              "id": "g7311",
+              "text": "7311",
+              "sub": "Old kettle 9.00 v2"
+            }
+          ],
+          "v2": [
+            {
+              "id": "p7",
+              "text": "7",
+              "sub": "Mug 9.00 v3"
+            },
+            {
+              "id": "p13",
+              "text": "13",
+              "sub": "Blue teapot 24.00 v8"
+            },
+            {
+              "id": "p42",
+              "text": "42",
+              "sub": "Ceramic mug 10.00 v18"
+            }
+          ],
+          "job": [
+            {
+              "id": "a-alias",
+              "text": "products",
+              "sub": "products-v1"
+            },
+            {
+              "id": "a-targets",
+              "text": "indexer writes to",
+              "sub": "v1 and v2"
+            },
+            {
+              "id": "a-last",
+              "text": "lastId",
+              "sub": "13"
+            },
+            {
+              "id": "a-batch",
+              "text": "batch in memory",
+              "sub": "42 v17, 88 v5"
+            }
+          ]
+        },
+        "hi": [
+          "p42",
+          "a-batch"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "The older copy is refused: 409",
+        "text": "Now the job's copy of 42 arrives: version 17, with the old price. 17 is not higher than 18, so Elasticsearch answers `409` and keeps 10.00. Product 88 is written. Without versions, v2 would show 11.00 until 42 changed again.",
+        "set": {
+          "v2": [
+            {
+              "id": "p7",
+              "text": "7",
+              "sub": "Mug 9.00 v3"
+            },
+            {
+              "id": "p13",
+              "text": "13",
+              "sub": "Blue teapot 24.00 v8"
+            },
+            {
+              "id": "p42",
+              "text": "42",
+              "sub": "Ceramic mug 10.00 v18"
+            },
+            {
+              "id": "p88",
+              "text": "88",
+              "sub": "Mug, blue 12.50 v5"
+            }
+          ],
+          "job": [
+            {
+              "id": "a-alias",
+              "text": "products",
+              "sub": "products-v1"
+            },
+            {
+              "id": "a-targets",
+              "text": "indexer writes to",
+              "sub": "v1 and v2"
+            },
+            {
+              "id": "a-last",
+              "text": "lastId",
+              "sub": "88"
+            }
+          ]
+        },
+        "hi": [
+          "p42",
+          "p88"
+        ],
+        "line": [
+          25,
+          29
+        ]
+      },
+      {
+        "title": "No rows left: v2 is complete",
+        "text": "The next query finds nothing after id 88, so the loop ends. v2 holds what the database holds: the right prices, and no 7311. The whole table was copied while changes kept arriving.",
+        "set": {
+          "job": [
+            {
+              "id": "a-alias",
+              "text": "products",
+              "sub": "products-v1"
+            },
+            {
+              "id": "a-targets",
+              "text": "indexer writes to",
+              "sub": "v1 and v2"
+            },
+            {
+              "id": "a-last",
+              "text": "lastId",
+              "sub": "88, no rows left"
+            }
+          ]
+        },
+        "hi": [
+          "v2",
+          "a-last"
+        ],
+        "line": 12
+      },
+      {
+        "title": "Move the alias in one request",
+        "text": "One `_aliases` request removes `products` from v1 and adds it to v2. Elasticsearch applies both actions as a single atomic operation, so no search falls between the two indexes. The next search for \"mugs\" finds Mug.",
+        "set": {
+          "job": [
+            {
+              "id": "a-alias",
+              "text": "products",
+              "sub": "products-v2"
+            },
+            {
+              "id": "a-targets",
+              "text": "indexer writes to",
+              "sub": "v1 and v2"
+            },
+            {
+              "id": "a-last",
+              "text": "lastId",
+              "sub": "88, no rows left"
+            }
+          ]
+        },
+        "hi": [
+          "a-alias"
+        ],
+        "line": [
+          17,
+          20
+        ]
+      },
+      {
+        "title": "One target again, and v1 goes later",
+        "text": "The indexer goes back to one target, v2. v1 is kept for a day: if the new analyzer misbehaves, moving the alias back is one request. Then `DELETE /products-v1` frees its disk, and its drift goes with it.",
+        "set": {
+          "v1": [],
+          "job": [
+            {
+              "id": "a-alias",
+              "text": "products",
+              "sub": "products-v2"
+            },
+            {
+              "id": "a-targets",
+              "text": "indexer writes to",
+              "sub": "v2"
+            }
+          ]
+        },
+        "hi": [
+          "a-targets"
+        ],
+        "line": 21
+      }
+    ]
+  },
+  {
+    "id": "elasticsearch-segments",
+    "part": "es",
+    "title": "Inside Elasticsearch: from a write to a segment",
+    "summary": "Why a written document is not searchable yet: Lucene keeps it in a buffer, a refresh turns the buffer into a segment, and the translog keeps it safe meanwhile.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "buffer",
+        "kind": "list",
+        "label": "Indexing buffer (memory)"
+      },
+      {
+        "id": "tlog",
+        "kind": "list",
+        "label": "Translog (on disk)",
+        "ends": [
+          "oldest",
+          "newest"
+        ]
+      },
+      {
+        "id": "segs",
+        "kind": "table",
+        "label": "Segments: what searches read",
+        "cols": [
+          "doc",
+          "where"
+        ]
+      },
+      {
+        "id": "vars",
+        "kind": "vars",
+        "label": "A search for mug"
+      }
+    ],
+    "code": {
+      "title": "one shard, in short",
+      "lang": "ts",
+      "text": "function indexDoc(id: string, doc: Doc) {\n  lucene.updateDocument(id, doc)   // delete old, add new\n  translog.append({ op: 'index', id, doc })\n  translog.fsync()                 // durability: request\n  return 200                       // acknowledged\n}\n\nevery('1s', function refresh() {  // if searched in last 30 s\n  const seg = buffer.writeSegment() // to the fs cache\n  buffer.clear()\n  segments.push(seg)\n  reader = openReader(segments)    // searches see it now\n})\n\nfunction flush() {                 // translog too big\n  lucene.commit()                  // fsync the segments\n  translog.newGeneration()         // old ops can go\n}\n\nfunction merge(a: Segment, b: Segment) {\n  const c = copyLiveDocs(a, b)     // deleted docs left out\n  segments.replace([a, b], c)\n}"
+    },
+    "real": {
+      "label": "Elasticsearch docs: near real-time search",
+      "url": "https://www.elastic.co/docs/manage-data/data-store/near-real-time-search",
+      "text": "A refresh writes a new segment to the filesystem cache and opens it for search: every second by default, on indices searched in the last 30 s. A flush is a Lucene commit plus a new translog generation."
+    },
+    "steps": [
+      {
+        "title": "A shard is a set of segments",
+        "text": "One shard of `products-v1` holds a Lucene index: segments, each a small inverted index that is never changed once written. Searches read the segments that were open at the last refresh.",
+        "set": {
+          "buffer": [],
+          "tlog": [],
+          "segs": [
+            {
+              "id": "s1-42",
+              "text": "42 (14.00)",
+              "sub": "segment 1"
+            },
+            {
+              "id": "s1-13",
+              "text": "13 (24.00)",
+              "sub": "segment 1"
+            },
+            {
+              "id": "s1-88",
+              "text": "88 (16.00)",
+              "sub": "segment 1"
+            }
+          ],
+          "vars": [
+            {
+              "id": "v-res",
+              "text": "mug costs",
+              "sub": "14.00"
+            }
+          ]
+        },
+        "hi": [
+          "s1-42"
+        ]
+      },
+      {
+        "title": "The write: delete old, add new",
+        "text": "`PUT products/_doc/42` arrives with version 17. Segments cannot change, so Lucene records a delete for the old 42 and adds the new one to the in-memory buffer. Searches see both at the next refresh.",
+        "set": {
+          "buffer": [
+            {
+              "id": "s2-42",
+              "text": "42 (11.00)",
+              "sub": "segment 2"
+            }
+          ],
+          "segs": [
+            {
+              "id": "s1-42",
+              "text": "42 (14.00)",
+              "sub": "segment 1, deleted"
+            },
+            {
+              "id": "s1-13",
+              "text": "13 (24.00)",
+              "sub": "segment 1"
+            },
+            {
+              "id": "s1-88",
+              "text": "88 (16.00)",
+              "sub": "segment 1"
+            }
+          ]
+        },
+        "hi": [
+          "s2-42"
+        ],
+        "bad": [
+          "s1-42"
+        ],
+        "line": 2
+      },
+      {
+        "title": "Logged, then acknowledged",
+        "text": "The operation is appended to the translog and, with the default `index.translog.durability: request`, fsynced before the client gets its `200`. A crash now loses nothing.",
+        "set": {
+          "tlog": [
+            {
+              "id": "op42",
+              "text": "index 42, v17",
+              "sub": "price 11.00"
+            }
+          ]
+        },
+        "hi": [
+          "op42"
+        ],
+        "line": [
+          3,
+          5
+        ]
+      },
+      {
+        "title": "Written, but not searchable",
+        "text": "A shopper searches for mug. The search reads the segments that were open at the last refresh, so it still finds 42 at 14.00. The buffer is not part of any segment yet.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-res",
+              "text": "mug costs",
+              "sub": "14.00, stale"
+            }
+          ]
+        },
+        "bad": [
+          "v-res"
+        ]
+      },
+      {
+        "title": "The refresh: a new segment",
+        "text": "Within a second the refresh writes the buffer out as segment 2. It goes to the filesystem cache, not to disk, which is cheap. A new reader opens over both segments.",
+        "set": {
+          "buffer": [],
+          "segs": [
+            {
+              "id": "s1-42",
+              "text": "42 (14.00)",
+              "sub": "segment 1, deleted"
+            },
+            {
+              "id": "s1-13",
+              "text": "13 (24.00)",
+              "sub": "segment 1"
+            },
+            {
+              "id": "s1-88",
+              "text": "88 (16.00)",
+              "sub": "segment 1"
+            },
+            {
+              "id": "s2-42",
+              "text": "42 (11.00)",
+              "sub": "segment 2"
+            }
+          ]
+        },
+        "hi": [
+          "s2-42"
+        ],
+        "line": [
+          9,
+          12
+        ]
+      },
+      {
+        "title": "Now search finds 11.00",
+        "text": "The same search now sees segment 2 and skips the deleted copy in segment 1. This step, every second, is why Elastic calls its search near real-time.",
+        "set": {
+          "vars": [
+            {
+              "id": "v-res",
+              "text": "mug costs",
+              "sub": "11.00"
+            }
+          ]
+        },
+        "hi": [
+          "v-res",
+          "s2-42"
+        ],
+        "line": 8
+      },
+      {
+        "title": "The flush: a Lucene commit",
+        "text": "Segment 2 sits only in the filesystem cache. A flush fsyncs the segments in a Lucene commit and starts a new translog generation, so the old operations are no longer needed.",
+        "set": {
+          "tlog": []
+        },
+        "hi": [
+          "s2-42"
+        ],
+        "line": [
+          16,
+          17
+        ]
+      },
+      {
+        "title": "A merge drops the dead copy",
+        "text": "Small segments are merged into bigger ones in the background. Only live documents are copied, so the old 42 at 14.00 is finally gone, and its space with it.",
+        "set": {
+          "segs": [
+            {
+              "id": "s3-13",
+              "text": "13 (24.00)",
+              "sub": "segment 3"
+            },
+            {
+              "id": "s3-88",
+              "text": "88 (16.00)",
+              "sub": "segment 3"
+            },
+            {
+              "id": "s3-42",
+              "text": "42 (11.00)",
+              "sub": "segment 3"
+            }
+          ]
+        },
+        "hi": [
+          "s3-42"
+        ],
+        "line": [
+          21,
+          22
+        ]
+      }
+    ]
+  },
+  {
+    "id": "es-write-queue-429",
+    "part": "es",
+    "title": "Inside Elasticsearch: a full write queue says 429",
+    "summary": "A node runs writes on a fixed pool of threads with a bounded queue in front, and refuses the next write with 429 when the queue is full.",
+    "level": "expert",
+    "boxes": [
+      {
+        "id": "running",
+        "kind": "list",
+        "label": "Write threads: running now (2 here)"
+      },
+      {
+        "id": "queue",
+        "kind": "list",
+        "label": "Write queue (4 places here)",
+        "ends": [
+          "next to run",
+          "last in"
+        ]
+      },
+      {
+        "id": "fill",
+        "kind": "meter",
+        "label": "Queue used",
+        "max": 4,
+        "unit": "tasks"
+      },
+      {
+        "id": "retry",
+        "kind": "table",
+        "label": "Indexer: refused with 429, waiting",
+        "cols": [
+          "write",
+          "wait"
+        ]
+      }
+    ],
+    "code": {
+      "title": "write pool, in short",
+      "lang": "ts",
+      "text": "// one node's write pool, scaled down\nconst SIZE = 2          // real: one thread per processor\nconst QUEUE_SIZE = 4    // real: at least 10,000\nconst running = new Set<Task>()\nconst queue: Task[] = []\n\nfunction submit(task: Task) {\n  if (running.size < SIZE) return run(task)\n  if (queue.length >= QUEUE_SIZE) {\n    throw new EsRejectedExecutionException()  // HTTP 429\n  }\n  queue.push(task)                // waits its turn\n}\n\nasync function run(task: Task) {\n  running.add(task)\n  await task.execute()            // index into the shard\n  running.delete(task)\n  const next = queue.shift()      // front of the queue\n  if (next) run(next)\n}\n\n// the indexer's side: wait, longer each time, and retry\nasync function writeWithBackoff(doc: Doc) {\n  for (let attempt = 0; ; attempt++) {\n    const res = await putDoc(doc)\n    if (res.status !== 429) return res\n    const cap = Math.min(30_000, 1000 * 2 ** attempt)\n    await sleep(Math.random() * cap)   // full jitter\n  }\n}"
+    },
+    "real": {
+      "label": "Elasticsearch docs: thread pools",
+      "url": "https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/thread-pool-settings",
+      "text": "The write pool is fixed: one thread per allocated processor, and a queue of at least 10,000 tasks. A full bounded queue rejects further work. Elastic's troubleshooting guide says clients can retry a 429, with exponential backoff."
+    },
+    "steps": [
+      {
+        "title": "Two threads, four places in line",
+        "text": "A node runs writes on a fixed pool of threads. A write that finds every thread busy waits in a queue. This board is scaled down: a real node has one write thread per processor and room for at least 10,000 waiting tasks.",
+        "set": {
+          "running": [
+            {
+              "id": "w42",
+              "text": "PUT _doc/42"
+            },
+            {
+              "id": "w7",
+              "text": "PUT _doc/7"
+            }
+          ],
+          "queue": [
+            {
+              "id": "w13",
+              "text": "PUT _doc/13"
+            },
+            {
+              "id": "w88",
+              "text": "PUT _doc/88"
+            }
+          ],
+          "fill": 2,
+          "retry": []
+        },
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "A sale: writes come faster than they end",
+        "text": "Eight indexers send about 1,000 single writes a second. Each needs a thread for a few milliseconds, and two threads cannot finish them as fast as they arrive. Two more tasks join the queue. It is full.",
+        "set": {
+          "queue": [
+            {
+              "id": "w13",
+              "text": "PUT _doc/13"
+            },
+            {
+              "id": "w88",
+              "text": "PUT _doc/88"
+            },
+            {
+              "id": "w5",
+              "text": "PUT _doc/5"
+            },
+            {
+              "id": "w61",
+              "text": "PUT _doc/61"
+            }
+          ],
+          "fill": 4
+        },
+        "hi": [
+          "fill"
+        ],
+        "line": 12
+      },
+      {
+        "title": "Full: the next write is refused",
+        "text": "The write for product 90 finds both threads busy and no place in the queue. The node does not wait and does not grow the queue. It rejects the task, and the indexer gets `429` with `es_rejected_execution_exception`.",
+        "set": {
+          "retry": [
+            {
+              "id": "w90",
+              "text": "PUT _doc/90",
+              "sub": "429"
+            }
+          ]
+        },
+        "bad": [
+          "w90"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "A 429 means: not written",
+        "text": "Product 91 is refused the same way. Nothing was written for either, so the indexer must not acknowledge their messages. Each waits a random time under 1 s before it tries again.",
+        "set": {
+          "retry": [
+            {
+              "id": "w90",
+              "text": "PUT _doc/90",
+              "sub": "retry in 0.7 s"
+            },
+            {
+              "id": "w91",
+              "text": "PUT _doc/91",
+              "sub": "retry in 0.3 s"
+            }
+          ]
+        },
+        "hi": [
+          "w91"
+        ],
+        "line": [
+          27,
+          29
+        ]
+      },
+      {
+        "title": "A thread finishes and takes the next",
+        "text": "The write for 42 is done. Its thread takes the task at the front of the queue, product 13. One place in the queue is free again.",
+        "set": {
+          "running": [
+            {
+              "id": "w7",
+              "text": "PUT _doc/7"
+            },
+            {
+              "id": "w13",
+              "text": "PUT _doc/13"
+            }
+          ],
+          "queue": [
+            {
+              "id": "w88",
+              "text": "PUT _doc/88"
+            },
+            {
+              "id": "w5",
+              "text": "PUT _doc/5"
+            },
+            {
+              "id": "w61",
+              "text": "PUT _doc/61"
+            }
+          ],
+          "fill": 3
+        },
+        "hi": [
+          "w13"
+        ],
+        "line": [
+          18,
+          20
+        ]
+      },
+      {
+        "title": "The first retry fits",
+        "text": "After 0.3 s the indexer sends product 91 again. There is a free place now, so the task is accepted and waits its turn. The 429 cost a third of a second, not the update.",
+        "set": {
+          "queue": [
+            {
+              "id": "w88",
+              "text": "PUT _doc/88"
+            },
+            {
+              "id": "w5",
+              "text": "PUT _doc/5"
+            },
+            {
+              "id": "w61",
+              "text": "PUT _doc/61"
+            },
+            {
+              "id": "w91",
+              "text": "PUT _doc/91"
+            }
+          ],
+          "fill": 4,
+          "retry": [
+            {
+              "id": "w90",
+              "text": "PUT _doc/90",
+              "sub": "retry in 0.7 s"
+            }
+          ]
+        },
+        "hi": [
+          "w91"
+        ],
+        "line": 26
+      },
+      {
+        "title": "The other retry is refused again",
+        "text": "At 0.7 s product 90 comes back, and the queue is full again: a second `429`. The limit of its wait doubles to 2 s, and the wait is still random, so eight indexers do not all return at the same instant.",
+        "set": {
+          "retry": [
+            {
+              "id": "w90",
+              "text": "PUT _doc/90",
+              "sub": "try 2: retry in 1.6 s"
+            }
+          ]
+        },
+        "bad": [
+          "w90"
+        ],
+        "line": [
+          28,
+          29
+        ]
+      },
+      {
+        "title": "The queue drains, and 90 gets in",
+        "text": "Both threads finish and take 88 and 5. When product 90 returns there is room. Every change was either written or kept waiting, so the sale cost some lag and no update was lost.",
+        "set": {
+          "running": [
+            {
+              "id": "w88",
+              "text": "PUT _doc/88"
+            },
+            {
+              "id": "w5",
+              "text": "PUT _doc/5"
+            }
+          ],
+          "queue": [
+            {
+              "id": "w61",
+              "text": "PUT _doc/61"
+            },
+            {
+              "id": "w91",
+              "text": "PUT _doc/91"
+            },
+            {
+              "id": "w90",
+              "text": "PUT _doc/90"
+            }
+          ],
+          "fill": 3,
+          "retry": []
+        },
+        "hi": [
+          "w90"
+        ],
+        "line": 12
+      }
+    ]
+  }
+]

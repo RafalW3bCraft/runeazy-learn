@@ -1,0 +1,298 @@
+[
+  {
+    "id": "two-level-read",
+    "part": "app1",
+    "title": "One read through local memory and Redis",
+    "summary": "Follow three reads on app server 1: a full miss, a Redis hit and a local hit, and see what each layer holds and what each read costs.",
+    "level": "associate",
+    "boxes": [
+      { "id": "local", "kind": "list", "label": "Server 1's LRU map (max 20)", "ends": ["most recent", "least recent"], "arrows": "both" },
+      { "id": "redis", "kind": "table", "label": "Redis: shared by all servers", "cols": ["key", "value"] },
+      { "id": "cost", "kind": "vars", "label": "This read" }
+    ],
+    "code": {
+      "title": "src/cache.js: get()",
+      "lang": "javascript",
+      "text": "async function get(key, loadFromDb) {\n  const hit = local.get(key)        // ~100 ns\n  if (hit) return hit\n\n  let value = await redis.get(key)  // ~1 ms\n  if (value === null) {\n    value = await loadFromDb()      // ~5 ms\n    await redis.set(key, value, { EX: 600 })\n  }\n  local.set(key, value)             // TTL 30 s\n  return value\n}"
+    },
+    "real": {
+      "label": "lru-cache on npm (isaacs/node-lru-cache)",
+      "url": "https://github.com/isaacs/node-lru-cache",
+      "text": "The LRU cache most Node services use in-process: a max entry count, an optional ttl, and get and set that keep the most recently used entries."
+    },
+    "steps": [
+      {
+        "title": "Two layers, one warm",
+        "text": "Server 1's own map holds two products. Redis holds those two and product 88, which another server read a minute ago.",
+        "set": {
+          "local": [{ "id": "p7", "text": "product:7" }, { "id": "p19", "text": "product:19" }],
+          "redis": [{ "id": "r7", "text": "product:7", "sub": "kettle lid" }, { "id": "r19", "text": "product:19", "sub": "mug" }, { "id": "r88", "text": "product:88", "sub": "toaster" }],
+          "cost": [{ "id": "c", "text": "time", "sub": "0 ms" }]
+        },
+        "hi": ["p7", "p19"]
+      },
+      {
+        "title": "Read product 42: local miss",
+        "text": "A shopper asks for product 42. Server 1 looks in its own map first. It is not there, and that cost almost nothing.",
+        "hi": ["p7", "p19"],
+        "set": { "cost": [{ "id": "c", "text": "time", "sub": "0.0001 ms" }] },
+        "line": [2, 3]
+      },
+      {
+        "title": "Redis miss, then the database",
+        "text": "Redis does not have it either: one network round trip, about 1 ms. So the server queries PostgreSQL, about 5 ms more.",
+        "set": { "cost": [{ "id": "c", "text": "time", "sub": "6 ms" }] },
+        "flow": [{ "from": "local", "to": "redis", "label": "GET product:42", "kind": "ask" }],
+        "line": [5, 7]
+      },
+      {
+        "title": "Fill both layers",
+        "text": "On the way back the value goes into Redis, for every server, and into server 1's own map, at the most recent end.",
+        "set": {
+          "redis": [{ "id": "r7", "text": "product:7", "sub": "kettle lid" }, { "id": "r19", "text": "product:19", "sub": "mug" }, { "id": "r88", "text": "product:88", "sub": "toaster" }, { "id": "r42", "text": "product:42", "sub": "kettle, 39" }],
+          "local": [{ "id": "p42", "text": "product:42" }, { "id": "p7", "text": "product:7" }, { "id": "p19", "text": "product:19" }]
+        },
+        "hi": ["r42", "p42"],
+        "line": [8, 10]
+      },
+      {
+        "title": "Read product 88: Redis hit",
+        "text": "Product 88 is not in server 1's map, but Redis has it from another server. One round trip, about 1 ms, and a local copy is kept.",
+        "set": {
+          "local": [{ "id": "p88", "text": "product:88" }, { "id": "p42", "text": "product:42" }, { "id": "p7", "text": "product:7" }, { "id": "p19", "text": "product:19" }],
+          "cost": [{ "id": "c", "text": "time", "sub": "1 ms" }]
+        },
+        "hi": ["r88", "p88"],
+        "flow": [{ "from": "redis", "to": "local", "label": "product:88", "kind": "answer" }],
+        "line": [5, 10]
+      },
+      {
+        "title": "Read product 42 again: local hit",
+        "text": "The kettle is now in server 1's own memory. The read is a lookup in the process's heap, about 100 ns, and the entry moves to the most recent end.",
+        "set": {
+          "local": [{ "id": "p42", "text": "product:42" }, { "id": "p88", "text": "product:88" }, { "id": "p7", "text": "product:7" }, { "id": "p19", "text": "product:19" }],
+          "cost": [{ "id": "c", "text": "time", "sub": "0.0001 ms" }]
+        },
+        "hi": ["p42"],
+        "line": [2, 3]
+      }
+    ]
+  },
+  {
+    "id": "pubsub-invalidate",
+    "part": "redis",
+    "title": "A price change cleared over pub/sub",
+    "summary": "Inside Redis and two servers' memory when the kettle's price changes: the DEL, the PUBLISH, and each subscriber dropping its copy.",
+    "level": "associate",
+    "boxes": [
+      { "id": "subs", "kind": "table", "label": "Redis: subscribers of cache:invalidate", "cols": ["client", "server"] },
+      { "id": "keys", "kind": "table", "label": "Redis: keys", "cols": ["key", "value"] },
+      { "id": "l2", "kind": "list", "label": "Server 2's LRU map", "ends": ["most recent", "least recent"] },
+      { "id": "l3", "kind": "list", "label": "Server 3's LRU map", "ends": ["most recent", "least recent"] }
+    ],
+    "code": {
+      "title": "src/cache.js: invalidate() and the listener",
+      "lang": "javascript",
+      "text": "// On every server, at start-up:\nconst sub = redis.duplicate()\nawait sub.connect()\nawait sub.subscribe('cache:invalidate',\n  (key) => local.delete(key))\n\n// On the server that makes the change:\nasync function invalidate(key) {\n  local.delete(key)\n  await redis.del(key)                 // 1. shared copy\n  await redis.publish('cache:invalidate', key) // 2.\n}"
+    },
+    "real": {
+      "label": "Redis docs: Pub/Sub",
+      "url": "https://redis.io/docs/latest/develop/interact/pubsub/",
+      "text": "Redis pub/sub has at-most-once delivery: a message goes to the subscribers connected at that moment and is not stored, so a disconnected subscriber misses it."
+    },
+    "steps": [
+      {
+        "title": "Three servers subscribed",
+        "text": "At start-up each server opened a second connection to Redis and subscribed to cache:invalidate. Under RESP2 a subscribed connection can only listen, so it is a separate one.",
+        "set": {
+          "subs": [{ "id": "s1", "text": "id=7", "sub": "app-1" }, { "id": "s2", "text": "id=8", "sub": "app-2" }, { "id": "s3", "text": "id=9", "sub": "app-3" }],
+          "keys": [{ "id": "k42", "text": "product:42", "sub": "kettle, 39" }],
+          "l2": [{ "id": "a42", "text": "product:42 (39)" }, { "id": "a7", "text": "product:7" }],
+          "l3": [{ "id": "b42", "text": "product:42 (39)" }, { "id": "b19", "text": "product:19" }]
+        },
+        "hi": ["s1", "s2", "s3"],
+        "line": [2, 5]
+      },
+      {
+        "title": "The price changes on server 1",
+        "text": "Staff lower the kettle to 35. PostgreSQL now has 35, but Redis and both other servers still hold 39.",
+        "hi": ["k42", "a42", "b42"],
+        "bad": ["k42", "a42", "b42"],
+        "line": 8
+      },
+      {
+        "title": "1. DEL the shared copy",
+        "text": "Server 1 drops its own copy and deletes the key from Redis first, so that nobody can refill from the old value.",
+        "set": { "keys": [] },
+        "bad": ["a42", "b42"],
+        "line": [9, 10]
+      },
+      {
+        "title": "2. PUBLISH the key",
+        "text": "Then it publishes product:42. Redis sends the message to each connection on the list, right away, and keeps no copy of it.",
+        "hi": ["s2", "s3"],
+        "flow": [{ "from": "subs", "to": "l2", "label": "product:42", "kind": "answer" }, { "from": "subs", "to": "l3", "label": "product:42", "kind": "answer" }],
+        "line": 11
+      },
+      {
+        "title": "Each server drops its copy",
+        "text": "The listeners on servers 2 and 3 delete product:42 from their own maps. No old price is left anywhere.",
+        "set": { "l2": [{ "id": "a7", "text": "product:7" }], "l3": [{ "id": "b19", "text": "product:19" }] },
+        "line": [4, 5]
+      },
+      {
+        "title": "The next read fetches 35",
+        "text": "The next read of the kettle on server 2 misses both layers, reads 35 from PostgreSQL, and fills Redis and its own map again.",
+        "set": {
+          "keys": [{ "id": "k42n", "text": "product:42", "sub": "kettle, 35" }],
+          "l2": [{ "id": "a42n", "text": "product:42 (35)" }, { "id": "a7", "text": "product:7" }]
+        },
+        "hi": ["k42n", "a42n"]
+      }
+    ]
+  },
+  {
+    "id": "lru-cache-internals",
+    "part": "app2",
+    "title": "Inside lru-cache: a map, a list and timestamps",
+    "summary": "How the in-process cache finds an entry in constant time, keeps the least recently used one ready to evict, and treats an expired entry as a miss.",
+    "level": "professional",
+    "boxes": [
+      { "id": "map", "kind": "table", "label": "keyMap: key to slot", "cols": ["key", "slot"] },
+      { "id": "order", "kind": "list", "label": "Slots linked by recency", "ends": ["head (newest)", "tail (oldest)"], "arrows": "both" },
+      { "id": "starts", "kind": "table", "label": "Stored at, per slot (ttl 30 s)", "cols": ["slot", "stored at"] },
+      { "id": "clock", "kind": "vars", "label": "The clock" }
+    ],
+    "code": {
+      "title": "the idea of lru-cache, simplified",
+      "lang": "javascript",
+      "text": "get(key) {\n  const i = this.keyMap.get(key)       // O(1)\n  if (i === undefined) return undefined\n  if (now() - this.starts[i] > this.ttl) {\n    this.delete(key)                   // expired: a miss\n    return undefined\n  }\n  this.moveToHead(i)                   // most recent\n  return this.values[i]\n}\n\nset(key, value) {\n  if (this.size === this.max) {\n    this.delete(this.keys[this.tail])  // evict oldest\n  }\n  const i = this.freeSlot()\n  this.keyMap.set(key, i)\n  this.values[i] = value\n  this.starts[i] = now()\n  this.moveToHead(i)\n}"
+    },
+    "real": {
+      "label": "isaacs/node-lru-cache on GitHub",
+      "url": "https://github.com/isaacs/node-lru-cache",
+      "text": "The real code keeps keys and values in arrays indexed by slot, with next and prev index arrays for the order, and checks an entry's TTL when it is read unless ttlAutopurge is on."
+    },
+    "steps": [
+      {
+        "title": "Three entries, newest first",
+        "text": "Server 2 holds three products. The map finds a key's slot in one step; the linked slots keep them in order of use.",
+        "set": {
+          "map": [{ "id": "m42", "text": "product:42", "sub": "slot 0" }, { "id": "m7", "text": "product:7", "sub": "slot 1" }, { "id": "m19", "text": "product:19", "sub": "slot 2" }],
+          "order": [{ "id": "o42", "text": "0: product:42" }, { "id": "o7", "text": "1: product:7" }, { "id": "o19", "text": "2: product:19" }],
+          "starts": [{ "id": "t0", "text": "slot 0", "sub": "12:00:20" }, { "id": "t1", "text": "slot 1", "sub": "12:00:05" }, { "id": "t2", "text": "slot 2", "sub": "12:00:12" }],
+          "clock": [{ "id": "now", "text": "now", "sub": "12:00:30" }]
+        },
+        "hi": ["o42"]
+      },
+      {
+        "title": "get product:7: a hit",
+        "text": "The map gives slot 1. It was stored 25 seconds ago, inside the 30-second TTL, so it is returned and moved to the head.",
+        "set": { "order": [{ "id": "o7", "text": "1: product:7" }, { "id": "o42", "text": "0: product:42" }, { "id": "o19", "text": "2: product:19" }] },
+        "hi": ["m7", "t1", "o7"],
+        "line": [1, 9]
+      },
+      {
+        "title": "Time passes: 12:00:40",
+        "text": "Ten seconds later product 7's entry is 35 seconds old. Nothing removes it yet: lru-cache checks the age when the entry is read.",
+        "set": { "clock": [{ "id": "now", "text": "now", "sub": "12:00:40" }] },
+        "hi": ["now", "t1"],
+        "bad": ["t1"],
+        "line": 4
+      },
+      {
+        "title": "get product:7: expired, a miss",
+        "text": "The map still finds slot 1, but the entry is older than the TTL. It is deleted and the read counts as a miss: Redis is asked instead.",
+        "set": {
+          "map": [{ "id": "m42", "text": "product:42", "sub": "slot 0" }, { "id": "m19", "text": "product:19", "sub": "slot 2" }],
+          "order": [{ "id": "o42", "text": "0: product:42" }, { "id": "o19", "text": "2: product:19" }],
+          "starts": [{ "id": "t0", "text": "slot 0", "sub": "12:00:20" }, { "id": "t2", "text": "slot 2", "sub": "12:00:12" }]
+        },
+        "line": [4, 6]
+      },
+      {
+        "title": "set, when the cache is full",
+        "text": "With max reached, set removes the slot at the tail, the least recently used entry, before it stores the new one at the head.",
+        "set": {
+          "map": [{ "id": "m88", "text": "product:88", "sub": "slot 2" }, { "id": "m42", "text": "product:42", "sub": "slot 0" }],
+          "order": [{ "id": "o88", "text": "2: product:88" }, { "id": "o42", "text": "0: product:42" }],
+          "starts": [{ "id": "t0", "text": "slot 0", "sub": "12:00:20" }, { "id": "t2n", "text": "slot 2", "sub": "12:00:40" }]
+        },
+        "hi": ["o88", "m88", "t2n"],
+        "line": [12, 20]
+      },
+      {
+        "title": "Every server has its own",
+        "text": "This whole structure lives in one process's heap. Servers 1 and 3 have their own, with their own copies and their own clocks: nothing here is shared.",
+        "hi": ["m42", "m88"]
+      }
+    ]
+  },
+  {
+    "id": "missed-message",
+    "part": "app3",
+    "title": "A missed message, the TTL and the fix",
+    "summary": "Server 3's subscriber is disconnected when a price changes: it keeps the old price until the TTL ends it, unless it clears its cache on reconnect.",
+    "level": "professional",
+    "boxes": [
+      { "id": "conn", "kind": "vars", "label": "Server 3's subscriber" },
+      { "id": "local", "kind": "table", "label": "Server 3's LRU map", "cols": ["key", "value, age"] },
+      { "id": "truth", "kind": "table", "label": "PostgreSQL", "cols": ["product", "price"] }
+    ],
+    "code": {
+      "title": "src/cache.js: the subscriber",
+      "lang": "javascript",
+      "text": "const local = new LRUCache({ max: 20, ttl: 30_000 })\n\nconst sub = redis.duplicate()\nsub.on('ready', () => {\n  local.clear()   // may have missed messages\n})\nawait sub.connect()\nawait sub.subscribe('cache:invalidate',\n  (key) => local.delete(key))"
+    },
+    "steps": [
+      {
+        "title": "Connected, and fresh",
+        "text": "Server 3 holds the kettle at 39, which matches PostgreSQL. Its subscriber connection is up.",
+        "set": {
+          "conn": [{ "id": "state", "text": "connection", "sub": "subscribed" }],
+          "local": [{ "id": "k", "text": "product:42", "sub": "39, 5 s old" }],
+          "truth": [{ "id": "db", "text": "42", "sub": "39" }]
+        },
+        "hi": ["state"],
+        "line": [8, 9]
+      },
+      {
+        "title": "Redis restarts",
+        "text": "Redis goes away for a few seconds. The subscriber connection drops and the client keeps retrying in the background.",
+        "set": { "conn": [{ "id": "state", "text": "connection", "sub": "reconnecting" }] },
+        "bad": ["state"],
+        "line": 3
+      },
+      {
+        "title": "The price changes now",
+        "text": "Staff lower the kettle to 35. The PUBLISH fails or reaches nobody. Redis keeps no history, so this message is gone for good.",
+        "set": { "truth": [{ "id": "db2", "text": "42", "sub": "35" }] },
+        "hi": ["db2"],
+        "bad": ["k"]
+      },
+      {
+        "title": "Without the fix: stale till TTL",
+        "text": "When the connection comes back, the old copy is still there. Server 3 serves 39 until the entry is 30 seconds old.",
+        "set": {
+          "conn": [{ "id": "state", "text": "connection", "sub": "subscribed" }],
+          "local": [{ "id": "k", "text": "product:42", "sub": "39, 18 s old" }]
+        },
+        "bad": ["k"],
+        "line": 1
+      },
+      {
+        "title": "With the fix: clear on ready",
+        "text": "With the ready handler, a reconnected subscriber clears the whole map, because it cannot know what it missed. The old 39 is gone.",
+        "set": { "local": [] },
+        "hi": ["state"],
+        "line": [4, 6]
+      },
+      {
+        "title": "Refilled with the new price",
+        "text": "The next read misses, reads 35, and the map fills again. A few seconds of extra Redis reads bought a cache with no stale copies.",
+        "set": { "local": [{ "id": "k2", "text": "product:42", "sub": "35, 0 s old" }] },
+        "hi": ["k2", "db2"]
+      }
+    ]
+  }
+]

@@ -1,0 +1,1263 @@
+[
+  {
+    "id": "one-request-three-signals",
+    "title": "One request, three kinds of record",
+    "level": "professional",
+    "kind": "normal",
+    "summary": "Follow one GET /cart through the gateway and three services, and see the numbers it adds to, the log lines it leaves and the trace that ties its hops together.",
+    "overview": {
+      "text": "At 14:02:11 a customer opens the cart at shop.example.com. The request passes the Envoy gateway, the cart service, and the pricing and stock services, and the page is back 41 ms later.\n\nYou follow that one request and watch it leave three kinds of record: numbers that Prometheus adds up, log lines with ids in them, and spans that the trace collector joins into one trace. Each answers a different question when something goes wrong.",
+      "facts": [
+        [
+          "Request",
+          "GET /cart, answered in 41 ms"
+        ],
+        [
+          "Metrics",
+          "Prometheus, read every 15 s"
+        ],
+        [
+          "Logs",
+          "one JSON line per service"
+        ],
+        [
+          "Traces",
+          "OpenTelemetry, W3C traceparent"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A cart page is four parts deep",
+        "subtitle": "14:02:11: GET /cart reaches the gateway",
+        "show": [
+          "client",
+          "gateway",
+          "cart",
+          "pricing",
+          "stock"
+        ],
+        "text": "One click on the cart icon becomes work in four places. The **gateway** routes `GET /cart` to the **cart service**, which asks the **pricing service** and the **stock service** at the same time and waits for both.\n\nThe customer sees one number: how long the page took. Each service sees only its own piece. If the page ever takes two seconds, nobody can say from the outside which of the four spent them.\n\nThat is the question this topic answers: what does each part record, so that the slow piece can be found afterwards, without adding code during an incident?",
+        "facts": [
+          [
+            "Path",
+            "gateway, cart, then pricing and stock"
+          ],
+          [
+            "Calls from the cart",
+            "2, at the same time"
+          ],
+          [
+            "Page time",
+            "41 ms"
+          ]
+        ],
+        "callouts": {
+          "client": "sees one number: the page time",
+          "cart": "asks pricing and stock at once"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → gateway: GET /cart"
+          },
+          {
+            "path": [
+              "gateway",
+              "cart"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Gateway → cart service: the same request, routed"
+          },
+          {
+            "path": [
+              "cart",
+              "pricing"
+            ],
+            "label": "GET /prices?cart=7731",
+            "kind": "request",
+            "info": "Cart service → pricing service: the prices of the items in cart 7731"
+          },
+          {
+            "path": [
+              "cart",
+              "stock"
+            ],
+            "label": "GET /stock?sku=mug-042",
+            "kind": "request",
+            "info": "Cart service → stock service: is each item in stock?"
+          }
+        ]
+      },
+      {
+        "title": "The gateway starts a trace",
+        "subtitle": "A trace id, a span id and a sampling decision",
+        "focus": [
+          "gateway",
+          "cart"
+        ],
+        "text": "The request arrives with no trace header, so the gateway **starts a new trace**. It makes a random 16-byte **trace id**, which every part of this request will share, and an 8-byte id for its own **span**, its own piece of the work.\n\nIt also decides whether this trace is recorded. This one is: the last field, the **flags**, is `01`. All of it goes into one header, `traceparent`, defined by the W3C Trace Context standard. Envoy also adds an `x-request-id`, a plain id for the logs.\n\nOnly ids travel with the request. Names, timings and details of each span are sent to the collector separately, later.",
+        "facts": [
+          [
+            "trace-id",
+            "32 hex characters (16 bytes)"
+          ],
+          [
+            "parent-id",
+            "16 hex: the caller's span"
+          ],
+          [
+            "flags 01",
+            "sampled: record this trace"
+          ],
+          [
+            "Standard",
+            "W3C Trace Context, since 2020"
+          ]
+        ],
+        "callouts": {
+          "gateway": "new trace: id, span id, sampled"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "cart"
+            ],
+            "label": "traceparent: 00-4bf9…-01",
+            "kind": "request",
+            "info": "Gateway → cart service: GET /cart with traceparent and x-request-id"
+          }
+        ],
+        "artefact": {
+          "title": "The request as the gateway forwards it",
+          "text": "GET /cart HTTP/1.1\nHost: shop.example.com\nx-request-id: 9d1c6a52-3e0b-4f7a-8c41-2b6e5d0f7a19\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01\n\nversion    00\ntrace-id   4bf92f3577b34da6a3ce929d0e0e4736   the same on every hop\nparent-id  b7ad6b7169203331                   the gateway's span\nflags      01                                 sampled"
+        }
+      },
+      {
+        "title": "Each service continues the same trace",
+        "subtitle": "The trace id stays, the parent id changes on every hop",
+        "focus": [
+          "cart",
+          "pricing",
+          "stock"
+        ],
+        "text": "The cart service runs the **OpenTelemetry** SDK. It reads `traceparent` and records its own span, whose parent is the gateway's span `b7ad…`. For each call it makes, it records one more span and sends a new `traceparent`: the **same trace id**, with the id of the calling span as the parent.\n\nPricing and stock do the same when they answer. That chain of parents is how the trace later knows who called whom, and the shared trace id is how the pieces find each other.\n\nIf one hop in the middle drops the header, for example an old HTTP client that nobody instrumented, the next service starts a fresh trace. The waterfall then breaks in two, and the slow half may be the one you cannot find.",
+        "facts": [
+          [
+            "Trace id",
+            "unchanged on every hop"
+          ],
+          [
+            "parent-id",
+            "the span that makes the call"
+          ],
+          [
+            "Sampling flag",
+            "passed on as it came"
+          ],
+          [
+            "A hop without the header",
+            "splits the trace in two"
+          ]
+        ],
+        "callouts": {
+          "cart": "same trace id, its own span as parent",
+          "stock": "answers in 14 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "cart",
+              "pricing"
+            ],
+            "label": "traceparent: …-7c2b…-01",
+            "kind": "request",
+            "info": "Cart service → pricing service: same trace id, the cart's call span as parent"
+          },
+          {
+            "path": [
+              "cart",
+              "stock"
+            ],
+            "label": "traceparent: …-91d4…-01",
+            "kind": "request",
+            "info": "Cart service → stock service: same trace id, another call span as parent"
+          },
+          {
+            "path": [
+              "pricing",
+              "cart"
+            ],
+            "label": "200 · 19 ms",
+            "kind": "response",
+            "info": "Pricing service → cart service: 200, prices for 2 items, after 19 ms"
+          },
+          {
+            "path": [
+              "stock",
+              "cart"
+            ],
+            "label": "200 · 14 ms",
+            "kind": "response",
+            "info": "Stock service → cart service: 200, both items in stock, after 14 ms"
+          }
+        ],
+        "artefact": {
+          "title": "Headers on the two calls the cart service makes",
+          "text": "GET /prices?cart=7731   (to the pricing service)\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-7c2b19e04d5a6f83-01\n\nGET /stock?sku=mug-042,tea-007   (to the stock service)\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-91d4c07e3a8b2f56-01"
+        }
+      },
+      {
+        "title": "Metrics: the request adds to a few numbers",
+        "subtitle": "Rate, errors and duration, read by Prometheus every 15 s",
+        "show": [
+          "prom"
+        ],
+        "focus": [
+          "prom",
+          "gateway",
+          "cart"
+        ],
+        "text": "When the cart service answers, its metrics library adds 1 to a **counter**, `http_requests_total`, labelled with the route and the status. It also drops the request's 38 ms into a **histogram**: one more in every bucket from `le=\"0.05\"` (under 50 ms) upwards. Nothing is sent per request. The numbers wait in memory until **Prometheus** reads the service's `/metrics` page, every 15 seconds.\n\nFrom these Prometheus works out the **RED** numbers for any service: the **Rate** of requests, the **Errors** among them, and their **Duration**, as p50 or p99. A counter costs the same at 8 requests a second or 8,000. What it cannot tell you is *which* request was slow.",
+        "facts": [
+          [
+            "Rate",
+            "rate(http_requests_total[5m])"
+          ],
+          [
+            "Errors",
+            "the same counter, status 5xx"
+          ],
+          [
+            "Duration",
+            "histogram buckets, then p99"
+          ],
+          [
+            "Read",
+            "every 15 s, not per request"
+          ]
+        ],
+        "callouts": {
+          "prom": "reads every service every 15 s",
+          "cart": "counts it, keeps no details"
+        },
+        "packets": [
+          {
+            "path": [
+              "prom",
+              "cart"
+            ],
+            "label": "GET /metrics",
+            "kind": "internal",
+            "info": "Prometheus → cart service: GET /metrics, the regular read"
+          },
+          {
+            "path": [
+              "cart",
+              "prom"
+            ],
+            "label": "counters + buckets",
+            "kind": "response",
+            "info": "Cart service → Prometheus: every counter and bucket, as text"
+          },
+          {
+            "path": [
+              "prom",
+              "gateway"
+            ],
+            "label": "GET /metrics",
+            "kind": "internal",
+            "info": "Prometheus → gateway: the same read of the gateway's numbers"
+          },
+          {
+            "path": [
+              "gateway",
+              "prom"
+            ],
+            "label": "counters + buckets",
+            "kind": "response",
+            "info": "Gateway → Prometheus: its counters and histograms"
+          }
+        ],
+        "artefact": {
+          "title": "curl -s http://10.0.1.21:3000/metrics | grep 'route=\"/cart\"'",
+          "text": "http_requests_total{route=\"/cart\",status=\"200\"} 912877\nhttp_requests_total{route=\"/cart\",status=\"503\"} 41\nhttp_request_duration_seconds_bucket{route=\"/cart\",le=\"0.025\"} 210334\nhttp_request_duration_seconds_bucket{route=\"/cart\",le=\"0.05\"} 905102\nhttp_request_duration_seconds_bucket{route=\"/cart\",le=\"0.1\"} 911960\nhttp_request_duration_seconds_bucket{route=\"/cart\",le=\"+Inf\"} 912918\nhttp_request_duration_seconds_sum{route=\"/cart\"} 30014.2\nhttp_request_duration_seconds_count{route=\"/cart\"} 912918"
+        }
+      },
+      {
+        "title": "Logs: one line per request, with the ids",
+        "subtitle": "The details that metrics leave out",
+        "focus": [
+          "cart",
+          "stock"
+        ],
+        "text": "The stock service writes **one JSON line** for the request. Because every field has a name, the logs can be searched like a table: every line with `duration_ms` over 1000, every line with `cache` set to `miss`.\n\nThe line carries the `trace_id` and `span_id` from `traceparent`, and the gateway's `request_id`. So one search for the trace id finds this request's lines in every service, and from a line you can open its trace.\n\nLogs hold what metrics must not: the SKUs, the cache result, the customer. The cost grows with traffic: one line per request, per service.",
+        "facts": [
+          [
+            "Format",
+            "JSON, one line per event"
+          ],
+          [
+            "Ids",
+            "trace_id, span_id, request_id"
+          ],
+          [
+            "Search by",
+            "any field: duration_ms, cache…"
+          ],
+          [
+            "Grows with",
+            "traffic: a line per request"
+          ]
+        ],
+        "callouts": {
+          "stock": "logs the trace id with every line"
+        },
+        "badges": {
+          "stock": "cache hit · 14 ms"
+        },
+        "artefact": {
+          "title": "stock-service.log   (one line, wrapped here)",
+          "text": "{\"time\":\"2026-11-13T14:02:11.497Z\",\"level\":\"info\",\"service\":\"stock\",\n    \"msg\":\"stock checked\",\"route\":\"/stock\",\"status\":200,\n    \"duration_ms\":14,\"cache\":\"hit\",\"skus\":2,\n    \"request_id\":\"9d1c6a52-3e0b-4f7a-8c41-2b6e5d0f7a19\",\n    \"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\n    \"span_id\":\"c45e7f9a2b1d6038\"}"
+        }
+      },
+      {
+        "title": "The spans meet in the collector",
+        "subtitle": "Sent in batches, joined by trace id",
+        "show": [
+          "collector"
+        ],
+        "focus": [
+          "collector",
+          "gateway",
+          "cart",
+          "pricing",
+          "stock"
+        ],
+        "text": "Each service keeps its finished spans in memory and sends them in **batches**, by default every 5 seconds, to the **OpenTelemetry Collector**, using its protocol, OTLP. The sending happens in the background, so a slow collector never slows a customer's request.\n\nThe collector passes the spans on to storage, where **Jaeger** finds them by trace id and draws them as a **waterfall**: one bar per span, on one time scale. Here the whole request took 41 ms, the pricing call was the longer of the two, and nothing waited on anything it did not need.",
+        "facts": [
+          [
+            "Spans in this trace",
+            "6"
+          ],
+          [
+            "Sent",
+            "in batches, every 5 s by default"
+          ],
+          [
+            "Protocol",
+            "OTLP"
+          ],
+          [
+            "Shown by",
+            "Jaeger, as a waterfall"
+          ]
+        ],
+        "callouts": {
+          "collector": "joins the spans by trace id"
+        },
+        "packets": [
+          {
+            "path": [
+              "stock",
+              "collector"
+            ],
+            "label": "OTLP batch: 214 spans",
+            "kind": "internal",
+            "info": "Stock service → collector: the spans it finished in the last 5 s"
+          },
+          {
+            "path": [
+              "pricing",
+              "collector"
+            ],
+            "label": "OTLP batch: 198 spans",
+            "kind": "internal",
+            "info": "Pricing service → collector: its batch of spans"
+          },
+          {
+            "path": [
+              "cart",
+              "collector"
+            ],
+            "label": "OTLP batch: 611 spans",
+            "kind": "internal",
+            "info": "Cart service → collector: its own spans and those of its calls"
+          },
+          {
+            "path": [
+              "gateway",
+              "collector"
+            ],
+            "label": "OTLP batch: 205 spans",
+            "kind": "internal",
+            "info": "Gateway → collector: its root spans"
+          }
+        ],
+        "artefact": {
+          "title": "Jaeger   trace 4bf92f35…   GET /cart   41 ms   6 spans",
+          "text": "gateway  GET /cart     |========================================| 41 ms\ncart     GET /cart      |======================================|  38 ms\ncart     GET pricing     |====================|                    21 ms\npricing  GET /prices      |==================|                     19 ms\ncart     GET stock       |===============|                         16 ms\nstock    GET /stock       |=============|                          14 ms"
+        }
+      },
+      {
+        "title": "Three records, three questions",
+        "subtitle": "What each one is for",
+        "text": "The same request left three records. **Metrics** say *that* something changed and how much: cheap, kept for months, but only as totals. **Logs** say what happened inside one service, in detail. **Traces** show where the time went across services, for the requests that were kept.\n\nIn an incident you use them in that order: an alert on a metric, then a trace of a slow request, then the log lines of the slow span. The ids in the header and in every log line are what let you jump from one to the next.\n\nThe next example is that incident: a p99 alert, and dashboards that all look fine.",
+        "facts": [
+          [
+            "Metrics",
+            "that it changed: cheap, totals"
+          ],
+          [
+            "Logs",
+            "what happened here: detailed"
+          ],
+          [
+            "Traces",
+            "where the time went: sampled"
+          ],
+          [
+            "Linked by",
+            "trace id and request id"
+          ]
+        ],
+        "callouts": {
+          "prom": "metrics: that something changed",
+          "collector": "traces: where the time went",
+          "stock": "logs: what exactly happened"
+        },
+        "artefact": {
+          "title": "Three signals, side by side",
+          "text": "signal   one record per      answers                    cost grows with\nmetrics  series, every 15 s  how many, how fast         label values\nlogs     event               what happened, in detail   traffic\ntraces   span (one per hop)  where the time went        traffic x sample"
+        }
+      }
+    ]
+  },
+  {
+    "id": "p99-up-dashboards-fine",
+    "title": "p99 is up, and every dashboard looks fine",
+    "level": "professional",
+    "kind": "failure",
+    "summary": "The cart page's p99 jumps from 90 ms to 1.6 s, yet every service's dashboard shows a normal average. A trace finds the one hop doing the damage: a query on a cache miss.",
+    "overview": {
+      "text": "On Friday 13 November at 14:05 an alert fires: the 99th percentile of `GET /cart` has been over one second for five minutes. Customers write that the cart \"sometimes hangs\". Each team opens its own service's dashboard, and each one looks normal.\n\nYou follow the investigation: why the averages hid the problem, how one trace pointed at one span, and what the stock service's database was doing.",
+      "facts": [
+        [
+          "Alert",
+          "p99 of GET /cart over 1 s for 5 min"
+        ],
+        [
+          "Slow requests",
+          "3 in 100, about 1.6 s each"
+        ],
+        [
+          "Dashboards",
+          "averages and errors: all normal"
+        ],
+        [
+          "Cause",
+          "a query that can no longer use its index"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The alert: p99 over one second",
+        "subtitle": "14:05: five minutes above the line",
+        "show": [
+          "client",
+          "gateway",
+          "cart",
+          "pricing",
+          "stock",
+          "prom"
+        ],
+        "focus": [
+          "prom",
+          "cart"
+        ],
+        "text": "Prometheus checks an alert rule every minute. It computes the **p99** of `GET /cart` from the cart service's histogram: the time that 99 requests in 100 stay under. At 14:00 it crossed one second. At 14:05 it had stayed there for the rule's five minutes, and the alert fired.\n\nThe **p50** is 34 ms, as always: most customers notice nothing. But 3 requests in 100 take about 1.6 s. At 400 requests a second, that is 12 customers every second watching a spinner. No request fails, so no error alert fires.",
+        "facts": [
+          [
+            "p50",
+            "34 ms, as always"
+          ],
+          [
+            "p99",
+            "1.6 s, was 90 ms"
+          ],
+          [
+            "Slow customers",
+            "about 12 a second"
+          ],
+          [
+            "Errors",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "prom": "p99 over 1 s for 5 min: alert"
+        },
+        "badges": {
+          "cart": "p99 1.6 s"
+        },
+        "packets": [
+          {
+            "path": [
+              "prom",
+              "cart"
+            ],
+            "label": "GET /metrics",
+            "kind": "internal",
+            "info": "Prometheus → cart service: the regular read every 15 s"
+          },
+          {
+            "path": [
+              "cart",
+              "prom"
+            ],
+            "label": "histogram buckets",
+            "kind": "response",
+            "info": "Cart service → Prometheus: the request histogram for /cart"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/prometheus/rules/shop.yml",
+          "text": "groups:\n  - name: shop\n    rules:\n      - alert: CartP99Slow\n        expr: |\n          histogram_quantile(0.99, sum by (le) (rate(\n            http_request_duration_seconds_bucket{route=\"/cart\"}[5m]\n          ))) > 1\n        for: 5m"
+        }
+      },
+      {
+        "title": "Every dashboard says normal",
+        "subtitle": "Each team looks at its average latency and its errors",
+        "focus": [
+          "cart",
+          "pricing",
+          "stock"
+        ],
+        "text": "Each team's dashboard shows two lines for its own service: **average latency** and **errors per second**. Pricing averages 19 ms, as last week. Stock averages 61 ms, up from 15 ms, but 61 ms is a fine time for a service that reads a database. The cart averages 78 ms. Errors are zero everywhere.\n\nNobody sees a problem in their own service, and nobody is wrong about their own numbers. The stock average did quadruple, but no one alerts on 61 ms.\n\nThe dashboards were built on the wrong statistic.",
+        "facts": [
+          [
+            "Cart, average",
+            "78 ms"
+          ],
+          [
+            "Pricing, average",
+            "19 ms"
+          ],
+          [
+            "Stock, average",
+            "61 ms, was 15 ms"
+          ],
+          [
+            "Errors",
+            "0 in every service"
+          ]
+        ],
+        "callouts": {
+          "stock": "average 61 ms: looks fine",
+          "pricing": "average 19 ms: as last week"
+        },
+        "badges": {
+          "cart": "avg 78 ms · 0 errors",
+          "pricing": "avg 19 ms · 0 errors",
+          "stock": "avg 61 ms · 0 errors"
+        },
+        "artefact": {
+          "title": "The dashboards' query: average latency per service, last 5 min",
+          "text": "sum by (service) (rate(http_request_duration_seconds_sum[5m]))\n  / sum by (service) (rate(http_request_duration_seconds_count[5m]))\n\nservice   value\ncart      0.078\npricing   0.019\nstock     0.061"
+        }
+      },
+      {
+        "title": "An average hides three slow calls in a hundred",
+        "subtitle": "97 at 15 ms and 3 at 1.55 s average to 61 ms",
+        "focus": [
+          "cart",
+          "pricing",
+          "stock"
+        ],
+        "text": "Take 100 stock calls: 97 take about 15 ms and 3 take about 1.55 s. Their **average is 61 ms**, a time that not one of them took. The **p50** is 15 ms. The **p99** is 1.55 s. Only the p99 shows what 3 customers in 100 go through.\n\nSo the team switches the panels to percentiles from the same histograms. Stock: p99 1.56 s. Pricing: 30 ms. The cart: 1.61 s as well, because the cart waits for the stock call, so its time contains it.\n\nThe metrics now point at the stock service, and also at the cart. Which one does the work, and which one only waits? A trace can tell.",
+        "facts": [
+          [
+            "Average",
+            "61 ms"
+          ],
+          [
+            "p50",
+            "15 ms"
+          ],
+          [
+            "p99",
+            "1.56 s"
+          ],
+          [
+            "Slow share",
+            "3 calls in 100"
+          ]
+        ],
+        "callouts": {
+          "stock": "p99 1.56 s: the tail shows",
+          "cart": "slow too: it waits for stock"
+        },
+        "badges": {
+          "cart": "p99 1.61 s",
+          "pricing": "p99 30 ms",
+          "stock": "p99 1.56 s"
+        },
+        "artefact": {
+          "title": "p99 per service, from the same histograms",
+          "text": "histogram_quantile(0.99, sum by (service, le) (\n  rate(http_request_duration_seconds_bucket[5m])))\n\nservice   value\ncart      1.61\npricing   0.030\nstock     1.56"
+        }
+      },
+      {
+        "title": "Find a slow trace",
+        "subtitle": "Search for GET /cart slower than one second",
+        "show": [
+          "collector"
+        ],
+        "focus": [
+          "collector",
+          "cart",
+          "stock"
+        ],
+        "text": "The shop keeps **10% of traces**, decided at the gateway. At 400 requests a second with 3 in 100 slow, that still leaves about one slow trace kept every second: plenty to choose from.\n\nThe on-call engineer searches **Jaeger** for the cart service's `GET /cart` with a minimum duration of 1 s over the last 15 minutes, and gets a page of results between 1.2 and 1.8 s. Without the search, a log line would do as well: the cart service logs every request over 500 ms with its `trace_id`.",
+        "facts": [
+          [
+            "Sampling",
+            "10%, decided at the gateway"
+          ],
+          [
+            "Slow traces kept",
+            "about 1 a second"
+          ],
+          [
+            "Search",
+            "GET /cart, at least 1 s"
+          ]
+        ],
+        "callouts": {
+          "collector": "holds 10% of all traces"
+        },
+        "packets": [
+          {
+            "path": [
+              "cart",
+              "collector"
+            ],
+            "label": "OTLP batch",
+            "kind": "internal",
+            "info": "Cart service → collector: spans of the 10% of requests that are traced"
+          },
+          {
+            "path": [
+              "stock",
+              "collector"
+            ],
+            "label": "OTLP batch",
+            "kind": "internal",
+            "info": "Stock service → collector: its spans of the same requests"
+          }
+        ],
+        "artefact": {
+          "title": "Jaeger search form",
+          "text": "Service        cart\nOperation      GET /cart\nLookback       Last 15 Minutes\nMin Duration   1s\nLimit Results  20\n\n20 traces, from 1.21 s to 1.82 s"
+        }
+      },
+      {
+        "title": "The trace points at one span",
+        "subtitle": "One request: 1.61 s, of which 1.55 s is one query",
+        "show": [
+          "db"
+        ],
+        "focus": [
+          "stock",
+          "db"
+        ],
+        "text": "The waterfall makes it plain. The gateway's span is 1.61 s and the cart's 1.60 s, but pricing finished after 21 ms. The stock service's span is 1.57 s, and **1.55 s of it is one child span**: a `SELECT` on `stock_levels` in PostgreSQL, with the attribute `cache=miss`.\n\nThe cart is slow only because it waits. The stock service's own code takes 10 ms. A trace separates **who waits** from **who works**, which a per-service p99 cannot do.\n\nTwenty more slow traces show the same shape: always the stock query, always a cache miss.",
+        "facts": [
+          [
+            "Gateway span",
+            "1.61 s"
+          ],
+          [
+            "Pricing span",
+            "21 ms"
+          ],
+          [
+            "Stock span",
+            "1.57 s"
+          ],
+          [
+            "SELECT on a cache miss",
+            "1.55 s"
+          ]
+        ],
+        "callouts": {
+          "db": "1.55 s for 3 rows",
+          "cart": "slow only because it waits"
+        },
+        "packets": [
+          {
+            "path": [
+              "stock",
+              "db"
+            ],
+            "label": "SELECT … stock_levels",
+            "kind": "request",
+            "info": "Stock service → database: cache miss, so read the stock levels of mug-042"
+          },
+          {
+            "path": [
+              "db",
+              "stock"
+            ],
+            "label": "3 rows · 1.55 s",
+            "kind": "response",
+            "info": "Database → stock service: 3 rows, after 1.55 s"
+          },
+          {
+            "path": [
+              "stock",
+              "cart"
+            ],
+            "label": "200 · 1.57 s",
+            "kind": "response",
+            "info": "Stock service → cart service: 200, after 1.57 s"
+          }
+        ],
+        "artefact": {
+          "title": "Jaeger   trace 5c1e9a0b…   GET /cart   1.61 s   (trimmed)",
+          "text": "gateway  GET /cart       |=================================| 1.61 s\ncart     GET /cart       |=================================| 1.60 s\npricing  GET /prices     |=|                                  21 ms\nstock    GET /stock      |================================|  1.57 s\nstock    SELECT stock_levels |=============================|  1.55 s\n             db.system=postgresql   cache=miss"
+        }
+      },
+      {
+        "title": "Why the query is slow on a miss",
+        "subtitle": "EXPLAIN ANALYZE: a scan of every row",
+        "focus": [
+          "stock",
+          "db"
+        ],
+        "text": "Most stock lookups are answered from the service's cache. On a miss, 3 in 100, it asks the database. On Tuesday a deploy changed the query to compare `lower(sku)`, so that `MUG-042` and `mug-042` match. The index is on `sku`, not on `lower(sku)`, so PostgreSQL reads all **2.4 million rows** to find 3 (see Indexes and slow queries).\n\nThe cache hides the slow query 97 times in 100. That is why only the tail moved, why the average barely did, and why the problem took three days to reach an alert.",
+        "facts": [
+          [
+            "Cache hits",
+            "97 in 100: 15 ms"
+          ],
+          [
+            "Cache misses",
+            "3 in 100: 1.55 s"
+          ],
+          [
+            "Rows read per miss",
+            "2.4 million"
+          ],
+          [
+            "Since",
+            "Tuesday's deploy"
+          ]
+        ],
+        "callouts": {
+          "db": "Seq Scan: 2.4 million rows for 3"
+        },
+        "packets": [
+          {
+            "path": [
+              "stock",
+              "db"
+            ],
+            "label": "WHERE lower(sku) = 'mug-042'",
+            "kind": "request",
+            "info": "Stock service → database: the new query, on a cache miss"
+          },
+          {
+            "path": [
+              "db",
+              "stock"
+            ],
+            "label": "Seq Scan · 1548 ms",
+            "kind": "response",
+            "info": "Database → stock service: 3 rows, after reading all 2.4 million"
+          }
+        ],
+        "artefact": {
+          "title": "psql stock",
+          "text": "stock=> EXPLAIN ANALYZE SELECT warehouse, qty FROM stock_levels\nstock->   WHERE lower(sku) = 'mug-042';\n Seq Scan on stock_levels  (cost=0.00..45000.00 rows=12000 width=12)\n     (actual time=702.114..1548.390 rows=3 loops=1)\n   Filter: (lower(sku) = 'mug-042'::text)\n   Rows Removed by Filter: 2399997\n Planning Time: 0.142 ms\n Execution Time: 1548.462 ms"
+        }
+      },
+      {
+        "title": "The fix, and the dashboards that would have shown it",
+        "subtitle": "An index on lower(sku), and p99 next to every average",
+        "text": "The fix for the query is one statement: an index on `lower(sku)`, built `CONCURRENTLY` so the table stays writable. The miss path drops to 2 ms, and within minutes the cart's p99 is back at 90 ms.\n\nThe fix for the next incident is in the dashboards. Every service panel now shows **RED**: rate, errors, and duration as **p50 and p99** from the histogram, not an average. The stock team alerts on its own p99, and the cart logs the `trace_id` of every request over 500 ms.\n\n**Metrics** said that something was wrong, somewhere. **A trace** said which hop, and which span inside it.",
+        "facts": [
+          [
+            "Miss path",
+            "1.55 s, now 2 ms"
+          ],
+          [
+            "Cart p99",
+            "back to 90 ms"
+          ],
+          [
+            "Dashboards",
+            "p50 and p99, never an average alone"
+          ],
+          [
+            "New alert",
+            "the stock service's own p99"
+          ]
+        ],
+        "callouts": {
+          "stock": "alerts on its own p99 now",
+          "db": "Index Scan: 2 ms"
+        },
+        "badges": {
+          "stock": "p99 31 ms",
+          "cart": "p99 90 ms"
+        },
+        "packets": [
+          {
+            "path": [
+              "stock",
+              "db"
+            ],
+            "label": "SELECT … (index scan)",
+            "kind": "request",
+            "info": "Stock service → database: the same query, now using the new index"
+          },
+          {
+            "path": [
+              "db",
+              "stock"
+            ],
+            "label": "3 rows · 2 ms",
+            "kind": "response",
+            "info": "Database → stock service: 3 rows, after 2 ms"
+          },
+          {
+            "path": [
+              "stock",
+              "cart"
+            ],
+            "label": "200 · 4 ms",
+            "kind": "response",
+            "info": "Stock service → cart service: 200, after 4 ms"
+          },
+          {
+            "path": [
+              "cart",
+              "gateway",
+              "client"
+            ],
+            "label": "200 · 38 ms",
+            "kind": "response",
+            "info": "Cart service → customer: the cart page, 38 ms"
+          }
+        ],
+        "artefact": {
+          "title": "psql stock",
+          "text": "stock=> CREATE INDEX CONCURRENTLY stock_levels_lower_sku\nstock->   ON stock_levels (lower(sku));\nCREATE INDEX"
+        }
+      }
+    ]
+  },
+  {
+    "id": "sampling-and-cardinality",
+    "title": "Keeping the trace you need, at a price",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "Recording every request costs too much, so the shop keeps 1% of traces and misses the one failed request support asks about. Compare head and tail sampling, and the same trap in metric labels.",
+    "overview": {
+      "text": "At 400 requests a second, with about 12 spans each, keeping every trace means 4,800 spans a second, every second. Nobody will ever open 99.9% of them. So teams keep a sample.\n\nYou follow the shop's first choice, 1% decided at the gateway; the day it misses the one request support needs; the move to tail sampling in the collector and what that costs; and the same kind of trade-off on the metrics side, where one label can multiply the bill.",
+      "facts": [
+        [
+          "Traffic",
+          "400 requests a second"
+        ],
+        [
+          "Every trace",
+          "about 4,800 spans a second"
+        ],
+        [
+          "Head sampling",
+          "decided when the request starts"
+        ],
+        [
+          "Tail sampling",
+          "decided after the trace ends"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Recording everything is a bill",
+        "subtitle": "4,800 spans a second, about 415 million a day",
+        "show": [
+          "client",
+          "gateway",
+          "cart",
+          "pricing",
+          "stock",
+          "collector"
+        ],
+        "text": "In the whole shop a cart request touches more services than the four on the stage, and makes about **12 spans**. At 400 requests a second that is **4,800 spans a second**, about 415 million a day. Each one has to be sent, received, indexed and stored, and the collector must keep up at the busiest hour.\n\nAlmost all of them describe a normal request that nobody will ever open. So the question is not whether to throw traces away, but which ones, and who decides.",
+        "facts": [
+          [
+            "Spans per request",
+            "about 12"
+          ],
+          [
+            "Spans a second",
+            "about 4,800"
+          ],
+          [
+            "Spans a day",
+            "about 415 million"
+          ],
+          [
+            "Ever opened",
+            "a tiny share"
+          ]
+        ],
+        "callouts": {
+          "collector": "4,800 spans a second to take in"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "collector"
+            ],
+            "label": "OTLP batch: 2,000 spans",
+            "kind": "internal",
+            "info": "Gateway → collector: every span of every request"
+          },
+          {
+            "path": [
+              "cart",
+              "collector"
+            ],
+            "label": "OTLP batch: 6,000 spans",
+            "kind": "internal",
+            "info": "Cart service → collector: every span of every request"
+          },
+          {
+            "path": [
+              "stock",
+              "collector"
+            ],
+            "label": "OTLP batch: 2,000 spans",
+            "kind": "internal",
+            "info": "Stock service → collector: every span of every request"
+          }
+        ]
+      },
+      {
+        "title": "Head sampling: decide at the front door",
+        "subtitle": "One request in 100 is recorded, decided before it starts",
+        "focus": [
+          "gateway",
+          "cart",
+          "stock"
+        ],
+        "text": "The shop's first choice is **head sampling** at 1%. The gateway, where every trace starts, picks 1 trace id in 100, decided from the id itself, and writes the decision into the `traceparent` flags: `01` or `00`.\n\nEvery service downstream follows its parent's decision: that is the **parentbased** part of the setting. So a trace is either complete or absent, never half recorded. The cost drops a hundredfold, to 48 spans a second.\n\nThe decision is made in the first millisecond, before anyone knows whether the request will be slow, fail, or be the one a customer complains about.",
+        "facts": [
+          [
+            "Recorded",
+            "1 request in 100"
+          ],
+          [
+            "Decided by",
+            "the trace id, at the gateway"
+          ],
+          [
+            "Downstream",
+            "follows the parent's flag"
+          ],
+          [
+            "Spans a second",
+            "48"
+          ]
+        ],
+        "callouts": {
+          "gateway": "decides now: 01 or 00",
+          "stock": "follows the flag it receives"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway"
+            ],
+            "label": "GET /cart",
+            "kind": "request",
+            "info": "Customer → gateway: GET /cart"
+          },
+          {
+            "path": [
+              "gateway",
+              "cart"
+            ],
+            "label": "traceparent …-00",
+            "kind": "request",
+            "info": "Gateway → cart service: flags 00, this request is not recorded"
+          },
+          {
+            "path": [
+              "cart",
+              "stock"
+            ],
+            "label": "traceparent …-00",
+            "kind": "request",
+            "info": "Cart service → stock service: flags 00 passed on: nothing recorded here either"
+          }
+        ],
+        "artefact": {
+          "title": "The services' environment (OpenTelemetry SDK settings)",
+          "text": "OTEL_SERVICE_NAME=cart\nOTEL_TRACES_SAMPLER=parentbased_traceidratio\nOTEL_TRACES_SAMPLER_ARG=0.01\nOTEL_PROPAGATORS=tracecontext,baggage\n\n# no parent: record 1 trace id in 100\n# a parent: do what the parent's flag says"
+        }
+      },
+      {
+        "title": "The request support asks about was not kept",
+        "subtitle": "15:12: one customer's cart failed, and there is no trace",
+        "focus": [
+          "client",
+          "gateway",
+          "cart",
+          "stock"
+        ],
+        "text": "A customer writes in: at 15:12 the cart page showed an error. Support finds the request in the logs: a `504` from the cart service, because the stock call timed out after 5 seconds. The log line has the `trace_id`. Jaeger has **no such trace**: its flags were `00`.\n\nThis is the cost of head sampling. Rare things, a timeout in one request in 5,000, are exactly what you want traces for, and a 1% sample keeps them as rarely as anything else.\n\nThe logs still help. Every service logged the request with the same trace id, so support can see where it failed. What is missing is the timing of every other hop.",
+        "facts": [
+          [
+            "Failure",
+            "504: the stock call timed out"
+          ],
+          [
+            "Its flags",
+            "00: not recorded"
+          ],
+          [
+            "Chance it was kept",
+            "1 in 100"
+          ],
+          [
+            "Still there",
+            "its log lines, with the trace id"
+          ]
+        ],
+        "callouts": {
+          "cart": "logged the 504, with its trace id",
+          "gateway": "flag 00: never recorded"
+        },
+        "packets": [
+          {
+            "path": [
+              "cart",
+              "stock"
+            ],
+            "label": "GET /stock",
+            "kind": "request",
+            "info": "Cart service → stock service: no answer comes",
+            "drop": true
+          },
+          {
+            "path": [
+              "cart",
+              "gateway",
+              "client"
+            ],
+            "label": "504 Gateway Timeout",
+            "kind": "error",
+            "info": "Cart service → customer: 504 after 5 s"
+          }
+        ],
+        "artefact": {
+          "title": "What support found",
+          "text": "cart log     15:12:40  GET /cart  504  5003 ms\n             trace_id=4ce1d0a37b2f498e9a0c6e15f3b8d702  sampled=false\nstock log    15:12:35  GET /stock  started, no answer logged\nJaeger       trace 4ce1d0a37b2f498e9a0c6e15f3b8d702: not found"
+        }
+      },
+      {
+        "title": "Tail sampling: decide after the request",
+        "subtitle": "Every span goes to the collector, which keeps the interesting traces",
+        "focus": [
+          "collector",
+          "cart",
+          "stock"
+        ],
+        "text": "**Tail sampling** moves the decision to the end. The services record every request and send every span to the **OpenTelemetry Collector**. Its `tail_sampling` processor holds the spans of each trace for `decision_wait`, here 10 seconds, so the trace is complete, and then applies its policies in turn.\n\nThe shop's policies: keep every trace with an **error**, keep every trace **longer than one second**, and keep **1% of the rest**. The failed cart from 15:12 would now always have its trace. Storage stays close to what 1% cost, plus the slow and failed traces, which are the ones people open.",
+        "facts": [
+          [
+            "Always kept",
+            "errors, and traces over 1 s"
+          ],
+          [
+            "The rest",
+            "1%"
+          ],
+          [
+            "decision_wait",
+            "10 s (default 30 s)"
+          ],
+          [
+            "Services record",
+            "every request"
+          ]
+        ],
+        "callouts": {
+          "collector": "waits 10 s, then decides per trace"
+        },
+        "packets": [
+          {
+            "path": [
+              "stock",
+              "collector"
+            ],
+            "label": "every span",
+            "kind": "internal",
+            "info": "Stock service → collector: spans of every request, not 1%"
+          },
+          {
+            "path": [
+              "cart",
+              "collector"
+            ],
+            "label": "every span",
+            "kind": "internal",
+            "info": "Cart service → collector: spans of every request"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/otelcol/config.yaml   (the collector)",
+          "text": "processors:\n  tail_sampling:\n    decision_wait: 10s\n    policies:\n      - {name: errors, type: status_code,\n         status_code: {status_codes: [ERROR]}}\n      - {name: slow, type: latency, latency: {threshold_ms: 1000}}\n      - {name: rest, type: probabilistic,\n         probabilistic: {sampling_percentage: 1}}"
+        }
+      },
+      {
+        "title": "What tail sampling costs",
+        "subtitle": "All spans travel, wait in memory, and must meet in one place",
+        "focus": [
+          "collector"
+        ],
+        "text": "Nothing gets cheaper on the way in. All 4,800 spans a second still leave the services and reach the collector, which holds 10 seconds of them in memory, about 4,000 traces at a time, before it decides.\n\nAll the spans of one trace must reach the **same collector instance**, or none of them sees the whole trace. With several collectors, a first layer routes spans by trace id, with the `loadbalancing` exporter, to a second layer that does the sampling.\n\nAnd in an outage, when every request fails, \"keep every error\" keeps every trace: storage fills just when it is needed most. Teams add a cap on traces kept per second.",
+        "facts": [
+          [
+            "Spans sent",
+            "still all 4,800 a second"
+          ],
+          [
+            "Held in memory",
+            "10 s of traces"
+          ],
+          [
+            "One trace",
+            "must meet in one collector"
+          ],
+          [
+            "In an outage",
+            "every trace is an error trace"
+          ]
+        ],
+        "callouts": {
+          "collector": "holds every span for 10 s"
+        },
+        "artefact": {
+          "title": "Two layers of collectors",
+          "text": "services  --OTLP-->  layer 1: loadbalancing exporter\n                     (routing_key: traceID)\n                         |  all spans of a trace\n                         v  to the same instance\n                     layer 2: tail_sampling  -->  Jaeger"
+        }
+      },
+      {
+        "title": "The same trap in metrics: a label per customer",
+        "subtitle": "Every label value is a new time series",
+        "show": [
+          "prom"
+        ],
+        "focus": [
+          "prom",
+          "cart"
+        ],
+        "text": "Meanwhile a developer wants to know which customers get slow carts, and adds a `customer_id` label to the request histogram.\n\nEvery distinct combination of label values is its own **time series**, held in Prometheus's memory. The histogram has 14 series per combination: 12 buckets, a sum and a count. With 3 routes and 4 status codes that is 168 series. With 60,000 customers a day it heads for **10 million**. By evening Prometheus has run out of memory and restarted twice.\n\nThe Prometheus docs suggest keeping most metrics below 10 series each, and never using labels for user ids.",
+        "facts": [
+          [
+            "Series per label set",
+            "14"
+          ],
+          [
+            "Before",
+            "168 series"
+          ],
+          [
+            "With customer_id",
+            "about 10 million"
+          ],
+          [
+            "Prometheus advice",
+            "no user ids in labels"
+          ]
+        ],
+        "callouts": {
+          "prom": "one series per customer, per bucket"
+        },
+        "packets": [
+          {
+            "path": [
+              "prom",
+              "cart"
+            ],
+            "label": "GET /metrics",
+            "kind": "internal",
+            "info": "Prometheus → cart service: the regular read"
+          },
+          {
+            "path": [
+              "cart",
+              "prom"
+            ],
+            "label": "millions of lines",
+            "kind": "response",
+            "info": "Cart service → Prometheus: a series for every customer and bucket"
+          }
+        ],
+        "artefact": {
+          "title": "One of the new series, and the count before and after",
+          "text": "http_request_duration_seconds_bucket{route=\"/cart\",status=\"200\",\n    customer_id=\"318\",le=\"0.05\"} 41\n\n# series of this one metric\nbefore   168\nafter    168 x 60,000 = 10,080,000"
+        }
+      },
+      {
+        "title": "Ids go in logs and traces, not in labels",
+        "subtitle": "Where each kind of detail belongs",
+        "text": "The fix is to move the customer id, not to drop it. It becomes a **span attribute** and a **log field**, where one more value costs one more field on a record that already exists. The histogram goes back to `route` and `status`.\n\nThe same idea runs through this whole example. Metrics stay small and complete: every request, few labels. Traces keep a sample, chosen after the fact so the slow and failed ones are in it. Logs hold the details. Each has a bill that grows with something different, and you choose what to keep where.",
+        "facts": [
+          [
+            "Metric labels",
+            "bounded: route, status"
+          ],
+          [
+            "Span attributes",
+            "customer, order, SKU"
+          ],
+          [
+            "Traces kept",
+            "errors, slow, 1% of the rest"
+          ],
+          [
+            "Logs",
+            "every request, with trace_id"
+          ]
+        ],
+        "callouts": {
+          "prom": "back to 168 series",
+          "collector": "keeps the traces people open",
+          "cart": "customer id on the span instead"
+        },
+        "artefact": {
+          "title": "cart-service/src/metrics.js   (the change)",
+          "text": "import { trace } from '@opentelemetry/api'\n\n// before: one new series per customer\n// httpDuration.observe({ route, status, customer_id }, seconds)\nhttpDuration.observe({ route, status }, seconds)\n\n// after: one attribute on the span this request already has\ntrace.getActiveSpan()?.setAttribute('app.customer_id', customerId)"
+        }
+      }
+    ]
+  }
+]

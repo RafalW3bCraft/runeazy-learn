@@ -1,0 +1,1328 @@
+[
+  {
+    "id": "sale-shed-by-priority",
+    "title": "A sale hour, shed by priority",
+    "level": "professional",
+    "kind": "normal",
+    "summary": "The shop gets half again more requests than its server can answer. Follow how it measures the wait, refuses the least useful requests in a millisecond, and keeps every checkout.",
+    "overview": {
+      "text": "At noon the shop's sale email goes out and 18 requests a second arrive at a server that can answer about 12. Something has to give. The only choice is which requests, and how fast.\n\nYou follow the requests that reach the server at 12:00:07: a \"you may also like\" box that is refused before any work starts, and a checkout that waited just as long and goes through. Then one switch turns the box into a cheap fallback, and the refusals stop.",
+      "facts": [
+        [
+          "Server",
+          "Gunicorn, 4 workers, about 12.5 req/s"
+        ],
+        [
+          "Arriving in the sale",
+          "18 req/s"
+        ],
+        [
+          "Signal",
+          "time spent waiting in line"
+        ],
+        [
+          "Refused with",
+          "503 and Retry-After: 2"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A server with a known limit",
+        "subtitle": "4 workers, about 12 requests a second",
+        "show": [
+          "client",
+          "gateway",
+          "app",
+          "recs",
+          "db"
+        ],
+        "text": "The shop server can finish about **12.5 requests a second**, and no more. That number is its throughput at most, and everything in this example follows from it.\n\nGunicorn runs 4 workers, and each does one request at a time. A product page takes about 0.2 s of work. The \"you may also like\" box takes 0.5 s, most of it waiting for the recommendation service. A checkout takes 0.4 s and saves an order. With 55% pages, 30% boxes and 15% checkouts, a request takes 0.32 s on average, and 4 workers finish 4 / 0.32 = 12.5 a second.\n\nNGINX waits 2 s for each answer. An answer that comes later is worth nothing, so the number that matters is **goodput**: answers finished within those 2 s. On a normal afternoon 10 requests a second arrive, and goodput equals traffic.",
+        "facts": [
+          [
+            "Workers",
+            "4, one request each"
+          ],
+          [
+            "Average work",
+            "0.32 s per request"
+          ],
+          [
+            "Capacity",
+            "4 / 0.32 = 12.5 req/s"
+          ],
+          [
+            "NGINX waits",
+            "2 s (proxy_read_timeout)"
+          ]
+        ],
+        "callouts": {
+          "app": "4 workers · at most 12.5 answers / s",
+          "gateway": "waits 2 s for each answer"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: the product page for the blue mug"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "200 OK (0.2 s)",
+            "kind": "response",
+            "info": "Shop server → NGINX → customer: the page, after 0.2 s of work"
+          }
+        ],
+        "artefact": {
+          "title": "How the shop server is started",
+          "text": "$ gunicorn shop.wsgi --workers 4 --backlog 2048 \\\n    --bind 10.0.1.11:8000 \\\n    --access-logformat '%(t)s \"%(r)s\" %(s)s %(M)sms'"
+        }
+      },
+      {
+        "title": "NGINX stamps every request with the time",
+        "subtitle": "So the server can tell how long a request has waited",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "The server can only refuse in time if it knows **how long a request has already waited**. NGINX tells it, with a timestamp in a header.\n\nWhen all 4 workers are busy, a new request waits in Gunicorn's line, the listen backlog. Gunicorn starts its own clock only when a worker takes the request, so its logs never show that wait. NGINX adds `X-Request-Start: t=` and the current time in seconds, to the millisecond (`$msec`), as it passes the request on.\n\nNGINX also adds a priority, worked out from the path with a `map`: 0 for a checkout, 1 for pages and the cart, 2 for the box. The server does not have to guess what a request is worth.",
+        "facts": [
+          [
+            "X-Request-Start",
+            "t=1794571207.312"
+          ],
+          [
+            "X-Priority",
+            "0 checkout · 1 pages · 2 box"
+          ],
+          [
+            "Set by",
+            "NGINX, from the path"
+          ]
+        ],
+        "callouts": {
+          "gateway": "adds the time and a priority",
+          "app": "can now see the wait in line"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway"
+            ],
+            "label": "GET /recommendations",
+            "kind": "request",
+            "info": "Customer → NGINX: the \"you may also like\" box for product 42"
+          },
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "+ X-Request-Start, X-Priority",
+            "kind": "request",
+            "info": "NGINX → shop server: the same request, stamped t=1794571207.312 and priority 2"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/nginx/conf.d/shop.conf",
+          "text": "map $uri $priority {\n    default              1;   # product pages, search, cart\n    ~^/checkout          0;   # money\n    ~^/recommendations   2;   # the \"you may also like\" box\n}\n\nlocation / {\n    proxy_pass http://10.0.1.11:8000;\n    proxy_read_timeout 2s;\n    proxy_set_header X-Request-Start \"t=${msec}\";\n    proxy_set_header X-Priority $priority;\n}"
+        }
+      },
+      {
+        "title": "The sale: 18 a second for room for 12.5",
+        "subtitle": "12:00:00: the sale email goes out",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "Traffic jumps to **18 requests a second**, 5.5 more than the server can finish. Those 5.5 have to wait, and the line in front of the workers grows.\n\nThe CPU is no help in deciding what to do. Much of a worker's time is spent waiting for the recommendation service and the database, so all 4 workers can be busy and the line growing while the CPU reads 60%. Where the CPU does reach 100%, it reads 100% at 13 requests a second and at 30. It says the server is busy, not **how far behind** it is.\n\nThe wait in line does say that. It is zero while there is room, and it grows with every second of overload. It is also exactly what the customer feels. So the server's rule is about the wait: a request that has already waited too long is refused.",
+        "facts": [
+          [
+            "Arriving",
+            "18 req/s"
+          ],
+          [
+            "Capacity",
+            "12.5 req/s"
+          ],
+          [
+            "Too many",
+            "5.5 req/s"
+          ],
+          [
+            "CPU",
+            "says busy, not how far behind"
+          ]
+        ],
+        "callouts": {
+          "app": "4 of 4 workers busy: but how far behind?"
+        },
+        "badges": {
+          "app": "4 busy · 6 waiting"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /products/17",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: a product page, into the line"
+          },
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: a checkout, into the line"
+          },
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /recommendations",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: a box, into the line"
+          }
+        ]
+      },
+      {
+        "title": "A box that waited 0.31 s is refused in 1 ms",
+        "subtitle": "12:00:07: priority 2, limit 0.25 s",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "A worker takes the box request. It has waited **0.31 s**, and the limit for priority 2 is 0.25 s. The worker answers `503` with `Retry-After: 2` at once, and does no other work.\n\nThe check runs first, before any view code: one header read, one subtraction. The recommendation service is never called. The refusal takes about a millisecond of the worker's time, where serving the box would have taken half a second.\n\nThe customer's product page has already loaded. Only the box is missing, and the page's script asks for it again after at least 2 seconds.",
+        "facts": [
+          [
+            "Waited",
+            "0.31 s"
+          ],
+          [
+            "Limit for priority 2",
+            "0.25 s"
+          ],
+          [
+            "Answer",
+            "503, Retry-After: 2"
+          ],
+          [
+            "Worker time spent",
+            "about 1 ms"
+          ]
+        ],
+        "callouts": {
+          "app": "waited too long: 503 before any work",
+          "client": "page shown, box comes later"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "503 · Retry-After: 2",
+            "kind": "error",
+            "info": "Shop server → NGINX → customer: 503 Service Unavailable, try again in 2 seconds"
+          }
+        ],
+        "artefact": {
+          "title": "shop/shedding.py",
+          "text": "LIMITS = {0: 0.8, 1: 0.4, 2: 0.25}   # seconds in line, by priority\n\ndef shed_late_requests(get_response):\n    def middleware(request):\n        stamp = request.headers[\"X-Request-Start\"]   # \"t=1794571207.312\"\n        waited = time.time() - float(stamp[2:])\n        prio = int(request.headers.get(\"X-Priority\", \"1\"))\n        if waited > LIMITS[prio]:\n            return HttpResponse(status=503, headers={\"Retry-After\": \"2\"})\n        return get_response(request)\n    return middleware"
+        }
+      },
+      {
+        "title": "A checkout that waited as long goes through",
+        "subtitle": "Priority 0, limit 0.8 s",
+        "focus": [
+          "client",
+          "gateway",
+          "app",
+          "db"
+        ],
+        "text": "The next request in line is a checkout. It has waited **0.33 s**, about the same as the box. But its limit is 0.8 s, so the worker takes it.\n\nThe order is saved in PostgreSQL, and the answer leaves 0.41 s later. The customer waited 0.75 s in all, well inside NGINX's 2 seconds. While the line stays short enough for checkouts, every one of them is served.\n\nThe 0.8 s limit is chosen with the timeout in mind: 0.8 s in line plus the slowest checkout, about 0.6 s, is still under 2 s. A request that is let in must be able to finish in time.",
+        "facts": [
+          [
+            "Waited",
+            "0.33 s"
+          ],
+          [
+            "Limit for priority 0",
+            "0.8 s"
+          ],
+          [
+            "Work",
+            "0.41 s, one order saved"
+          ],
+          [
+            "Customer waited",
+            "0.75 s in all"
+          ]
+        ],
+        "callouts": {
+          "app": "priority 0: let in up to 0.8 s",
+          "db": "order 7731 saved"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "INSERT order 7731",
+            "kind": "request",
+            "info": "Shop server → orders database: save order 7731"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Orders database → shop server: one row saved"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Shop server → NGINX → customer: 201 Created, order 7731"
+          }
+        ],
+        "artefact": {
+          "title": "Gunicorn access log   (the two requests)",
+          "text": "[13/Nov/2026:12:00:07 +0000] \"GET /recommendations?product=42 HTTP/1.0\"\n    503 1ms\n[13/Nov/2026:12:00:07 +0000] \"POST /checkout HTTP/1.0\" 201 412ms"
+        }
+      },
+      {
+        "title": "Turn the box off, and the refusals stop",
+        "subtitle": "12:03: the on-call engineer flips one switch",
+        "focus": [
+          "gateway",
+          "app",
+          "recs"
+        ],
+        "text": "The box is the most costly request the shop has, and the least needed. The engineer on call switches it to a **bestseller list kept in memory**.\n\nA box now takes 0.02 s instead of 0.5 s, and the recommendation service gets no calls. The average request falls from 0.32 s to 0.18 s of work, so the same 4 workers can finish about 22 a second. That is more than the 18 arriving. The line empties, the wait drops under 0.1 s, and almost nothing is refused.\n\nThis is **graceful degradation**: the shop is plainer, not broken. Customers see popular products instead of ones picked for them, and every page, box and checkout is answered.",
+        "facts": [
+          [
+            "Box, before",
+            "0.5 s, calls recommendations"
+          ],
+          [
+            "Box, after",
+            "0.02 s, from memory"
+          ],
+          [
+            "Capacity now",
+            "about 22 req/s"
+          ],
+          [
+            "Refused",
+            "almost none"
+          ]
+        ],
+        "callouts": {
+          "recs": "no calls while the switch is off",
+          "app": "the box from memory: 0.02 s"
+        },
+        "badges": {
+          "recs": "0 calls / s"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /recommendations",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: the box again, after Retry-After"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "200 OK · bestsellers",
+            "kind": "response",
+            "info": "Shop server → NGINX → customer: the box, filled with bestsellers in 0.02 s"
+          }
+        ],
+        "artefact": {
+          "title": "shop/views.py",
+          "text": "def recommendations(request):\n    if flags.is_off(\"recommendations\"):      # switched off for the sale\n        return JsonResponse({\"items\": BESTSELLERS, \"source\": \"fallback\"})\n    items = recs_client.similar(request.GET[\"product\"], timeout=0.5)\n    return JsonResponse({\"items\": items, \"source\": \"recs\"})"
+        }
+      },
+      {
+        "title": "Goodput stays close to what arrives",
+        "subtitle": "What each part did during the sale",
+        "text": "The shop got half again more traffic than it could serve, and **no checkout was lost**.\n\n**NGINX** stamped each request with the time and a priority. The **shop server** looked at the wait before doing any work, refused the least useful requests in a millisecond, and kept the line short enough that everything it let in was answered in time. The **switch** turned the costliest extra into a cheap one, which made room for everyone.\n\nThe next example runs the same sale on last year's server, which accepted everything. Its workers were just as busy, and its goodput was zero.",
+        "facts": [
+          [
+            "Shed by priority only",
+            "about 4 refused / s, 0 checkouts"
+          ],
+          [
+            "Shed and box switched off",
+            "almost nothing refused"
+          ],
+          [
+            "Answered too late",
+            "0"
+          ],
+          [
+            "Checkouts lost",
+            "0"
+          ]
+        ],
+        "callouts": {
+          "gateway": "stamps the time and the priority",
+          "app": "refuses early, lowest priority first",
+          "recs": "switched off: bestsellers instead"
+        },
+        "badges": {
+          "app": "goodput 18 / s"
+        }
+      }
+    ]
+  },
+  {
+    "id": "everything-times-out",
+    "title": "No shedding: busy, and useful to nobody",
+    "level": "professional",
+    "kind": "failure",
+    "summary": "Last year's server took every request into its line. During the sale every answer came after NGINX had given up: every worker was busy, and goodput fell to zero.",
+    "overview": {
+      "text": "This is the same shop a year earlier, before it shed anything. The server accepted every request, and every request waited its turn, however long the line.\n\nThe sale brings 18 requests a second to a server that can finish 12.5. Follow how a small overload becomes a full outage within seconds, why the server's own graphs looked healthy, why the outage outlasted the sale, and what fixed it.",
+      "facts": [
+        [
+          "Arriving",
+          "18 req/s, 1.4 × capacity"
+        ],
+        [
+          "Line in front of workers",
+          "Gunicorn backlog, 2,048"
+        ],
+        [
+          "Customers served in time",
+          "0 within a minute"
+        ],
+        [
+          "Fix",
+          "check the wait, refuse with 503"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The same server, with no check at the door",
+        "subtitle": "Every request waits its turn, however long that is",
+        "show": [
+          "client",
+          "gateway",
+          "app",
+          "recs",
+          "db"
+        ],
+        "text": "Last year's server had the same 4 workers and the same work per request: about **12.5 requests a second** at most. It had no middleware that looked at the wait. A request that arrived while every worker was busy joined the line, and stayed there until its turn.\n\nThat line is Gunicorn's listen backlog. Its default length is 2,048 connections. At 0.32 s of work each, a full backlog is almost three minutes of work.\n\nNGINX waited 2 s for each answer. Nothing connected those two numbers: a line that can hold three minutes, and a customer who is given two seconds.",
+        "facts": [
+          [
+            "Workers",
+            "4"
+          ],
+          [
+            "Capacity",
+            "12.5 req/s"
+          ],
+          [
+            "Backlog",
+            "2,048 connections (default)"
+          ],
+          [
+            "NGINX waits",
+            "2 s"
+          ]
+        ],
+        "callouts": {
+          "app": "accepts everything into its line",
+          "gateway": "gives up after 2 s"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: a product page on a quiet morning"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "200 OK (0.2 s)",
+            "kind": "response",
+            "info": "Shop server → NGINX → customer: the page, after 0.2 s"
+          }
+        ],
+        "artefact": {
+          "title": "How the shop server was started last year",
+          "text": "$ gunicorn shop.wsgi --workers 4 --bind 10.0.1.11:8000\n\n# --backlog not set: the default, 2048 waiting connections"
+        }
+      },
+      {
+        "title": "The line grows by 5 requests a second",
+        "subtitle": "12:00:00 to 12:00:05",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "At noon 18 requests a second arrive and 12.5 leave. The line grows by **5.5 requests every second**, and it never shrinks while the sale lasts.\n\nEach extra request adds 0.08 s of waiting for everyone behind it (0.32 s of work shared by 4 workers). So the wait grows by about 0.44 s every second. A request that arrives at 12:00:01 waits half a second. One that arrives at 12:00:05 waits over two.\n\nThe overload is only 44%. With a bounded wait, that would mean 30% of requests refused. With an unbounded line it means something far worse, as the next step shows.",
+        "facts": [
+          [
+            "Arriving",
+            "18 req/s"
+          ],
+          [
+            "Leaving",
+            "12.5 req/s"
+          ],
+          [
+            "Line grows",
+            "5.5 req/s"
+          ],
+          [
+            "Wait grows",
+            "0.44 s every second"
+          ]
+        ],
+        "callouts": {
+          "app": "the line only grows"
+        },
+        "badges": {
+          "app": "4 busy · 27 waiting"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /products/17",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: joins the back of the line"
+          },
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: joins the back of the line"
+          },
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /recommendations",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: joins the back of the line"
+          }
+        ]
+      },
+      {
+        "title": "NGINX gives up, and the server never hears",
+        "subtitle": "12:00:06: the first 504s",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "A request for the blue mug's page has waited 2 seconds. NGINX stops waiting, answers **`504 Gateway Timeout`**, and closes its connection to Gunicorn.\n\nThe server is not told in any way it acts on. The connection was already accepted by the kernel and sits in the backlog. When a worker reaches it, it reads the request, renders the whole page in 0.2 s and writes the answer to a connection nobody is reading.\n\nFrom now on this happens to every request. By the time a worker gets to it, NGINX has already given up.",
+        "facts": [
+          [
+            "Customer gets",
+            "504 after 2 s"
+          ],
+          [
+            "The request",
+            "still in the backlog"
+          ],
+          [
+            "Worker later",
+            "does all the work anyway"
+          ]
+        ],
+        "callouts": {
+          "gateway": "2 s passed: 504 to the customer",
+          "app": "will still do the work, for nobody"
+        },
+        "badges": {
+          "app": "4 busy · 31 waiting"
+        },
+        "packets": [
+          {
+            "path": [
+              "gateway",
+              "client"
+            ],
+            "label": "504 Gateway Timeout",
+            "kind": "error",
+            "info": "NGINX → customer: 504, no answer within 2 seconds"
+          },
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "200 OK (too late)",
+            "kind": "response",
+            "info": "Shop server → NGINX: the page, but NGINX closed the connection long ago",
+            "drop": true
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/nginx/error.log",
+          "text": "2026/11/13 12:00:06 [error] 31#31: *4117 upstream timed out\n    (110: Connection timed out) while reading response header\n    from upstream, client: 198.51.100.24, server: shop.example.com,\n    request: \"GET /products/42 HTTP/1.1\",\n    upstream: \"http://10.0.1.11:8000/products/42\""
+        }
+      },
+      {
+        "title": "Busy all the time, useful to nobody",
+        "subtitle": "12:00:30: throughput 12.5, goodput 0",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "Half a minute in, the server finishes **12.5 requests a second**, as many as it ever can. Its goodput is **zero**: every one of those answers is too late.\n\nThe server's own numbers look fine. Gunicorn times a request from the moment a worker takes it, so its log shows a `200` in 198 ms. The 2 s in the line is in nobody's log but NGINX's. A dashboard built on the server's latency shows a healthy server that is simply busy.\n\nThe two logs below are for the same kind of request. The gap between them is the queue time, and it is the whole outage.",
+        "facts": [
+          [
+            "Throughput",
+            "12.5 req/s"
+          ],
+          [
+            "Goodput",
+            "0 req/s"
+          ],
+          [
+            "Server's own latency",
+            "about 0.2 s"
+          ],
+          [
+            "Customers",
+            "504 after 2 s"
+          ]
+        ],
+        "callouts": {
+          "app": "full speed, every answer too late"
+        },
+        "badges": {
+          "app": "4 busy · 160 waiting"
+        },
+        "artefact": {
+          "title": "Two logs, one request each",
+          "text": "# gunicorn: timed from when a worker took it\n[13/Nov/2026:12:00:30 +0000] \"GET /products/42 HTTP/1.0\" 200 198ms\n\n# nginx: what the customer got\n198.51.100.24 [13/Nov/2026:12:00:28 +0000] \"GET /products/42 HTTP/1.1\"\n    504 rt=2.001 urt=2.001"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway"
+            ],
+            "label": "200 OK (too late)",
+            "kind": "response",
+            "info": "Shop server → NGINX: another answer for a closed connection",
+            "drop": true
+          },
+          {
+            "path": [
+              "gateway",
+              "client"
+            ],
+            "label": "504 Gateway Timeout",
+            "kind": "error",
+            "info": "NGINX → customer: 504 again"
+          }
+        ]
+      },
+      {
+        "title": "Reloads add load, and orders go through unseen",
+        "subtitle": "A 504 on Pay does not mean no order",
+        "focus": [
+          "client",
+          "gateway",
+          "app",
+          "db"
+        ],
+        "text": "Customers do what people do with an error page: they **reload**. Every reload is one more request at the back of a line that is already too long.\n\nCheckouts are worse. A `POST /checkout` that NGINX gave up on is still in the backlog. When a worker reaches it, it saves the order. The customer saw an error and taps Pay again, and now there are two orders for one cart. The topic Idempotency is about exactly this.\n\nSo the overload does not only waste work. Some of that work changes data, and the customer was told it did not happen.",
+        "facts": [
+          [
+            "After a 504",
+            "customers reload or tap Pay again"
+          ],
+          [
+            "A late checkout",
+            "still saves its order"
+          ],
+          [
+            "The customer saw",
+            "an error"
+          ]
+        ],
+        "callouts": {
+          "db": "order saved for a customer shown an error",
+          "client": "504 on Pay: taps Pay again"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "POST /checkout (again)",
+            "kind": "retry",
+            "info": "Customer → NGINX → shop server: the same cart, paid a second time, into the line"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "INSERT order 7731",
+            "kind": "request",
+            "info": "Shop server → orders database: the first checkout, reached at last, saves its order"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "INSERT 0 1",
+            "kind": "response",
+            "info": "Orders database → shop server: saved, for a customer who saw a 504"
+          }
+        ]
+      },
+      {
+        "title": "The sale traffic ends, the outage does not",
+        "subtitle": "12:10: traffic falls back to 10 a second",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "By 12:06 the backlog is full: 2,048 waiting connections, nearly three minutes of work, and the kernel stops accepting new ones. At 12:10 traffic falls back to a normal **10 requests a second**. The outage goes on.\n\nThe server still finishes 12.5 a second, so the line now shrinks by only 2.5 a second. Emptying 2,048 takes about 14 minutes. Until it is empty, every new request waits behind it, and every customer still gets a `504`.\n\nAn overload that outlives its cause is the signature of an unbounded line. The fix is not more room in the line: it is to stop letting requests in that cannot be answered in time.",
+        "facts": [
+          [
+            "Waiting at 12:06",
+            "2,048 connections: full"
+          ],
+          [
+            "Traffic at 12:10",
+            "10 req/s, normal"
+          ],
+          [
+            "Line shrinks by",
+            "2.5 req/s"
+          ],
+          [
+            "Time to empty",
+            "about 14 minutes"
+          ]
+        ],
+        "callouts": {
+          "app": "normal traffic, still 504 for everyone"
+        },
+        "badges": {
+          "app": "1,873 waiting"
+        },
+        "artefact": {
+          "title": "ss -lnt 'sport = :8000'   (on the shop server, 12:05:40)",
+          "text": "State   Recv-Q  Send-Q   Local Address:Port   Peer Address:Port\nLISTEN  1873    2048        10.0.1.11:8000        0.0.0.0:*\n\n# on a listening socket: Recv-Q = connections waiting in the backlog,\n#                        Send-Q = the most it may hold"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: normal traffic, behind 1,873 waiting connections"
+          },
+          {
+            "path": [
+              "gateway",
+              "client"
+            ],
+            "label": "504 Gateway Timeout",
+            "kind": "error",
+            "info": "NGINX → customer: still 504, minutes after the rush"
+          }
+        ]
+      },
+      {
+        "title": "The fix: check the wait, refuse in a millisecond",
+        "subtitle": "The same sale, with load shedding",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "The fix is two lines of NGINX config and a short middleware. NGINX stamps every request with the time. The server **refuses any request that has already waited too long**, with `503` and `Retry-After`, before doing any work.\n\nIn the same sale the wait now stops at about half a second. About 5.5 requests a second are refused in a millisecond each, and the other 12.5 are answered in time. Goodput goes from 0 to 12.5, and the line is empty seconds after the rush ends.\n\nA rate limit would not have helped: each customer sent a handful of requests, far under any quota. A longer timeout or a larger backlog would only have made everyone wait longer for the same `504`.",
+        "facts": [
+          [
+            "Goodput, before",
+            "0 req/s"
+          ],
+          [
+            "Goodput, after",
+            "12.5 req/s"
+          ],
+          [
+            "Refused fast",
+            "about 5.5 req/s, 503"
+          ],
+          [
+            "Not a fix",
+            "bigger backlog, longer timeout"
+          ]
+        ],
+        "callouts": {
+          "app": "waited over 0.5 s: 503 at once",
+          "gateway": "stamps X-Request-Start"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /products/17",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: waited 0.6 s in line"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "503 · Retry-After: 2",
+            "kind": "error",
+            "info": "Shop server → NGINX → customer: refused in 1 ms, come back in 2 s"
+          },
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: waited 0.3 s in line"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "200 OK (0.5 s)",
+            "kind": "response",
+            "info": "Shop server → NGINX → customer: answered in time"
+          }
+        ],
+        "artefact": {
+          "title": "The change, in short",
+          "text": "# /etc/nginx/conf.d/shop.conf\nproxy_set_header X-Request-Start \"t=${msec}\";\n\n# shop/shedding.py\nwaited = time.time() - float(request.headers[\"X-Request-Start\"][2:])\nif waited > 0.5:\n    return HttpResponse(status=503, headers={\"Retry-After\": \"2\"})"
+        }
+      }
+    ]
+  },
+  {
+    "id": "what-to-shed-first",
+    "title": "What to shed first, and how clients back off",
+    "level": "professional",
+    "kind": "tradeoff",
+    "summary": "One limit for every request sheds checkouts along with recommendations, and clients that retry at once undo the shedding. See how the shop ranks its requests and teaches its clients to wait.",
+    "overview": {
+      "text": "Shedding answers the question \"how much to refuse\". It leaves two more: **which** requests to refuse, and what the refused clients do next. Get either wrong and shedding loses money or stops working.\n\nThe shop's first version of shedding used one limit for everything, and its web page retried every failed call at once. Follow what that cost during a sale, and the changes that fixed it: priorities set at the front door, a separate limit for each, degradation before refusal, and clients that back off.",
+      "facts": [
+        [
+          "First version",
+          "one limit, 0.5 s, for everything"
+        ],
+        [
+          "Lost at 18 req/s",
+          "about 0.8 checkouts a second"
+        ],
+        [
+          "Priorities",
+          "3, set by NGINX from the path"
+        ],
+        [
+          "Clients",
+          "wait Retry-After plus jitter"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One limit for all: checkouts are refused too",
+        "subtitle": "The first version of shedding, at 18 requests a second",
+        "show": [
+          "client",
+          "gateway",
+          "app",
+          "recs",
+          "db"
+        ],
+        "text": "The first version refused any request that had waited more than **0.5 s**, whatever it was. At 18 requests a second it refused about 5.5 a second, and kept goodput at 12.5. The outage was gone.\n\nBut the refusals fell on whatever happened to be waiting. 15% of the traffic is checkouts, so about **0.8 checkouts a second** were refused: some 50 lost sales a minute. At the same moment the server was spending half a second on each \"you may also like\" box it let in.\n\nA request is not just a request. Refusing a box costs nothing anyone notices. Refusing a checkout costs a sale, and sometimes a customer.",
+        "facts": [
+          [
+            "Refused",
+            "about 5.5 req/s"
+          ],
+          [
+            "Of which checkouts",
+            "about 0.8 / s"
+          ],
+          [
+            "Lost per minute",
+            "about 50 checkouts"
+          ],
+          [
+            "Boxes served meanwhile",
+            "about 3.5 / s"
+          ]
+        ],
+        "callouts": {
+          "app": "one limit: refuses whatever waited",
+          "client": "a refused checkout is a lost sale"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: a checkout that waited 0.6 s"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "503 · Retry-After: 2",
+            "kind": "error",
+            "info": "Shop server → NGINX → customer: refused, like any other request"
+          }
+        ],
+        "artefact": {
+          "title": "Gunicorn access log   (12:00:07, first version)",
+          "text": "[13/Nov/2026:12:00:07 +0000] \"POST /checkout HTTP/1.0\" 503 1ms\n[13/Nov/2026:12:00:07 +0000] \"GET /recommendations?product=9 HTTP/1.0\"\n    200 486ms\n[13/Nov/2026:12:00:07 +0000] \"GET /products/17 HTTP/1.0\" 503 1ms"
+        }
+      },
+      {
+        "title": "Rank requests by what they are worth",
+        "subtitle": "Three priorities, decided once, at the front door",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "The team sorts every kind of request into **three priorities**: 0 for checkout and payment, 1 for product pages, search and the cart, 2 for extras such as the \"you may also like\" box.\n\nThe ranking is decided in one place, NGINX, from the path, and passed on in an `X-Priority` header. Every service behind it reads the header instead of guessing. When the shop server calls another service for a request, it passes the same priority on, so a call made for a checkout is treated as a checkout all the way down.\n\nThe list is short on purpose. Three levels are easy to agree on and to test. Large companies use more levels, and add the user as well, as the real-world example shows.",
+        "facts": [
+          [
+            "0",
+            "checkout, payment"
+          ],
+          [
+            "1",
+            "product pages, search, cart"
+          ],
+          [
+            "2",
+            "recommendations and other extras"
+          ],
+          [
+            "Set by",
+            "NGINX map on the path"
+          ]
+        ],
+        "callouts": {
+          "gateway": "decides the priority, once",
+          "client": "never chooses its own priority"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → NGINX: a checkout"
+          },
+          {
+            "path": [
+              "gateway",
+              "app"
+            ],
+            "label": "X-Priority: 0",
+            "kind": "request",
+            "info": "NGINX → shop server: the checkout, marked priority 0"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/nginx/conf.d/shop.conf",
+          "text": "map $uri $priority {\n    default              1;   # product pages, search, cart\n    ~^/checkout          0;   # money\n    ~^/recommendations   2;   # the \"you may also like\" box\n}"
+        }
+      },
+      {
+        "title": "Each priority gets its own limit",
+        "subtitle": "0.25 s for the box, 0.4 s for pages, 0.8 s for checkouts",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "Each priority now has its own **limit on the wait**. As the line grows, boxes are refused first, at 0.25 s. Pages go next, at 0.4 s. Checkouts are refused only past 0.8 s, which at this traffic never happens.\n\nAt 18 requests a second about 4 are refused each second, most of them boxes, and **no checkout** is refused. Goodput even rises to about 14, because the requests left are the cheaper ones.\n\nGunicorn's backlog is a first-come line kept by the kernel: the server cannot reorder it, only refuse from it. Different limits give most of the effect of a priority line. The top limit has a rule: 0.8 s of waiting plus the slowest checkout must stay under NGINX's 2 s.",
+        "facts": [
+          [
+            "Box",
+            "refused after 0.25 s"
+          ],
+          [
+            "Page",
+            "refused after 0.4 s"
+          ],
+          [
+            "Checkout",
+            "refused after 0.8 s"
+          ],
+          [
+            "At 18 req/s",
+            "about 4 refused / s, 0 checkouts"
+          ]
+        ],
+        "callouts": {
+          "app": "lowest priority refused first"
+        },
+        "badges": {
+          "app": "refusing: mostly boxes"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /recommendations",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: a box that waited 0.3 s"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "503 · Retry-After: 2",
+            "kind": "error",
+            "info": "Shop server → NGINX → customer: over the 0.25 s limit for a box"
+          },
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: a checkout that waited 0.3 s"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "201 Created",
+            "kind": "response",
+            "info": "Shop server → NGINX → customer: well under the 0.8 s limit"
+          }
+        ],
+        "artefact": {
+          "title": "shop/shedding.py",
+          "text": "LIMITS = {0: 0.8, 1: 0.4, 2: 0.25}   # seconds in line, by priority\n\ndef shed_late_requests(get_response):\n    def middleware(request):\n        stamp = request.headers[\"X-Request-Start\"]   # \"t=1794571207.312\"\n        waited = time.time() - float(stamp[2:])\n        prio = int(request.headers.get(\"X-Priority\", \"1\"))\n        if waited > LIMITS[prio]:\n            return HttpResponse(status=503, headers={\"Retry-After\": \"2\"})\n        return get_response(request)\n    return middleware"
+        }
+      },
+      {
+        "title": "Shed whole requests, never half of one",
+        "subtitle": "Work already done is lost when a later step is refused",
+        "focus": [
+          "gateway",
+          "app",
+          "recs"
+        ],
+        "text": "Refuse at the door, before any work. A request refused halfway has cost its work and still fails.\n\nThis is why the box is a **separate request** from the product page. The page is sent first and does not wait for the box. If the box is refused, or the recommendation service is slow, the page is already on the screen.\n\nInner calls follow the same rule. The shop server calls the recommendation service with the box's priority, 2, and a timeout of 0.5 s. If that service is overloaded and refuses, the server shows bestsellers. It never makes the customer's page wait for an extra.",
+        "facts": [
+          [
+            "Product page",
+            "sent first, never waits for the box"
+          ],
+          [
+            "Box",
+            "a request of its own, priority 2"
+          ],
+          [
+            "Call to recommendations",
+            "priority 2, 0.5 s timeout"
+          ],
+          [
+            "If it is refused",
+            "bestsellers instead"
+          ]
+        ],
+        "callouts": {
+          "recs": "called with priority 2: may refuse",
+          "app": "a refused call becomes bestsellers"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "recs"
+            ],
+            "label": "GET /similar · prio 2",
+            "kind": "request",
+            "info": "Shop server → recommendations: products similar to 42, priority 2"
+          },
+          {
+            "path": [
+              "recs",
+              "app"
+            ],
+            "label": "503",
+            "kind": "error",
+            "info": "Recommendations → shop server: overloaded, refused at once"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "200 OK · bestsellers",
+            "kind": "response",
+            "info": "Shop server → NGINX → customer: the box, with bestsellers"
+          }
+        ]
+      },
+      {
+        "title": "A refused client must stay away for a while",
+        "subtitle": "Retry-After, jitter, and a limit on tries",
+        "focus": [
+          "client",
+          "gateway",
+          "app"
+        ],
+        "text": "A refusal saves work only if the client does not come straight back. The page's first script retried any failed call **at once, up to three times**. Each refused box returned three times within a tenth of a second, and the server refused it three more times.\n\nThe new script reads `Retry-After` and waits at least that long, plus a random part of it, the **jitter**, so that boxes refused together do not return together. It tries once more, and then gives up and shows bestsellers.\n\nRetry at one layer only. If NGINX, the server and the browser each retried a `503`, one refusal would turn into many (see the retry storm in Load balancer).",
+        "facts": [
+          [
+            "Before",
+            "3 retries at once"
+          ],
+          [
+            "After",
+            "wait Retry-After + jitter, 1 retry"
+          ],
+          [
+            "Then",
+            "give up, show bestsellers"
+          ],
+          [
+            "Who retries",
+            "the browser only"
+          ]
+        ],
+        "callouts": {
+          "client": "waits 2 to 4 s, then tries once more"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "503 · Retry-After: 2",
+            "kind": "error",
+            "info": "Shop server → NGINX → customer: the box is refused"
+          },
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /recommendations",
+            "kind": "retry",
+            "info": "Customer → NGINX → shop server: the box again, 2.7 s later"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "Shop server → NGINX → customer: the box, now that the line is shorter"
+          }
+        ],
+        "artefact": {
+          "title": "static/js/box.js   (the box, fixed)",
+          "text": "async function loadBox(product, tries = 0) {\n  const res = await fetch(`/recommendations?product=${product}`)\n  if (res.status !== 503) return res.json()\n  if (tries >= 1) return { items: BESTSELLERS }   // give up quietly\n  const wait = Number(res.headers.get('Retry-After') ?? 2)\n  const jitter = Math.random() * wait              // 0 to 2 s more\n  await new Promise((r) => setTimeout(r, (wait + jitter) * 1000))\n  return loadBox(product, tries + 1)\n}"
+        }
+      },
+      {
+        "title": "Degrade first, then shed what is left",
+        "subtitle": "A plainer box costs less than a refused one",
+        "focus": [
+          "gateway",
+          "app",
+          "recs"
+        ],
+        "text": "Refusing the box is still a loss: the customer sees an empty space. Switching it to a **bestseller list** in memory costs less. The box is still shown, and it takes 0.02 s instead of 0.5 s.\n\nWith the box switched off at 18 requests a second, the server has room for about 22, so it refuses almost nothing. Shedding stays on, for the rush that is bigger still.\n\nThe cost is real but small: bestsellers are clicked less than picks made for the customer. The team decides before the sale which features may be switched off, builds a switch and a fallback for each, and tests them. A switch first tried during an outage is a gamble.",
+        "facts": [
+          [
+            "Box switched off",
+            "0.02 s, from memory"
+          ],
+          [
+            "Capacity",
+            "about 22 req/s"
+          ],
+          [
+            "Refused at 18 req/s",
+            "almost none"
+          ],
+          [
+            "Cost",
+            "fewer clicks on the box"
+          ]
+        ],
+        "callouts": {
+          "recs": "switched off for the sale",
+          "app": "every box answered, from memory"
+        },
+        "badges": {
+          "recs": "0 calls / s"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "gateway",
+              "app"
+            ],
+            "label": "GET /recommendations",
+            "kind": "request",
+            "info": "Customer → NGINX → shop server: the box"
+          },
+          {
+            "path": [
+              "app",
+              "gateway",
+              "client"
+            ],
+            "label": "200 OK · bestsellers",
+            "kind": "response",
+            "info": "Shop server → NGINX → customer: bestsellers, in 0.02 s"
+          }
+        ],
+        "artefact": {
+          "title": "shop/views.py",
+          "text": "def recommendations(request):\n    if flags.is_off(\"recommendations\"):      # switched off for the sale\n        return JsonResponse({\"items\": BESTSELLERS, \"source\": \"fallback\"})\n    items = recs_client.similar(request.GET[\"product\"], timeout=0.5)\n    return JsonResponse({\"items\": items, \"source\": \"recs\"})"
+        }
+      },
+      {
+        "title": "The order of choices under load",
+        "subtitle": "What the shop now does, step by step, as traffic rises",
+        "text": "Under load the shop now has an order of choices, from cheapest to dearest.\n\nFirst it **degrades**: costly extras are switched to cheap fallbacks. Then it **sheds by priority**: requests that waited too long are refused, extras first, checkouts last. Clients **back off** and try once. What it never does again is let every request wait until all of them are too late.\n\nNone of this is free. Some customers see bestsellers, some see a page fail at the peak, and the team has to keep the ranking and the switches up to date. Before each sale they run a load test at twice the expected traffic, to see the order of choices work.",
+        "facts": [
+          [
+            "1",
+            "degrade: switch off extras"
+          ],
+          [
+            "2",
+            "shed: lowest priority first"
+          ],
+          [
+            "3",
+            "clients: Retry-After, jitter, 1 retry"
+          ],
+          [
+            "Never",
+            "an unbounded wait"
+          ]
+        ],
+        "callouts": {
+          "gateway": "priority set once, at the door",
+          "app": "degrade, then shed lowest first",
+          "client": "backs off, tries once"
+        }
+      }
+    ]
+  }
+]

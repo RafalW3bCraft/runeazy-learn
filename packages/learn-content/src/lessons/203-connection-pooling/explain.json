@@ -1,0 +1,825 @@
+[
+  {
+    "idea": "overview",
+    "kind": "storyboard",
+    "title": "Twenty requests, five connections",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "requests",
+          "label": "Requests",
+          "shape": "user",
+          "at": [
+            80,
+            200
+          ],
+          "small": [
+            45,
+            170
+          ],
+          "detail": "20 at once"
+        },
+        {
+          "id": "app",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            280,
+            120
+          ],
+          "small": [
+            140,
+            110
+          ],
+          "detail": "Tomcat threads"
+        },
+        {
+          "id": "pool",
+          "label": "HikariCP",
+          "shape": "queue",
+          "at": [
+            480,
+            280
+          ],
+          "small": [
+            240,
+            250
+          ],
+          "detail": "maximumPoolSize 5"
+        },
+        {
+          "id": "pg",
+          "label": "PostgreSQL",
+          "shape": "database",
+          "at": [
+            720,
+            160
+          ],
+          "small": [
+            350,
+            140
+          ],
+          "detail": "limit 10"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "A burst of 20",
+        "say": "Twenty GET /orders requests arrive together. Each Tomcat thread asks HikariCP for a connection.",
+        "moves": [
+          {
+            "from": "requests",
+            "to": "app",
+            "label": "20 requests"
+          },
+          {
+            "from": "app",
+            "to": "pool",
+            "label": "getConnection",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "Five are lent out",
+        "say": "The pool holds 5 open connections, so 5 requests get one at once. The other 15 threads wait in Hikari’s queue.",
+        "moves": [
+          {
+            "from": "pool",
+            "to": "pg",
+            "label": "5 queries",
+            "tone": "work"
+          }
+        ],
+        "states": {
+          "pool": {
+            "text": "5 busy, 15 waiting",
+            "tone": "slow"
+          }
+        },
+        "result": {
+          "label": "Queued clients",
+          "value": "15"
+        }
+      },
+      {
+        "title": "Returned, not closed",
+        "say": "After 20 ms the first five finish. close() hands each connection back to the pool, still open, and a waiting thread takes it at once.",
+        "moves": [
+          {
+            "from": "pg",
+            "to": "pool",
+            "label": "rows",
+            "tone": "ok"
+          },
+          {
+            "from": "pool",
+            "to": "pg",
+            "label": "reused",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "Four rounds",
+        "say": "Twenty requests go through five connections in 4 rounds. The last one gets its answer after 80 ms, 60 of them spent waiting.",
+        "states": {
+          "pool": {
+            "text": "5 open, 5 leased",
+            "tone": "work"
+          }
+        },
+        "result": {
+          "label": "Slowest request",
+          "value": "80 ms"
+        }
+      },
+      {
+        "title": "A bigger pool, up to a point",
+        "say": "maximumPoolSize 10 halves the wait: 40 ms. At 20 the role limit of 10 refuses the extra connections, and nothing gets faster.",
+        "moves": [
+          {
+            "from": "pool",
+            "to": "pg",
+            "label": "connect",
+            "tone": "bad"
+          }
+        ],
+        "result": {
+          "label": "Refused",
+          "value": "10"
+        }
+      }
+    ]
+  },
+  {
+    "idea": "reuse-instead-of-reconnect",
+    "kind": "storyboard",
+    "title": "What a pool saves on every request",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "app",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            280,
+            120
+          ],
+          "small": [
+            140,
+            110
+          ],
+          "detail": "Tomcat threads"
+        },
+        {
+          "id": "pool",
+          "label": "HikariCP",
+          "shape": "queue",
+          "at": [
+            480,
+            280
+          ],
+          "small": [
+            240,
+            250
+          ],
+          "detail": "maximumPoolSize 5"
+        },
+        {
+          "id": "pg",
+          "label": "PostgreSQL",
+          "shape": "database",
+          "at": [
+            720,
+            160
+          ],
+          "small": [
+            350,
+            140
+          ],
+          "detail": "limit 10"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "A new connection is expensive",
+        "say": "Without a pool each request opens a TCP connection, often TLS, authenticates, and PostgreSQL forks a backend process for it: several milliseconds before the first query.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "pg",
+            "label": "connect + auth",
+            "tone": "slow"
+          }
+        ],
+        "states": {
+          "pg": {
+            "text": "fork backend",
+            "tone": "slow"
+          }
+        }
+      },
+      {
+        "title": "Open once",
+        "say": "HikariCP opens its connections at start-up and keeps them. A request borrows one in microseconds.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "pool",
+            "label": "getConnection",
+            "tone": "ok"
+          }
+        ],
+        "states": {
+          "pool": {
+            "text": "5 open",
+            "tone": "ok"
+          }
+        }
+      },
+      {
+        "title": "close() returns it",
+        "say": "Calling close() on a pooled connection does not close the socket. It resets the session state and puts the connection back for the next borrower.",
+        "moves": [
+          {
+            "from": "app",
+            "to": "pool",
+            "label": "close()",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "Retired on a schedule",
+        "say": "maxLifetime (30 minutes by default) retires each connection in turn, so load balancers and server restarts never find a pool full of stale sockets.",
+        "states": {
+          "pool": {
+            "text": "maxLifetime 30 min",
+            "tone": "work"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "idea": "waiting-for-a-connection",
+    "kind": "grid",
+    "title": "Twenty requests against three pool sizes",
+    "setup": {
+      "cols": [
+        "Pool 5",
+        "Pool 10",
+        "Pool 20"
+      ],
+      "rows": [
+        "Connections",
+        "Served first",
+        "Queued",
+        "Rounds",
+        "Slowest",
+        "Refused"
+      ],
+      "rowHeading": "Reading"
+    },
+    "steps": [
+      {
+        "say": "Pool 5, role limit 10: five connections open, five requests run, fifteen wait.",
+        "cells": [
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            "",
+            ""
+          ],
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            "",
+            ""
+          ],
+          [
+            {
+              "t": "15",
+              "tone": "bad"
+            },
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "15 queued"
+      },
+      {
+        "say": "Each round takes 20 ms, so 20 requests need 4 rounds and the last answer comes at 80 ms. Nothing is refused.",
+        "cells": [
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            "",
+            ""
+          ],
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            "",
+            ""
+          ],
+          [
+            {
+              "t": "15",
+              "tone": "bad"
+            },
+            "",
+            ""
+          ],
+          [
+            {
+              "t": "4",
+              "tone": "slow"
+            },
+            "",
+            ""
+          ],
+          [
+            {
+              "t": "80 ms",
+              "tone": "slow"
+            },
+            "",
+            ""
+          ],
+          [
+            {
+              "t": "0",
+              "tone": "ok"
+            },
+            "",
+            ""
+          ]
+        ],
+        "note": "Slowest 80 ms"
+      },
+      {
+        "say": "Pool 10: ten run at once, ten wait for one round. The slowest request takes 40 ms.",
+        "cells": [
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            },
+            ""
+          ],
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            },
+            ""
+          ],
+          [
+            {
+              "t": "15",
+              "tone": "bad"
+            },
+            {
+              "t": "10",
+              "tone": "bad"
+            },
+            ""
+          ],
+          [
+            {
+              "t": "4",
+              "tone": "slow"
+            },
+            {
+              "t": "2",
+              "tone": "slow"
+            },
+            ""
+          ],
+          [
+            {
+              "t": "80 ms",
+              "tone": "slow"
+            },
+            {
+              "t": "40 ms",
+              "tone": "slow"
+            },
+            ""
+          ],
+          [
+            {
+              "t": "0",
+              "tone": "ok"
+            },
+            {
+              "t": "0",
+              "tone": "ok"
+            },
+            ""
+          ]
+        ],
+        "note": "Slowest 40 ms"
+      },
+      {
+        "say": "Pool 20: Hikari tries to open 20, but the role allows 10. Ten attempts fail with FATAL 53300 and the result is exactly the pool-10 result.",
+        "cells": [
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            }
+          ],
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            }
+          ],
+          [
+            {
+              "t": "15",
+              "tone": "bad"
+            },
+            {
+              "t": "10",
+              "tone": "bad"
+            },
+            {
+              "t": "10",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "4",
+              "tone": "slow"
+            },
+            {
+              "t": "2",
+              "tone": "slow"
+            },
+            {
+              "t": "2",
+              "tone": "slow"
+            }
+          ],
+          [
+            {
+              "t": "80 ms",
+              "tone": "slow"
+            },
+            {
+              "t": "40 ms",
+              "tone": "slow"
+            },
+            {
+              "t": "40 ms",
+              "tone": "slow"
+            }
+          ],
+          [
+            {
+              "t": "0",
+              "tone": "ok"
+            },
+            {
+              "t": "0",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "bad"
+            }
+          ]
+        ],
+        "note": "10 refused"
+      },
+      {
+        "say": "Queued requests are not lost: they wait up to connectionTimeout, 30 s by default, and only then fail with SQLTransientConnectionException.",
+        "cells": [
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            }
+          ],
+          [
+            {
+              "t": "5",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "ok"
+            }
+          ],
+          [
+            {
+              "t": "15",
+              "tone": "bad"
+            },
+            {
+              "t": "10",
+              "tone": "bad"
+            },
+            {
+              "t": "10",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "4",
+              "tone": "slow"
+            },
+            {
+              "t": "2",
+              "tone": "slow"
+            },
+            {
+              "t": "2",
+              "tone": "slow"
+            }
+          ],
+          [
+            {
+              "t": "80 ms",
+              "tone": "slow"
+            },
+            {
+              "t": "40 ms",
+              "tone": "slow"
+            },
+            {
+              "t": "40 ms",
+              "tone": "slow"
+            }
+          ],
+          [
+            {
+              "t": "0",
+              "tone": "ok"
+            },
+            {
+              "t": "0",
+              "tone": "ok"
+            },
+            {
+              "t": "10",
+              "tone": "bad"
+            }
+          ]
+        ],
+        "note": "Waiting is not failing"
+      }
+    ]
+  },
+  {
+    "idea": "the-database-sets-the-ceiling",
+    "kind": "storyboard",
+    "title": "A pool cannot exceed what PostgreSQL allows",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "pool",
+          "label": "HikariCP",
+          "shape": "queue",
+          "at": [
+            480,
+            280
+          ],
+          "small": [
+            240,
+            250
+          ],
+          "detail": "maximumPoolSize 5"
+        },
+        {
+          "id": "pg",
+          "label": "PostgreSQL",
+          "shape": "database",
+          "at": [
+            720,
+            160
+          ],
+          "small": [
+            350,
+            140
+          ],
+          "detail": "limit 10"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Pool of 20",
+        "say": "maximumPoolSize is raised to 20 to cut waiting. Hikari starts opening connections to fill the pool.",
+        "moves": [
+          {
+            "from": "pool",
+            "to": "pg",
+            "label": "connect x20",
+            "tone": "work"
+          }
+        ]
+      },
+      {
+        "title": "The role limit",
+        "say": "ALTER ROLE orders CONNECTION LIMIT 10. The eleventh connection gets FATAL: too many connections for role \"orders\", SQLSTATE 53300.",
+        "moves": [
+          {
+            "from": "pg",
+            "to": "pool",
+            "label": "FATAL 53300",
+            "tone": "bad"
+          }
+        ],
+        "states": {
+          "pg": {
+            "text": "10 of 10",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "No faster",
+        "say": "Only 10 connections exist, so requests still wait one round: slowest 40 ms, and the logs now fill with connection errors.",
+        "result": {
+          "label": "Refused",
+          "value": "10"
+        }
+      },
+      {
+        "title": "Server-wide too",
+        "say": "max_connections caps the whole server (100 by default), with superuser_reserved_connections (3) kept back for administrators.",
+        "states": {
+          "pg": {
+            "text": "max_connections 100",
+            "tone": "work"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "idea": "size-the-fleet-not-the-pool",
+    "kind": "storyboard",
+    "title": "Every replica brings its own pool",
+    "setup": {
+      "surface": "diagram",
+      "parts": [
+        {
+          "id": "app",
+          "label": "Orders API",
+          "shape": "service",
+          "at": [
+            280,
+            120
+          ],
+          "small": [
+            140,
+            110
+          ],
+          "detail": "Tomcat threads"
+        },
+        {
+          "id": "pool",
+          "label": "HikariCP",
+          "shape": "queue",
+          "at": [
+            480,
+            280
+          ],
+          "small": [
+            240,
+            250
+          ],
+          "detail": "maximumPoolSize 5"
+        },
+        {
+          "id": "pg",
+          "label": "PostgreSQL",
+          "shape": "database",
+          "at": [
+            720,
+            160
+          ],
+          "small": [
+            350,
+            140
+          ],
+          "detail": "limit 10"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "title": "Pools add up",
+        "say": "Ten replicas with maximumPoolSize 10 can open 100 connections, plus migrations, cron jobs and consoles. Budget the total against max_connections.",
+        "states": {
+          "pool": {
+            "text": "10 x 10 = 100",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "Small pools are faster",
+        "say": "A database with 8 cores runs about 8 queries at a time. Hundreds of connections mean context switching and lock contention, not throughput.",
+        "states": {
+          "pg": {
+            "text": "8 cores",
+            "tone": "work"
+          }
+        }
+      },
+      {
+        "title": "A starting point",
+        "say": "HikariCP’s pool-sizing page suggests cores x 2 plus effective spindles, then measuring. Its default maximumPoolSize is 10.",
+        "result": {
+          "label": "4-core server",
+          "value": "9"
+        }
+      },
+      {
+        "title": "Or a pooler in front",
+        "say": "With many services, a server-side pooler such as PgBouncer in transaction mode lets thousands of client connections share a few dozen server ones.",
+        "moves": [
+          {
+            "from": "pool",
+            "to": "pg",
+            "label": "via PgBouncer",
+            "tone": "ok"
+          }
+        ]
+      }
+    ]
+  }
+]

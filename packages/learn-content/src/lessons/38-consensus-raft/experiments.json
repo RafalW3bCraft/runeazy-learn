@@ -1,0 +1,212 @@
+[
+  {
+    "do": [
+      "Press play and let the cluster take writes."
+    ],
+    "watch": [
+      "Log index",
+      "Commit index",
+      "Committed / s"
+    ],
+    "see": [
+      "**Write from the API** packets go from the **SHOP API** to **NODE 1**, the leader.",
+      "Pink **AppendEntries with new entries** go from it to the other four nodes and back, and a green **Committed: OK to the API** returns once 3 of the 5 hold the write.",
+      "**Role** says leader on **NODE 1** and follower on the rest, and **Term** is 1 on every node.",
+      "**Log index** and **Commit index** climb together everywhere, the commit a step behind.",
+      "**Committed / s** on the **SHOP API** stays near 3, and **Refused / s** and **Timed out / s** stay at 0.",
+      "Time runs slowly on this stage: a heartbeat leaves every 0.4 s and the election timeout is 3 to 6 s, where etcd's defaults are 100 ms and 1,000 to 1,999 ms."
+    ],
+    "why": "The leader puts each write in its own log first, then sends it to the others, and counts it as committed only when 3 of the 5 hold it. From then on the write is on a majority, so it survives the loss of any two nodes, and only then is the API told OK. That round trip is why the commit runs a step behind the log.",
+    "idea": "AppendEntries and commit",
+    "expect": [
+      {
+        "stat": "Committed / s",
+        "goes": "above",
+        "value": 2
+      },
+      {
+        "stat": "Committed / s",
+        "goes": "below",
+        "value": 4
+      },
+      {
+        "stat": "Refused / s",
+        "goes": "zero"
+      },
+      {
+        "stat": "Timed out / s",
+        "goes": "zero"
+      },
+      {
+        "stat": "Log index",
+        "node": "n1",
+        "goes": "up"
+      },
+      {
+        "stat": "Commit index",
+        "node": "n1",
+        "goes": "up"
+      },
+      {
+        "stat": "Commit index",
+        "node": "n5",
+        "goes": "up"
+      },
+      {
+        "stat": "Role",
+        "node": "n1",
+        "goes": "above",
+        "value": 0.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Turn on **Stop the leader**."
+    ],
+    "watch": [
+      "Role",
+      "Term",
+      "Refused / s",
+      "Committed / s"
+    ],
+    "see": [
+      "The leader stops and its **Role** says down.",
+      "The API's writes to it flash red: **Refused / s** on the **SHOP API** climbs and **Committed / s** falls to 0.",
+      "The other nodes hear nothing, and after 3 to 6 s the first one whose timer runs out moves to **Term** 2 and sends purple **RequestVote** packets.",
+      "With its own vote and two more it has 3 of 5, and its **Role** says leader.",
+      "**Committed / s** comes back as the API finds it, usually about 10 s after the stop.",
+      "Sometimes two nodes stand at once and split the votes: then both wait another random timeout, and **Term** 3 decides."
+    ],
+    "why": "Followers know the leader only by its heartbeats. When those stop, each follower waits out its own random election timeout, and the first to run out stands and asks for votes: the four nodes left can still give the 3 of 5 that make a leader. Until then no write can commit, because only a leader adds writes to the log.",
+    "then": "Turn **Stop the leader** off: the old node returns as a follower, takes the new **Term** and catches up its **Log index**. It may show **Entries overwritten**: writes it took just before it stopped and never passed on.",
+    "wait": 20,
+    "idea": "Election timeout",
+    "expect": [
+      {
+        "stat": "Role",
+        "node": "n1",
+        "goes": "zero"
+      },
+      {
+        "stat": "Term",
+        "node": "n2",
+        "goes": "up"
+      },
+      {
+        "stat": "Term",
+        "node": "n5",
+        "goes": "up"
+      },
+      {
+        "stat": "Committed / s",
+        "goes": "above",
+        "value": 1
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Network split** to **2 | 3: the leader on the 2 side**."
+    ],
+    "watch": [
+      "Log index",
+      "Commit index",
+      "Timed out / s",
+      "Committed / s"
+    ],
+    "see": [
+      "Red gaps cut the leader and the next node off from the other three.",
+      "The old leader does not know: its **Role** still says leader in **Term** 1, and the API's writes still raise its **Log index**, but its **Commit index** stops and turns red.",
+      "Those writes never get an answer, so **Timed out / s** on the **SHOP API** climbs.",
+      "On the side of three, a node's timer runs out, it wins **Term** 2 with 3 votes, and its **Commit index** climbs again.",
+      "As the API finds it, **Committed / s** comes back, though it can drop to 0 again for a few seconds when the API tries a node on the side of two."
+    ],
+    "why": "A write commits only when 3 of the 5 hold it, and the old leader can now reach only one other node, so its new entries can never count. The three on the other side hear no heartbeat, elect a leader of their own, and are a majority, so they can commit. Only one side of any split can have 3 of 5, so the two sides never both commit.",
+    "then": "Set **Network split** back to **No split**: the old leader hears of **Term** 2 and becomes a follower, and **Entries overwritten** on the two nodes of the small side shows how many entries they held that never counted.",
+    "wait": 30,
+    "idea": "A split",
+    "expect": [
+      {
+        "stat": "Committed / s",
+        "goes": "above",
+        "value": 1
+      }
+    ]
+  },
+  {
+    "do": [
+      "Drag **Election timeout** to 1 s."
+    ],
+    "watch": [
+      "Term",
+      "Role",
+      "Refused / s",
+      "Timed out / s"
+    ],
+    "see": [
+      "Elections start with nothing broken: usually within 20 s (now and then only after half a minute), and then again and again, **Term** climbs on every node and the leader moves.",
+      "Around each election writes flash red, and **Refused / s** and **Timed out / s** on the **SHOP API** rise above 0."
+    ],
+    "why": "Every few seconds the leader's disk is slow, and it sends nothing for 0.6 to 1.6 s. With a 3 s timeout nobody noticed. Now the followers wait only 1 to 2 s, and a follower cannot tell a slow leader from a dead one: silence longer than its timeout is all it takes to stand for election.",
+    "then": "At 2 s such elections are rare, and at 3 s they stop. The other side of the trade-off: at 1 s, **Stop the leader** is followed by a new leader in about 2 s, against about 4 s at the default.",
+    "wait": 60,
+    "idea": "Election timeout",
+    "expect": [
+      {
+        "stat": "Term",
+        "node": "n1",
+        "goes": "up"
+      },
+      {
+        "stat": "Term",
+        "node": "n2",
+        "goes": "up"
+      },
+      {
+        "stat": "Term",
+        "node": "n3",
+        "goes": "up"
+      },
+      {
+        "stat": "Term",
+        "node": "n4",
+        "goes": "up"
+      },
+      {
+        "stat": "Term",
+        "node": "n5",
+        "goes": "up"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Election timeout** back to 3 s.",
+      "Fail **NODE 4** and **NODE 5**.",
+      "Then fail **NODE 3**."
+    ],
+    "watch": [
+      "Commit index",
+      "Committed / s",
+      "Timed out / s",
+      "Refused / s"
+    ],
+    "see": [
+      "With two nodes down, writes still commit. If one of the two was the leader, the other three elect a new one first.",
+      "With the third node gone, **Commit index** stops on **NODE 1** and **NODE 2**, **Committed / s** on the **SHOP API** falls to 0, and **Timed out / s** or **Refused / s** climbs.",
+      "If the leader is one of the two, it still says leader and keeps raising its **Log index**.",
+      "If not, the two keep standing for election, and their **Term** climbs without a winner."
+    ],
+    "why": "Both committing a write and winning an election need 3 of the 5, counted against all five nodes and not against the ones still up. With two nodes down, the three left are a majority of five. With the third node gone, two of five is not a majority, so nothing commits and no election can be won.",
+    "then": "Bring the nodes back and the cluster recovers by itself.",
+    "wait": 10,
+    "idea": "Majorities overlap",
+    "expect": [
+      {
+        "stat": "Committed / s",
+        "goes": "zero"
+      }
+    ]
+  }
+]

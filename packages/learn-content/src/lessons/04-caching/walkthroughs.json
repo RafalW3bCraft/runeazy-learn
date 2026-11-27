@@ -1,0 +1,2588 @@
+[
+  {
+    "id": "miss-then-hit",
+    "title": "First slow, then fast: how a cache works",
+    "summary": "Follow the same product page twice: the first read fills the cache, the second never touches the database.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "A **cache** keeps a copy of an answer you already worked out, so the next person who asks does not have to wait for it again.\n\nIn this example the shop's product page is slow because every view runs a database query. You add Redis beside the app and follow two requests for the same product. The first one **misses** and pays full price. The second one **hits** and is about 17 times faster.",
+      "facts": [
+        [
+          "App",
+          "Node.js"
+        ],
+        [
+          "Cache",
+          "Redis"
+        ],
+        [
+          "Database",
+          "PostgreSQL"
+        ],
+        [
+          "Pattern",
+          "cache-aside"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Every page view asks the database",
+        "subtitle": "The shop before it has a cache",
+        "show": [
+          "client",
+          "app",
+          "db"
+        ],
+        "text": "A customer opens the page for product 42, a blue mug. The **app server** (Node.js) runs one SQL query against **PostgreSQL**, turns the row into a page and sends it back.\n\nThe query takes **47 ms**. PostgreSQL keeps its data on disk, and it has to find the row, check it and send it over the network. The whole request takes 52 ms.\n\nThat is fine for one customer. But the mug is on the home page, and thousands of people ask for the same row, which has not changed in weeks. The database does identical work for every one of them.",
+        "facts": [
+          [
+            "Request",
+            "GET /products/42"
+          ],
+          [
+            "Database query",
+            "47 ms"
+          ],
+          [
+            "Whole request",
+            "52 ms"
+          ],
+          [
+            "Same row requested",
+            "thousands of times a day"
+          ]
+        ],
+        "callouts": {
+          "db": "same query, same answer, every time"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 42",
+            "kind": "request",
+            "info": "App → PostgreSQL: SELECT the row for product 42"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row · 47 ms",
+            "kind": "response",
+            "info": "PostgreSQL → app: the row, after 47 ms"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 52 ms",
+            "kind": "response",
+            "info": "App → customer: 200 OK, 52 ms in total"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/postgresql/postgresql-17-main.log",
+          "text": "2026-11-13 12:00:04.171 UTC [4242] LOG:  duration: 47.912 ms  execute\n    <unnamed>: SELECT id, name, price_cents FROM products WHERE id = $1\n2026-11-13 12:00:04.171 UTC [4242] DETAIL:  parameters: $1 = '42'"
+        }
+      },
+      {
+        "title": "Add a cache (Redis) next to the app",
+        "subtitle": "A small, fast store that lives in memory",
+        "show": [
+          "cache"
+        ],
+        "focus": [
+          "app",
+          "cache"
+        ],
+        "text": "**Redis** is a key-value store that keeps everything in memory. You give it a key such as `product:42` and it hands back the stored value in well under a millisecond, because there is no disk to read and no query to plan.\n\nThe pattern used here is called **cache-aside**, and the logic lives in the app. Before going to the database, the app asks Redis. If the value is there (a **hit**), it uses it. If not (a **miss**), it reads the database as before and then stores the result in Redis for the next request.\n\n`EX: 300` in the code gives each entry a **TTL** (time to live) of 300 seconds. After that Redis deletes it by itself.",
+        "facts": [
+          [
+            "Redis address",
+            "10.0.2.10:6379"
+          ],
+          [
+            "Key",
+            "product:42"
+          ],
+          [
+            "Value",
+            "the product, as JSON text"
+          ],
+          [
+            "TTL",
+            "300 s"
+          ]
+        ],
+        "callouts": {
+          "cache": "empty: nothing has been stored yet"
+        },
+        "artefact": {
+          "title": "src/products.js",
+          "text": "async function getProduct(id) {\n  const key = `product:${id}`\n  const cached = await redis.get(key)\n  if (cached !== null) return JSON.parse(cached)        // hit\n\n  const { rows } = await pg.query(SELECT_PRODUCT, [id])  // miss\n  await redis.set(key, JSON.stringify(rows[0]), { EX: 300 })\n  return rows[0]\n}"
+        }
+      },
+      {
+        "title": "First request: the cache has nothing (a miss)",
+        "subtitle": "Redis has nothing, so PostgreSQL does the work",
+        "focus": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "text": "The next customer asks for product 42. Press **Step** to follow each message.\n\nThe app asks Redis for `product:42`. Redis answers `(nil)`: no such key. That is a **cache miss**, and it cost about a millisecond.\n\nThe app falls back to PostgreSQL exactly as before: 47 ms. Then it does one extra thing. It writes the row into Redis with `SET … EX 300`, and only then answers the customer.\n\nThis request was slightly *slower* than having no cache at all: 54 ms instead of 52. **The first visitor always pays.** The cache only helps the people who come after.",
+        "facts": [
+          [
+            "Redis",
+            "(nil), 1 ms"
+          ],
+          [
+            "PostgreSQL",
+            "47 ms"
+          ],
+          [
+            "Store in Redis",
+            "1 ms"
+          ],
+          [
+            "Whole request",
+            "54 ms"
+          ]
+        ],
+        "callouts": {
+          "cache": "miss: no key called product:42"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "response",
+            "info": "Redis → app: (nil), a cache miss"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 42",
+            "kind": "request",
+            "info": "App → PostgreSQL: SELECT the row, as before"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row · 47 ms",
+            "kind": "response",
+            "info": "PostgreSQL → app: the row, after 47 ms"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET product:42 … EX 300",
+            "kind": "internal",
+            "info": "App → Redis: store the row for 300 s"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 54 ms",
+            "kind": "response",
+            "info": "App → customer: 200 OK, 54 ms in total"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli MONITOR",
+          "text": "OK\n1794571209.120114 [0 10.0.1.11:52144] \"GET\" \"product:42\"\n1794571209.171802 [0 10.0.1.11:52144] \"SET\" \"product:42\"\n    \"{\\\"id\\\":42,\\\"name\\\":\\\"Blue mug\\\",\\\"price_cents\\\":1299}\" \"EX\" \"300\""
+        }
+      },
+      {
+        "title": "Second request: the cache answers (a hit)",
+        "subtitle": "The database is not asked at all",
+        "focus": [
+          "client",
+          "app",
+          "cache"
+        ],
+        "text": "Ten seconds later another customer opens the same page.\n\nThe app asks Redis for `product:42`, and this time the value is there. That is a **cache hit**. The app turns the JSON into a page and answers in **3 ms**.\n\nLook at what did not happen: no message went to PostgreSQL. The database has no idea this request existed. Every hit is one query it never has to run.\n\nThe `TTL` command shows the entry counting down. It was stored with 300 seconds and has 290 left.",
+        "facts": [
+          [
+            "Redis",
+            "hit, under 1 ms"
+          ],
+          [
+            "PostgreSQL",
+            "not contacted"
+          ],
+          [
+            "Whole request",
+            "3 ms (was 52 ms)"
+          ],
+          [
+            "Entry expires in",
+            "290 s"
+          ]
+        ],
+        "callouts": {
+          "cache": "hit: answered from memory"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "{\"id\":42, …}",
+            "kind": "response",
+            "info": "Redis → app: the stored JSON, a cache hit"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 ms",
+            "kind": "response",
+            "info": "App → customer: 200 OK, 3 ms in total"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.2.10",
+          "text": "10.0.2.10:6379> GET product:42\n\"{\\\"id\\\":42,\\\"name\\\":\\\"Blue mug\\\",\\\"price_cents\\\":1299}\"\n10.0.2.10:6379> TTL product:42\n(integer) 290"
+        }
+      },
+      {
+        "title": "Cached data does not stay forever",
+        "subtitle": "It expires after a set time, or is pushed out when memory is full",
+        "focus": [
+          "app",
+          "cache",
+          "db"
+        ],
+        "text": "A cached value does not live forever. Five minutes after it was stored, Redis deletes `product:42`. The next request misses, reads PostgreSQL and stores a fresh copy. So with a 300 second TTL, a busy product costs **one database query every five minutes** instead of one per view.\n\nThe second way out is **eviction**. Redis holds everything in memory, and memory runs out. With the two config lines below, a full Redis throws away the keys that have gone unused the longest (LRU: least recently used) to make room.\n\nBe careful: the default policy is `noeviction`, where a full Redis refuses new writes with an error.",
+        "facts": [
+          [
+            "After 300 s",
+            "key deleted, next read is a miss"
+          ],
+          [
+            "When memory is full",
+            "least recently used keys go"
+          ],
+          [
+            "Default policy",
+            "noeviction (writes fail)"
+          ]
+        ],
+        "callouts": {
+          "cache": "expired after 300 s: (nil) again"
+        },
+        "packets": [
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42, five minutes later"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "response",
+            "info": "Redis → app: (nil), the entry has expired"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 42",
+            "kind": "request",
+            "info": "App → PostgreSQL: SELECT the row for product 42"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row · 47 ms",
+            "kind": "response",
+            "info": "PostgreSQL → app: the row, after 47 ms"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET product:42 … EX 300",
+            "kind": "internal",
+            "info": "App → Redis: store a fresh copy for another 300 s"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/redis/redis.conf",
+          "text": "maxmemory 64mb\nmaxmemory-policy allkeys-lru   # full: drop the least recently used keys\n\n# The default is noeviction. A full Redis then answers writes with:\n# (error) OOM command not allowed when used memory > 'maxmemory'."
+        }
+      },
+      {
+        "title": "What the cache gained, and what it costs",
+        "subtitle": "How to read the hit rate",
+        "text": "The number operators watch is the **hit rate**: hits divided by all lookups. Redis counts both. Here that is 8123 / (8123 + 1904) = **81%**.\n\nSo 81 requests in 100 take 3 ms and never reach PostgreSQL. The average page drops from 52 ms to about 13 ms, and the database does a fifth of its old work. A small cache goes a long way because traffic is lopsided: a few popular products get most of the views.\n\n**It is not free.** A cached value can be up to 5 minutes out of date (see *A price changes, customers see the old one*). And the app now leans on one more server that can fail (see *When the cache (Redis) goes down*). Cache data that is read often, changes rarely, and can safely be a little old.",
+        "facts": [
+          [
+            "Hit rate",
+            "81%"
+          ],
+          [
+            "Average request",
+            "13 ms (was 52 ms)"
+          ],
+          [
+            "Database queries",
+            "down by 81%"
+          ],
+          [
+            "Costs",
+            "stale data, one more part to fail"
+          ]
+        ],
+        "callouts": {
+          "cache": "81 of 100 lookups end here",
+          "db": "sees only the misses"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Product 42 → Redis: hit"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /products/7",
+            "kind": "request",
+            "info": "Product 7 → Redis: hit"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /products/913",
+            "kind": "request",
+            "info": "Product 913 → Redis: miss, nobody asked for it lately"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 913",
+            "kind": "request",
+            "info": "App → PostgreSQL: only the miss reaches the database"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli INFO stats | grep -E 'evicted|keyspace'",
+          "text": "evicted_keys:37\nkeyspace_hits:8123\nkeyspace_misses:1904"
+        }
+      }
+    ]
+  },
+  {
+    "id": "redis-down",
+    "title": "When the cache (Redis) goes down",
+    "summary": "The cache crashes at a busy moment. See what a careful app does, and how the database can follow it down.",
+    "level": "associate",
+    "kind": "failure",
+    "overview": {
+      "text": "A cache is supposed to be optional: lose it and the site gets slower, nothing more. In practice a busy site often **cannot survive without its cache**, because the cache has been quietly absorbing most of the traffic.\n\nIn this example Redis crashes while the shop is serving 400 requests per second. You see what the app does with a dead cache, what lands on PostgreSQL, and why bringing Redis back does not fix things at once.",
+      "facts": [
+        [
+          "Traffic",
+          "400 requests / s"
+        ],
+        [
+          "Hit rate before",
+          "81%"
+        ],
+        [
+          "PostgreSQL can take",
+          "about 150 queries / s"
+        ],
+        [
+          "What fails",
+          "Redis (10.0.2.10)"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "A full cache is doing most of the work",
+        "subtitle": "The database sees a fifth of the traffic",
+        "show": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "cache": "324 hits / s",
+          "db": "76 queries / s"
+        },
+        "text": "It is a busy afternoon: **400 requests per second**. Redis answers 81% of the product lookups from memory, so only the misses reach PostgreSQL: about **76 queries per second**.\n\nPostgreSQL is comfortable. On this machine it can run roughly 150 of these queries per second before they start to queue. Nobody has tested that limit in a long time, because the cache has always been there.\n\nThat is the hidden risk in this picture. The database was sized for the traffic that gets *past* the cache, not for the traffic that arrives.",
+        "facts": [
+          [
+            "Traffic",
+            "400 requests / s"
+          ],
+          [
+            "Answered by Redis",
+            "324 / s (81%)"
+          ],
+          [
+            "Reach PostgreSQL",
+            "76 / s"
+          ],
+          [
+            "PostgreSQL can take",
+            "about 150 / s"
+          ]
+        ],
+        "callouts": {
+          "cache": "absorbs 4 of every 5 lookups"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Product 42 → Redis: hit"
+          },
+          {
+            "path": [
+              "cache",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 3 ms",
+            "kind": "response",
+            "info": "Redis → customer: answered from memory in 3 ms"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /products/913",
+            "kind": "request",
+            "info": "Product 913 → Redis: miss"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 913",
+            "kind": "request",
+            "info": "App → PostgreSQL: the miss falls through to the database"
+          },
+          {
+            "path": [
+              "db",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 54 ms",
+            "kind": "response",
+            "info": "PostgreSQL → customer: answered in 54 ms"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli INFO stats | grep -E 'ops_per_sec|keyspace'",
+          "text": "instantaneous_ops_per_sec:476\nkeyspace_hits:8123411\nkeyspace_misses:1904238"
+        }
+      },
+      {
+        "title": "Redis stops working",
+        "subtitle": "12:07:31, the cache is gone",
+        "focus": [
+          "app",
+          "cache"
+        ],
+        "down": [
+          "cache"
+        ],
+        "text": "The Redis process dies. Maybe the machine ran out of memory and the operating system killed it, maybe the host was rebooted. Either way, nothing is listening on port 6379 any more.\n\nEverything Redis held was **in memory**, so it is gone: every cached product, all at once.\n\nFrom the app's side, each attempt to talk to Redis now fails with `ECONNREFUSED`, which means \"connection refused\". What happens next depends entirely on **how the app was written**.",
+        "facts": [
+          [
+            "Redis",
+            "down"
+          ],
+          [
+            "Cached entries",
+            "all lost"
+          ],
+          [
+            "App sees",
+            "ECONNREFUSED 10.0.2.10:6379"
+          ]
+        ],
+        "callouts": {
+          "cache": "process gone · port 6379 closed"
+        },
+        "artefact": {
+          "title": "redis-cli -h 10.0.2.10 ping",
+          "text": "Could not connect to Redis at 10.0.2.10:6379: Connection refused"
+        }
+      },
+      {
+        "title": "The app falls back to the database",
+        "subtitle": "A cache error must not become a page error",
+        "focus": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "down": [
+          "cache"
+        ],
+        "text": "A careless app lets the Redis error travel all the way up, and every page becomes a `500` even though PostgreSQL holds all the data. The cache was meant to be a shortcut, and it has become a single point of failure.\n\nThis app is more careful. It wraps the Redis call in a `try/catch`, logs a warning, and **treats the failure as a miss**: it reads PostgreSQL and answers the customer. Slower, but correct.\n\nOne trap: by default the Node.js Redis client *queues* commands while it tries to reconnect, so requests hang instead of failing fast. Setting `disableOfflineQueue: true` makes them fail at once, so the fallback can run.",
+        "facts": [
+          [
+            "Redis call",
+            "fails at once"
+          ],
+          [
+            "Fallback",
+            "read PostgreSQL directly"
+          ],
+          [
+            "Customer sees",
+            "200 OK, 52 ms instead of 3 ms"
+          ]
+        ],
+        "callouts": {
+          "app": "cache error? treat it as a miss"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: connection refused (ECONNREFUSED)",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 42",
+            "kind": "retry",
+            "info": "App → PostgreSQL: fallback, read the row directly"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row · 47 ms",
+            "kind": "response",
+            "info": "PostgreSQL → app: the row, after 47 ms"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 52 ms",
+            "kind": "response",
+            "info": "App → customer: 200 OK, slower but correct"
+          }
+        ],
+        "artefact": {
+          "title": "app.log (Node.js)",
+          "text": "[2026-11-13T12:07:31.204Z] WARN cache unavailable, reading from database\nError: connect ECONNREFUSED 10.0.2.10:6379\n    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1611:16) {\n  errno: -111,\n  code: 'ECONNREFUSED',\n  syscall: 'connect',\n  address: '10.0.2.10',\n  port: 6379\n}"
+        }
+      },
+      {
+        "title": "Every request now goes to the database",
+        "subtitle": "400 queries a second, into a database built for 150",
+        "down": [
+          "cache"
+        ],
+        "badges": {
+          "db": "400 queries / s",
+          "app": "requests piling up"
+        },
+        "text": "The fallback works for one request. Now multiply it. With no cache, **all 400 requests per second** become database queries. PostgreSQL was handling 76.\n\nIt cannot keep up. Queries wait for a free CPU, so each one takes longer. The 47 ms query takes 400 ms, then nearly 2 seconds. Slower queries mean more of them are running at the same moment, which makes each one slower still.\n\nCustomers see pages hang. Nothing has returned an error yet, but the database log shows the durations climbing.",
+        "facts": [
+          [
+            "Before",
+            "76 queries / s"
+          ],
+          [
+            "Now",
+            "400 queries / s"
+          ],
+          [
+            "Query time",
+            "47 ms, then 1900 ms and rising"
+          ]
+        ],
+        "callouts": {
+          "db": "more than 5 times its usual load"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "db"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Product 42 → PostgreSQL: no cache in between"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "db"
+            ],
+            "label": "GET /products/7",
+            "kind": "request",
+            "info": "Product 7 → PostgreSQL: used to be a cache hit"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "db"
+            ],
+            "label": "GET /products/913",
+            "kind": "request",
+            "info": "Product 913 → PostgreSQL: joins the queue"
+          },
+          {
+            "path": [
+              "db",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 1900 ms",
+            "kind": "response",
+            "info": "PostgreSQL → customer: answered, 1.9 s later"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/postgresql/postgresql-17-main.log",
+          "text": "2026-11-13 12:07:33.870 UTC [5031] LOG:  duration: 412.338 ms  execute\n    <unnamed>: SELECT id, name, price_cents FROM products WHERE id = $1\n2026-11-13 12:07:41.265 UTC [5044] LOG:  duration: 1873.560 ms  execute\n    <unnamed>: SELECT id, name, price_cents FROM products WHERE id = $1"
+        }
+      },
+      {
+        "title": "The database runs out of connections",
+        "subtitle": "Slow turns into down",
+        "focus": [
+          "client",
+          "app",
+          "db"
+        ],
+        "down": [
+          "cache"
+        ],
+        "badges": {
+          "db": "100 / 100 connections"
+        },
+        "text": "Each query in progress holds one **database connection**. The shop runs 6 Node.js processes, and each may open up to 20 connections. Normally they use a handful, because queries finish quickly.\n\nNow every query is slow, so every connection stays busy and the app opens more. PostgreSQL allows 100 in total (`max_connections = 100`). The 101st is refused with the line below.\n\nThe app has no connection to run the query on, so it answers **500**. The shop is now down, not just slow. A cache failure has become a database outage. This is why a system should be tested with its cache switched off.",
+        "facts": [
+          [
+            "Connection limit",
+            "max_connections = 100"
+          ],
+          [
+            "App may open",
+            "6 × 20 = 120"
+          ],
+          [
+            "PostgreSQL says",
+            "sorry, too many clients already"
+          ],
+          [
+            "Customer sees",
+            "500 Internal Server Error"
+          ]
+        ],
+        "callouts": {
+          "db": "FATAL: sorry, too many clients already"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "open connection",
+            "kind": "request",
+            "info": "App → PostgreSQL: refused, too many clients already",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "App → customer: 500 Internal Server Error"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/postgresql/postgresql-17-main.log",
+          "text": "2026-11-13 12:08:02.611 UTC [5127] FATAL:  sorry, too many clients already\n2026-11-13 12:08:02.613 UTC [5128] FATAL:  sorry, too many clients already\n2026-11-13 12:08:02.640 UTC [5131] FATAL:  sorry, too many clients already"
+        }
+      },
+      {
+        "title": "Redis is back, but empty",
+        "subtitle": "An empty cache has to fill up again before it helps",
+        "badges": {
+          "cache": "0 keys"
+        },
+        "text": "An engineer restarts Redis. It comes back **empty**: this one was run as a pure cache, with saving to disk switched off.\n\nSo the first lookup for every product is a miss and still goes to PostgreSQL. The hit rate starts at 0% and climbs as entries are stored again. This is a **cold cache**, and the database stays under pressure until it warms up.\n\nThree lessons. Make cache errors fall back to the database instead of failing the page. Know what the database can take *without* the cache, and limit how many queries the app may run at once. And consider `appendonly yes`, so that Redis reloads its data after a restart and does not start cold.",
+        "facts": [
+          [
+            "After restart",
+            "0 keys, hit rate 0%"
+          ],
+          [
+            "Warm again after",
+            "a few minutes of traffic"
+          ],
+          [
+            "Fallback rule",
+            "cache error = miss, not 500"
+          ],
+          [
+            "Persistence",
+            "appendonly yes"
+          ]
+        ],
+        "callouts": {
+          "cache": "back, but with nothing in it"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "response",
+            "info": "Redis → app: (nil), the cache is empty"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 42",
+            "kind": "request",
+            "info": "App → PostgreSQL: still needed for every first lookup"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "PostgreSQL → app: the row"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET product:42 … EX 300",
+            "kind": "internal",
+            "info": "App → Redis: store the row, the cache starts to warm up"
+          }
+        ],
+        "artefact": {
+          "title": "/etc/redis/redis.conf",
+          "text": "# before: a pure cache, nothing saved, a restart starts empty\nsave \"\"\nappendonly no\n\n# after: log every write to disk and replay the log on restart\nappendonly yes\nappendfsync everysec"
+        }
+      }
+    ]
+  },
+  {
+    "id": "stale-price",
+    "title": "A price changes, customers see the old one",
+    "summary": "The database gets a new price and the cache keeps serving the old one. See why, and the one-line fix.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "A cache holds a **copy**. The moment the original changes, the copy is wrong, and nothing tells the cache. This is called **stale data**, and it is the classic price of caching.\n\nIn this example a shop admin lowers the price of the blue mug. PostgreSQL has the new price at once, but customers keep seeing the old one. You see how long that lasts, what the TTL has to do with it, and how one `DEL` command fixes it.",
+      "facts": [
+        [
+          "Product",
+          "42, blue mug"
+        ],
+        [
+          "Old price",
+          "12.99"
+        ],
+        [
+          "New price",
+          "9.99"
+        ],
+        [
+          "Cache TTL",
+          "300 s"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "The price is in two places",
+        "subtitle": "One original, one copy",
+        "show": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "cache": "copy: 12.99",
+          "db": "truth: 12.99"
+        },
+        "text": "The blue mug costs 12.99. That fact is stored in two places.\n\n**PostgreSQL** holds the original: the `products` row with `price_cents = 1299`. It is the **source of truth**. If the two ever disagree, the database is right.\n\n**Redis** holds a copy. At 12:00:04 a customer's request missed the cache, read the row and stored it under `product:42` for 300 seconds. Every product page since then has been built from that copy, without asking the database. Press **Step** to see one.",
+        "facts": [
+          [
+            "PostgreSQL",
+            "price_cents = 1299"
+          ],
+          [
+            "Redis",
+            "product:42, price_cents 1299"
+          ],
+          [
+            "Copy made at",
+            "12:00:04"
+          ],
+          [
+            "Copy expires at",
+            "12:05:04"
+          ]
+        ],
+        "callouts": {
+          "db": "the source of truth",
+          "cache": "a copy, made at 12:00:04"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "{\"id\":42, …}",
+            "kind": "response",
+            "info": "Redis → app: the cached JSON, price 12.99"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 12.99",
+            "kind": "response",
+            "info": "App → customer: the page, price 12.99"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.2.10",
+          "text": "10.0.2.10:6379> GET product:42\n\"{\\\"id\\\":42,\\\"name\\\":\\\"Blue mug\\\",\\\"price_cents\\\":1299}\"\n10.0.2.10:6379> TTL product:42\n(integer) 262"
+        }
+      },
+      {
+        "title": "An admin lowers the price",
+        "subtitle": "12:01:30, the database is updated",
+        "show": [
+          "admin"
+        ],
+        "focus": [
+          "admin",
+          "app",
+          "db"
+        ],
+        "badges": {
+          "db": "truth: 9.99"
+        },
+        "text": "A member of staff opens the admin page and changes the mug's price to **9.99** for a weekend sale.\n\nThe app runs an `UPDATE` on PostgreSQL. The database confirms with `UPDATE 1`: one row changed. From this moment the source of truth says 9.99.\n\nNow look at what the app did *not* do. It did not touch Redis. The code that saves a price was written long before the cache existed, and nobody went back to it. Redis still holds the JSON it was given at 12:00:04, and it has no way of knowing that the row behind it has changed.",
+        "facts": [
+          [
+            "PostgreSQL",
+            "price_cents = 999"
+          ],
+          [
+            "Redis",
+            "not told"
+          ],
+          [
+            "Changed at",
+            "12:01:30"
+          ]
+        ],
+        "callouts": {
+          "db": "new price saved: 9.99"
+        },
+        "packets": [
+          {
+            "path": [
+              "admin",
+              "app"
+            ],
+            "label": "PUT /admin/products/42",
+            "kind": "request",
+            "info": "Admin → app: set the price of product 42 to 9.99"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "UPDATE products …",
+            "kind": "request",
+            "info": "App → PostgreSQL: UPDATE products SET price_cents = 999"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "UPDATE 1",
+            "kind": "response",
+            "info": "PostgreSQL → app: UPDATE 1, one row changed"
+          },
+          {
+            "path": [
+              "app",
+              "admin"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App → admin: 200 OK, price saved"
+          }
+        ],
+        "artefact": {
+          "title": "psql shop",
+          "text": "shop=> UPDATE products SET price_cents = 999 WHERE id = 42;\nUPDATE 1\nshop=> SELECT name, price_cents FROM products WHERE id = 42;\n   name   | price_cents\n----------+-------------\n Blue mug |         999\n(1 row)"
+        }
+      },
+      {
+        "title": "Customers still see the old price",
+        "subtitle": "The cache answers before the database is asked",
+        "focus": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "cache": "copy: 12.99 (stale)",
+          "db": "truth: 9.99"
+        },
+        "text": "A customer opens the mug's page at 12:01:32. The app asks Redis first, as always. Redis has `product:42`, so it is a hit, and the app never reaches the database. The page says **12.99**.\n\nThis is **stale data**: the copy and the original disagree, and the customer gets the copy. Nothing is broken. Every part did exactly what it was built to do.\n\nIt can hurt, though. The sale banner says 9.99 and the product page says 12.99. Or worse, the other way round: a price went *up*, the page shows the old low price, and checkout, which reads the database, charges the new one.",
+        "facts": [
+          [
+            "Database says",
+            "9.99"
+          ],
+          [
+            "Cache says",
+            "12.99"
+          ],
+          [
+            "Customer sees",
+            "12.99"
+          ],
+          [
+            "Stale for up to",
+            "212 more seconds"
+          ]
+        ],
+        "callouts": {
+          "cache": "a hit, but the copy is out of date"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "{\"id\":42, …}",
+            "kind": "response",
+            "info": "Redis → app: the cached JSON, still price 12.99"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 12.99",
+            "kind": "response",
+            "info": "App → customer: the page, with the old price"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.2.10",
+          "text": "10.0.2.10:6379> GET product:42\n\"{\\\"id\\\":42,\\\"name\\\":\\\"Blue mug\\\",\\\"price_cents\\\":1299}\"\n10.0.2.10:6379> TTL product:42\n(integer) 212"
+        }
+      },
+      {
+        "title": "The expiry time (TTL) limits how long it is wrong",
+        "subtitle": "If you do nothing, the copy expires at 12:05:04",
+        "badges": {
+          "db": "truth: 9.99"
+        },
+        "text": "If nobody steps in, the **TTL** fixes it. At 12:05:04 Redis deletes the key. The next request misses, reads PostgreSQL, gets 9.99 and stores a fresh copy.\n\nSo the TTL is a promise: **no copy is ever more than 300 seconds out of date.** That makes it a dial with two bad ends. Set it to 10 seconds and data is fresh, but entries keep expiring and far more requests fall through to the database. Set it to a day and the hit rate is superb, but a wrong price can live until tomorrow.\n\nThree and a half minutes of the wrong price is too long for a shop. The TTL is a safety net, not the fix.",
+        "facts": [
+          [
+            "TTL 10 s",
+            "fresh, but many more misses"
+          ],
+          [
+            "TTL 300 s",
+            "up to 5 minutes stale"
+          ],
+          [
+            "TTL 86400 s",
+            "best hit rate, stale for a day"
+          ]
+        ],
+        "callouts": {
+          "cache": "expired: forced to reload"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42, at 12:05:05"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "response",
+            "info": "Redis → app: (nil), the copy expired at 12:05:04"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 42",
+            "kind": "request",
+            "info": "App → PostgreSQL: SELECT the row for product 42"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row · price 999",
+            "kind": "response",
+            "info": "PostgreSQL → app: the row, with the new price"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET product:42 … EX 300",
+            "kind": "internal",
+            "info": "App → Redis: store the new price for 300 s"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 9.99",
+            "kind": "response",
+            "info": "App → customer: the page, price 9.99 at last"
+          }
+        ]
+      },
+      {
+        "title": "The fix: delete the cached copy when the price changes",
+        "subtitle": "One extra line where the price is saved",
+        "focus": [
+          "admin",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "db": "truth: 9.99"
+        },
+        "text": "Rewind to the price change and add one line to the code that saves it: after the `UPDATE`, **delete the cached copy** with `DEL product:42`. This is called **invalidation**.\n\nThe app does not try to write the new price into Redis. It just removes the old entry. The next customer misses, reads the new row from PostgreSQL and stores it, using the cache-aside code that already exists. Deleting is the safer habit: two writes close together cannot leave the older value in the cache. (A read that crosses a write still can: see *An old price gets stuck in the cache*.)\n\nKeep the TTL as well. If a `DEL` is ever lost, say Redis is unreachable for a second, the TTL still limits the damage.",
+        "facts": [
+          [
+            "On every write",
+            "UPDATE, then DEL product:42"
+          ],
+          [
+            "Stale for",
+            "milliseconds, not minutes"
+          ],
+          [
+            "TTL",
+            "kept as a safety net"
+          ]
+        ],
+        "callouts": {
+          "cache": "old copy deleted straight away"
+        },
+        "packets": [
+          {
+            "path": [
+              "admin",
+              "app"
+            ],
+            "label": "PUT /admin/products/42",
+            "kind": "request",
+            "info": "Admin → app: set the price of product 42 to 9.99"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "UPDATE products …",
+            "kind": "request",
+            "info": "App → PostgreSQL: UPDATE products SET price_cents = 999"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "UPDATE 1",
+            "kind": "response",
+            "info": "PostgreSQL → app: UPDATE 1, one row changed"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "DEL product:42",
+            "kind": "request",
+            "info": "App → Redis: DEL product:42, throw the old copy away"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(integer) 1",
+            "kind": "response",
+            "info": "Redis → app: (integer) 1, one key deleted"
+          },
+          {
+            "path": [
+              "app",
+              "admin"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App → admin: 200 OK, price saved"
+          }
+        ],
+        "artefact": {
+          "title": "src/products.js",
+          "text": "async function updatePrice(id, priceCents) {\n  await pg.query(\n    'UPDATE products SET price_cents = $1 WHERE id = $2',\n    [priceCents, id])\n  await redis.del(`product:${id}`)    // the fix: drop the stale copy\n}"
+        }
+      },
+      {
+        "title": "The next customer sees the new price",
+        "subtitle": "And one thing to watch when a key disappears",
+        "badges": {
+          "db": "truth: 9.99"
+        },
+        "text": "The next customer arrives a second later. Redis has no `product:42`, so the app reads PostgreSQL and the page says **9.99**. The fresh copy goes into Redis, and every later request is a hit again.\n\nOne warning for busy sites. When a popular key vanishes, by `DEL` or by TTL, every request that arrives in the next 47 ms misses, and they all run the same query at once. That is a **cache stampede**. The usual cure is to let only one request reload the key, using a short lock (`SET lock:product:42 1 NX PX 3000`), while the others wait for its result.\n\n**The rule:** the database is the truth and the cache is a copy. Delete the copy whenever you change the truth, and keep a TTL for the day you forget.",
+        "facts": [
+          [
+            "Customer sees",
+            "9.99"
+          ],
+          [
+            "Invalidate",
+            "DEL on every write"
+          ],
+          [
+            "Safety net",
+            "TTL 300 s"
+          ],
+          [
+            "Watch out for",
+            "a stampede on popular keys"
+          ]
+        ],
+        "callouts": {
+          "cache": "reloaded with the new price"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "response",
+            "info": "Redis → app: (nil), the copy was deleted"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 42",
+            "kind": "request",
+            "info": "App → PostgreSQL: SELECT the row for product 42"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row · price 999",
+            "kind": "response",
+            "info": "PostgreSQL → app: the row, with the new price"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET product:42 … EX 300",
+            "kind": "internal",
+            "info": "App → Redis: store the new price for 300 s"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 9.99",
+            "kind": "response",
+            "info": "App → customer: the page, price 9.99"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli MONITOR",
+          "text": "1794571290.412250 [0 10.0.1.11:52144] \"DEL\" \"product:42\"\n1794571291.506113 [0 10.0.1.11:52150] \"GET\" \"product:42\"\n1794571291.555907 [0 10.0.1.11:52150] \"SET\" \"product:42\"\n    \"{\\\"id\\\":42,\\\"name\\\":\\\"Blue mug\\\",\\\"price_cents\\\":999}\" \"EX\" \"300\""
+        }
+      }
+    ]
+  },
+  {
+    "id": "cache-stampede",
+    "title": "One key expires, the database falls over",
+    "summary": "A popular cached list expires and 180 requests try to rebuild it at the same moment. See the pile-up, and the lock that stops it.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "When a cached value expires, the next request rebuilds it. On a busy site there is no single next request. There are hundreds, and each one finds the cache empty and starts the same slow query. This is a **cache stampede**, also called a thundering herd or a dogpile.\n\nIn this example the shop's home page shows a best-seller list that takes 900 ms to compute. One key expires at midday and the database is swamped for 11 seconds, about once a minute. You see why more connections make it worse, and the fix: one request rebuilds the list while the others serve the old one.",
+      "facts": [
+        [
+          "Home page traffic",
+          "200 requests / s"
+        ],
+        [
+          "Cached key",
+          "home:bestsellers, TTL 60 s"
+        ],
+        [
+          "Query behind it",
+          "900 ms"
+        ],
+        [
+          "PostgreSQL",
+          "8 CPU cores, max_connections 100"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "One cached list carries the home page",
+        "subtitle": "A normal minute: 200 hits a second, one slow query",
+        "show": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "cache": "200 hits / s",
+          "db": "1 heavy query / min"
+        },
+        "text": "The home page of shop.example.com shows the ten best-selling products of the last 7 days. Working that out means adding up a week of order lines, so the app caches the result in Redis under `home:bestsellers` for 60 seconds.\n\nOn a normal minute this works well. The home page gets **200 requests per second**, all of them cache hits, and PostgreSQL runs the heavy query once a minute.\n\nOne number has drifted. In the spring the query took 80 ms. The `order_items` table has grown since then, and it now takes **900 ms**. Nobody noticed, because only one request a minute pays for it.",
+        "facts": [
+          [
+            "Home page",
+            "200 requests / s"
+          ],
+          [
+            "Key",
+            "home:bestsellers, EX 60"
+          ],
+          [
+            "Rebuild query",
+            "900 ms (80 ms in spring)"
+          ],
+          [
+            "Runs",
+            "once a minute"
+          ]
+        ],
+        "callouts": {
+          "cache": "one key behind every home page view"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /",
+            "kind": "request",
+            "info": "Customer → app: GET / (the home page)"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET home:bestsellers",
+            "kind": "request",
+            "info": "App → Redis: GET home:bestsellers"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "10 products",
+            "kind": "response",
+            "info": "Redis → app: the cached list, a hit"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 4 ms",
+            "kind": "response",
+            "info": "App → customer: 200 OK, 4 ms in total"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/postgresql/postgresql-17-main.log",
+          "text": "2026-11-13 11:59:00.931 UTC [6120] LOG:  duration: 912.447 ms  execute\n    <unnamed>: SELECT product_id, sum(quantity) AS sold FROM order_items\n    WHERE created_at > now() - interval '7 days' GROUP BY product_id\n    ORDER BY sold DESC LIMIT 10"
+        }
+      },
+      {
+        "title": "12:00:00: the key expires",
+        "subtitle": "One request misses and starts the 900 ms query",
+        "focus": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "text": "At 12:00:00 the 60 seconds are up and Redis deletes `home:bestsellers`. The next home page request gets `(nil)`: a miss. It does what cache-aside code always does and starts the query. The answer will be back in 900 ms.\n\nUntil then the key stays missing. The code writes to Redis only *after* the query returns, and nothing in Redis says that a rebuild is already under way.\n\nSo for the next 900 ms, every request for the home page is in the same position as the first one.",
+        "facts": [
+          [
+            "Key expired at",
+            "12:00:00.000"
+          ],
+          [
+            "First miss",
+            "12:00:00.004"
+          ],
+          [
+            "Key back at",
+            "12:00:00.9 at the earliest"
+          ],
+          [
+            "TTL answers",
+            "-2: no such key"
+          ]
+        ],
+        "callouts": {
+          "cache": "expired: (nil) until someone refills it",
+          "app": "starts the query, like any miss"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /",
+            "kind": "request",
+            "info": "Customer → app: GET / (the home page)"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET home:bestsellers",
+            "kind": "request",
+            "info": "App → Redis: GET home:bestsellers"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "response",
+            "info": "Redis → app: (nil), the key expired at 12:00:00"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … best sellers",
+            "kind": "request",
+            "info": "App → PostgreSQL: the 900 ms best-seller query"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.2.10",
+          "text": "10.0.2.10:6379> GET home:bestsellers\n(nil)\n10.0.2.10:6379> TTL home:bestsellers\n(integer) -2"
+        }
+      },
+      {
+        "title": "180 requests ask for the same query",
+        "subtitle": "Each one misses, and none knows about the others",
+        "focus": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "cache": "0 hits · 200 misses / s",
+          "db": "97 copies of one query"
+        },
+        "text": "At 200 requests per second, **180 more requests** arrive during those 900 ms. Each asks Redis, gets `(nil)` and goes to PostgreSQL for the same query. This is the stampede: one expired key has sent 180 requests after the slowest query in the shop.\n\nThe app may hold 97 database connections (the next step explains the number), so 97 copies of the query start within half a second. They do not finish in 900 ms. The server has 8 CPU cores, and each copy needs a core for most of its run. With far more copies than cores they take turns, and every one slows down.\n\nSlower queries keep the key missing for longer, so still more requests miss. The pile feeds itself.",
+        "facts": [
+          [
+            "Arrive during one rebuild",
+            "200 / s × 0.9 s = 180"
+          ],
+          [
+            "Database CPU cores",
+            "8"
+          ],
+          [
+            "Copies of the query running",
+            "97"
+          ]
+        ],
+        "callouts": {
+          "db": "8 cores, 97 copies of a heavy query"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /",
+            "kind": "request",
+            "info": "Request 2 → Redis: (nil), the key is still missing"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … best sellers",
+            "kind": "request",
+            "info": "App → PostgreSQL: the same query, copy 2"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /",
+            "kind": "request",
+            "info": "Request 3 → Redis: (nil), the key is still missing"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … best sellers",
+            "kind": "request",
+            "info": "App → PostgreSQL: the same query, copy 3"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /",
+            "kind": "request",
+            "info": "Request 4 → Redis: (nil), the key is still missing"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … best sellers",
+            "kind": "request",
+            "info": "App → PostgreSQL: the same query, copy 4"
+          }
+        ],
+        "artefact": {
+          "title": "psql -U postgres shop",
+          "text": "shop=# SELECT count(*), state, left(query, 42) AS query\nshop-#   FROM pg_stat_activity WHERE backend_type = 'client backend'\nshop-#  GROUP BY 2, 3 ORDER BY 1 DESC;\n count | state  |                   query\n-------+--------+--------------------------------------------\n    97 | active | SELECT product_id, sum(quantity) AS sold F\n     1 | active | SELECT count(*), state, left(query, 42) AS\n(2 rows)"
+        }
+      },
+      {
+        "title": "No connections left: the whole shop stalls",
+        "subtitle": "Checkout fails too, and it never used this key",
+        "focus": [
+          "client",
+          "app",
+          "db"
+        ],
+        "badges": {
+          "db": "97 / 97 connections"
+        },
+        "text": "PostgreSQL allows 100 connections and keeps 3 back for superusers, so the app can hold **97**. All 97 are now running the same query, and each takes about **11 seconds** instead of 0.9. Every other request that needs the database is refused. That includes checkout, which has nothing to do with the best-seller list.\n\nAfter 11 seconds the copies finish, 97 requests write the same list into Redis, and the shop recovers. A minute later the key expires again. On the error graph this is a spike about once a minute, which is the signature of a stampede on a TTL.\n\nThe obvious fix makes it worse. Raising `max_connections` lets *more* copies run on the same 8 cores, so each one takes longer. A longer TTL makes the stampede rarer, not smaller.",
+        "facts": [
+          [
+            "Connections for the app",
+            "100 − 3 reserved = 97"
+          ],
+          [
+            "Query time",
+            "0.9 s, now about 11 s"
+          ],
+          [
+            "Customers see",
+            "500, or an 11 s wait"
+          ],
+          [
+            "Repeats",
+            "each time the key expires"
+          ]
+        ],
+        "callouts": {
+          "db": "all 97 connections run one query",
+          "app": "no connection free: answers 500"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → app: POST /checkout, an order"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "open connection",
+            "kind": "request",
+            "info": "App → PostgreSQL: refused, no connection slot left",
+            "drop": true
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "500",
+            "kind": "error",
+            "info": "App → customer: 500 Internal Server Error"
+          }
+        ],
+        "artefact": {
+          "title": "/var/log/postgresql/postgresql-17-main.log",
+          "text": "2026-11-13 12:00:00.512 UTC [7311] FATAL:  remaining connection slots are\n    reserved for roles with the SUPERUSER attribute\n2026-11-13 12:00:11.208 UTC [7214] LOG:  duration: 11204.310 ms  execute\n    <unnamed>: SELECT product_id, sum(quantity) AS sold FROM order_items\n    WHERE created_at > now() - interval '7 days' GROUP BY product_id\n    ORDER BY sold DESC LIMIT 10"
+        }
+      },
+      {
+        "title": "The fix: one rebuilds, the rest get the old list",
+        "subtitle": "A short lock in Redis, and a copy that outlives its freshness",
+        "focus": [
+          "app",
+          "cache"
+        ],
+        "text": "Two changes stop the stampede. **A lock** lets only one request rebuild the list. **A longer-lived copy** gives every other request something to serve in the meantime.\n\nThe lock is one Redis command: `SET lock:home:bestsellers 1 NX PX 5000`. `NX` means \"set it only if it does not exist\", so exactly one caller gets `OK` and the rest get `(nil)`. `PX 5000` makes Redis remove the lock after 5 seconds, so a rebuilder that crashes cannot block the key for ever.\n\nThe list is now kept for 600 seconds, with a `freshUntil` time inside it that is about 60 seconds ahead. Past that time the entry is *stale* but still there. A request that loses the lock returns the stale list at once. If there is no copy at all, as after a restart, it waits briefly and reads the cache again.",
+        "facts": [
+          [
+            "Lock",
+            "SET … NX PX 5000"
+          ],
+          [
+            "Winner",
+            "runs the query, stores the list"
+          ],
+          [
+            "Everyone else",
+            "serves the old list"
+          ],
+          [
+            "Kept in Redis",
+            "600 s, fresh for 60 s"
+          ]
+        ],
+        "callouts": {
+          "cache": "holds the list and a 5 second lock",
+          "app": "asks for the lock before the query"
+        },
+        "artefact": {
+          "title": "src/home.js",
+          "text": "async function getBestsellers() {\n  const hit = JSON.parse(await redis.get(KEY))    // { rows, freshUntil }\n  if (hit && Date.now() < hit.freshUntil) return hit.rows       // fresh\n  const won = await redis.set(LOCK, '1', { NX: true, PX: 5000 })\n  if (!won) return hit ? hit.rows : waitAndRetry()   // someone is on it\n  const { rows } = await pg.query(BESTSELLERS)       // only the winner\n  const freshUntil = Date.now() + 60_000 + Math.random() * 6_000\n  await redis.set(KEY, JSON.stringify({ rows, freshUntil }), { EX: 600 })\n  return rows\n}"
+        }
+      },
+      {
+        "title": "The same expiry, with the lock in place",
+        "subtitle": "One query instead of 97 copies, and nobody gets an error",
+        "badges": {
+          "db": "1 heavy query"
+        },
+        "text": "At 12:01:00 the list goes stale again. The first request sees that, asks for the lock and gets `OK`, so it runs the query. The next 180 requests also see a stale list and ask for the lock. They get `(nil)` and answer in 4 ms with the list from a minute ago.\n\nPostgreSQL runs **one** copy of the query, in 900 ms, on a quiet machine. The winner stores the new list and everyone is served fresh data again.\n\n**What it cost:** for about a second, customers see a list slightly older than you promised. For best sellers that is nothing. For a price or a stock count it may matter, and then the losers should wait for the winner instead.\n\nOne more habit: add a few random seconds to every expiry time (**jitter**), as `Math.random()` does in the code. Keys that were all filled in the same minute, for example after a Redis restart, otherwise all expire in the same minute too.",
+        "facts": [
+          [
+            "Queries per expiry",
+            "1 (was 97 at once)"
+          ],
+          [
+            "Requests that lose the lock",
+            "4 ms, old list"
+          ],
+          [
+            "Extra staleness",
+            "about 1 s"
+          ],
+          [
+            "Also",
+            "random jitter on expiry times"
+          ]
+        ],
+        "callouts": {
+          "cache": "lock taken: only one rebuild",
+          "db": "one copy of the query"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /",
+            "kind": "request",
+            "info": "Request 1 → Redis: the list is there, but stale"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET lock … NX PX 5000",
+            "kind": "request",
+            "info": "App → Redis: try to take the lock"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Redis → app: OK, request 1 holds the lock"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … best sellers",
+            "kind": "request",
+            "info": "App → PostgreSQL: the only copy of the query"
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /",
+            "kind": "request",
+            "info": "Request 2 → Redis: stale list, and the lock answers (nil)"
+          },
+          {
+            "path": [
+              "cache",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 4 ms · old list",
+            "kind": "response",
+            "info": "Redis → customer: the list from a minute ago, in 4 ms"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "10 rows · 900 ms",
+            "kind": "response",
+            "info": "PostgreSQL → app: the new list, after 900 ms"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET home:bestsellers",
+            "kind": "internal",
+            "info": "App → Redis: store the new list, fresh for 60 s"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli MONITOR",
+          "text": "1794571260.004118 [0 10.0.1.11:52144] \"GET\" \"home:bestsellers\"\n1794571260.004702 [0 10.0.1.11:52144] \"SET\" \"lock:home:bestsellers\" \"1\"\n    \"PX\" \"5000\" \"NX\"\n1794571260.009341 [0 10.0.1.12:40122] \"GET\" \"home:bestsellers\"\n1794571260.009915 [0 10.0.1.12:40122] \"SET\" \"lock:home:bestsellers\" \"1\"\n    \"PX\" \"5000\" \"NX\"\n1794571260.918406 [0 10.0.1.11:52144] \"SET\" \"home:bestsellers\"\n    \"{\\\"rows\\\":[{\\\"product_id\\\":42,\\\"sold\\\":913}, ... ]}\" \"EX\" \"600\""
+        }
+      }
+    ]
+  },
+  {
+    "id": "late-cache-fill",
+    "title": "An old price gets stuck in the cache",
+    "summary": "A read and a write for the same product cross by a few milliseconds, and the cache keeps the old price for a day with no error anywhere.",
+    "level": "expert",
+    "kind": "failure",
+    "overview": {
+      "text": "Deleting the cached copy after every write looks watertight. It has a gap. A read that **started before** the write can put its old value into the cache **after** the delete. From then on nothing removes it except the TTL.\n\nIn this example the shop runs `DEL` on every price change, and has raised the TTL to a day because of it. A sale ends, the mug goes back to 12.99, and a request that crossed the update by a few milliseconds pins 9.99 in Redis. You follow the messages that do it, and the version check that makes the late write lose.",
+      "facts": [
+        [
+          "Product",
+          "42, blue mug"
+        ],
+        [
+          "Sale price (old)",
+          "9.99"
+        ],
+        [
+          "Price after the sale",
+          "12.99"
+        ],
+        [
+          "Cache TTL",
+          "86400 s (one day)"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Delete on write, and a TTL of one day",
+        "subtitle": "The setup the team trusts",
+        "show": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "cache": "copy: 9.99",
+          "db": "truth: 9.99"
+        },
+        "text": "The shop deletes the cached copy on every price change: `UPDATE` the row, then `DEL product:42`. With that in place the team raised the TTL from 300 seconds to **one day**. The reasoning was simple: if every write removes the copy, a copy can never be wrong, so why let it expire early?\n\nThe hit rate went from 81% to 97% and PostgreSQL got quieter. For months nothing looked wrong.\n\nToday a flash sale on the blue mug ends at 14:00. The sale price is 9.99 and the mug goes back to 12.99. One customer request and that price change are about to cross.",
+        "facts": [
+          [
+            "On every write",
+            "UPDATE, then DEL product:42"
+          ],
+          [
+            "TTL",
+            "86400 s (was 300 s)"
+          ],
+          [
+            "Hit rate",
+            "97% (was 81%)"
+          ],
+          [
+            "Mug price until 14:00",
+            "9.99"
+          ]
+        ],
+        "callouts": {
+          "cache": "copies now live for a day",
+          "db": "the source of truth"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "{\"id\":42, …}",
+            "kind": "response",
+            "info": "Redis → app: the cached JSON, price 9.99"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 9.99",
+            "kind": "response",
+            "info": "App → customer: the page, price 9.99"
+          }
+        ],
+        "artefact": {
+          "title": "src/products.js",
+          "text": "// read path, on a miss: store the row for one day\nawait redis.set(key, JSON.stringify(rows[0]), { EX: 86400 })\n\n// write path: change the truth, then drop the copy\nawait pg.query(\n  'UPDATE products SET price_cents = $1 WHERE id = $2',\n  [priceCents, id])\nawait redis.del(`product:${id}`)"
+        }
+      },
+      {
+        "title": "Request A misses and reads the old row",
+        "subtitle": "14:00:00.000, just before the price change",
+        "focus": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "cache": "no key",
+          "db": "truth: 9.99"
+        },
+        "text": "The mug's cached copy is gone: its day ran out a moment ago. Request A arrives, gets `(nil)` from Redis and sends its `SELECT` to PostgreSQL at 14:00:00.001. The query takes 47 ms.\n\nWhat A will get back is already decided. In PostgreSQL's default isolation level, Read Committed, a `SELECT` sees only data committed **before the query began**. A change committed while the query runs is invisible to it. So A will receive `price_cents = 999`, whatever happens in the next 47 ms.\n\nLook at the code below. Between the line that reads the row and the line that stores it there is a gap of about 48 ms, and nothing guards it.",
+        "facts": [
+          [
+            "A asks Redis",
+            "14:00:00.000, (nil)"
+          ],
+          [
+            "A's SELECT starts",
+            "14:00:00.001"
+          ],
+          [
+            "A will receive",
+            "the row as it was at .001"
+          ],
+          [
+            "Gap before A's SET",
+            "about 48 ms"
+          ]
+        ],
+        "callouts": {
+          "app": "A: has a miss, waits for its SELECT",
+          "cache": "no product:42 at this moment"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42 (A)",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42, request A"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42, for A"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(nil)",
+            "kind": "response",
+            "info": "Redis → app: (nil), the copy expired a moment ago"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 42",
+            "kind": "request",
+            "info": "App → PostgreSQL: A reads the row, sees price 999"
+          }
+        ],
+        "artefact": {
+          "title": "src/products.js",
+          "text": "const cached = await redis.get(key)            // 14:00:00.000  (nil)\nif (cached !== null) return JSON.parse(cached)\n\nconst { rows } = await pg.query(SELECT_PRODUCT, [id])  // .001 to .048\n// a whole write to this row can run right here\nawait redis.set(key, JSON.stringify(rows[0]), { EX: 86400 })   // .049\nreturn rows[0]"
+        }
+      },
+      {
+        "title": "The price changes, and DEL finds nothing",
+        "subtitle": "14:00:00.010, the writer does everything right",
+        "show": [
+          "admin"
+        ],
+        "focus": [
+          "admin",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "cache": "no key",
+          "db": "truth: 12.99"
+        },
+        "text": "At 14:00:00.010 a member of staff ends the sale. The app runs the `UPDATE`, PostgreSQL commits it at .012, and from that instant the truth is **12.99**. Then the app deletes the cached copy, as designed. Redis answers `(integer) 0`: zero keys removed.\n\nThere was no `product:42` to delete. The only copy had expired, and A has not written its own yet.\n\nThe invalidation has run and done nothing, and the code cannot tell this from a normal day: a `DEL` that removes 0 keys is common and usually harmless. Request A's query, which started 11 ms before the commit, is still running.",
+        "facts": [
+          [
+            "UPDATE committed",
+            "14:00:00.012"
+          ],
+          [
+            "DEL product:42",
+            "14:00:00.013, (integer) 0"
+          ],
+          [
+            "A's SELECT",
+            "still running, started at .001"
+          ]
+        ],
+        "callouts": {
+          "cache": "DEL removed 0 keys: none was there",
+          "db": "new price committed: 12.99"
+        },
+        "packets": [
+          {
+            "path": [
+              "admin",
+              "app"
+            ],
+            "label": "PUT /admin/products/42",
+            "kind": "request",
+            "info": "Admin → app: set the price of product 42 to 12.99"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "UPDATE products …",
+            "kind": "request",
+            "info": "App → PostgreSQL: UPDATE products SET price_cents = 1299"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "UPDATE 1",
+            "kind": "response",
+            "info": "PostgreSQL → app: UPDATE 1, committed at .012"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "DEL product:42",
+            "kind": "request",
+            "info": "App → Redis: DEL product:42, drop the old copy"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "(integer) 0",
+            "kind": "response",
+            "info": "Redis → app: (integer) 0, there was no key to delete"
+          },
+          {
+            "path": [
+              "app",
+              "admin"
+            ],
+            "label": "200 OK",
+            "kind": "response",
+            "info": "App → admin: 200 OK, price saved"
+          }
+        ]
+      },
+      {
+        "title": "Request A stores what it read",
+        "subtitle": "14:00:00.049, the old price goes in after the delete",
+        "focus": [
+          "client",
+          "app",
+          "cache",
+          "db"
+        ],
+        "badges": {
+          "cache": "copy: 9.99 (stale)",
+          "db": "truth: 12.99"
+        },
+        "text": "At .048 PostgreSQL hands A its row: `price_cents = 999`, exactly as it was when the query began. A does what a miss always does and stores it: `SET product:42 … EX 86400`. Redis says `OK`.\n\nThe order on the wire was: A reads, the writer updates, the writer deletes, **A writes**. The delete was meant to be the last word, and it was not. The cache now holds 9.99, the database holds 12.99, and no further write is coming to trigger another `DEL`.\n\nEvery step was correct by itself. The fault is in the gap: reading the database and filling the cache are two separate actions, and a whole write fitted between them.",
+        "facts": [
+          [
+            "Row returned to A",
+            "price_cents 999 (old)"
+          ],
+          [
+            "A's SET",
+            "14:00:00.049, OK"
+          ],
+          [
+            "Redis now says",
+            "9.99, for 86400 s"
+          ],
+          [
+            "PostgreSQL says",
+            "12.99"
+          ]
+        ],
+        "callouts": {
+          "cache": "old price stored after the delete"
+        },
+        "packets": [
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row · price 999",
+            "kind": "response",
+            "info": "PostgreSQL → app: the row as it was at .001, price 999"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "SET product:42 … EX 86400",
+            "kind": "internal",
+            "info": "App → Redis: A stores the old row for one day"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "OK",
+            "kind": "response",
+            "info": "Redis → app: OK, stored"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 9.99",
+            "kind": "response",
+            "info": "App → customer: the page, price 9.99"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli MONITOR",
+          "text": "1794578400.000412 [0 10.0.1.11:52144] \"GET\" \"product:42\"\n1794578400.013267 [0 10.0.1.12:40122] \"DEL\" \"product:42\"\n1794578400.049030 [0 10.0.1.11:52144] \"SET\" \"product:42\"\n    \"{\\\"id\\\":42,\\\"name\\\":\\\"Blue mug\\\",\\\"price_cents\\\":999}\" \"EX\" \"86400\""
+        }
+      },
+      {
+        "title": "No error anywhere, and wrong for a day",
+        "subtitle": "What customers and the engineer on call see",
+        "badges": {
+          "cache": "copy: 9.99 (stale)",
+          "db": "truth: 12.99"
+        },
+        "text": "Nothing failed, so nothing is logged. Every customer who opens the mug gets a cache hit and sees **9.99**. Checkout reads the price from PostgreSQL and charges **12.99**. The first sign is a support ticket, hours later.\n\nThe engineer compares the two stores, sees the mismatch below and deletes the key by hand. The tempting conclusion is \"one `DEL` got lost\". No command was lost, and the bug cannot be reproduced on a laptop, because it needs two requests a few milliseconds apart.\n\nFor one key the race is unlikely. Across 400 requests a second and every price change, it happens a few times a month. A common way in is two writes to one row close together: the first `DEL` causes a burst of misses, and the second write lands among them. With a 300 second TTL each case healed before anyone looked. The one-day TTL turned a blip into an incident.",
+        "facts": [
+          [
+            "Product page shows",
+            "9.99"
+          ],
+          [
+            "Checkout charges",
+            "12.99"
+          ],
+          [
+            "Heals by itself",
+            "at 14:00 tomorrow"
+          ],
+          [
+            "Errors logged",
+            "none"
+          ]
+        ],
+        "callouts": {
+          "cache": "serves 9.99 until tomorrow",
+          "db": "checkout reads 12.99 here"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Customer → app: GET /products/42"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "GET product:42",
+            "kind": "request",
+            "info": "App → Redis: GET product:42"
+          },
+          {
+            "path": [
+              "cache",
+              "app"
+            ],
+            "label": "{\"id\":42, …}",
+            "kind": "response",
+            "info": "Redis → app: a hit, the cached JSON with price 9.99"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 9.99",
+            "kind": "response",
+            "info": "App → customer: the page, with the old price"
+          },
+          {
+            "path": [
+              "client",
+              "app"
+            ],
+            "label": "POST /checkout",
+            "kind": "request",
+            "info": "Customer → app: POST /checkout, one blue mug"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT price_cents …",
+            "kind": "request",
+            "info": "App → PostgreSQL: checkout reads the real price"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row · price 1299",
+            "kind": "response",
+            "info": "PostgreSQL → app: price_cents 1299"
+          },
+          {
+            "path": [
+              "app",
+              "client"
+            ],
+            "label": "200 OK · charged 12.99",
+            "kind": "response",
+            "info": "App → customer: order placed, charged 12.99"
+          }
+        ],
+        "artefact": {
+          "title": "psql shop, then redis-cli -h 10.0.2.10",
+          "text": "shop=> SELECT price_cents FROM products WHERE id = 42;\n price_cents\n-------------\n        1299\n(1 row)\n\n10.0.2.10:6379> GET product:42\n\"{\\\"id\\\":42,\\\"name\\\":\\\"Blue mug\\\",\\\"price_cents\\\":999}\"\n10.0.2.10:6379> TTL product:42\n(integer) 79188"
+        }
+      },
+      {
+        "title": "The fix: the newest version always wins",
+        "subtitle": "A version number on the row, checked inside Redis",
+        "focus": [
+          "app",
+          "cache",
+          "db"
+        ],
+        "text": "The cure is to make the order of arrival irrelevant. Add a `version` column to `products` and increase it in every `UPDATE`. The row with price 9.99 is version 7. The row with 12.99 is version 8.\n\nEvery write to the cache then goes through the small Lua script below. Redis runs a script as one atomic step: no other command can run in the middle of it. The script stores an entry only if its version is **newer** than the one already there. This is a **compare-and-set**.\n\nThe writer changes too. A deleted key has no version to compare against, so instead of `DEL` the writer stores the new row, version 8, through the same script. The cached entry becomes a small hash with two fields: `v` for the version and `json` for the row.",
+        "facts": [
+          [
+            "New column",
+            "products.version, +1 per UPDATE"
+          ],
+          [
+            "Cache entry",
+            "a hash: v, json"
+          ],
+          [
+            "Rule",
+            "older never replaces newer"
+          ],
+          [
+            "Writer",
+            "stores version 8, no DEL"
+          ]
+        ],
+        "callouts": {
+          "cache": "keeps the version next to the value",
+          "db": "every UPDATE raises the version"
+        },
+        "artefact": {
+          "title": "src/cache_put.lua",
+          "text": "-- KEYS[1] = product:42    ARGV = version, json, ttl in seconds\nlocal have = tonumber(redis.call('HGET', KEYS[1], 'v'))\nif have and have >= tonumber(ARGV[1]) then\n  return 0              -- the cache already holds this version or newer\nend\nredis.call('HSET', KEYS[1], 'v', ARGV[1], 'json', ARGV[2])\nredis.call('EXPIRE', KEYS[1], ARGV[3])\nreturn 1"
+        }
+      },
+      {
+        "title": "The same race again: the late write loses",
+        "subtitle": "Same timing, different ending",
+        "badges": {
+          "cache": "copy: 12.99 (v8)",
+          "db": "truth: 12.99 (v8)"
+        },
+        "text": "Replay 14:00:00. A misses and starts its `SELECT`, which will return version 7. The staff member saves 12.99. `UPDATE … RETURNING` hands back version 8 and the app stores it through the script: accepted, `(integer) 1`.\n\nAt .049 A arrives with version 7. The script sees 8 in the cache and answers `(integer) 0`: refused. A still shows its own customer 9.99, once, because that read began before the change. The next customer gets 12.99.\n\n**What it cost:** one column, one script, and every code path that changes a product must raise the version. Two cheaper options narrow the window without closing it: delete the key a second time about a second after the write, or keep the TTL short.\n\nKeep a modest TTL in any case, say an hour. It is the net for what no script covers, such as Redis being unreachable at the moment of the write.",
+        "facts": [
+          [
+            "Writer stores version 8",
+            "accepted (1)"
+          ],
+          [
+            "A stores version 7",
+            "refused (0)"
+          ],
+          [
+            "Stale for",
+            "one response, not one day"
+          ],
+          [
+            "TTL",
+            "3600 s, as a safety net"
+          ]
+        ],
+        "callouts": {
+          "cache": "has version 8, so 7 is turned away"
+        },
+        "packets": [
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /products/42 (A)",
+            "kind": "request",
+            "info": "Request A → Redis: a miss, as before"
+          },
+          {
+            "path": [
+              "app",
+              "db"
+            ],
+            "label": "SELECT … WHERE id = 42",
+            "kind": "request",
+            "info": "App → PostgreSQL: A reads the row, sees version 7"
+          },
+          {
+            "path": [
+              "admin",
+              "app",
+              "db"
+            ],
+            "label": "UPDATE … version + 1",
+            "kind": "request",
+            "info": "Admin → PostgreSQL: price 12.99, the row is now version 8"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "put v8 · 12.99",
+            "kind": "internal",
+            "info": "App → Redis: the script stores version 8, answer (integer) 1"
+          },
+          {
+            "path": [
+              "db",
+              "app"
+            ],
+            "label": "1 row · v7 · price 999",
+            "kind": "response",
+            "info": "PostgreSQL → app: A gets the old row, version 7"
+          },
+          {
+            "path": [
+              "app",
+              "cache"
+            ],
+            "label": "put v7 · 9.99",
+            "kind": "internal",
+            "info": "App → Redis: the script refuses version 7, answer (integer) 0",
+            "drop": true
+          },
+          {
+            "path": [
+              "client",
+              "app",
+              "cache"
+            ],
+            "label": "GET /products/42",
+            "kind": "request",
+            "info": "Next customer → Redis: a hit, version 8"
+          },
+          {
+            "path": [
+              "cache",
+              "app",
+              "client"
+            ],
+            "label": "200 OK · 12.99",
+            "kind": "response",
+            "info": "Redis → customer: the page, price 12.99"
+          }
+        ],
+        "artefact": {
+          "title": "redis-cli -h 10.0.2.10",
+          "text": "10.0.2.10:6379> HGETALL product:42\n1) \"v\"\n2) \"8\"\n3) \"json\"\n4) \"{\\\"id\\\":42,\\\"name\\\":\\\"Blue mug\\\",\\\"price_cents\\\":1299}\"\n10.0.2.10:6379> TTL product:42\n(integer) 3594"
+        }
+      }
+    ]
+  }
+]

@@ -1,0 +1,808 @@
+[
+  {
+    "id": "baseline",
+    "title": "Twelve orders expire together",
+    "summary": "12 unpaid orders fall due in the same second and 4 workers cancel them in 3 waves; the last is 4 s late.",
+    "level": "beginner",
+    "kind": "normal",
+    "overview": {
+      "text": "12 unpaid orders fall due in the same second and 4 workers cancel them in 3 waves; the last is 4 s late. RabbitMQ quorum queues confirm a delayed message at once and release it at its x-opt-delivery-time; the expiry workers take 2 s per message with prefetch 1.",
+      "facts": [
+        [
+          "Orders due at once",
+          "12"
+        ],
+        [
+          "Expiry workers",
+          "4"
+        ],
+        [
+          "Max late s",
+          "4"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Orders placed, expiries published",
+        "subtitle": "One order.expire per order, due in 15 minutes.",
+        "show": [
+          "shopper",
+          "checkout",
+          "rabbit"
+        ],
+        "focus": [
+          "shopper",
+          "checkout",
+          "rabbit"
+        ],
+        "text": "**12** shoppers place orders in the same second, starting with order **5521**. For each one **checkout** saves the order as unpaid and publishes **order.expire** to the order-expiry quorum queue with **x-opt-delivery-time** set to now plus 900,000 ms. Each message gets its own delivery time, so orders placed in the same second fall due in the same second.",
+        "callouts": {
+          "checkout": "12 published"
+        },
+        "facts": [
+          [
+            "Delay",
+            "15 min"
+          ],
+          [
+            "Published",
+            "12"
+          ]
+        ],
+        "artefact": {
+          "title": "Go, simplified",
+          "text": "due := time.Now().Add(15 * time.Minute).UnixMilli()\nch.PublishWithContext(ctx, \"\", \"order-expiry\", false, false,\n  amqp.Publishing{Headers: amqp.Table{\"x-opt-delivery-time\": due}})"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "checkout"
+            ],
+            "label": "order",
+            "kind": "request",
+            "info": "A new unpaid order."
+          },
+          {
+            "path": [
+              "checkout",
+              "rabbit"
+            ],
+            "label": "order.expire",
+            "kind": "request",
+            "info": "Due in 15 minutes."
+          }
+        ]
+      },
+      {
+        "title": "Confirmed, then hidden",
+        "subtitle": "Replicated at once, unavailable until due.",
+        "show": [],
+        "focus": [
+          "rabbit",
+          "checkout"
+        ],
+        "text": "The quorum queue appends each message to its Raft log on a majority of its **3** replicas and sends the **publisher confirm** straight away. For the next 15 minutes the messages sit in the queue, counted toward its length limit, but no consumer receives them, however much prefetch it has free. A node can fail in that time without losing them.",
+        "callouts": {
+          "rabbit": "delayed"
+        },
+        "facts": [
+          [
+            "Replicas",
+            "3"
+          ],
+          [
+            "Confirm",
+            "at publish"
+          ]
+        ],
+        "artefact": {
+          "title": "Queue",
+          "text": "rabbitmqctl list_queues name type messages\norder-expiry  quorum  12"
+        },
+        "packets": [
+          {
+            "path": [
+              "rabbit",
+              "checkout"
+            ],
+            "label": "confirm",
+            "kind": "response",
+            "info": "Held by a majority."
+          }
+        ]
+      },
+      {
+        "title": "All 12 fall due",
+        "subtitle": "4 workers, prefetch 1, 2 s each.",
+        "show": [
+          "expiry"
+        ],
+        "focus": [
+          "rabbit",
+          "expiry"
+        ],
+        "text": "At the delivery time all **12** messages become available together. The **4** expiry workers have prefetch 1, so each holds one message at a time and asks for the next only after acking. The queue hands them out in **3** waves of up to 4; message k starts floor(k / 4) x 2 s after its deadline, and the last one **4 s** late.",
+        "callouts": {
+          "expiry": "4 s late"
+        },
+        "facts": [
+          [
+            "Waves",
+            "3"
+          ],
+          [
+            "Max late s",
+            "4"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "order=5521 due+0s worker=1\norder=5522 due+0s worker=2\norder=5523 due+0s worker=3\norder=5524 due+0s worker=4\norder=5525 due+2s worker=1"
+        },
+        "packets": [
+          {
+            "path": [
+              "rabbit",
+              "expiry"
+            ],
+            "label": "deliver",
+            "kind": "request",
+            "info": "One per free worker."
+          },
+          {
+            "path": [
+              "expiry",
+              "rabbit"
+            ],
+            "label": "ack",
+            "kind": "internal",
+            "info": "Then the next one."
+          }
+        ]
+      },
+      {
+        "title": "Cancel only the unpaid",
+        "subtitle": "A conditional UPDATE makes it safe.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "expiry",
+          "postgres"
+        ],
+        "text": "Each worker runs **UPDATE orders SET status = cancelled WHERE id = $1 AND status = unpaid** and releases the reserved stock if a row changed. An order paid at the last moment is left alone, and if the same message is delivered twice after a crash the second UPDATE changes nothing. Only then does the worker ack.",
+        "callouts": {
+          "postgres": "12 checked"
+        },
+        "facts": [
+          [
+            "Cancelled if unpaid",
+            "12"
+          ],
+          [
+            "Safe to repeat",
+            "yes"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "UPDATE orders SET status = 'cancelled'\nWHERE id = 5521 AND status = 'unpaid';"
+        },
+        "packets": [
+          {
+            "path": [
+              "expiry",
+              "postgres"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "Cancel if still unpaid."
+          },
+          {
+            "path": [
+              "postgres",
+              "expiry"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "The order is cancelled."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Accepted now, available at the deadline, handled when a worker is free.",
+        "text": "12 expiries were confirmed the moment they were published, held on a quorum of replicas for 15 minutes and released together. With 4 workers at 2 s each they took **3** waves and the last one was **4 s** late. The delivery time bounds how early a message can arrive; consumer capacity decides how late.",
+        "callouts": {
+          "rabbit": "12 due"
+        },
+        "facts": [
+          [
+            "Max late s",
+            "4"
+          ],
+          [
+            "Waves",
+            "3"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "rabbit"
+            ],
+            "label": "order.expire",
+            "kind": "request",
+            "info": "The next order’s expiry."
+          },
+          {
+            "path": [
+              "rabbit",
+              "expiry"
+            ],
+            "label": "deliver",
+            "kind": "request",
+            "info": "One that is due now."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "flash",
+    "title": "A flash sale at one worker",
+    "summary": "The same 12 orders with a single expiry worker: one wave per message, and the last is cancelled 22 s after its deadline.",
+    "level": "associate",
+    "kind": "tradeoff",
+    "overview": {
+      "text": "The same 12 orders with a single expiry worker: one wave per message, and the last is cancelled 22 s after its deadline. RabbitMQ quorum queues confirm a delayed message at once and release it at its x-opt-delivery-time; the expiry workers take 2 s per message with prefetch 1.",
+      "facts": [
+        [
+          "Orders due at once",
+          "12"
+        ],
+        [
+          "Expiry workers",
+          "1"
+        ],
+        [
+          "Max late s",
+          "22"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Orders placed, expiries published",
+        "subtitle": "One order.expire per order, due in 15 minutes.",
+        "show": [
+          "shopper",
+          "checkout",
+          "rabbit"
+        ],
+        "focus": [
+          "shopper",
+          "checkout",
+          "rabbit"
+        ],
+        "text": "**12** shoppers place orders in the same second, starting with order **5521**. For each one **checkout** saves the order as unpaid and publishes **order.expire** to the order-expiry quorum queue with **x-opt-delivery-time** set to now plus 900,000 ms. Each message gets its own delivery time, so orders placed in the same second fall due in the same second.",
+        "callouts": {
+          "checkout": "12 published"
+        },
+        "facts": [
+          [
+            "Delay",
+            "15 min"
+          ],
+          [
+            "Published",
+            "12"
+          ]
+        ],
+        "artefact": {
+          "title": "Go, simplified",
+          "text": "due := time.Now().Add(15 * time.Minute).UnixMilli()\nch.PublishWithContext(ctx, \"\", \"order-expiry\", false, false,\n  amqp.Publishing{Headers: amqp.Table{\"x-opt-delivery-time\": due}})"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "checkout"
+            ],
+            "label": "order",
+            "kind": "request",
+            "info": "A new unpaid order."
+          },
+          {
+            "path": [
+              "checkout",
+              "rabbit"
+            ],
+            "label": "order.expire",
+            "kind": "request",
+            "info": "Due in 15 minutes."
+          }
+        ]
+      },
+      {
+        "title": "Confirmed, then hidden",
+        "subtitle": "Replicated at once, unavailable until due.",
+        "show": [],
+        "focus": [
+          "rabbit",
+          "checkout"
+        ],
+        "text": "The quorum queue appends each message to its Raft log on a majority of its **3** replicas and sends the **publisher confirm** straight away. For the next 15 minutes the messages sit in the queue, counted toward its length limit, but no consumer receives them, however much prefetch it has free. A node can fail in that time without losing them.",
+        "callouts": {
+          "rabbit": "delayed"
+        },
+        "facts": [
+          [
+            "Replicas",
+            "3"
+          ],
+          [
+            "Confirm",
+            "at publish"
+          ]
+        ],
+        "artefact": {
+          "title": "Queue",
+          "text": "rabbitmqctl list_queues name type messages\norder-expiry  quorum  12"
+        },
+        "packets": [
+          {
+            "path": [
+              "rabbit",
+              "checkout"
+            ],
+            "label": "confirm",
+            "kind": "response",
+            "info": "Held by a majority."
+          }
+        ]
+      },
+      {
+        "title": "All 12 fall due",
+        "subtitle": "1 workers, prefetch 1, 2 s each.",
+        "show": [
+          "expiry"
+        ],
+        "focus": [
+          "rabbit",
+          "expiry"
+        ],
+        "text": "At the delivery time all **12** messages become available together. The **1** expiry workers have prefetch 1, so each holds one message at a time and asks for the next only after acking. The queue hands them out in **12** waves of up to 1; message k starts floor(k / 1) x 2 s after its deadline, and the last one **22 s** late.",
+        "callouts": {
+          "expiry": "22 s late"
+        },
+        "facts": [
+          [
+            "Waves",
+            "12"
+          ],
+          [
+            "Max late s",
+            "22"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "order=5521 due+0s worker=1\norder=5522 due+2s worker=1\norder=5523 due+4s worker=1\norder=5524 due+6s worker=1\norder=5525 due+8s worker=1"
+        },
+        "packets": [
+          {
+            "path": [
+              "rabbit",
+              "expiry"
+            ],
+            "label": "deliver",
+            "kind": "request",
+            "info": "One per free worker."
+          },
+          {
+            "path": [
+              "expiry",
+              "rabbit"
+            ],
+            "label": "ack",
+            "kind": "internal",
+            "info": "Then the next one."
+          }
+        ]
+      },
+      {
+        "title": "Cancel only the unpaid",
+        "subtitle": "A conditional UPDATE makes it safe.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "expiry",
+          "postgres"
+        ],
+        "text": "Each worker runs **UPDATE orders SET status = cancelled WHERE id = $1 AND status = unpaid** and releases the reserved stock if a row changed. An order paid at the last moment is left alone, and if the same message is delivered twice after a crash the second UPDATE changes nothing. Only then does the worker ack.",
+        "callouts": {
+          "postgres": "12 checked"
+        },
+        "facts": [
+          [
+            "Cancelled if unpaid",
+            "12"
+          ],
+          [
+            "Safe to repeat",
+            "yes"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "UPDATE orders SET status = 'cancelled'\nWHERE id = 5521 AND status = 'unpaid';"
+        },
+        "packets": [
+          {
+            "path": [
+              "expiry",
+              "postgres"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "Cancel if still unpaid."
+          },
+          {
+            "path": [
+              "postgres",
+              "expiry"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "The order is cancelled."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Accepted now, available at the deadline, handled when a worker is free.",
+        "text": "12 expiries were confirmed the moment they were published, held on a quorum of replicas for 15 minutes and released together. With 1 workers at 2 s each they took **12** waves and the last one was **22 s** late. The delivery time bounds how early a message can arrive; consumer capacity decides how late.",
+        "callouts": {
+          "rabbit": "12 due"
+        },
+        "facts": [
+          [
+            "Max late s",
+            "22"
+          ],
+          [
+            "Waves",
+            "12"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "rabbit"
+            ],
+            "label": "order.expire",
+            "kind": "request",
+            "info": "The next order’s expiry."
+          },
+          {
+            "path": [
+              "rabbit",
+              "expiry"
+            ],
+            "label": "deliver",
+            "kind": "request",
+            "info": "One that is due now."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "locked",
+    "title": "A locked row and a retry",
+    "summary": "12 orders, 4 workers, and one order whose row is locked by a payment in progress. Delayed retry holds that message instead of spinning on it.",
+    "level": "professional",
+    "kind": "failure",
+    "overview": {
+      "text": "12 orders, 4 workers, and one order whose row is locked by a payment in progress. Delayed retry holds that message instead of spinning on it. RabbitMQ quorum queues confirm a delayed message at once and release it at its x-opt-delivery-time; the expiry workers take 2 s per message with prefetch 1.",
+      "facts": [
+        [
+          "Orders due at once",
+          "12"
+        ],
+        [
+          "Expiry workers",
+          "4"
+        ],
+        [
+          "Max late s",
+          "4"
+        ]
+      ]
+    },
+    "steps": [
+      {
+        "title": "Orders placed, expiries published",
+        "subtitle": "One order.expire per order, due in 15 minutes.",
+        "show": [
+          "shopper",
+          "checkout",
+          "rabbit"
+        ],
+        "focus": [
+          "shopper",
+          "checkout",
+          "rabbit"
+        ],
+        "text": "**12** shoppers place orders in the same second, starting with order **5521**. For each one **checkout** saves the order as unpaid and publishes **order.expire** to the order-expiry quorum queue with **x-opt-delivery-time** set to now plus 900,000 ms. Each message gets its own delivery time, so orders placed in the same second fall due in the same second.",
+        "callouts": {
+          "checkout": "12 published"
+        },
+        "facts": [
+          [
+            "Delay",
+            "15 min"
+          ],
+          [
+            "Published",
+            "12"
+          ]
+        ],
+        "artefact": {
+          "title": "Go, simplified",
+          "text": "due := time.Now().Add(15 * time.Minute).UnixMilli()\nch.PublishWithContext(ctx, \"\", \"order-expiry\", false, false,\n  amqp.Publishing{Headers: amqp.Table{\"x-opt-delivery-time\": due}})"
+        },
+        "packets": [
+          {
+            "path": [
+              "shopper",
+              "checkout"
+            ],
+            "label": "order",
+            "kind": "request",
+            "info": "A new unpaid order."
+          },
+          {
+            "path": [
+              "checkout",
+              "rabbit"
+            ],
+            "label": "order.expire",
+            "kind": "request",
+            "info": "Due in 15 minutes."
+          }
+        ]
+      },
+      {
+        "title": "Confirmed, then hidden",
+        "subtitle": "Replicated at once, unavailable until due.",
+        "show": [],
+        "focus": [
+          "rabbit",
+          "checkout"
+        ],
+        "text": "The quorum queue appends each message to its Raft log on a majority of its **3** replicas and sends the **publisher confirm** straight away. For the next 15 minutes the messages sit in the queue, counted toward its length limit, but no consumer receives them, however much prefetch it has free. A node can fail in that time without losing them.",
+        "callouts": {
+          "rabbit": "delayed"
+        },
+        "facts": [
+          [
+            "Replicas",
+            "3"
+          ],
+          [
+            "Confirm",
+            "at publish"
+          ]
+        ],
+        "artefact": {
+          "title": "Queue",
+          "text": "rabbitmqctl list_queues name type messages\norder-expiry  quorum  12"
+        },
+        "packets": [
+          {
+            "path": [
+              "rabbit",
+              "checkout"
+            ],
+            "label": "confirm",
+            "kind": "response",
+            "info": "Held by a majority."
+          }
+        ]
+      },
+      {
+        "title": "All 12 fall due",
+        "subtitle": "4 workers, prefetch 1, 2 s each.",
+        "show": [
+          "expiry"
+        ],
+        "focus": [
+          "rabbit",
+          "expiry"
+        ],
+        "text": "At the delivery time all **12** messages become available together. The **4** expiry workers have prefetch 1, so each holds one message at a time and asks for the next only after acking. The queue hands them out in **3** waves of up to 4; message k starts floor(k / 4) x 2 s after its deadline, and the last one **4 s** late.",
+        "callouts": {
+          "expiry": "4 s late"
+        },
+        "facts": [
+          [
+            "Waves",
+            "3"
+          ],
+          [
+            "Max late s",
+            "4"
+          ]
+        ],
+        "artefact": {
+          "title": "Worker log",
+          "text": "order=5521 due+0s worker=1\norder=5522 due+0s worker=2\norder=5523 due+0s worker=3\norder=5524 due+0s worker=4\norder=5525 due+2s worker=1"
+        },
+        "packets": [
+          {
+            "path": [
+              "rabbit",
+              "expiry"
+            ],
+            "label": "deliver",
+            "kind": "request",
+            "info": "One per free worker."
+          },
+          {
+            "path": [
+              "expiry",
+              "rabbit"
+            ],
+            "label": "ack",
+            "kind": "internal",
+            "info": "Then the next one."
+          }
+        ]
+      },
+      {
+        "title": "Rejected, held, redelivered",
+        "subtitle": "Delayed retry, type failed.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "expiry",
+          "rabbit",
+          "postgres"
+        ],
+        "text": "Order **5530** is being paid at that moment; the worker’s UPDATE hits lock_timeout and the worker sends **basic.reject** with requeue. RabbitMQ increments delivery-count to 1 and, because the queue has delayed-retry-type failed, holds the message for min(1000 x 1, 30000) = **1000 ms** before redelivering it. By then the payment has committed, the UPDATE matches no unpaid row, and the worker acks.",
+        "callouts": {
+          "rabbit": "1000 ms"
+        },
+        "facts": [
+          [
+            "delivery-count",
+            "1"
+          ],
+          [
+            "Held for",
+            "1000 ms"
+          ]
+        ],
+        "artefact": {
+          "title": "Policy",
+          "text": "rabbitmqctl set_policy expiry \"^order-expiry$\" \\\n  '{\"delayed-retry-type\": \"failed\",\n    \"delayed-retry-min\": 1000, \"delayed-retry-max\": 30000}' \\\n  --apply-to quorum_queues"
+        },
+        "packets": [
+          {
+            "path": [
+              "expiry",
+              "rabbit"
+            ],
+            "label": "reject",
+            "kind": "retry",
+            "info": "Row locked, try later."
+          },
+          {
+            "path": [
+              "rabbit",
+              "expiry"
+            ],
+            "label": "redeliver",
+            "kind": "request",
+            "info": "One second later."
+          }
+        ]
+      },
+      {
+        "title": "Cancel only the unpaid",
+        "subtitle": "A conditional UPDATE makes it safe.",
+        "show": [
+          "postgres"
+        ],
+        "focus": [
+          "expiry",
+          "postgres"
+        ],
+        "text": "Each worker runs **UPDATE orders SET status = cancelled WHERE id = $1 AND status = unpaid** and releases the reserved stock if a row changed. An order paid at the last moment is left alone, and if the same message is delivered twice after a crash the second UPDATE changes nothing. Only then does the worker ack.",
+        "callouts": {
+          "postgres": "12 checked"
+        },
+        "facts": [
+          [
+            "Cancelled if unpaid",
+            "12"
+          ],
+          [
+            "Safe to repeat",
+            "yes"
+          ]
+        ],
+        "artefact": {
+          "title": "SQL",
+          "text": "UPDATE orders SET status = 'cancelled'\nWHERE id = 5521 AND status = 'unpaid';"
+        },
+        "packets": [
+          {
+            "path": [
+              "expiry",
+              "postgres"
+            ],
+            "label": "UPDATE",
+            "kind": "request",
+            "info": "Cancel if still unpaid."
+          },
+          {
+            "path": [
+              "postgres",
+              "expiry"
+            ],
+            "label": "1 row",
+            "kind": "response",
+            "info": "The order is cancelled."
+          }
+        ]
+      },
+      {
+        "title": "The whole picture",
+        "subtitle": "Accepted now, available at the deadline, handled when a worker is free.",
+        "text": "12 expiries were confirmed the moment they were published, held on a quorum of replicas for 15 minutes and released together. With 4 workers at 2 s each they took **3** waves and the last one was **4 s** late. The delivery time bounds how early a message can arrive; consumer capacity decides how late.",
+        "callouts": {
+          "rabbit": "12 due"
+        },
+        "facts": [
+          [
+            "Max late s",
+            "4"
+          ],
+          [
+            "Waves",
+            "3"
+          ]
+        ],
+        "packets": [
+          {
+            "path": [
+              "checkout",
+              "rabbit"
+            ],
+            "label": "order.expire",
+            "kind": "request",
+            "info": "The next order’s expiry."
+          },
+          {
+            "path": [
+              "rabbit",
+              "expiry"
+            ],
+            "label": "deliver",
+            "kind": "request",
+            "info": "One that is due now."
+          }
+        ]
+      }
+    ]
+  }
+]
