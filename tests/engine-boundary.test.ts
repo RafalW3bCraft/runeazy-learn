@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 /**
  * The engine (packages/learn-engine) and the content (packages/learn-content) stand on their own, apart from the app
- * around them (src): the engine imports only the engine, and the content only the content and the engine. Never the
+ * around them (app/): the engine imports only the engine, and the content only the content and the engine. Never the
  * app, so either can be built, tested and reused without it. An import by package name counts as much as a relative one.
  *
  * The imports that still cross the line are listed in engine-boundary.baseline.json, and the list may only shrink: a new
@@ -27,7 +27,7 @@ function where(file: string, spec: string): string | null {
   if (spec.startsWith('.')) return path.posix.normalize(path.posix.join(path.posix.dirname(file), spec))
   if (spec.startsWith('@runeazy/learn-engine')) return ENGINE + spec.slice('@runeazy/learn-engine'.length)
   if (spec.startsWith('@runeazy/learn-content')) return `${CONTENT}/src` + spec.slice('@runeazy/learn-content'.length)
-  if (spec.startsWith('@/')) return `src/${spec.slice(2)}`
+  if (spec.startsWith('@/')) return `app/src/${spec.slice(2)}`
   return null
 }
 

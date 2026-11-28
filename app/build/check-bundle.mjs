@@ -1,0 +1,40 @@
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { gzipSync } from 'node:zlib'
+import path from 'node:path'
+
+const root = path.resolve('dist')
+const manifest = JSON.parse(readFileSync(path.join(root, '.vite/manifest.json'), 'utf8'))
+const visited = new Set()
+function include(key) {
+  if (visited.has(key) || !manifest[key]) return
+  visited.add(key)
+  for (const dependency of manifest[key].imports ?? []) include(dependency)
+}
+// The bootstrap and catalogue screen are immediately opened dynamic entries; count them, too.
+for (const [key, entry] of Object.entries(manifest)) {
+  if (entry.isEntry || key === 'src/bootstrap.tsx' || key === 'src/ui/explore/Explore.tsx') include(key)
+}
+const initial = [...new Set([...visited].map((key) => manifest[key].file))].filter((file) => file.endsWith('.js'))
+const bytes = (file) => readFileSync(path.join(root, file))
+const initialBytes = initial.reduce((sum, file) => sum + bytes(file).length, 0)
+const initialGzipBytes = initial.reduce((sum, file) => sum + gzipSync(bytes(file)).length, 0)
+const assets = readdirSync(path.join(root, 'assets'))
+const chunks = assets.filter((file) => file.endsWith('.js') && !file.includes('.worker-'))
+const largest = chunks.map((file) => ({ file, bytes: statSync(path.join(root, 'assets', file)).size })).sort((a, b) => b.bytes - a.bytes)[0]
+const catalogueFile = assets.find((file) => file.startsWith('lesson-catalogue-') && file.endsWith('.json'))
+if (!catalogueFile) throw new Error('The separately emitted lesson catalogue is missing.')
+const catalogue = readFileSync(path.join(root, 'assets', catalogueFile))
+const unexpected = initial.filter((file) => /\/(?:three[~-]|editor~CodeEditor|SearchSheet-|TopicFrame-|Scene-|LiveSystem-)/.test(file))
+if (unexpected.length) throw new Error(`Deferred screen dependencies reached startup: ${unexpected.join(', ')}`)
+if (initialBytes > 1_500_000) throw new Error(`Startup JavaScript exceeds 1.5 MB: ${initialBytes} bytes`)
+if (largest.bytes > 500_000) throw new Error(`JavaScript chunk exceeds 500 kB: ${largest.file} (${largest.bytes} bytes)`)
+if (catalogue.length > 3_000_000) throw new Error(`The catalogue exceeds 3 MB: ${catalogue.length} bytes`)
+const report = {
+  initialJavaScript: initialBytes,
+  initialJavaScriptGzip: initialGzipBytes,
+  catalogue: catalogue.length,
+  catalogueGzip: gzipSync(catalogue).length,
+  largestMainThreadChunk: largest,
+  deferredLessonAssets: assets.filter((file) => file.endsWith('.json') && !/^lesson-(catalogue|search)-/.test(file)).length,
+}
+console.log('Bundle budgets passed:', JSON.stringify(report, null, 2))

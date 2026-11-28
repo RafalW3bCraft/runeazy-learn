@@ -1,11 +1,17 @@
-# RunEazy Learn: engine and content
+# RunEazy Learn
 
-Computer science you can see. This repository holds the two open parts of
-[RunEazy Learn](https://learn.runeazy.com):
+Computer science you can see: [RunEazy Learn](https://learn.runeazy.com) teaches with live 3D systems you can watch,
+change and break. This repository is all of it: the app, and the engine and lessons it runs on.
 
-| Package                  | What it is                                                                                                                                                                               | Licence                                        |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `@runeazy/learn-engine`  | The 3D stage, the live-system simulations, the code and recovery labs, and the contract a host provides to run them (`host.ts`)                                                          | [MPL-2.0](./LICENSE)                           |
+| Part   | What it is                                                                                                                          | Licence              |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `app/` | The app: home, catalogue, search, every topic's screens (ideas, examples, try it, quiz, inside, the real system), the game, landing | [MPL-2.0](./LICENSE) |
+
+The engine and the lessons are packages of their own, published to npm:
+
+| Package                  | What it is                                                                                                                                                                   | Licence                                                 |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `@runeazy/learn-engine`  | The 3D stage, the live-system simulations, the code and recovery labs, and the contract a host provides to run them (`host.ts`)                                              | [MPL-2.0](./LICENSE)                                    |
 | `@runeazy/learn-content` | The lessons as data (scenes, walkthroughs, ideas, quizzes, real-world systems, the insides of parts), their loader and labs, and the Vite plugin that turns them into assets | code MPL-2.0, lessons [CC BY-SA 4.0](./LICENSE-CONTENT) |
 
 There's also a **playground**: a small viewer for the two on their own.
@@ -16,10 +22,20 @@ You need Node 24 and pnpm (the version in `package.json`'s `packageManager`; `co
 
 ```sh
 pnpm install
-pnpm run playground   # http://localhost:5181
-pnpm test
-pnpm run build        # type-check and build the playground
+pnpm dev              # the app, at http://localhost:5180
+pnpm run playground   # the playground, at http://localhost:5181
+pnpm test             # the packages' tests and the app's
+pnpm run build        # type-check, then build the playground and the app
 ```
+
+## The app
+
+`pnpm dev` runs Learn at <http://localhost:5180>, with every topic. It keeps a learner's progress in the browser. Its
+look (the colours of `app/src/theme/`) is a neutral grey; a site gives it its own by replacing that folder.
+
+A site can also add to it through the slots in `app/src/slots/extensions.ts`: where progress is kept, and a voice for
+the teacher. On its own the app has progress in the browser and no voice: the teacher shows each caption for as long as
+it takes to read. `app/docs/` holds the app's design notes (`DESIGN.md`, `FRAME.md`, `LANDING.md`).
 
 ## The playground
 
@@ -52,6 +68,9 @@ pnpm add @runeazy/learn-engine @runeazy/learn-content
 ## Project structure
 
 ```text
+app/src/                     the app: ui/ (the screens), store/ (its state), lib/ (routes, progress, search, the
+                             teacher), slots/ (what a site can add), theme/ (its colours), styles/
+app/tests/                   the app's tests, on its own host for the engine (app/src/lib/stageHost.ts)
 packages/learn-engine/src/   the engine; it imports only itself
   host.ts                    what the engine needs from the app that runs it: its state, its questions, its workers
   types.ts                   SceneConfig, controls, Lesson (the data contract)
@@ -68,8 +87,8 @@ playground/                  the viewer
 tests/                       the repository's checks: the boundary between the packages, their exports
 ```
 
-The engine never imports the content, and neither imports the playground: `tests/engine-boundary.test.ts` keeps
-it that way.
+The engine never imports the content, and neither imports the app or the playground:
+`tests/engine-boundary.test.ts` keeps it that way.
 
 ## Adding a lesson
 
@@ -78,7 +97,8 @@ it that way.
    (copy an existing one).
 3. Write the behaviour in `packages/learn-engine/src/sim/scenarios/<name>.ts` (implement `Scenario`: `init`, `tick`,
    optional `onArrive`, `stats`) and register it in `registry.ts` under the `sim.kind` you used in `scene.json`.
-4. See it on the stage: `pnpm run playground`, then pick the lesson (or open `?lesson=<id>`).
+4. See it on the stage: `pnpm run playground`, then pick the lesson (or open `?lesson=<id>`), or see it in the app
+   with `pnpm dev`.
 
 Parts marked `"failable": true` can be taken down; the scenario reads `ctx.failed`.
 

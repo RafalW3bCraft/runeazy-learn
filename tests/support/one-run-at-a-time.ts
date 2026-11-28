@@ -30,6 +30,8 @@ export default async function setup() {
       try {
         owner = Number(readFileSync(path.join(LOCK, 'pid'), 'utf8'))
       } catch {}
+      // The same run holds it already: this is the second project's setup (the root's vitest.config.ts runs two).
+      if (owner === process.pid) return () => {}
       if (owner && !alive(owner)) {
         rmSync(LOCK, { recursive: true, force: true })
         continue

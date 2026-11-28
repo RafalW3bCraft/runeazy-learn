@@ -8,7 +8,7 @@ Thank you for helping people learn. Fixes to lessons are as welcome as fixes to 
   source (official docs, a paper, a well-known engineering blog).
 - **Lesson improvements:** a clearer explanation, a better example, a quiz question that
   tests understanding rather than memory.
-- **Bugs** in the engine, a simulation or the playground.
+- **Bugs** in the app, the engine, a simulation or the playground.
 
 For a **new topic** or a large change, open an issue first so we can agree on the shape
 before you write it.
