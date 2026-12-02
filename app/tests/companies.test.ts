@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { companies, companyKey, realSystems, sameCompany } from '../src/lib/realWorld'
 
-/** By company (DESIGN.md 9, screen 16): 366 real systems, 48 companies, the ones with the most systems first. */
+/** By company (DESIGN.md 9, screen 16): 366 real systems, 77 companies, the ones with the most systems first. */
 describe('companies', () => {
   it('merges Facebook with Meta and Amazon with Amazon Web Services', () => {
     expect(companyKey('Meta')).toBe('Facebook')
@@ -12,15 +12,15 @@ describe('companies', () => {
   })
 
   it('counts the cases by publisher', () => {
-    expect(realSystems()).toHaveLength(366)
+    expect(realSystems()).toHaveLength(371)
     const all = companies()
-    expect(all).toHaveLength(74)
+    expect(all).toHaveLength(77)
     const size = (name: string) => all.find((c) => c.name === name)?.topics.length
-    expect(size('Google')).toBe(34)
+    expect(size('Google')).toBe(35)
     expect(size('Netflix')).toBe(6)
-    expect(size('Amazon')).toBe(29)
+    expect(size('Amazon')).toBe(33)
     expect(size('Uber')).toBe(7)
-    expect(size('Facebook')).toBe(6)
+    expect(size('Facebook')).toBe(7)
     expect(all[0].name).toBe('Teaching models')
     expect(all[1].name).toBe('Valkey')
   })
@@ -34,7 +34,7 @@ describe('companies', () => {
   })
 
   it('finds the other systems of the same company across the merged names', () => {
-    expect(sameCompany('caching').map((s) => s.id)).toEqual(['storage-engines', 'data-modelling', 'batch-processing', 'cache-invalidation', 'internet-routing-bgp'])
-    expect(sameCompany('multi-region').length).toBe(28)
+    expect(sameCompany('caching').map((s) => s.id)).toEqual(['storage-engines', 'data-modelling', 'batch-processing', 'cache-invalidation', 'internet-routing-bgp', 'network-debugging'])
+    expect(sameCompany('multi-region').length).toBe(32)
   })
 })

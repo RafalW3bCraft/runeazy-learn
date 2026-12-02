@@ -1,0 +1,366 @@
+[
+  {
+    "id": "triage-script",
+    "part": "laptop",
+    "title": "Inside a triage script: one layer at a time",
+    "summary": "A script that tests the name, the connection and TLS in order, and turns each kind of failure into the layer it points at.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "lay",
+        "kind": "list",
+        "label": "Layers passed",
+        "ends": [
+          "first",
+          "last"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "res",
+        "kind": "vars",
+        "label": "Result"
+      }
+    ],
+    "code": {
+      "title": "triage.py",
+      "lang": "python",
+      "text": "import socket, ssl\n\ndef triage(host, port=443):\n    try:\n        ip = socket.gethostbyname(host)          # name\n    except socket.gaierror:\n        return \"name: lookup failed\"\n    s = socket.create_connection\n    try:\n        conn = s((ip, port), timeout=5)          # route, port\n    except ConnectionRefusedError:\n        return \"port: closed (RST)\"\n    except TimeoutError:\n        return \"route or firewall: no answer\"\n    ctx = ssl.create_default_context()\n    try:\n        ctx.wrap_socket(conn, server_hostname=host)   # TLS\n    except ssl.SSLCertVerificationError as e:\n        return f\"TLS: {e.verify_message}\"\n    return \"TLS ok: test HTTP and big packets next\""
+    },
+    "real": {
+      "label": "RFC 9293: 3.10.7.1 CLOSED STATE",
+      "url": "https://www.rfc-editor.org/rfc/rfc9293.html",
+      "text": "An incoming segment not containing a RST causes a RST to be sent in response: why a SYN to a closed port comes back refused, while a dropped one comes back as nothing."
+    },
+    "steps": [
+      {
+        "title": "The name first",
+        "text": "The script asks for the address. A lookup error means the name layer failed, and nothing else can be tested.",
+        "set": {
+          "lay": []
+        },
+        "hi": [],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "Name resolved",
+        "text": "shop.example resolves to 203.0.113.80, so the name layer passes and the script moves on to the connection.",
+        "set": {
+          "lay": [
+            {
+              "id": "n",
+              "text": "name",
+              "sub": "203.0.113.80"
+            }
+          ]
+        },
+        "hi": [
+          "n"
+        ],
+        "line": [
+          5,
+          5
+        ]
+      },
+      {
+        "title": "Connect: refused",
+        "text": "With nothing listening, the server answers the SYN with RST, which Python raises as ConnectionRefusedError: the port is closed.",
+        "set": {
+          "res": [
+            {
+              "id": "r",
+              "text": "result",
+              "sub": "port: closed (RST)"
+            }
+          ]
+        },
+        "hi": [
+          "r"
+        ],
+        "line": [
+          10,
+          12
+        ]
+      },
+      {
+        "title": "Connect: silence",
+        "text": "With a firewall dropping the SYN, no answer comes within 5 seconds, and the script reports a route or firewall problem instead.",
+        "set": {
+          "res": [
+            {
+              "id": "r",
+              "text": "result",
+              "sub": "no answer in 5 s"
+            }
+          ]
+        },
+        "hi": [
+          "r"
+        ],
+        "line": [
+          13,
+          14
+        ]
+      },
+      {
+        "title": "The TLS check",
+        "text": "Once connected, the script runs a TLS handshake with certificate and name checks. An expired certificate raises a verification error naming the problem.",
+        "set": {
+          "lay": [
+            {
+              "id": "n",
+              "text": "name",
+              "sub": "203.0.113.80"
+            },
+            {
+              "id": "p",
+              "text": "port",
+              "sub": "connected"
+            }
+          ],
+          "res": [
+            {
+              "id": "r",
+              "text": "result",
+              "sub": "TLS: certificate has expired"
+            }
+          ]
+        },
+        "hi": [
+          "r"
+        ],
+        "line": [
+          15,
+          19
+        ]
+      },
+      {
+        "title": "What it cannot see",
+        "text": "A clean run means name, port and TLS work. It does not test large packets or the HTTP response; those need ping -M do and a real request.",
+        "set": {
+          "lay": [
+            {
+              "id": "n",
+              "text": "name",
+              "sub": "ok"
+            },
+            {
+              "id": "p",
+              "text": "port",
+              "sub": "ok"
+            },
+            {
+              "id": "t",
+              "text": "TLS",
+              "sub": "ok"
+            }
+          ],
+          "res": [
+            {
+              "id": "r",
+              "text": "result",
+              "sub": "next: HTTP, big packets"
+            }
+          ]
+        },
+        "hi": [
+          "t"
+        ],
+        "line": [
+          20,
+          20
+        ]
+      }
+    ]
+  },
+  {
+    "id": "traceroute-ttl",
+    "part": "routers",
+    "title": "Inside traceroute: one hop at a time",
+    "summary": "traceroute sends probes whose time to live runs out one hop further each round, and prints whichever router reports it, or a star.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "hops",
+        "kind": "list",
+        "label": "Hops printed",
+        "ends": [
+          "1",
+          "30"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "pr",
+        "kind": "vars",
+        "label": "This probe"
+      }
+    ],
+    "code": {
+      "title": "traceroute.py (simplified)",
+      "lang": "python",
+      "text": "def traceroute(dest, max_hops=30):\n    for ttl in range(1, max_hops + 1):\n        replies = [probe(dest, ttl) for _ in range(3)]\n        print(ttl, \" \".join(fmt(r) for r in replies))\n        if any(r and r.src == dest for r in replies):\n            return                     # reached the host\n\ndef probe(dest, ttl):\n    send_udp(dest, ttl=ttl)            # dies after ttl hops\n    reply = wait_icmp()                # time exceeded, or None\n    return reply\n\ndef fmt(reply):\n    return f\"{reply.src} {reply.ms} ms\" if reply else \"*\""
+    },
+    "real": {
+      "label": "traceroute(8)",
+      "url": "https://man7.org/linux/man-pages/man8/traceroute.8.html",
+      "text": "Probes start with a ttl of one and increase by one, listening for ICMP time exceeded from each gateway; if there is no response within a timeout, an asterisk is printed for that probe."
+    },
+    "steps": [
+      {
+        "title": "TTL 1",
+        "text": "The first probe's time to live is 1. The first router decrements it to zero, drops the probe and sends back ICMP time exceeded from its own address.",
+        "set": {
+          "pr": [
+            {
+              "id": "t",
+              "text": "ttl",
+              "sub": "1"
+            }
+          ],
+          "hops": [
+            {
+              "id": "h1",
+              "text": "1",
+              "sub": "192.0.2.1  1.0 ms"
+            }
+          ]
+        },
+        "hi": [
+          "h1"
+        ],
+        "line": [
+          2,
+          4
+        ]
+      },
+      {
+        "title": "One hop further",
+        "text": "TTL 2 dies at the second router, TTL 3 at the third. Each line is the router where that time to live ran out.",
+        "set": {
+          "pr": [
+            {
+              "id": "t",
+              "text": "ttl",
+              "sub": "3"
+            }
+          ],
+          "hops": [
+            {
+              "id": "h1",
+              "text": "1",
+              "sub": "192.0.2.1  1.0 ms"
+            },
+            {
+              "id": "h2",
+              "text": "2",
+              "sub": "198.51.100.1  8.2 ms"
+            },
+            {
+              "id": "h3",
+              "text": "3",
+              "sub": "198.51.100.9  15.7 ms"
+            }
+          ]
+        },
+        "hi": [
+          "h3"
+        ],
+        "line": [
+          8,
+          11
+        ]
+      },
+      {
+        "title": "A star",
+        "text": "If a route drops packets after hop 3, the TTL 4 probe dies somewhere that never answers. wait_icmp returns nothing, and fmt prints a star.",
+        "set": {
+          "pr": [
+            {
+              "id": "t",
+              "text": "ttl",
+              "sub": "4"
+            }
+          ],
+          "hops": [
+            {
+              "id": "h1",
+              "text": "1",
+              "sub": "192.0.2.1"
+            },
+            {
+              "id": "h2",
+              "text": "2",
+              "sub": "198.51.100.1"
+            },
+            {
+              "id": "h3",
+              "text": "3",
+              "sub": "198.51.100.9"
+            },
+            {
+              "id": "h4",
+              "text": "4",
+              "sub": "* * *"
+            }
+          ]
+        },
+        "hi": [
+          "h4"
+        ],
+        "line": [
+          13,
+          14
+        ]
+      },
+      {
+        "title": "Until 30",
+        "text": "With no reply from the destination, traceroute keeps going up to its default maximum of 30 hops, printing stars all the way.",
+        "set": {
+          "pr": [
+            {
+              "id": "t",
+              "text": "ttl",
+              "sub": "30"
+            }
+          ]
+        },
+        "hi": [
+          "t"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Reaching the host",
+        "text": "On a healthy path the fifth probe reaches 203.0.113.80 itself; the reply comes from the destination, and the loop ends.",
+        "set": {
+          "hops": [
+            {
+              "id": "h1",
+              "text": "1",
+              "sub": "192.0.2.1"
+            },
+            {
+              "id": "h5",
+              "text": "5",
+              "sub": "203.0.113.80  30.3 ms"
+            }
+          ]
+        },
+        "hi": [
+          "h5"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      }
+    ]
+  }
+]

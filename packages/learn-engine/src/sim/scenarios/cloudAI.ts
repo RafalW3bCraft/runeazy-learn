@@ -1,7 +1,14 @@
 import type { Params } from '../../types'
-import type { ConfigFile, Scenario, SimContext, Stat } from '../types'
+import type { ConfigFile, SimContext, Stat } from '../types'
 import { COLORS, SPEED, p } from '../types'
 import { computingScenario } from './computing'
+import { cycledScenario, type Cycled } from './cycled'
+import { attentionConfig, attentionCycle, attentionStats } from './attention'
+import { batchingStats, servingConfig, servingCycle, servingStats } from './serving'
+import { kvConfig, kvCycle, kvStats } from './kvcache'
+import { zoneConfig, zoneCycle, zoneStats } from './zones'
+import { microvmConfig, microvmCycle, microvmStats } from './microvm'
+import { regionConfig, regionCycle, regionStats } from './regions'
 
 export const CLOUD_AI_MODELS = {
   "what-a-cloud-is": { label: "instance-hours", x: 4.0, y: 8.0, calculate: (x: number, y: number) => x*y },
@@ -365,27 +372,21 @@ function vectorConfig(ctx: SimContext): ConfigFile[] {
   ]
 }
 
-type Rebuilt = { cycle: (round: number, ctx: SimContext) => number; stats: (ctx: SimContext) => Stat[]; config: (ctx: SimContext) => ConfigFile[] }
+type Rebuilt = Cycled
 export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'serverless-functions': { cycle: lambdaCycle, stats: lambdaStats, config: lambdaConfig },
   'cell-based-architecture': { cycle: cellCycle, stats: cellStats, config: cellConfig },
   'vector-databases': { cycle: vectorCycle, stats: vectorStats, config: vectorConfig },
+  'transformers-attention': { cycle: attentionCycle, stats: attentionStats, config: attentionConfig },
+  'model-serving': { cycle: servingCycle, stats: servingStats, config: servingConfig },
+  'microvms': { cycle: microvmCycle, stats: microvmStats, config: microvmConfig },
+  'regions-availability-zones': { cycle: regionCycle, stats: regionStats, config: regionConfig },
+  'zone-failure-domains': { cycle: zoneCycle, stats: zoneStats, config: zoneConfig },
+  'continuous-batching': { cycle: servingCycle, stats: batchingStats, config: servingConfig },
+  'kv-cache': { cycle: kvCycle, stats: kvStats, config: kvConfig },
 }
 
-interface RebuiltState { signature: string; cursor: number; elapsed: number; next: number }
-function rebuiltScenario(rebuilt: Rebuilt): Scenario<RebuiltState> {
-  return {
-    init: () => ({ signature: '', cursor: 0, elapsed: 0, next: 0 }),
-    tick(state, ctx, dt) {
-      const signature = JSON.stringify(ctx.params)
-      if (signature !== state.signature) Object.assign(state, { signature, cursor: 0, elapsed: 0, next: 0 })
-      state.elapsed += dt
-      if (state.elapsed >= state.next) state.next = state.elapsed + rebuilt.cycle(state.cursor++, ctx)
-    },
-    stats: (_state, ctx) => rebuilt.stats(ctx),
-    config: (_state, ctx) => rebuilt.config(ctx),
-  }
-}
+const rebuiltScenario = cycledScenario
 
 export function cloudAIScenario(topic: CloudAITopic) {
   const rebuilt = CLOUD_AI_REBUILT[topic]

@@ -8,7 +8,7 @@ describe('the landing page', () => {
   it('counts what is inside from the lessons', () => {
     const c = landingCounts()
     expect(c.topics).toBe(COURSE.length)
-    expect(c.topics).toBe(366)
+    expect(c.topics).toBe(371)
     expect(c.real).toBe(lessons.filter((l) => l.real).length)
     expect(c.quiz).toBe(lessons.reduce((n, l) => n + l.quiz.length, 0))
     expect(c.parts).toBe(10)
@@ -33,7 +33,7 @@ describe('the landing page', () => {
 
   it('says Start with the first topic on a first visit, Continue to the place saved after that', () => {
     const first = startLine('')
-    expect(first).toMatchObject({ kind: 'start', topic: 'networking-basics', small: 'Topic 1 of 366', large: 'Start with Networking basics: IP, TCP and UDP' })
+    expect(first).toMatchObject({ kind: 'start', topic: 'networking-basics', small: 'Topic 1 of 371', large: 'Start with Networking basics: IP, TCP and UDP' })
     const back = startLine('/learn/topic/caching/try')
     expect(back).toMatchObject({ kind: 'continue', route: { lessonId: 'caching', path: 'try' }, small: 'Continue where you were', large: 'Caching, Try it' })
     // A saved address that is no topic is a first visit.

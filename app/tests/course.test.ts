@@ -5,7 +5,7 @@ import { COURSE, DISTRICTS, PARTS, courseSections, nextTopic, previousTopic, top
 
 /** The contents page's order (DESIGN.md 12.4 "place"). */
 const CONTENTS = [
-  'networking-basics', 'client-server', 'page-load', 'http-https', 'http2-http3', 'cookies-sessions', 'apis-rest', 'realtime-websockets', 'authn-authz', "serialization", "graphql", "grpc-protobuf", "webhooks", "async-apis", "oauth-oidc", 'dns', 'cdn', 'ddos-waf', 'anycast-gslb', 'internet-routing-bgp', "edge-compute", "video-streaming", 'realtime-media', 'load-balancer', 'rate-limiting', 'api-gateway',
+  'networking-basics', 'client-server', 'page-load', 'http-https', 'http2-http3', 'cookies-sessions', 'apis-rest', 'realtime-websockets', 'authn-authz', "serialization", "graphql", "grpc-protobuf", "webhooks", "async-apis", "oauth-oidc", 'tcp-internals', 'ip-addressing-nat', 'tls', 'network-debugging', 'mtu-loss-latency', 'dns', 'cdn', 'ddos-waf', 'anycast-gslb', 'internet-routing-bgp', "edge-compute", "video-streaming", 'realtime-media', 'load-balancer', 'rate-limiting', 'api-gateway',
   'health-checks-failover', 'load-shedding', 'safe-deploys', "reverse-proxy", "sticky-sessions", "api-keys-signing", "graceful-shutdown", "feature-flags", 'scaling-up-out', 'timeouts-retries-backoff', 'idempotency', 'circuit-breakers-bulkheads',
   'capacity-autoscaling', 'backpressure', 'tail-latency', 'service-discovery-mesh', 'threads-processes', 'locks-races', 'amdahls-law', 'simd-gpus', 'ai-gpus', 'cluster-scheduling', "concurrency-models", "stateless-stateful", "connection-pooling", "monolith-microservices", "containers-kubernetes", "job-scheduling", "load-testing", "workflow-engines", "profiling-gc", 'caching', 'cache-invalidation', 'cache-stampede', 'distributed-cache', 'multi-level-cache', "http-caching", "bloom-filters", "eviction-policies", 'redis-use-strings-and-counters', 'redis-use-hashes-lists-and-sets', 'redis-use-sorted-sets', 'redis-use-streams', 'redis-use-keys-ttls-and-scan', 'redis-use-sessions-in-redis', 'redis-use-distributed-locks', 'redis-use-pub-sub-and-simple-queues', 'redis-use-pipelining', 'redis-use-multi-exec-and-watch', 'redis-use-lua-scripts-and-functions', 'redis-use-big-keys-and-slow-commands', 'redis-use-maxmemory-and-eviction-policies', 'redis-use-choosing-rdb-aof-or-both', 'redis-use-replicas-and-sentinel', 'redis-use-cluster-mode-for-clients', 'redis-use-acls-and-tls', 'redis-inside-ae-the-event-loop', 'redis-inside-resp-and-the-query-buffer', 'redis-inside-i-o-threads', 'redis-inside-the-command-table', 'redis-inside-the-dict-and-incremental-rehashing', 'redis-inside-listpack-and-intset', 'redis-inside-quicklist', 'redis-inside-skiplists-for-sorted-sets', 'redis-inside-sds-strings', 'redis-inside-expiry-lazy-and-active', 'redis-inside-eviction-by-sampling', 'redis-inside-jemalloc-and-fragmentation', 'redis-inside-rdb-snapshots-and-fork', 'redis-inside-aof-and-rewrite', 'redis-inside-multi-part-aof', 'redis-inside-replication-and-the-backlog', 'redis-inside-how-sentinel-fails-over', 'redis-inside-cluster-16-384-hash-slots', 'redis-inside-the-cluster-bus-and-gossip', 'replication', 'sharding', 'sql-nosql', 'data-modelling',
   'indexes-slow-queries', 'transactions-locks', 'isolation-levels', 'storage-engines', 'unique-ids', 'object-storage', 'pg-use-types-constraints-and-jsonb', 'pg-use-reading-explain', 'pg-use-migrations-without-downtime', 'pg-use-connection-pooling-with-pgbouncer', 'pg-use-backups-and-point-in-time-recovery', 'pg-use-watching-it-pg-stat-statements', 'pg-use-read-replicas-in-practice', 'pg-use-partitioning-big-tables', 'pg-inside-process-model', 'pg-inside-8-kb-pages-and-shared-buffers', 'pg-inside-heap-tuples-and-the-tuple-header', 'pg-inside-b-tree-indexes', 'pg-inside-mvcc-and-snapshots', 'pg-inside-wal-and-checkpoints', 'pg-inside-vacuum-and-autovacuum', 'pg-inside-locks-and-deadlocks', 'pg-inside-parser-rewriter-and-planner', 'pg-inside-statistics-and-cost-estimates', 'pg-inside-the-executor-and-its-nodes', 'pg-inside-streaming-replication', 'pg-inside-crash-recovery', 'pg-inside-logical-decoding', 'pg-cloud-provisioning-on-demand', 'pg-cloud-multi-tenancy', 'pg-cloud-connection-pooling-at-the-edge', 'pg-cloud-high-availability-with-patroni', 'pg-cloud-backups-and-point-in-time-restore', 'pg-cloud-upgrades-without-downtime', 'pg-cloud-noisy-neighbours', 'pg-cloud-storage-that-grows', 'pg-cloud-encryption-and-network-isolation', 'pg-cloud-monitoring-every-database', 'pg-cloud-metering-and-billing', 'pg-cloud-labs-on-demand', 'redis-cloud-provisioning-valkey-on-demand', 'redis-cloud-multi-tenancy', 'redis-cloud-settings-customers-may-change', 'redis-cloud-automatic-failover', 'redis-cloud-resharding-live', 'redis-cloud-backups-and-restore', 'redis-cloud-upgrades-without-downtime', 'redis-cloud-memory-limits-that-hold', 'redis-cloud-noisy-neighbours', 'redis-cloud-tls-acls-and-private-networks', 'redis-cloud-monitoring-every-cache', 'redis-cloud-metering-memory-and-requests', 'redis-cloud-labs-on-demand', 'document-databases', 'graph-databases', 'time-series', 'data-tiering', 'wide-column', 'distributed-indexes', 'distributed-sql', 'approximate-counting', 'social-graph', 'message-queues', 'pub-sub', 'sagas',
@@ -24,16 +24,16 @@ import { SEARCH_ITEMS } from '../src/lib/search'
 describe('the course', () => {
   // The design changed the order on purpose (DESIGN.md 12.4 "place"): the order a request meets the topics, by the
   // ten parts of a system, not the fifteen modules of the roadmap (which stay as the level roads).
-  it('is the 366 topics, in the order of the contents page, in its ten parts, numbered 1 to 366', () => {
-    expect(COURSE.length).toBe(366)
+  it('is the 371 topics, in the order of the contents page, in its ten parts, numbered 1 to 371', () => {
+    expect(COURSE.length).toBe(371)
     expect(COURSE.length).toBe(lessons.length)
     expect(new Set(COURSE.map((t) => t.id))).toEqual(new Set(ROADMAP.map((r) => r.id)))
     expect(COURSE.map((t) => t.id)).toEqual(CONTENTS)
-    expect(COURSE.map((t) => t.number)).toEqual(Array.from({ length: 366 }, (_, i) => i + 1))
+    expect(COURSE.map((t) => t.number)).toEqual(Array.from({ length: 371 }, (_, i) => i + 1))
     expect([...new Set(COURSE.map((t) => t.module))]).toEqual(DISTRICTS.map((d) => d.name))
-    expect(PARTS.map((p) => p.items.length)).toEqual([15, 8, 11, 23, 44, 66, 15, 13, 145, 26])
+    expect(PARTS.map((p) => p.items.length)).toEqual([20, 8, 11, 23, 44, 66, 15, 13, 145, 26])
     expect(PARTS.flatMap((p) => p.items.map((t) => t.id))).toEqual(CONTENTS)
-    expect(topicNumber('caching')).toBe(58)
+    expect(topicNumber('caching')).toBe(63)
     for (const t of COURSE) expect(t.lesson.meta.id).toBe(t.id)
   })
 
@@ -51,7 +51,7 @@ describe('the course', () => {
     expect(previousTopic(null)).toBeUndefined()
   })
 
-  it('is listed under its modules with the numbers running 1 to 366 down the list', () => {
+  it('is listed under its modules with the numbers running 1 to 371 down the list', () => {
     const sections = courseSections()
     expect(sections.flatMap((s) => s.topics.map((t) => t.id))).toEqual(COURSE.map((t) => t.id))
     for (const [i, s] of sections.entries()) if (i > 0) expect(s.module, 'a heading is not repeated right after itself').not.toBe(sections[i - 1].module)

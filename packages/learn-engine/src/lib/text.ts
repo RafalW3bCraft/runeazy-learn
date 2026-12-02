@@ -1,8 +1,16 @@
 /** Words that stay in capitals when a label is written in ordinary case. */
-const KEEP = new Set(['API', 'DNS', 'CDN', 'US', 'EU', 'DB', 'LB', 'TTL', 'IP', 'AWS', 'ISP', 'HTTP', 'REST', 'TV', 'ID', 'GLB', 'KV', 'OCA', 'SQL', 'ACME', 'CT', 'S3', 'SSE', 'TCP', 'TLS', 'VIP', 'ACK', 'UI', 'OK', 'SLO', 'SLI', 'CDC', 'JWT', 'OIDC', 'SSO', 'PSP', 'CPU', 'LSM', 'WAL', 'SST', 'RPC', 'P99', 'P50', 'HPA', 'CRDT', 'NTP', 'GPS', 'PID', 'CTO', 'EC2', 'FCM', 'XMPP', 'TAO', 'UDB'])
+const KEEP = new Set(['API', 'DNS', 'CDN', 'US', 'EU', 'DB', 'LB', 'TTL', 'IP', 'AWS', 'ISP', 'HTTP', 'REST', 'TV', 'ID', 'GLB', 'KV', 'OCA', 'SQL', 'ACME', 'CT', 'S3', 'SSE', 'TCP', 'TLS', 'VIP', 'ACK', 'UI', 'OK', 'SLO', 'SLI', 'CDC', 'JWT', 'OIDC', 'SSO', 'PSP', 'CPU', 'LSM', 'WAL', 'SST', 'RPC', 'P99', 'P50', 'HPA', 'CRDT', 'NTP', 'GPS', 'PID', 'CTO', 'EC2', 'FCM', 'XMPP', 'TAO', 'UDB', 'KVM', 'GPU', 'VMM', 'VM', 'AZ', 'NAT', 'RDS', 'VXLAN', 'MTU', 'ICMP', 'BGP', 'ECMP', 'ISRG', 'DST', 'CA', 'MSS', 'SNI'])
 /** Names that are not written like ordinary words. */
 const NAMES: Record<string, string> = {
+  CAS: 'CAs',
+  OPENSSL: 'OpenSSL',
+  CLOUDWATCH: 'CloudWatch',
+  IPV4: 'IPv4',
+  IPV6: 'IPv6',
   MYSQL: 'MySQL',
+  MICROVMS: 'MicroVMs',
+  MICROVM: 'MicroVM',
+  MICROMANAGER: 'MicroManager',
   RELEASEBOT: 'ReleaseBot',
   SOUNDCLOUD: 'SoundCloud',
   DBLOG: 'DBLog',
@@ -63,6 +71,10 @@ export function plain(label: string): string {
     .map((word) => {
       if (word.length <= 1 || KEEP.has(word)) return word
       if (NAMES[word]) return NAMES[word]
+      // The same, inside brackets or before a comma: "(BGP)" stays "(BGP)", "CAS)" becomes "CAs)".
+      const [, pre, core, post] = /^(\W*)(.*?)(\W*)$/u.exec(word)!
+      if (core !== word && core.length > 1 && KEEP.has(core)) return word
+      if (core !== word && NAMES[core]) return pre + NAMES[core] + post
       // A host name is written small: "API.STRIPE.COM" → "api.stripe.com".
       if (/^[A-Z0-9-]+(\.[A-Z0-9-]+)+$/.test(word)) return word.toLowerCase()
       // A name ending such as ".ORG" is written small: ".org".

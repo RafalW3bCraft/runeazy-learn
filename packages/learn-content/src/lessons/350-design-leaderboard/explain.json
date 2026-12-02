@@ -1,7 +1,7 @@
 [
   {
     "kind": "storyboard",
-    "title": "Count each result once, keep scores sorted, read ranks",
+    "title": "Apply each result once, keep scores sorted, read ranks",
     "setup": {
       "surface": "diagram",
       "parts": [
@@ -110,19 +110,19 @@
         ]
       },
       {
-        "title": "Record it, then add it",
-        "say": "The service inserts the result into the score history, unique per match and player, and only then adds the points to the sorted set.",
+        "title": "Record it, then set the total",
+        "say": "In one transaction the service inserts the result, unique per match and player, and adds to the player's total. Then it writes that total to the sorted set.",
         "moves": [
           {
             "from": "svc",
             "to": "db",
-            "label": "INSERT result",
+            "label": "INSERT + totals",
             "tone": "work"
           },
           {
             "from": "svc",
             "to": "board",
-            "label": "ZINCRBY lb 5",
+            "label": "ZADD lb GT 40",
             "tone": "work"
           }
         ]
@@ -214,7 +214,7 @@
       },
       {
         "title": "Add points",
-        "say": "ZINCRBY lb 5 p:1611 turns 32 into 37 and moves the member to its new place in O(log N).",
+        "say": "ZINCRBY lb 5 p:1611 turns 32 into 37 and moves the member to its new place: O(log N) for a board of N members.",
         "moves": [
           {
             "from": "svc",
@@ -232,7 +232,7 @@
       },
       {
         "title": "Read the top",
-        "say": "ZRANGE lb 0 9 REV WITHSCORES returns the ten highest, already in order. Nothing is sorted at read time.",
+        "say": "ZRANGE lb 0 9 REV WITHSCORES returns the ten highest, already in order: O(log N + M) for M members returned. Nothing is sorted at read time.",
         "moves": [
           {
             "from": "svc",
@@ -255,8 +255,8 @@
           "board"
         ],
         "result": {
-          "label": "Update, rank, top 10",
-          "value": "O(log N) each"
+          "label": "Update or rank; top M",
+          "value": "O(log N); O(log N + M)"
         }
       }
     ],
@@ -461,7 +461,7 @@
   },
   {
     "kind": "storyboard",
-    "title": "At-least-once delivery, exactly-once points",
+    "title": "Two writes, one crash between them",
     "setup": {
       "surface": "diagram",
       "parts": [
@@ -525,8 +525,8 @@
     },
     "steps": [
       {
-        "title": "First delivery",
-        "say": "Result of match 8812 for player 1203: +5. The insert adds a row, so the points are added.",
+        "title": "Two writes, no shared transaction",
+        "say": "Match 8812 gives player 1203 five points. The service commits the result in PostgreSQL, then updates the sorted set. Nothing makes those two writes happen together.",
         "moves": [
           {
             "from": "results",
@@ -536,33 +536,35 @@
           {
             "from": "svc",
             "to": "db",
-            "label": "INSERT: 1 row",
+            "label": "COMMIT: 1 row",
             "tone": "ok"
-          },
-          {
-            "from": "svc",
-            "to": "board",
-            "label": "ZINCRBY lb 5",
-            "tone": "work"
           }
         ]
       },
       {
-        "title": "The consumer restarts",
-        "say": "It crashed before committing its Kafka offset, so it reads match 8812 again.",
+        "title": "A crash in the gap",
+        "say": "The consumer crashes after the database commit and before it touches Valkey. It never committed its Kafka offset, so the result will be delivered again.",
+        "states": {
+          "svc": {
+            "text": "crashed",
+            "tone": "bad"
+          },
+          "board": {
+            "text": "p:1203 still 35",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "Skip-if-seen loses the points",
+        "say": "Redelivered, the insert finds the row and adds nothing. A service that runs ZINCRBY only for new rows now skips it, and the five points never reach the board.",
         "moves": [
           {
             "from": "results",
             "to": "svc",
-            "label": "match 8812: +5 again",
+            "label": "match 8812 again",
             "tone": "slow"
-          }
-        ]
-      },
-      {
-        "title": "The unique key refuses it",
-        "say": "INSERT ... ON CONFLICT (match_id, player_id) DO NOTHING adds no row. No row means no ZINCRBY: the points are not counted twice.",
-        "moves": [
+          },
           {
             "from": "svc",
             "to": "db",
@@ -572,21 +574,45 @@
         ],
         "states": {
           "board": {
-            "text": "p:1203 still 55",
+            "text": "35, history says 40",
+            "tone": "bad"
+          }
+        }
+      },
+      {
+        "title": "Write the total, not the change",
+        "say": "Instead, insert the result and add to the player's totals row in one transaction, then set the board to that total: ZADD lb GT 40 p:1203. A redelivery writes 40 again, which changes nothing.",
+        "moves": [
+          {
+            "from": "svc",
+            "to": "db",
+            "label": "INSERT + totals = 40",
+            "tone": "ok"
+          },
+          {
+            "from": "svc",
+            "to": "board",
+            "label": "ZADD lb GT 40",
+            "tone": "work"
+          }
+        ],
+        "states": {
+          "board": {
+            "text": "p:1203 40",
             "tone": "ok"
           }
         }
       },
       {
-        "title": "History is the truth",
-        "say": "If the sorted set is lost or suspect, rebuild it: SELECT player_id, sum(points) ... GROUP BY player_id, then ZADD each total.",
+        "title": "The history is the truth",
+        "say": "If the sorted set is lost or suspect, rebuild it from the totals table with ZADD, and compare the two now and then to catch anything the design missed.",
         "focus": [
           "db",
           "board"
         ],
         "result": {
-          "label": "Points per match",
-          "value": "counted once"
+          "label": "After either crash",
+          "value": "board = history"
         }
       }
     ],
@@ -659,7 +685,7 @@
     "steps": [
       {
         "title": "One set goes a long way",
-        "say": "A sorted set with millions of members still answers a rank or a top 10 in O(log N). Memory, not speed, is the first limit.",
+        "say": "A sorted set with millions of members still updates and ranks in O(log N). What grows with every member is memory.",
         "states": {
           "board": {
             "text": "millions of members",

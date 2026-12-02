@@ -1,0 +1,315 @@
+[
+  {
+    "id": "route-lookup",
+    "part": "servers",
+    "title": "Inside the route lookup: longest prefix wins",
+    "summary": "A host turns each destination into a number, masks it with every route's prefix, and picks the most specific route that matches.",
+    "level": "beginner",
+    "boxes": [
+      {
+        "id": "rt",
+        "kind": "vars",
+        "label": "Routes"
+      },
+      {
+        "id": "lk",
+        "kind": "vars",
+        "label": "This lookup"
+      }
+    ],
+    "code": {
+      "title": "route.py",
+      "lang": "python",
+      "text": "ROUTES = [(\"10.0.1.0/24\", \"direct\"),\n          (\"0.0.0.0/0\", \"via 10.0.1.1\")]\n\ndef to_int(ip):\n    a, b, c, d = map(int, ip.split(\".\"))\n    return (a << 24) | (b << 16) | (c << 8) | d\n\ndef matches(ip, cidr):\n    net, bits = cidr.split(\"/\")\n    mask = (0xFFFFFFFF << (32 - int(bits))) & 0xFFFFFFFF\n    return to_int(ip) & mask == to_int(net) & mask\n\ndef lookup(ip):\n    hits = [r for r in ROUTES if matches(ip, r[0])]\n    return max(hits, key=lambda r: int(r[0].split(\"/\")[1]))"
+    },
+    "real": {
+      "label": "RFC 1918: private address space",
+      "url": "https://www.rfc-editor.org/rfc/rfc1918.html",
+      "text": "10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16 are reserved for private networks, so a route table like this one is how a host in 10.0.1.0/24 tells local from remote."
+    },
+    "steps": [
+      {
+        "title": "Two routes",
+        "text": "The server knows its own subnet, reached directly, and a default route, 0.0.0.0/0, that matches everything else.",
+        "set": {
+          "rt": [
+            {
+              "id": "r1",
+              "text": "10.0.1.0/24",
+              "sub": "direct"
+            },
+            {
+              "id": "r0",
+              "text": "0.0.0.0/0",
+              "sub": "via 10.0.1.1"
+            }
+          ]
+        },
+        "hi": [
+          "r1",
+          "r0"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "An address is a number",
+        "text": "10.0.1.50 becomes one 32-bit number: each byte shifted into place, so prefixes can be compared bit by bit.",
+        "set": {
+          "lk": [
+            {
+              "id": "ip",
+              "text": "10.0.1.50",
+              "sub": "0x0A000132"
+            }
+          ]
+        },
+        "hi": [
+          "ip"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "Mask and compare",
+        "text": "A /24 mask keeps the first 24 bits. 10.0.1.50 masked is 10.0.1.0, the same as the route's network, so it matches.",
+        "set": {
+          "lk": [
+            {
+              "id": "ip",
+              "text": "10.0.1.50",
+              "sub": "0x0A000132"
+            },
+            {
+              "id": "m",
+              "text": "mask /24",
+              "sub": "0xFFFFFF00"
+            },
+            {
+              "id": "ok",
+              "text": "10.0.1.0/24",
+              "sub": "matches"
+            }
+          ]
+        },
+        "hi": [
+          "m",
+          "ok"
+        ],
+        "line": [
+          8,
+          11
+        ]
+      },
+      {
+        "title": "Most specific wins",
+        "text": "10.0.1.50 matches both routes. The /24 is longer than the /0, so the packet goes directly across the subnet.",
+        "set": {
+          "lk": [
+            {
+              "id": "ip",
+              "text": "10.0.1.50",
+              "sub": "matches /24, /0"
+            },
+            {
+              "id": "res",
+              "text": "route",
+              "sub": "10.0.1.0/24: direct"
+            }
+          ]
+        },
+        "hi": [
+          "res"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      },
+      {
+        "title": "Only the default",
+        "text": "198.51.100.7 masked with /24 is 198.51.100.0, not 10.0.1.0. Only the /0 matches, so the packet goes to 10.0.1.1, the gateway.",
+        "set": {
+          "lk": [
+            {
+              "id": "ip",
+              "text": "198.51.100.7",
+              "sub": "matches /0 only"
+            },
+            {
+              "id": "res",
+              "text": "route",
+              "sub": "via 10.0.1.1"
+            }
+          ]
+        },
+        "hi": [
+          "res"
+        ],
+        "line": [
+          13,
+          15
+        ]
+      }
+    ]
+  },
+  {
+    "id": "nat-table",
+    "part": "nat",
+    "title": "Inside the NAT gateway: the translation table",
+    "summary": "Outbound packets create or reuse a mapping from a private address and port to a public port; inbound packets are translated only if a mapping exists.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "tb",
+        "kind": "table",
+        "label": "Mappings",
+        "cols": [
+          "inside",
+          "public port"
+        ]
+      },
+      {
+        "id": "pk",
+        "kind": "vars",
+        "label": "This packet"
+      }
+    ],
+    "code": {
+      "title": "nat.py (simplified)",
+      "lang": "python",
+      "text": "table = {}     # (inside ip, port, destination) -> public port\nback = {}      # (public port, destination) -> (inside ip, port)\n\ndef outbound(src, sport, dest):\n    key = (src, sport, dest)\n    if key not in table:\n        port = free_port(dest)      # unique per destination\n        if port is None:\n            raise PortAllocationError\n        table[key] = port\n        back[(port, dest)] = (src, sport)\n    return PUBLIC_IP, table[key]\n\ndef inbound(dport, src):\n    return back.get((dport, src))   # None: no mapping, drop"
+    },
+    "real": {
+      "label": "AWS: NAT gateway metrics",
+      "url": "https://docs.aws.amazon.com/vpc/latest/userguide/metrics-dimensions-nat-gateway.html",
+      "text": "ErrorPortAllocation is the number of times the NAT gateway could not allocate a source port; a value above zero means too many concurrent connections are open through it."
+    },
+    "steps": [
+      {
+        "title": "A new connection",
+        "text": "10.0.1.12:51514 opens a connection to 198.51.100.7:443. There is no mapping yet, so the gateway asks for a free port for that destination.",
+        "set": {
+          "pk": [
+            {
+              "id": "src",
+              "text": "from",
+              "sub": "10.0.1.12:51514"
+            },
+            {
+              "id": "dst",
+              "text": "to",
+              "sub": "198.51.100.7:443"
+            }
+          ]
+        },
+        "hi": [
+          "src"
+        ],
+        "line": [
+          4,
+          7
+        ]
+      },
+      {
+        "title": "Save both directions",
+        "text": "Port 40001 is free. The gateway records the mapping outbound and its reverse, so replies can be matched.",
+        "set": {
+          "tb": [
+            {
+              "id": "m1",
+              "text": "10.0.1.12:51514",
+              "sub": "40001"
+            }
+          ]
+        },
+        "hi": [
+          "m1"
+        ],
+        "line": [
+          10,
+          12
+        ]
+      },
+      {
+        "title": "The same flow again",
+        "text": "The next packet of that connection finds its key in the table and reuses port 40001, so the API sees one steady connection.",
+        "set": {
+          "pk": [
+            {
+              "id": "src",
+              "text": "from",
+              "sub": "10.0.1.12:51514"
+            },
+            {
+              "id": "out",
+              "text": "rewritten",
+              "sub": "203.0.113.10:40001"
+            }
+          ]
+        },
+        "hi": [
+          "out"
+        ],
+        "line": [
+          5,
+          6
+        ]
+      },
+      {
+        "title": "A reply comes in",
+        "text": "A packet from 198.51.100.7:443 to port 40001 matches the reverse table and is sent on to 10.0.1.12:51514.",
+        "set": {
+          "pk": [
+            {
+              "id": "in",
+              "text": "to port",
+              "sub": "40001"
+            },
+            {
+              "id": "fw",
+              "text": "forward to",
+              "sub": "10.0.1.12:51514"
+            }
+          ]
+        },
+        "hi": [
+          "fw"
+        ],
+        "line": [
+          14,
+          15
+        ]
+      },
+      {
+        "title": "A stranger, and a full pool",
+        "text": "A SYN to port 8080 matches nothing and is dropped. And once every port to this destination is taken, free_port returns None: the connection fails.",
+        "set": {
+          "pk": [
+            {
+              "id": "in",
+              "text": "to port",
+              "sub": "8080: no mapping"
+            },
+            {
+              "id": "err",
+              "text": "pool full",
+              "sub": "PortAllocationError"
+            }
+          ]
+        },
+        "hi": [
+          "err"
+        ],
+        "line": [
+          8,
+          9
+        ]
+      }
+    ]
+  }
+]

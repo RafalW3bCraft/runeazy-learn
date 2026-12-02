@@ -257,9 +257,9 @@
   {
     "id": "once-per-match",
     "part": "svc",
-    "title": "Inside the service: each match counted once",
+    "title": "Inside the service: a crash between two writes",
     "level": "associate",
-    "summary": "A unique key in PostgreSQL turns Kafka’s at-least-once delivery into points added exactly once.",
+    "summary": "PostgreSQL and Valkey share no transaction. Writing the player's absolute total, on every delivery, makes a crash between them harmless.",
     "boxes": [
       {
         "id": "feed",
@@ -274,10 +274,10 @@
       {
         "id": "rows",
         "kind": "table",
-        "label": "PostgreSQL: results (unique match, player)",
+        "label": "PostgreSQL: results and totals",
         "cols": [
-          "match, player",
-          "points"
+          "row",
+          "value"
         ]
       },
       {
@@ -287,146 +287,125 @@
       }
     ],
     "code": {
-      "title": "consume.go",
+      "title": "leaderboard/apply.go",
       "lang": "go",
-      "text": "func OnResult(ctx Ctx, r Result) error {\n    tag, err := db.Exec(ctx, `INSERT INTO results\n        (match_id, player_id, points) VALUES ($1, $2, $3)\n        ON CONFLICT DO NOTHING`, r.Match, r.Player, r.Points)\n    if err != nil {\n        return err                   // retried, nothing added\n    }\n    if tag.RowsAffected() == 0 {\n        return nil                   // duplicate: skip\n    }\n    pts := float64(r.Points)\n    return vk.ZIncrBy(ctx, \"lb\", pts, r.Player).Err()\n}"
+      "text": "func OnResult(ctx Ctx, r Result) error {\n    var total float64\n    err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {\n        tag, err := tx.Exec(ctx, insertResult, r.Args()...)\n        if err == nil && tag.RowsAffected() == 1 {\n            _, err = tx.Exec(ctx, addToTotal, r.Player, r.Pts)\n        }\n        if err != nil {\n            return err\n        }\n        row := tx.QueryRow(ctx, readTotal, r.Player)\n        return row.Scan(&total)\n    })\n    if err != nil {\n        return err   // rolled back; Kafka redelivers\n    }\n    // a crash here is repaired: the redelivery writes it again\n    z := redis.Z{Score: total, Member: r.Player}\n    return vk.ZAddGT(ctx, \"lb\", z).Err()\n}"
     },
     "steps": [
       {
         "title": "Results waiting",
-        "text": "Three results for player 1203 are in the topic. The player has 45 points before them.",
+        "text": "Match 8812 gives player 1203 five points. The player has 35 points in both PostgreSQL and the sorted set.",
         "set": {
           "feed": [
-            {
-              "id": "f1",
-              "text": "8810",
-              "sub": "+3"
-            },
-            {
-              "id": "f2",
-              "text": "8811",
-              "sub": "+2"
-            },
             {
               "id": "f3",
               "text": "8812",
               "sub": "+5"
+            },
+            {
+              "id": "f4",
+              "text": "8813",
+              "sub": "+4"
+            }
+          ],
+          "rows": [
+            {
+              "id": "t",
+              "text": "totals p:1203",
+              "sub": "35"
             }
           ],
           "score": [
             {
               "id": "s",
-              "text": "score",
-              "sub": "45"
+              "text": "board",
+              "sub": "35"
             }
           ]
         },
         "hi": [
-          "f1"
+          "f3"
         ],
         "line": 1
       },
       {
-        "title": "Record, then add",
-        "text": "Match 8810 inserts one row, so ZINCRBY adds 3: 48.",
+        "title": "One transaction",
+        "text": "The result row and the new total are written together: either both commit or neither does. The total is now 40.",
         "set": {
           "rows": [
-            {
-              "id": "r1",
-              "text": "8810, p:1203",
-              "sub": "3"
-            }
-          ],
-          "score": [
-            {
-              "id": "s",
-              "text": "score",
-              "sub": "48"
-            }
-          ]
-        },
-        "hi": [
-          "r1",
-          "s"
-        ],
-        "line": [
-          2,
-          12
-        ],
-        "flow": [
-          {
-            "from": "feed",
-            "to": "rows",
-            "label": "INSERT: 1 row",
-            "kind": "ask"
-          },
-          {
-            "from": "rows",
-            "to": "score",
-            "label": "ZINCRBY 3",
-            "kind": "ask"
-          }
-        ]
-      },
-      {
-        "title": "Two more",
-        "text": "Matches 8811 and 8812 do the same: 50, then 55. The consumer crashes before committing its offset for 8812.",
-        "set": {
-          "rows": [
-            {
-              "id": "r1",
-              "text": "8810, p:1203",
-              "sub": "3"
-            },
-            {
-              "id": "r2",
-              "text": "8811, p:1203",
-              "sub": "2"
-            },
             {
               "id": "r3",
-              "text": "8812, p:1203",
-              "sub": "5"
-            }
-          ],
-          "score": [
+              "text": "result 8812",
+              "sub": "+5"
+            },
             {
-              "id": "s",
-              "text": "score",
-              "sub": "55"
+              "id": "t",
+              "text": "totals p:1203",
+              "sub": "40"
             }
           ]
         },
         "hi": [
           "r3",
-          "s"
+          "t"
         ],
         "line": [
-          2,
-          12
+          3,
+          13
+        ],
+        "flow": [
+          {
+            "from": "feed",
+            "to": "rows",
+            "label": "INSERT + total: 40",
+            "kind": "ask"
+          }
         ]
       },
       {
+        "title": "Crash before Valkey",
+        "text": "The process dies after COMMIT and before ZADD. It never committed its Kafka offset, so 8812 will come again. The board is 5 behind.",
+        "set": {
+          "score": [
+            {
+              "id": "s",
+              "text": "board",
+              "sub": "35"
+            }
+          ]
+        },
+        "hi": [
+          "s"
+        ],
+        "bad": [
+          "s"
+        ],
+        "line": 17
+      },
+      {
         "title": "Match 8812 again",
-        "text": "After the restart Kafka hands 8812 over a second time. The insert meets the unique key and affects 0 rows.",
+        "text": "After the restart the insert meets the unique key and adds no row, so the total is not added to again. The transaction still reads it: 40.",
         "set": {
           "feed": [
             {
               "id": "f3b",
               "text": "8812",
               "sub": "+5 (again)"
+            },
+            {
+              "id": "f4",
+              "text": "8813",
+              "sub": "+4"
             }
           ]
         },
         "hi": [
-          "f3b"
-        ],
-        "bad": [
-          "r3"
+          "f3b",
+          "t"
         ],
         "line": [
-          8,
-          10
+          4,
+          12
         ],
         "flow": [
           {
@@ -438,27 +417,60 @@
         ]
       },
       {
-        "title": "Points unchanged",
-        "text": "No row, no ZINCRBY: the score stays 55. Had the service called ZINCRBY first, the player would now have 60.",
+        "title": "Write the total",
+        "text": "ZADD with GT sets the board to 40. Running it again would leave 40, so it does not matter how many times the result is delivered.",
         "set": {
           "score": [
             {
               "id": "s",
-              "text": "score",
-              "sub": "55"
-            },
-            {
-              "id": "skip",
-              "text": "8812 again",
-              "sub": "skipped"
+              "text": "board",
+              "sub": "40"
             }
           ]
         },
         "hi": [
-          "s",
-          "skip"
+          "s"
         ],
-        "line": 9
+        "line": [
+          18,
+          19
+        ],
+        "flow": [
+          {
+            "from": "rows",
+            "to": "score",
+            "label": "ZADD GT 40",
+            "kind": "ask"
+          }
+        ]
+      },
+      {
+        "title": "What skip-if-seen would do",
+        "text": "Code that adds points only when the insert adds a row skips this redelivery: the board stays at 35 for good. Code that adds on every delivery counts twice after a crash past the Valkey write.",
+        "set": {
+          "score": [
+            {
+              "id": "s",
+              "text": "board",
+              "sub": "40"
+            },
+            {
+              "id": "alt",
+              "text": "skip-if-seen",
+              "sub": "35"
+            }
+          ]
+        },
+        "hi": [
+          "alt"
+        ],
+        "bad": [
+          "alt"
+        ],
+        "line": [
+          5,
+          6
+        ]
       }
     ]
   }

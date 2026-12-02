@@ -50,10 +50,10 @@ describe('the floor plan', () => {
   })
 
   it('sizes the ruler without changing addresses near the start', () => {
-    expect(p.rows).toBe(206)
+    expect(p.rows).toBe(208)
     expect(refOf('load-balancer')).toBe('D1')
     expect(refOf('cdn')).toBe('C2')
-    expect(refOf('caching')).toBe('C9')
+    expect(refOf('caching')).toBe('C11')
   })
 
   it('makes room for any number of topics: a room with more grows its band', () => {

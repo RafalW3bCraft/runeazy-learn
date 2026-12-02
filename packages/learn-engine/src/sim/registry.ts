@@ -88,6 +88,12 @@ import { incidentsPostmortems } from './scenarios/incidentsPostmortems'
 import { disasterRecovery } from './scenarios/disasterRecovery'
 import { serviceMesh } from './scenarios/serviceMesh'
 import { proximity } from './scenarios/proximity'
+import { leaderboard } from './scenarios/leaderboard'
+import { tcpInternals } from './scenarios/tcp'
+import { natScenario } from './scenarios/nat'
+import { tlsScenario } from './scenarios/tls'
+import { mtuScenario } from './scenarios/mtu'
+import { debugScenario } from './scenarios/netdebug'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -97,6 +103,13 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   ...Object.fromEntries((Object.keys(CLOUD_BUILD_TOPICS) as (keyof typeof CLOUD_BUILD_TOPICS)[]).map((id) => [id, cloudBuildingScenario(id)])),
   ...Object.fromEntries((Object.keys(POSTGRES_TOPICS) as (keyof typeof POSTGRES_TOPICS)[]).map((id) => [id, postgresScenario(id)])),
   'client-server': clientServer,
+  // Overrides the story model: the crash points between PostgreSQL and Valkey need their own state.
+  'design-leaderboard': leaderboard,
+  'tcp-internals': tcpInternals,
+  'ip-addressing-nat': natScenario,
+  'tls': tlsScenario,
+  'mtu-loss-latency': mtuScenario,
+  'network-debugging': debugScenario,
   dns,
   'load-balancer': loadBalancer,
   caching,

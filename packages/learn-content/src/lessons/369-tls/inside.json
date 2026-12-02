@@ -1,0 +1,341 @@
+[
+  {
+    "id": "client-handshake",
+    "part": "client",
+    "title": "Inside the client: a TLS 1.3 handshake",
+    "summary": "The client sends a key share, derives keys from the server's, checks the certificate, the name and the signature, and sends Finished with its request.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "st",
+        "kind": "vars",
+        "label": "Client state"
+      },
+      {
+        "id": "ck",
+        "kind": "list",
+        "label": "Checks passed",
+        "ends": [
+          "first",
+          "last"
+        ],
+        "arrows": true
+      }
+    ],
+    "code": {
+      "title": "client.py (simplified)",
+      "lang": "python",
+      "text": "def connect(sock, host):\n    share = keypair(\"x25519\")\n    sock.send(client_hello(sni=host, key_share=share))\n    sh = sock.recv_server_hello()        # 1 round trip\n    keys = handshake_keys(share, sh.key_share)\n    ee, cert, cv, fin = sock.recv_encrypted(keys)\n    verify_chain(cert.chain, TRUST_STORE, now())\n    verify_name(cert.chain[0], host)     # SAN dNSName\n    verify_signature(cv, cert.chain[0], transcript())\n    verify_finished(fin, keys)\n    sock.send(finished(keys))            # + the request\n    return application_keys(keys)"
+    },
+    "real": {
+      "label": "RFC 8446, 2 Protocol Overview",
+      "url": "https://www.rfc-editor.org/rfc/rfc8446.html",
+      "text": "Figure 1 shows the full handshake: ClientHello with key_share, the server's ServerHello and encrypted Certificate, CertificateVerify and Finished, then the client's Finished and application data."
+    },
+    "steps": [
+      {
+        "title": "A key share up front",
+        "text": "The client makes an ephemeral key pair and puts the public half in ClientHello, with the server name it wants.",
+        "set": {
+          "st": [
+            {
+              "id": "share",
+              "text": "key share",
+              "sub": "x25519 public key"
+            },
+            {
+              "id": "sni",
+              "text": "SNI",
+              "sub": "shop.example"
+            }
+          ]
+        },
+        "hi": [
+          "share"
+        ],
+        "line": [
+          1,
+          3
+        ]
+      },
+      {
+        "title": "Keys after one round trip",
+        "text": "ServerHello carries the server's key share. Combining the two gives handshake keys; everything after this is encrypted.",
+        "set": {
+          "st": [
+            {
+              "id": "share",
+              "text": "key share",
+              "sub": "sent"
+            },
+            {
+              "id": "keys",
+              "text": "handshake keys",
+              "sub": "derived"
+            }
+          ]
+        },
+        "hi": [
+          "keys"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      },
+      {
+        "title": "The chain",
+        "text": "The client follows the certificate chain to a root in its trust store and checks every certificate's dates.",
+        "set": {
+          "ck": [
+            {
+              "id": "c1",
+              "text": "chain",
+              "sub": "to a trusted root"
+            }
+          ]
+        },
+        "hi": [
+          "c1"
+        ],
+        "line": [
+          7,
+          7
+        ]
+      },
+      {
+        "title": "The name",
+        "text": "It checks that shop.example is one of the leaf's subjectAltName DNS names, as RFC 9525 requires.",
+        "set": {
+          "ck": [
+            {
+              "id": "c1",
+              "text": "chain",
+              "sub": "to a trusted root"
+            },
+            {
+              "id": "c2",
+              "text": "name",
+              "sub": "shop.example in SAN"
+            }
+          ]
+        },
+        "hi": [
+          "c2"
+        ],
+        "line": [
+          8,
+          8
+        ]
+      },
+      {
+        "title": "Proof of the key",
+        "text": "CertificateVerify is a signature over the handshake so far. Verifying it with the certificate's key proves the server holds the private key.",
+        "set": {
+          "ck": [
+            {
+              "id": "c1",
+              "text": "chain",
+              "sub": "to a trusted root"
+            },
+            {
+              "id": "c2",
+              "text": "name",
+              "sub": "shop.example in SAN"
+            },
+            {
+              "id": "c3",
+              "text": "signature",
+              "sub": "valid"
+            }
+          ]
+        },
+        "hi": [
+          "c3"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "Finished, and the request",
+        "text": "The client sends its own Finished and can send the request right behind it, then switches to application keys.",
+        "set": {
+          "st": [
+            {
+              "id": "keys",
+              "text": "application keys",
+              "sub": "in use"
+            }
+          ]
+        },
+        "hi": [
+          "keys"
+        ],
+        "line": [
+          11,
+          12
+        ]
+      }
+    ]
+  },
+  {
+    "id": "chain-check",
+    "part": "chain",
+    "title": "Inside chain validation: from leaf to trust anchor",
+    "summary": "Walk from the leaf certificate to a certificate whose issuer is in the trust store, checking each signature, then check every certificate's dates.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "path",
+        "kind": "list",
+        "label": "Path built",
+        "ends": [
+          "leaf",
+          "anchor"
+        ],
+        "arrows": true
+      },
+      {
+        "id": "res",
+        "kind": "vars",
+        "label": "Result"
+      }
+    ],
+    "code": {
+      "title": "verify.py (simplified)",
+      "lang": "python",
+      "text": "def verify_chain(certs, store, now):\n    cert = certs[0]                       # the leaf\n    while not store.has(cert.issuer):\n        nxt = find(certs[1:], subject=cert.issuer)\n        if nxt is None:\n            raise Alert(\"unknown_ca\")\n        if not nxt.signed(cert):\n            raise Alert(\"bad_certificate\")\n        cert = nxt\n    if not store.get(cert.issuer).signed(cert):\n        raise Alert(\"bad_certificate\")\n    for c in certs:\n        if not c.not_before <= now <= c.not_after:\n            raise Alert(\"certificate_expired\")"
+    },
+    "real": {
+      "label": "RFC 8446, 6.2 Error Alerts",
+      "url": "https://www.rfc-editor.org/rfc/rfc8446.html",
+      "text": "unknown_ca: the CA certificate could not be located or could not be matched with a known trust anchor; certificate_expired: a certificate has expired or is not currently valid."
+    },
+    "steps": [
+      {
+        "title": "Start at the leaf",
+        "text": "The first certificate is the server's own, for shop.example. Its issuer, Example Issuing CA 1, is not in the trust store.",
+        "set": {
+          "path": [
+            {
+              "id": "leaf",
+              "text": "shop.example",
+              "sub": "issuer: Issuing CA 1"
+            }
+          ]
+        },
+        "hi": [
+          "leaf"
+        ],
+        "line": [
+          2,
+          3
+        ]
+      },
+      {
+        "title": "Find the issuer",
+        "text": "The server also sent Issuing CA 1's certificate. It signed the leaf, so the path grows by one.",
+        "set": {
+          "path": [
+            {
+              "id": "leaf",
+              "text": "shop.example",
+              "sub": "issuer: Issuing CA 1"
+            },
+            {
+              "id": "int",
+              "text": "Issuing CA 1",
+              "sub": "issuer: Example Root CA"
+            }
+          ]
+        },
+        "hi": [
+          "int"
+        ],
+        "line": [
+          4,
+          8
+        ]
+      },
+      {
+        "title": "Reach the anchor",
+        "text": "Issuing CA 1's issuer, Example Root CA, is in the trust store, and its key verifies the signature. The path is complete.",
+        "set": {
+          "path": [
+            {
+              "id": "leaf",
+              "text": "shop.example",
+              "sub": "issuer: Issuing CA 1"
+            },
+            {
+              "id": "int",
+              "text": "Issuing CA 1",
+              "sub": "issuer: Example Root CA"
+            },
+            {
+              "id": "root",
+              "text": "Example Root CA",
+              "sub": "in the trust store"
+            }
+          ]
+        },
+        "hi": [
+          "root"
+        ],
+        "line": [
+          9,
+          10
+        ]
+      },
+      {
+        "title": "Check the dates",
+        "text": "Every certificate must be within its notBefore and notAfter. One expired certificate is enough for certificate_expired.",
+        "set": {
+          "res": [
+            {
+              "id": "r",
+              "text": "dates",
+              "sub": "all valid"
+            }
+          ]
+        },
+        "hi": [
+          "r"
+        ],
+        "line": [
+          11,
+          13
+        ]
+      },
+      {
+        "title": "Without the intermediate",
+        "text": "If the server sends only the leaf, find() returns nothing for Issuing CA 1, and validation stops with unknown_ca.",
+        "set": {
+          "path": [
+            {
+              "id": "leaf",
+              "text": "shop.example",
+              "sub": "issuer: Issuing CA 1"
+            }
+          ],
+          "res": [
+            {
+              "id": "r",
+              "text": "result",
+              "sub": "unknown_ca"
+            }
+          ]
+        },
+        "hi": [
+          "r"
+        ],
+        "line": [
+          4,
+          6
+        ]
+      }
+    ]
+  }
+]

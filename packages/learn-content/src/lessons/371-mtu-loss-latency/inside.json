@@ -1,0 +1,331 @@
+[
+  {
+    "id": "pmtu-sender",
+    "part": "server",
+    "title": "Inside the sender: path MTU from ICMP",
+    "summary": "The sender keeps a path MTU per destination, sends with Don't Fragment, and lowers the estimate when ICMP fragmentation needed arrives.",
+    "level": "associate",
+    "boxes": [
+      {
+        "id": "st",
+        "kind": "vars",
+        "label": "Sender state"
+      },
+      {
+        "id": "ev",
+        "kind": "list",
+        "label": "Events",
+        "ends": [
+          "first",
+          "latest"
+        ],
+        "arrows": true
+      }
+    ],
+    "code": {
+      "title": "pmtu.py (simplified)",
+      "lang": "python",
+      "text": "pmtu = 1500                       # start at the link's MTU\n\ndef send(segment):\n    packet = segment.with_headers()   # + 40 bytes\n    if len(packet) > pmtu:\n        packet = resegment(segment, mss=pmtu - 40)\n    ip_send(packet, dont_fragment=True)\n\ndef on_icmp(msg):\n    global pmtu\n    if msg.type == 3 and msg.code == 4:   # frag needed\n        pmtu = min(pmtu, msg.next_hop_mtu)\n        retransmit_unacked(mss=pmtu - 40)"
+    },
+    "real": {
+      "label": "RFC 1191: Path MTU Discovery",
+      "url": "https://www.rfc-editor.org/rfc/rfc1191.html",
+      "text": "The source sets Don't Fragment; a router that cannot forward the datagram sends ICMP Destination Unreachable with the code for fragmentation needed and DF set, and the Next-Hop MTU in the message."
+    },
+    "steps": [
+      {
+        "title": "Assume the link's MTU",
+        "text": "With nothing learned yet, the sender assumes the path carries what its own link does: 1,500 bytes.",
+        "set": {
+          "st": [
+            {
+              "id": "p",
+              "text": "pmtu",
+              "sub": "1500"
+            },
+            {
+              "id": "m",
+              "text": "mss",
+              "sub": "1460"
+            }
+          ]
+        },
+        "hi": [
+          "p"
+        ],
+        "line": [
+          1,
+          1
+        ]
+      },
+      {
+        "title": "Send with DF",
+        "text": "A 1,460-byte segment plus 40 bytes of headers fits the estimate, so it goes out as a 1,500-byte packet with Don't Fragment set.",
+        "set": {
+          "ev": [
+            {
+              "id": "e1",
+              "text": "sent",
+              "sub": "1500 bytes, DF"
+            }
+          ]
+        },
+        "hi": [
+          "e1"
+        ],
+        "line": [
+          3,
+          7
+        ]
+      },
+      {
+        "title": "ICMP arrives",
+        "text": "The router's message is type 3, code 4, with a next-hop MTU of 1,450.",
+        "set": {
+          "ev": [
+            {
+              "id": "e1",
+              "text": "sent",
+              "sub": "1500 bytes, DF"
+            },
+            {
+              "id": "e2",
+              "text": "ICMP 3/4",
+              "sub": "mtu 1450"
+            }
+          ]
+        },
+        "hi": [
+          "e2"
+        ],
+        "line": [
+          9,
+          11
+        ]
+      },
+      {
+        "title": "Lower the estimate",
+        "text": "The sender takes the smaller of its estimate and the reported MTU, and resends unacknowledged data in 1,410-byte segments.",
+        "set": {
+          "st": [
+            {
+              "id": "p",
+              "text": "pmtu",
+              "sub": "1450"
+            },
+            {
+              "id": "m",
+              "text": "mss",
+              "sub": "1410"
+            }
+          ]
+        },
+        "hi": [
+          "p",
+          "m"
+        ],
+        "line": [
+          12,
+          13
+        ]
+      },
+      {
+        "title": "Without the ICMP",
+        "text": "If the message is blocked, on_icmp never runs: pmtu stays 1,500, every resend is too big again, and the connection hangs.",
+        "set": {
+          "st": [
+            {
+              "id": "p",
+              "text": "pmtu",
+              "sub": "1500 (never learned)"
+            }
+          ],
+          "ev": [
+            {
+              "id": "e1",
+              "text": "sent",
+              "sub": "1500 bytes, DF"
+            },
+            {
+              "id": "e3",
+              "text": "resent",
+              "sub": "1500 bytes: dropped"
+            }
+          ]
+        },
+        "hi": [
+          "e3"
+        ],
+        "line": [
+          3,
+          7
+        ]
+      }
+    ]
+  },
+  {
+    "id": "loss-throughput",
+    "part": "client",
+    "title": "Inside the estimate: loss, window and RTT",
+    "summary": "The loss rate fixes standard TCP's average window; one window per round trip gives the throughput, capped by the link.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "in",
+        "kind": "vars",
+        "label": "Path"
+      },
+      {
+        "id": "out",
+        "kind": "table",
+        "label": "Throughput",
+        "cols": [
+          "case",
+          "Mb/s"
+        ]
+      }
+    ],
+    "code": {
+      "title": "estimate.py",
+      "lang": "python",
+      "text": "import math\n\ndef avg_window(loss):          # RFC 3649: ~1.2 / sqrt(p)\n    return 1.2 / math.sqrt(loss)\n\ndef throughput_mbps(mss, rtt_s, loss, link=100):\n    w = avg_window(loss)               # segments per RTT\n    bits = w * mss * 8\n    return min(link, bits / rtt_s / 1e6)\n\nthroughput_mbps(1460, 0.05, 0.001)     # 8.9\nthroughput_mbps(1460, 0.20, 0.001)     # 2.2\nthroughput_mbps(1460, 0.05, 0.01)      # 2.8"
+    },
+    "real": {
+      "label": "RFC 3649: HighSpeed TCP",
+      "url": "https://www.rfc-editor.org/rfc/rfc3649.html",
+      "text": "The current Standard TCP's average congestion window is roughly 1.2/sqrt(p) segments, which is why a long, fast path needs a very low loss rate to be filled."
+    },
+    "steps": [
+      {
+        "title": "Window from loss",
+        "text": "At a loss rate of 0.001, the average window is 1.2 / 0.0316: about 38 segments.",
+        "set": {
+          "in": [
+            {
+              "id": "p",
+              "text": "loss",
+              "sub": "0.001"
+            },
+            {
+              "id": "w",
+              "text": "window",
+              "sub": "37.9 segments"
+            }
+          ]
+        },
+        "hi": [
+          "w"
+        ],
+        "line": [
+          3,
+          4
+        ]
+      },
+      {
+        "title": "Bits per round trip",
+        "text": "38 segments of 1,460 bytes is about 443,000 bits sent in each round trip.",
+        "set": {
+          "in": [
+            {
+              "id": "p",
+              "text": "loss",
+              "sub": "0.001"
+            },
+            {
+              "id": "w",
+              "text": "window",
+              "sub": "37.9 segments"
+            },
+            {
+              "id": "b",
+              "text": "bits per RTT",
+              "sub": "443,000"
+            }
+          ]
+        },
+        "hi": [
+          "b"
+        ],
+        "line": [
+          6,
+          8
+        ]
+      },
+      {
+        "title": "Divide by the RTT",
+        "text": "At 50 ms that is 8.9 Mb/s, well under the 100 Mb/s link, so the link cap does not apply.",
+        "set": {
+          "out": [
+            {
+              "id": "o1",
+              "text": "50 ms, 0.1%",
+              "sub": "8.9"
+            }
+          ]
+        },
+        "hi": [
+          "o1"
+        ],
+        "line": [
+          9,
+          9
+        ]
+      },
+      {
+        "title": "Four times the distance",
+        "text": "At 200 ms the same window takes four times as long: 2.2 Mb/s.",
+        "set": {
+          "out": [
+            {
+              "id": "o1",
+              "text": "50 ms, 0.1%",
+              "sub": "8.9"
+            },
+            {
+              "id": "o2",
+              "text": "200 ms, 0.1%",
+              "sub": "2.2"
+            }
+          ]
+        },
+        "hi": [
+          "o2"
+        ],
+        "line": [
+          12,
+          12
+        ]
+      },
+      {
+        "title": "Ten times the loss",
+        "text": "At 1% loss the window falls to 12 segments, by the square root of ten: 2.8 Mb/s at 50 ms.",
+        "set": {
+          "out": [
+            {
+              "id": "o1",
+              "text": "50 ms, 0.1%",
+              "sub": "8.9"
+            },
+            {
+              "id": "o2",
+              "text": "200 ms, 0.1%",
+              "sub": "2.2"
+            },
+            {
+              "id": "o3",
+              "text": "50 ms, 1%",
+              "sub": "2.8"
+            }
+          ]
+        },
+        "hi": [
+          "o3"
+        ],
+        "line": [
+          13,
+          13
+        ]
+      }
+    ]
+  }
+]

@@ -64,8 +64,8 @@
         ]
       },
       {
-        "title": "Counted once, then added",
-        "subtitle": "A unique key in PostgreSQL, then ZINCRBY.",
+        "title": "Result and total, then the board",
+        "subtitle": "One transaction, then ZADD GT.",
         "show": [
           "db",
           "board"
@@ -75,7 +75,7 @@
           "db",
           "board"
         ],
-        "text": "The service inserts each result into the **score history** with a unique key on (match_id, player_id). Only when the insert adds a row does it run `ZINCRBY` on the **sorted set**. A repeated delivery inserts nothing and changes no score.",
+        "text": "In one transaction the service inserts the result into the **score history**, unique on (match_id, player_id), and adds its points to the player's **totals** row. Then it sets the **sorted set** to that total with `ZADD lb GT`. A repeated delivery inserts nothing and writes the same total again.",
         "callouts": {
           "db": "UNIQUE (match_id, player_id)"
         },
@@ -87,7 +87,7 @@
         ],
         "artefact": {
           "title": "Leaderboard service",
-          "text": "INSERT INTO results (match_id, player_id, points)\nVALUES (8812, 'p:1203', 5)\nON CONFLICT DO NOTHING;   -- INSERT 0 1\nZINCRBY lb 5 p:1203        -- \"55\""
+          "text": "BEGIN;\nINSERT INTO results (match_id, player_id, points)\nVALUES (8812, 'p:1203', 5)\nON CONFLICT DO NOTHING;            -- INSERT 0 1\nUPDATE totals SET score = score + 5\nWHERE player_id = 'p:1203';         -- 40\nCOMMIT;\nZADD lb GT 40 p:1203"
         },
         "packets": [
           {
@@ -95,18 +95,18 @@
               "svc",
               "db"
             ],
-            "label": "INSERT result",
+            "label": "INSERT + totals",
             "kind": "request",
-            "info": "Record the result under its unique key."
+            "info": "The result and the new total, in one transaction."
           },
           {
             "path": [
               "svc",
               "board"
             ],
-            "label": "ZINCRBY lb 5",
+            "label": "ZADD lb GT 40",
             "kind": "request",
-            "info": "Then add the points."
+            "info": "Then set the board to the total."
           }
         ]
       },
@@ -121,9 +121,9 @@
           "svc",
           "board"
         ],
-        "text": "The **player app** asks for the top 10. The service runs `ZRANGE lb 0 9 REV WITHSCORES` and the sorted set returns the highest scores first. Nothing is sorted at read time: every `ZINCRBY` already put its member in the right place.",
+        "text": "The **player app** asks for the top 10. The service runs `ZRANGE lb 0 9 REV WITHSCORES` and the sorted set returns the highest scores first. Nothing is sorted at read time: every write already put its member in the right place.",
         "callouts": {
-          "board": "top 10 in O(log N)"
+          "board": "top 10: O(log N + 10)"
         },
         "facts": [
           [
@@ -209,7 +209,7 @@
         ]
       },
       {
-        "title": "A duplicate is skipped",
+        "title": "A redelivery writes the same total",
         "subtitle": "The same result, delivered again.",
         "show": [],
         "focus": [
@@ -217,19 +217,23 @@
           "svc",
           "db"
         ],
-        "text": "The consumer restarted before committing its offset, so match 8812 arrives again. The insert hits the unique key and adds no row, so the service skips `ZINCRBY`. Without that check, `ZINCRBY` would add the 5 points a second time, because it is not idempotent.",
+        "text": "The consumer restarted before committing its offset, so match 8812 arrives again. The insert hits the unique key and adds no row, so the total stays 40, and `ZADD lb GT 40` leaves the board at 40. Had the crash come after the commit and before Valkey, this same write would repair the board; skipping it, or running `ZINCRBY` again, would not.",
         "callouts": {
-          "db": "0 rows: skipped"
+          "db": "0 rows; total still 40"
         },
         "facts": [
           [
             "Points added twice",
             "0"
+          ],
+          [
+            "Points lost",
+            "0"
           ]
         ],
         "artefact": {
           "title": "Service log",
-          "text": "result match=8812 player=p:1203 points=5 duplicate=true action=skip"
+          "text": "result match=8812 player=p:1203 inserted=false total=40 action=zadd_gt"
         },
         "packets": [
           {
@@ -249,23 +253,23 @@
             ],
             "label": "INSERT ... ON CONFLICT",
             "kind": "request",
-            "info": "Same unique key."
+            "info": "Same unique key: no row, total unchanged."
           },
           {
             "path": [
-              "db",
-              "svc"
+              "svc",
+              "board"
             ],
-            "label": "duplicate skipped",
-            "kind": "error",
-            "info": "No row inserted, no points added."
+            "label": "ZADD lb GT 40",
+            "kind": "request",
+            "info": "The same total again: no change."
           }
         ]
       },
       {
         "title": "The whole picture",
         "subtitle": "Results in once, ranks out fast.",
-        "text": "Results flow from the **game servers** through **Kafka** to the **leaderboard service**, which records each one once in **PostgreSQL** and adds it to the **sorted set**. Players read the top 10 and their own rank from the sorted set. With 40 points and ties share a rank, your rank is 3.",
+        "text": "Results flow from the **game servers** through **Kafka** to the **leaderboard service**, which records each one once in **PostgreSQL**, with the player's total, and writes that total to the **sorted set**. Players read the top 10 and their own rank from the sorted set. With 40 points and ties share a rank, your rank is 3.",
         "callouts": {
           "board": "the fast view"
         },
@@ -276,7 +280,7 @@
           ],
           [
             "Source of truth",
-            "score history"
+            "results and totals"
           ]
         ],
         "packets": [
@@ -369,8 +373,8 @@
         ]
       },
       {
-        "title": "Counted once, then added",
-        "subtitle": "A unique key in PostgreSQL, then ZINCRBY.",
+        "title": "Result and total, then the board",
+        "subtitle": "One transaction, then ZADD GT.",
         "show": [
           "db",
           "board"
@@ -380,7 +384,7 @@
           "db",
           "board"
         ],
-        "text": "The service inserts each result into the **score history** with a unique key on (match_id, player_id). Only when the insert adds a row does it run `ZINCRBY` on the **sorted set**. A repeated delivery inserts nothing and changes no score.",
+        "text": "In one transaction the service inserts the result into the **score history**, unique on (match_id, player_id), and adds its points to the player's **totals** row. Then it sets the **sorted set** to that total with `ZADD lb GT`. A repeated delivery inserts nothing and writes the same total again.",
         "callouts": {
           "db": "UNIQUE (match_id, player_id)"
         },
@@ -392,7 +396,7 @@
         ],
         "artefact": {
           "title": "Leaderboard service",
-          "text": "INSERT INTO results (match_id, player_id, points)\nVALUES (8812, 'p:1203', 5)\nON CONFLICT DO NOTHING;   -- INSERT 0 1\nZINCRBY lb 5 p:1203        -- \"55\""
+          "text": "BEGIN;\nINSERT INTO results (match_id, player_id, points)\nVALUES (8812, 'p:1203', 5)\nON CONFLICT DO NOTHING;            -- INSERT 0 1\nUPDATE totals SET score = score + 5\nWHERE player_id = 'p:1203';         -- 40\nCOMMIT;\nZADD lb GT 40 p:1203"
         },
         "packets": [
           {
@@ -400,18 +404,18 @@
               "svc",
               "db"
             ],
-            "label": "INSERT result",
+            "label": "INSERT + totals",
             "kind": "request",
-            "info": "Record the result under its unique key."
+            "info": "The result and the new total, in one transaction."
           },
           {
             "path": [
               "svc",
               "board"
             ],
-            "label": "ZINCRBY lb 5",
+            "label": "ZADD lb GT 40",
             "kind": "request",
-            "info": "Then add the points."
+            "info": "Then set the board to the total."
           }
         ]
       },
@@ -426,9 +430,9 @@
           "svc",
           "board"
         ],
-        "text": "The **player app** asks for the top 10. The service runs `ZRANGE lb 0 9 REV WITHSCORES` and the sorted set returns the highest scores first. Nothing is sorted at read time: every `ZINCRBY` already put its member in the right place.",
+        "text": "The **player app** asks for the top 10. The service runs `ZRANGE lb 0 9 REV WITHSCORES` and the sorted set returns the highest scores first. Nothing is sorted at read time: every write already put its member in the right place.",
         "callouts": {
-          "board": "top 10 in O(log N)"
+          "board": "top 10: O(log N + 10)"
         },
         "facts": [
           [
@@ -514,7 +518,7 @@
         ]
       },
       {
-        "title": "A duplicate is skipped",
+        "title": "A redelivery writes the same total",
         "subtitle": "The same result, delivered again.",
         "show": [],
         "focus": [
@@ -522,19 +526,23 @@
           "svc",
           "db"
         ],
-        "text": "The consumer restarted before committing its offset, so match 8812 arrives again. The insert hits the unique key and adds no row, so the service skips `ZINCRBY`. Without that check, `ZINCRBY` would add the 5 points a second time, because it is not idempotent.",
+        "text": "The consumer restarted before committing its offset, so match 8812 arrives again. The insert hits the unique key and adds no row, so the total stays 40, and `ZADD lb GT 40` leaves the board at 40. Had the crash come after the commit and before Valkey, this same write would repair the board; skipping it, or running `ZINCRBY` again, would not.",
         "callouts": {
-          "db": "0 rows: skipped"
+          "db": "0 rows; total still 40"
         },
         "facts": [
           [
             "Points added twice",
             "0"
+          ],
+          [
+            "Points lost",
+            "0"
           ]
         ],
         "artefact": {
           "title": "Service log",
-          "text": "result match=8812 player=p:1203 points=5 duplicate=true action=skip"
+          "text": "result match=8812 player=p:1203 inserted=false total=40 action=zadd_gt"
         },
         "packets": [
           {
@@ -554,23 +562,23 @@
             ],
             "label": "INSERT ... ON CONFLICT",
             "kind": "request",
-            "info": "Same unique key."
+            "info": "Same unique key: no row, total unchanged."
           },
           {
             "path": [
-              "db",
-              "svc"
+              "svc",
+              "board"
             ],
-            "label": "duplicate skipped",
-            "kind": "error",
-            "info": "No row inserted, no points added."
+            "label": "ZADD lb GT 40",
+            "kind": "request",
+            "info": "The same total again: no change."
           }
         ]
       },
       {
         "title": "The whole picture",
         "subtitle": "Results in once, ranks out fast.",
-        "text": "Results flow from the **game servers** through **Kafka** to the **leaderboard service**, which records each one once in **PostgreSQL** and adds it to the **sorted set**. Players read the top 10 and their own rank from the sorted set. With 40 points and ranks by position, your rank is 5.",
+        "text": "Results flow from the **game servers** through **Kafka** to the **leaderboard service**, which records each one once in **PostgreSQL**, with the player's total, and writes that total to the **sorted set**. Players read the top 10 and their own rank from the sorted set. With 40 points and ranks by position, your rank is 5.",
         "callouts": {
           "board": "the fast view"
         },
@@ -581,7 +589,7 @@
           ],
           [
             "Source of truth",
-            "score history"
+            "results and totals"
           ]
         ],
         "packets": [
@@ -674,8 +682,8 @@
         ]
       },
       {
-        "title": "Counted once, then added",
-        "subtitle": "A unique key in PostgreSQL, then ZINCRBY.",
+        "title": "Result and total, then the board",
+        "subtitle": "One transaction, then ZADD GT.",
         "show": [
           "db",
           "board"
@@ -685,7 +693,7 @@
           "db",
           "board"
         ],
-        "text": "The service inserts each result into the **score history** with a unique key on (match_id, player_id). Only when the insert adds a row does it run `ZINCRBY` on the **sorted set**. A repeated delivery inserts nothing and changes no score.",
+        "text": "In one transaction the service inserts the result into the **score history**, unique on (match_id, player_id), and adds its points to the player's **totals** row. Then it sets the **sorted set** to that total with `ZADD lb GT`. A repeated delivery inserts nothing and writes the same total again.",
         "callouts": {
           "db": "UNIQUE (match_id, player_id)"
         },
@@ -697,7 +705,7 @@
         ],
         "artefact": {
           "title": "Leaderboard service",
-          "text": "INSERT INTO results (match_id, player_id, points)\nVALUES (8812, 'p:1203', 5)\nON CONFLICT DO NOTHING;   -- INSERT 0 1\nZINCRBY lb 5 p:1203        -- \"55\""
+          "text": "BEGIN;\nINSERT INTO results (match_id, player_id, points)\nVALUES (8812, 'p:1203', 5)\nON CONFLICT DO NOTHING;            -- INSERT 0 1\nUPDATE totals SET score = score + 5\nWHERE player_id = 'p:1203';         -- 40\nCOMMIT;\nZADD lb GT 40 p:1203"
         },
         "packets": [
           {
@@ -705,18 +713,18 @@
               "svc",
               "db"
             ],
-            "label": "INSERT result",
+            "label": "INSERT + totals",
             "kind": "request",
-            "info": "Record the result under its unique key."
+            "info": "The result and the new total, in one transaction."
           },
           {
             "path": [
               "svc",
               "board"
             ],
-            "label": "ZINCRBY lb 5",
+            "label": "ZADD lb GT 40",
             "kind": "request",
-            "info": "Then add the points."
+            "info": "Then set the board to the total."
           }
         ]
       },
@@ -731,9 +739,9 @@
           "svc",
           "board"
         ],
-        "text": "The **player app** asks for the top 10. The service runs `ZRANGE lb 0 9 REV WITHSCORES` and the sorted set returns the highest scores first. Nothing is sorted at read time: every `ZINCRBY` already put its member in the right place.",
+        "text": "The **player app** asks for the top 10. The service runs `ZRANGE lb 0 9 REV WITHSCORES` and the sorted set returns the highest scores first. Nothing is sorted at read time: every write already put its member in the right place.",
         "callouts": {
-          "board": "top 10 in O(log N)"
+          "board": "top 10: O(log N + 10)"
         },
         "facts": [
           [
@@ -819,7 +827,7 @@
         ]
       },
       {
-        "title": "A duplicate is skipped",
+        "title": "A redelivery writes the same total",
         "subtitle": "The same result, delivered again.",
         "show": [],
         "focus": [
@@ -827,19 +835,23 @@
           "svc",
           "db"
         ],
-        "text": "The consumer restarted before committing its offset, so match 8812 arrives again. The insert hits the unique key and adds no row, so the service skips `ZINCRBY`. Without that check, `ZINCRBY` would add the 5 points a second time, because it is not idempotent.",
+        "text": "The consumer restarted before committing its offset, so match 8812 arrives again. The insert hits the unique key and adds no row, so the total stays 40, and `ZADD lb GT 40` leaves the board at 40. Had the crash come after the commit and before Valkey, this same write would repair the board; skipping it, or running `ZINCRBY` again, would not.",
         "callouts": {
-          "db": "0 rows: skipped"
+          "db": "0 rows; total still 40"
         },
         "facts": [
           [
             "Points added twice",
             "0"
+          ],
+          [
+            "Points lost",
+            "0"
           ]
         ],
         "artefact": {
           "title": "Service log",
-          "text": "result match=8812 player=p:1203 points=5 duplicate=true action=skip"
+          "text": "result match=8812 player=p:1203 inserted=false total=40 action=zadd_gt"
         },
         "packets": [
           {
@@ -859,16 +871,16 @@
             ],
             "label": "INSERT ... ON CONFLICT",
             "kind": "request",
-            "info": "Same unique key."
+            "info": "Same unique key: no row, total unchanged."
           },
           {
             "path": [
-              "db",
-              "svc"
+              "svc",
+              "board"
             ],
-            "label": "duplicate skipped",
-            "kind": "error",
-            "info": "No row inserted, no points added."
+            "label": "ZADD lb GT 40",
+            "kind": "request",
+            "info": "The same total again: no change."
           }
         ]
       },
@@ -909,7 +921,7 @@
       {
         "title": "The whole picture",
         "subtitle": "Results in once, ranks out fast.",
-        "text": "Results flow from the **game servers** through **Kafka** to the **leaderboard service**, which records each one once in **PostgreSQL** and adds it to the **sorted set**. Players read the top 10 and their own rank from the sorted set. With 41 points and ranks by position, your rank is 3.",
+        "text": "Results flow from the **game servers** through **Kafka** to the **leaderboard service**, which records each one once in **PostgreSQL**, with the player's total, and writes that total to the **sorted set**. Players read the top 10 and their own rank from the sorted set. With 41 points and ranks by position, your rank is 3.",
         "callouts": {
           "board": "the fast view"
         },
@@ -920,7 +932,7 @@
           ],
           [
             "Source of truth",
-            "score history"
+            "results and totals"
           ]
         ],
         "packets": [

@@ -19,7 +19,7 @@ The classroom store is **Ceph**: a RADOS Gateway speaks S3 at `s3.shop.example.c
 
 ## Real world
 
-Every large cloud runs an object store of this shape: a front end that speaks HTTP, a metadata service, and a fleet of storage machines. Amazon S3 is the reference; it says it is designed for eleven nines of durability, by spreading every object over several data centres. Inside a company, Ceph and MinIO give the same API on the company's own disks.
+Every large cloud runs an object store of this shape: a front end that speaks HTTP, a metadata service, and a fleet of storage machines. Amazon S3 is the reference; it says it is designed for eleven nines of durability, by spreading every object over several data centres. That is a design target against lost disks and machines, not a promise against everything: a delete you did not mean or a bug that overwrites objects is stored just as durably, which is why S3 also offers versioning and replication, and why backups are still tested by restoring them. Inside a company, Ceph and MinIO give the same API on the company's own disks.
 
 Backblaze, the example in this topic, stores its customers' backups and its B2 cloud storage in **Vaults** of 20 Storage Pods. Every file is cut into 17 data shards and 3 parity shards, one on each pod, so any three pods can be down and every file can still be read, for about 18% extra disk instead of the 200% of three copies.
 

@@ -236,10 +236,10 @@ export const SUBJECTS: Subject[] = [
     kind: 'Concept',
     about: 'How bytes find their way from one machine to another.',
     levels: [
-      { name: 'The basics', about: 'Addresses, packets and connections', items: ['networking-basics', 'client-server', 'dns', soon('IPv4, IPv6 and NAT', 'Addresses, subnets, and sharing one public address'), soon('Inside TCP', 'Handshakes, windows, retransmits and congestion control')] },
-      { name: 'The web on top', about: 'The protocols your browser speaks', items: ['http-https', soon('TLS', 'Certificates, the TLS 1.3 handshake and mutual TLS'), 'http2-http3', 'page-load', 'cookies-sessions', 'realtime-websockets'] },
+      { name: 'The basics', about: 'Addresses, packets and connections', items: ['networking-basics', 'client-server', 'dns', 'ip-addressing-nat', 'tcp-internals'] },
+      { name: 'The web on top', about: 'The protocols your browser speaks', items: ['http-https', 'tls', 'http2-http3', 'page-load', 'cookies-sessions', 'realtime-websockets'] },
       { name: 'At internet scale', about: 'Reaching the whole world, and surviving it', items: ['cdn', 'anycast-gslb', 'ddos-waf', 'load-balancer', 'internet-routing-bgp'] },
-      { name: 'When it breaks', about: 'Finding where the bytes stop', items: [soon('Debugging a network', 'ping, traceroute, dig, curl, ss and tcpdump'), soon('MTU, packet loss and latency', 'Why a link drops large packets or slows under load'), 'timeouts-retries-backoff'] },
+      { name: 'When it breaks', about: 'Finding where the bytes stop', items: ['network-debugging', 'mtu-loss-latency', 'timeouts-retries-backoff'] },
     ],
   },
   {
@@ -283,7 +283,7 @@ export const SUBJECTS: Subject[] = [
     id: 'cloud-infra',
     name: 'Cloud infrastructure',
     kind: 'Cloud and AI',
-    about: 'How a cloud is built inside: data centres, hypervisors, virtual networks and storage that never loses a byte.',
+    about: 'How a cloud is built inside: data centres, hypervisors, virtual networks and storage designed to survive failures.',
     signature: 'One click on "Launch instance" becomes a VM on a real server, a virtual network and a disk, in seconds.',
     levels: [
       { name: 'The building', about: 'Power, cooling and racks', items: ['inside-data-centre', 'racks-top-of-rack', 'zone-failure-domains'] },

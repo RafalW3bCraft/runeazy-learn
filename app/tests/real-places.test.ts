@@ -58,7 +58,7 @@ describe('the real world', () => {
 
   it('knows the other systems of the same company', () => {
     expect(sameCompany('cdn').map((s) => s.id).sort()).toEqual(['capacity-autoscaling', 'chaos-engineering', 'circuit-breakers-bulkheads', 'distributed-cache', 'outbox-cdc'])
-    expect(sameCompany('dns').map((s) => s.id)).toEqual(['incidents-postmortems', 'edge-compute', 'design-flash-sale'])
+    expect(sameCompany('dns').map((s) => s.id)).toEqual(['incidents-postmortems', 'edge-compute', 'design-flash-sale', 'mtu-loss-latency'])
     expect(sameCompany('no-such-topic')).toEqual([])
   })
 

@@ -6,6 +6,26 @@ export const PLAN150: Record<string, [string, string][]> = {
    "Networking basics: IP, TCP and UDP"
   ],
   [
+   "tcp-internals",
+   "Inside TCP"
+  ],
+  [
+   "ip-addressing-nat",
+   "IPv4, IPv6 and NAT"
+  ],
+  [
+   "tls",
+   "TLS: the handshake and certificates"
+  ],
+  [
+   "network-debugging",
+   "Debugging a network"
+  ],
+  [
+   "mtu-loss-latency",
+   "MTU, packet loss and latency"
+  ],
+  [
    "client-server",
    "Client & Server"
   ],

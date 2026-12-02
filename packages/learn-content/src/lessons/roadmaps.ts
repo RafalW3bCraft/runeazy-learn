@@ -60,6 +60,9 @@ export interface LevelRoad {
 
 /** Built topics whose full title is too long for a crowded road. */
 const SHORT: Record<string, string> = {
+  'tls': "TLS",
+  'network-debugging': "Network debugging",
+  'mtu-loss-latency': "MTU and loss",
   'document-databases': "Document stores",
   'graph-databases': "Graph databases",
   'time-series': "Time-series data",

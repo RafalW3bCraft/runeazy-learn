@@ -28,7 +28,10 @@ const unexpected = initial.filter((file) => /\/(?:three[~-]|editor~CodeEditor|Se
 if (unexpected.length) throw new Error(`Deferred screen dependencies reached startup: ${unexpected.join(', ')}`)
 if (initialBytes > 1_500_000) throw new Error(`Startup JavaScript exceeds 1.5 MB: ${initialBytes} bytes`)
 if (largest.bytes > 500_000) throw new Error(`JavaScript chunk exceeds 500 kB: ${largest.file} (${largest.bytes} bytes)`)
-if (catalogue.length > 3_000_000) throw new Error(`The catalogue exceeds 3 MB: ${catalogue.length} bytes`)
+// 3.2 MB since 2026-11-28: rebuilding the arithmetic-template lessons into full lessons adds about 2.5 kB each to
+// the catalogue (outlines of their examples, views and experiments). Moving the hooks (about 270 kB) out of the
+// catalogue would win the room back if this grows again.
+if (catalogue.length > 3_200_000) throw new Error(`The catalogue exceeds 3.2 MB: ${catalogue.length} bytes`)
 const report = {
   initialJavaScript: initialBytes,
   initialJavaScriptGzip: initialGzipBytes,

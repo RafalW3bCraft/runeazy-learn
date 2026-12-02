@@ -19,11 +19,11 @@ const seeded: Progress = {
 }
 
 describe('home: the contents', () => {
-  it('lists all 366 topics in place order under the ten parts, Whole systems last', () => {
+  it('lists all 371 topics in place order under the ten parts, Whole systems last', () => {
     expect(PARTS.map((p) => p.name)).toEqual(['The web', 'Names and the edge', 'The front door', 'Servers', 'Cache', 'Databases', 'Queues and streams', 'Many machines, one truth', 'Running it', 'Whole systems'])
     const order = PARTS.flatMap((p) => p.items.map((t) => t.number))
     expect(order).toEqual(COURSE.map((_, i) => i + 1))
-    expect(order.length).toBe(366)
+    expect(order.length).toBe(371)
   })
 
   it('draws a row as done, started or new, and a started core as three cells', () => {
@@ -41,7 +41,7 @@ describe('home: the road', () => {
   it('counts the Beginner road: 5 of 22 done, 2 started, in module 1 of 6', () => {
     const road = roadState('beginner', seeded)
     expect(road.total).toBe(levelRoad('beginner').topics.filter((t) => t.lesson).length)
-    expect(road.total).toBe(65)
+    expect(road.total).toBe(66)
     expect(road.done).toBe(5)
     expect(road.started).toBe(2)
     expect(road.cells.filter((c) => c === 'f').length).toBe(5)
@@ -85,7 +85,7 @@ describe('home: off the road', () => {
   it('says so in one line, and where the road goes on', () => {
     const line = offRoadLine('Tail latency', courseTopic('cdn'))
     expect(line.lead).toBe('You opened Tail latency yourself; it is not on your road yet.')
-    expect(line.bold).toBe('Your road continues at 17, Content Delivery Network.')
+    expect(line.bold).toBe('Your road continues at 22, Content Delivery Network.')
     expect(offRoadLine('Tail latency', courseTopic('cdn'), true).lead).toBe('Not on your road.')
     expect(offRoadLine('Tail latency', undefined).bold).toBe('Every topic on your road is done.')
   })

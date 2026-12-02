@@ -15,7 +15,7 @@ export interface District {
 }
 
 export const DISTRICTS: District[] = [
-  { id: 'web', name: 'The web', about: 'How a client and a server talk', topics: ['networking-basics', 'client-server', 'page-load', 'http-https', 'http2-http3', 'cookies-sessions', 'apis-rest', 'realtime-websockets', 'authn-authz', "serialization", "graphql", "grpc-protobuf", "webhooks", "async-apis", "oauth-oidc"] },
+  { id: 'web', name: 'The web', about: 'How a client and a server talk', topics: ['networking-basics', 'client-server', 'page-load', 'http-https', 'http2-http3', 'cookies-sessions', 'apis-rest', 'realtime-websockets', 'authn-authz', "serialization", "graphql", "grpc-protobuf", "webhooks", "async-apis", "oauth-oidc", 'tcp-internals', 'ip-addressing-nat', 'tls', 'network-debugging', 'mtu-loss-latency'] },
   { id: 'edge', name: 'Names and the edge', about: 'Finding the server, answering from nearby', topics: ['dns', 'cdn', 'ddos-waf', 'anycast-gslb', 'internet-routing-bgp', "edge-compute", "video-streaming", 'realtime-media'] },
   {
     id: 'door',

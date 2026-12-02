@@ -1,90 +1,114 @@
 [
   {
-    "evidence": {
-      "title": "Compare the two setups",
-      "context": "Reading to predict · items per second",
-      "columns": [
-        "Control",
-        "Before",
-        "After"
-      ],
-      "rows": [
-        [
-          "Batch items",
-          "4",
-          "8"
-        ],
-        [
-          "Fixed overhead ms",
-          "8",
-          "8"
-        ]
-      ],
-      "inspect": "Use the same rule twice. Change only the settings that differ between the two columns."
-    },
-    "hint": "Compute items per second using 1000 × Batch items ÷ (Fixed overhead ms + Batch items). Use the same rule twice. Change only the settings that differ between the two columns.",
-    "q": "Begin with Batch items = 4, Fixed overhead ms = 8. Then set Batch items = 8. Which readings will you see for items per second, in order?",
+    "hint": "When may a static batch take a new request?",
+    "q": "In a static batch of 8, a 16-token reply finishes while a 240-token reply is still running. What happens to the finished request's slot?",
     "options": [
-      "333.33 then 500",
-      "500 then 333.33",
-      "333.33 in both runs"
-    ],
-    "answer": 0,
-    "explain": "Compute items per second using 1000 × Batch items ÷ (Fixed overhead ms + Batch items). At baseline, 1000 × 4 ÷ (8 + 4) gives 333.33. After the change, 1000 × 8 ÷ (8 + 8) gives 500.",
-    "idea": "Calculation",
-    "replay": {
-      "experiment": 1,
-      "metric": "items per second"
-    }
-  },
-  {
-    "hint": "Identify the measured population and time window. Could its tail change while the aggregate looks healthy?",
-    "q": "A long generation occupies a slot after shorter requests have finished. Continuous batching reuses freed slots. Which check would provide the strongest evidence here?",
-    "options": [
-      "Measure throughput and waiting time for short and long requests under the same arrival trace.",
-      "Compare aggregate tokens per second on identical-length requests."
-    ],
-    "answer": 0,
-    "explain": "Continuous batching reuses freed slots. Measure throughput and waiting time for short and long requests under the same arrival trace.",
-    "idea": "Operational tradeoffs",
-    "replay": null
-  },
-  {
-    "evidence": {
-      "title": "Compare the two setups",
-      "context": "Reading to predict · items per second",
-      "columns": [
-        "Control",
-        "Run A",
-        "Run B"
-      ],
-      "rows": [
-        [
-          "Batch items",
-          "8",
-          "4"
-        ],
-        [
-          "Fixed overhead ms",
-          "8",
-          "16"
-        ]
-      ],
-      "inspect": "Calculate each run separately before matching the requested reading. Two different inputs can produce the same reading."
-    },
-    "hint": "Compute items per second using 1000 × Batch items ÷ (Fixed overhead ms + Batch items). Calculate each run separately before matching the requested reading. Two different inputs can produce the same reading.",
-    "q": "Run A uses Batch items = 8, Fixed overhead ms = 8. Run B uses Batch items = 4, Fixed overhead ms = 16. Which run can show 200 for items per second?",
-    "options": [
-      "Only run A",
-      "Only run B",
-      "Both runs"
+      "A waiting request takes it at the next step",
+      "It stays empty until every request in the batch has finished",
+      "The 240-token reply is split across two slots",
+      "The batch shrinks to 7 and the GPU runs faster"
     ],
     "answer": 1,
-    "explain": "Run A gives 500 and run B gives 200 for items per second. Use the settings and measured result together when checking which configuration was active. The replay shows run B.",
-    "idea": "Calculation",
+    "explain": "A static batch is refilled only when it is empty, so the slot idles until the longest reply is done. Continuous batching would refill it at the next step.",
+    "idea": "Static batching waits for the longest"
+  },
+  {
+    "evidence": {
+      "title": "Two schedulers, same workload",
+      "context": "24 requests at 8 a second, 8 slots, replies 16 to 240 tokens",
+      "columns": [
+        "Scheduler",
+        "Slots in use",
+        "TTFT worst"
+      ],
+      "rows": [
+        [
+          "A",
+          "45%",
+          "3122 ms"
+        ],
+        [
+          "B",
+          "73%",
+          "500.8 ms"
+        ]
+      ],
+      "inspect": "Which one refills a slot at the next step?"
+    },
+    "hint": "Which scheduler leaves finished slots empty?",
+    "q": "Which scheduler uses continuous batching?",
+    "options": [
+      "A: it has fewer requests in the batch at once",
+      "Both: the batch size is the same",
+      "B: it refills slots between steps, so they are busier and requests start sooner",
+      "Neither: batching only changes throughput"
+    ],
+    "answer": 2,
+    "explain": "Continuous (iteration-level) batching admits waiting requests whenever a slot frees, so slots are used more and the worst first-token wait falls.",
+    "idea": "Joining between steps",
     "replay": {
-      "experiment": 2,
-      "metric": "items per second"
+      "experiment": 1,
+      "metric": "Slots in use"
     }
+  },
+  {
+    "hint": "What else runs in the step that prefills a prompt?",
+    "q": "Users mid-reply see occasional pauses of over 100 ms between tokens when new requests with long prompts arrive. What causes the pause?",
+    "options": [
+      "The new prompts are prefilled in the same step as their next token",
+      "The KV cache is being cleared",
+      "The batch limit was reached",
+      "Tokenization of the reply"
+    ],
+    "answer": 0,
+    "explain": "Prefill and decode share a step. A step that prefills 4,096 prompt tokens takes 130.4 ms in this model, and every decoding request waits for it: a generation stall.",
+    "idea": "Generation stalls",
+    "replay": {
+      "experiment": 3,
+      "metric": "ITL worst"
+    }
+  },
+  {
+    "hint": "Decodes first, then the rest of the budget.",
+    "q": "The budget is 256 tokens a step and 7 requests are decoding. How many prompt tokens can the step prefill?",
+    "options": [
+      "256",
+      "7",
+      "2,048",
+      "249"
+    ],
+    "answer": 3,
+    "explain": "Each decoding request takes one token of the budget; the 249 left go to a chunk of the waiting prompt.",
+    "idea": "Chunked prefill and a token budget"
+  },
+  {
+    "hint": "What does a smaller budget do to each prompt?",
+    "q": "Cutting the budget from 256 to 64 tokens a step makes the worst gap between tokens smaller. What gets worse?",
+    "options": [
+      "Nothing: smaller is always better",
+      "The first-token wait and throughput: prompts take dozens of steps to prefill",
+      "Only memory use",
+      "The KV cache block size"
+    ],
+    "answer": 1,
+    "explain": "With about 57 tokens a step left for a 2,048-token prompt, it needs about 36 steps, holding a slot that produces nothing. TTFT worst reaches 4.1 s and throughput falls to 386 tokens a second.",
+    "idea": "Choosing the budget",
+    "replay": {
+      "experiment": 5,
+      "metric": "TTFT worst"
+    }
+  },
+  {
+    "hint": "Which target does each direction of the budget help?",
+    "q": "vLLM's tuning guide says a smaller max_num_batched_tokens gives better inter-token latency. What does a larger one give?",
+    "options": [
+      "Better inter-token latency as well",
+      "Less KV cache memory",
+      "Better time to first token, because more prompt tokens are prefilled per step",
+      "No change in latency"
+    ],
+    "answer": 2,
+    "explain": "A larger budget prefills prompts in fewer, longer steps: first tokens come sooner, but decodes in those steps wait longer.",
+    "idea": "Choosing the budget"
   }
 ]
