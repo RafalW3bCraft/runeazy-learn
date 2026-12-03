@@ -1,7 +1,13 @@
 /** Words that stay in capitals when a label is written in ordinary case. */
-const KEEP = new Set(['API', 'DNS', 'CDN', 'US', 'EU', 'DB', 'LB', 'TTL', 'IP', 'AWS', 'ISP', 'HTTP', 'REST', 'TV', 'ID', 'GLB', 'KV', 'OCA', 'SQL', 'ACME', 'CT', 'S3', 'SSE', 'TCP', 'TLS', 'VIP', 'ACK', 'UI', 'OK', 'SLO', 'SLI', 'CDC', 'JWT', 'OIDC', 'SSO', 'PSP', 'CPU', 'LSM', 'WAL', 'SST', 'RPC', 'P99', 'P50', 'HPA', 'CRDT', 'NTP', 'GPS', 'PID', 'CTO', 'EC2', 'FCM', 'XMPP', 'TAO', 'UDB', 'KVM', 'GPU', 'VMM', 'VM', 'AZ', 'NAT', 'RDS', 'VXLAN', 'MTU', 'ICMP', 'BGP', 'ECMP', 'ISRG', 'DST', 'CA', 'MSS', 'SNI'])
+const KEEP = new Set(['API', 'DNS', 'CDN', 'US', 'EU', 'DB', 'LB', 'TTL', 'IP', 'AWS', 'ISP', 'HTTP', 'REST', 'TV', 'ID', 'GLB', 'KV', 'OCA', 'SQL', 'ACME', 'CT', 'S3', 'SSE', 'TCP', 'TLS', 'VIP', 'ACK', 'UI', 'OK', 'SLO', 'SLI', 'CDC', 'JWT', 'OIDC', 'SSO', 'PSP', 'CPU', 'LSM', 'WAL', 'SST', 'RPC', 'P99', 'P50', 'HPA', 'CRDT', 'NTP', 'GPS', 'PID', 'CTO', 'EC2', 'FCM', 'XMPP', 'TAO', 'UDB', 'KVM', 'GPU', 'VMM', 'VM', 'AZ', 'NAT', 'RDS', 'VXLAN', 'MTU', 'ICMP', 'BGP', 'ECMP', 'ISRG', 'DST', 'CA', 'MSS', 'SNI', 'HBM', 'IT', 'PUE', 'DGX', 'TTM'])
 /** Names that are not written like ordinary words. */
 const NAMES: Record<string, string> = {
+  GPUS: 'GPUs',
+  NICS: 'NICs',
+  NVLINK: 'NVLink',
+  NVSWITCH: 'NVSwitch',
+  INFINIBAND: 'InfiniBand',
+  'TB/S': 'TB/s',
   CAS: 'CAs',
   OPENSSL: 'OpenSSL',
   CLOUDWATCH: 'CloudWatch',

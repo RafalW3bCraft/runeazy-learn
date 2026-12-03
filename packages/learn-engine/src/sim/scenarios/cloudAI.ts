@@ -7,6 +7,9 @@ import { attentionConfig, attentionCycle, attentionStats } from './attention'
 import { batchingStats, servingConfig, servingCycle, servingStats } from './serving'
 import { kvConfig, kvCycle, kvStats } from './kvcache'
 import { parallelConfig, parallelCycle, parallelStats } from './parallelism'
+import { netConfig, netCycle, netStats } from './clusternet'
+import { ckptConfig, ckptCycle, ckptStats } from './checkpoint'
+import { powerConfig, powerCycle, powerStats } from './aipower'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -390,6 +393,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'quantisation': { cycle: quantCycle, stats: quantStats, config: quantConfig },
   'gpu-memory-bandwidth': { cycle: rooflineCycle, stats: rooflineStats, config: rooflineConfig },
   'model-parallelism': { cycle: parallelCycle, stats: parallelStats, config: parallelConfig },
+  'gpu-cluster-networks': { cycle: netCycle, stats: netStats, config: netConfig },
+  'training-checkpoints': { cycle: ckptCycle, stats: ckptStats, config: ckptConfig },
+  'ai-power-cooling': { cycle: powerCycle, stats: powerStats, config: powerConfig },
 }
 
 const rebuiltScenario = cycledScenario
