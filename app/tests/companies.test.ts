@@ -16,11 +16,11 @@ describe('companies', () => {
     const all = companies()
     expect(all).toHaveLength(84)
     const size = (name: string) => all.find((c) => c.name === name)?.topics.length
-    expect(size('Google')).toBe(39)
+    expect(size('Google')).toBe(40)
     expect(size('Netflix')).toBe(6)
     expect(size('Amazon')).toBe(38)
     expect(size('Uber')).toBe(7)
-    expect(size('Facebook')).toBe(11)
+    expect(size('Facebook')).toBe(12)
     expect(all[0].name).toBe('Teaching models')
     expect(all[1].name).toBe('Google')
   })
@@ -34,7 +34,7 @@ describe('companies', () => {
   })
 
   it('finds the other systems of the same company across the merged names', () => {
-    expect(sameCompany('caching').map((s) => s.id)).toEqual(['storage-engines', 'data-modelling', 'batch-processing', 'cache-invalidation', 'internet-routing-bgp', 'racks-top-of-rack', 'training-inference', 'tokens', 'training-checkpoints', 'network-debugging'])
+    expect(sameCompany('caching').map((s) => s.id)).toEqual(['storage-engines', 'data-modelling', 'batch-processing', 'cache-invalidation', 'internet-routing-bgp', 'racks-top-of-rack', 'training-inference', 'tokens', 'retrieval-augmented-generation', 'training-checkpoints', 'network-debugging'])
     expect(sameCompany('multi-region').length).toBe(37)
   })
 })

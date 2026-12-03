@@ -28,6 +28,9 @@ import { tiConfig, tiCycle, tiStats } from './traininf'
 import { tokConfig, tokCycle, tokStats } from './tokenize'
 import { embConfig, embCycle, embStats } from './embed'
 import { sampConfig, sampCycle, sampStats } from './sampling'
+import { cotConfig, cotCycle, cotStats } from './cot'
+import { loraConfig, loraCycle, loraStats } from './lora'
+import { ragConfig, ragCycle, ragStats } from './ragswap'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -432,6 +435,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'tokens': { cycle: tokCycle, stats: tokStats, config: tokConfig },
   'embeddings': { cycle: embCycle, stats: embStats, config: embConfig },
   'large-language-models': { cycle: sampCycle, stats: sampStats, config: sampConfig },
+  'prompting': { cycle: cotCycle, stats: cotStats, config: cotConfig },
+  'fine-tuning': { cycle: loraCycle, stats: loraStats, config: loraConfig },
+  'retrieval-augmented-generation': { cycle: ragCycle, stats: ragStats, config: ragConfig },
 }
 
 const rebuiltScenario = cycledScenario
