@@ -1,90 +1,127 @@
 [
   {
-    "evidence": {
-      "title": "Compare the two setups",
-      "context": "Reading to predict · parameter GiB per rank",
-      "columns": [
-        "Control",
-        "Before",
-        "After"
-      ],
-      "rows": [
-        [
-          "Parameters GiB",
-          "40",
-          "80"
-        ],
-        [
-          "Tensor ranks",
-          "8",
-          "8"
-        ]
-      ],
-      "inspect": "Use the same rule twice. Change only the settings that differ between the two columns."
-    },
-    "hint": "Compute parameter GiB per rank using Parameters GiB ÷ Tensor ranks. Use the same rule twice. Change only the settings that differ between the two columns.",
-    "q": "Begin with Parameters GiB = 40, Tensor ranks = 8. Then set Parameters GiB = 80. Which readings will you see for parameter GiB per rank, in order?",
+    "hint": "Add up weights, gradients and the optimizer's three fp32 tensors.",
+    "q": "With mixed-precision Adam, how many bytes of model states does training keep per parameter?",
     "options": [
-      "10 then 5",
-      "5 in both runs",
-      "5 then 10"
-    ],
-    "answer": 2,
-    "explain": "Compute parameter GiB per rank using Parameters GiB ÷ Tensor ranks. At baseline, 40 ÷ 8 gives 5. After the change, 80 ÷ 8 gives 10.",
-    "idea": "Calculation",
-    "replay": {
-      "experiment": 1,
-      "metric": "parameter GiB per rank"
-    }
-  },
-  {
-    "hint": "Cross out the unavailable resources. Which of the remaining resources is eligible for this workload?",
-    "q": "Splitting weights across four GPUs makes parameters fit, but training still runs out of memory. Shard placement does not divide every allocation equally. Which check would provide the strongest evidence here?",
-    "options": [
-      "Divide total parameter bytes by the number of participating GPUs.",
-      "Record peak allocated memory by rank during a representative step."
+      "2",
+      "16",
+      "4",
+      "8"
     ],
     "answer": 1,
-    "explain": "Shard placement does not divide every allocation equally. Record peak allocated memory by rank during a representative step.",
-    "idea": "Operational tradeoffs",
-    "replay": null
+    "explain": "fp16 weights (2) and gradients (2), plus fp32 weights, momentum and variance (4 each): 16 bytes, as ZeRO counts.",
+    "idea": "Memory per parameter",
+    "replay": {
+      "experiment": 0,
+      "metric": "Model states per GPU"
+    }
+  },
+  {
+    "hint": "What does each GPU hold under data parallelism?",
+    "q": "A 7.5B model trains with data parallelism on 8 GPUs of 80 GB. Why does it fail?",
+    "options": [
+      "The gradients are too large to all-reduce",
+      "8 GPUs are too few for data parallelism",
+      "Each GPU must hold all 120 GB of model states",
+      "The batch is too small"
+    ],
+    "answer": 2,
+    "explain": "Data parallelism copies the full model states to every GPU; 120 GB does not fit in 80 GB however many GPUs there are.",
+    "idea": "Data parallelism",
+    "replay": {
+      "experiment": 2,
+      "metric": "Model states per GPU"
+    }
   },
   {
     "evidence": {
-      "title": "Compare the two setups",
-      "context": "Reading to predict · parameter GiB per rank",
+      "title": "Three ways to fit 7.5B on 8 GPUs",
+      "context": "Batch of 16 sequences of 2,048 tokens",
       "columns": [
-        "Control",
-        "Run A",
-        "Run B"
+        "Strategy",
+        "States per GPU",
+        "Sent per GPU per step"
       ],
       "rows": [
         [
-          "Parameters GiB",
-          "80",
-          "40"
+          "A",
+          "15 GB",
+          "39.4 GB"
         ],
         [
-          "Tensor ranks",
-          "8",
-          "16"
+          "B",
+          "15 GB",
+          "67.6 GB"
+        ],
+        [
+          "C",
+          "15 GB",
+          "0.5 GB"
         ]
       ],
-      "inspect": "Calculate each run separately before matching the requested reading. Two different inputs can produce the same reading."
+      "inspect": "Which one communicates inside every layer?"
     },
-    "hint": "Compute parameter GiB per rank using Parameters GiB ÷ Tensor ranks. Calculate each run separately before matching the requested reading. Two different inputs can produce the same reading.",
-    "q": "Run A uses Parameters GiB = 80, Tensor ranks = 8. Run B uses Parameters GiB = 40, Tensor ranks = 16. Which run can show 10 for parameter GiB per rank?",
+    "hint": "Which strategy needs all-reduces of activations in every layer?",
+    "q": "Which row is tensor parallelism?",
     "options": [
-      "Only run A",
-      "Only run B",
-      "Both runs"
+      "B: four all-reduces in each of 36 layers",
+      "A: it gathers weights",
+      "C: it sends little",
+      "All three are the same"
     ],
     "answer": 0,
-    "explain": "Run A gives 10 and run B gives 2.5 for parameter GiB per rank. Use the settings and measured result together when checking which configuration was active. The replay shows run A.",
-    "idea": "Calculation",
+    "explain": "Tensor parallelism all-reduces partial results twice forward and twice backward in every layer. A is fully sharded data parallel, C is pipeline parallel.",
+    "idea": "Tensor parallelism",
     "replay": {
-      "experiment": 1,
-      "metric": "parameter GiB per rank"
+      "experiment": 4,
+      "metric": "Sent per GPU per step"
     }
+  },
+  {
+    "hint": "What does ZeRO-3 do before each layer runs?",
+    "q": "Fully sharded data parallelism cuts memory per GPU by the number of GPUs. What does it cost?",
+    "options": [
+      "Nothing",
+      "Idle pipeline stages",
+      "It needs the model to fit on one GPU first",
+      "About 1.5 times the communication of data parallelism"
+    ],
+    "answer": 3,
+    "explain": "Each layer's weights are all-gathered for the forward and again for the backward pass, plus a reduce-scatter of gradients: 3 transfers instead of 2.",
+    "idea": "Sharding the states",
+    "replay": {
+      "experiment": 3,
+      "metric": "Sent per GPU per step"
+    }
+  },
+  {
+    "hint": "Use (p - 1) / (m + p - 1).",
+    "q": "A pipeline has 4 stages. What share of the time is each stage idle with 16 microbatches?",
+    "options": [
+      "75%",
+      "About 16%",
+      "0%",
+      "About 43%"
+    ],
+    "answer": 1,
+    "explain": "(4 - 1) / (16 + 4 - 1) = 3/19, 15.8%. With one microbatch it would be 75%, with 4 about 43%.",
+    "idea": "Pipeline parallelism",
+    "replay": {
+      "experiment": 5,
+      "metric": "Pipeline idle"
+    }
+  },
+  {
+    "hint": "Which split communicates most often, and which link is fastest?",
+    "q": "Megatron-LM's advice for a cluster of 8-GPU servers?",
+    "options": [
+      "Tensor parallel across servers",
+      "Pipeline within a server only",
+      "Tensor parallel within a server, pipeline across servers, data parallel to scale",
+      "Data parallel only"
+    ],
+    "answer": 2,
+    "explain": "Tensor parallelism's per-layer all-reduces need NVLink inside a server; pipeline stages send only boundary activations and suit slower links between servers.",
+    "idea": "Tensor parallelism"
   }
 ]

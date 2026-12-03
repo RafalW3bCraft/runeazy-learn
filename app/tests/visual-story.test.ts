@@ -172,7 +172,7 @@ describe('visual storyboards', () => {
     expect(storyAt(queue, 5).moves?.[0].label).toBe('Redeliver job 1042')
     expect(storyAt(queue, 5).result).toEqual(storyAt(queue, 4).result)
     const gpu = overview('gpu-memory-bandwidth')
-    expect(storyAt(gpu, 2, true).result?.value).toBe('2.5 s')
+    expect(storyAt(gpu, 2, true).result?.value).toBe('4.34 µs')
     const host = overview('cloud-build-firmware-and-hardware-failures')
     expect(storyAt(host, 3, true).result?.value).toBe('2 of 2')
   })

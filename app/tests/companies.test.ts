@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { companies, companyKey, realSystems, sameCompany } from '../src/lib/realWorld'
 
-/** By company (DESIGN.md 9, screen 16): 366 real systems, 77 companies, the ones with the most systems first. */
+/** By company (DESIGN.md 9, screen 16): 366 real systems, 79 companies, the ones with the most systems first. */
 describe('companies', () => {
   it('merges Facebook with Meta and Amazon with Amazon Web Services', () => {
     expect(companyKey('Meta')).toBe('Facebook')
@@ -14,7 +14,7 @@ describe('companies', () => {
   it('counts the cases by publisher', () => {
     expect(realSystems()).toHaveLength(371)
     const all = companies()
-    expect(all).toHaveLength(77)
+    expect(all).toHaveLength(79)
     const size = (name: string) => all.find((c) => c.name === name)?.topics.length
     expect(size('Google')).toBe(35)
     expect(size('Netflix')).toBe(6)

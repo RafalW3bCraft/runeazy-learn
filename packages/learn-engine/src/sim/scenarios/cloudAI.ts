@@ -6,6 +6,9 @@ import { cycledScenario, type Cycled } from './cycled'
 import { attentionConfig, attentionCycle, attentionStats } from './attention'
 import { batchingStats, servingConfig, servingCycle, servingStats } from './serving'
 import { kvConfig, kvCycle, kvStats } from './kvcache'
+import { parallelConfig, parallelCycle, parallelStats } from './parallelism'
+import { quantConfig, quantCycle, quantStats } from './quantise'
+import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
 import { microvmConfig, microvmCycle, microvmStats } from './microvm'
 import { regionConfig, regionCycle, regionStats } from './regions'
@@ -384,6 +387,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'zone-failure-domains': { cycle: zoneCycle, stats: zoneStats, config: zoneConfig },
   'continuous-batching': { cycle: servingCycle, stats: batchingStats, config: servingConfig },
   'kv-cache': { cycle: kvCycle, stats: kvStats, config: kvConfig },
+  'quantisation': { cycle: quantCycle, stats: quantStats, config: quantConfig },
+  'gpu-memory-bandwidth': { cycle: rooflineCycle, stats: rooflineStats, config: rooflineConfig },
+  'model-parallelism': { cycle: parallelCycle, stats: parallelStats, config: parallelConfig },
 }
 
 const rebuiltScenario = cycledScenario

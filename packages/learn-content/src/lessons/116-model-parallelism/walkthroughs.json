@@ -1,1215 +1,791 @@
 [
   {
-    "id": "baseline",
-    "title": "The baseline system",
-    "summary": "Press play at the defaults. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5.",
-    "level": "beginner",
+    "id": "why-not-fit",
+    "title": "Why a 7.5B model does not fit on one GPU",
+    "summary": "Count the bytes training keeps for every parameter, and see why more GPUs with full copies do not help.",
+    "level": "associate",
     "kind": "normal",
     "overview": {
-      "text": "Data parallelism replicates a model across batches, tensor parallelism splits operations and pipeline parallelism assigns layers to stages. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5.",
+      "text": "A team has 80 GB GPUs and a 7.5B-parameter model, whose fp16 weights are only 15 GB. Training it runs out of memory. Count what training actually keeps, the way the ZeRO paper does.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "Model",
+          "7.5B parameters"
         ],
         [
-          "Metric",
-          "parameter GiB per rank"
+          "GPU",
+          "80 GB"
         ],
         [
-          "Model scope",
-          "Illustrative arithmetic model with assumptions explained in the worked example."
+          "Optimizer",
+          "Adam, mixed precision"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Data parallelism replicates a model across batches, tensor parallelism splits operations and pipeline parallelism assigns layers to stages. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
+        "title": "The weights alone",
+        "subtitle": "15 GB of fp16.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "batch",
+          "g0",
+          "g1",
+          "g2",
+          "g3"
         ],
+        "text": "7.5 billion parameters in fp16 take 15 GB, so inference would fit easily on an 80 GB GPU. Training needs much more, because every parameter also has a gradient and several numbers of optimizer state.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "g0": "15 GB of weights"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "fp16 weights",
+            "15 GB"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "batch",
+              "g0"
             ],
-            "label": "work submitted",
+            "label": "load weights",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "15 GB in fp16."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "g0",
+              "g1"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "no split yet",
+            "kind": "internal",
+            "info": "One GPU holds it all."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The lab evenly shards forty GiB of parameter storage across eight tensor ranks. Each rank holds five GiB of parameters in this ideal split. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
-        "show": [],
+        "title": "Gradients",
+        "subtitle": "15 GB more.",
+        "focus": [
+          "g0"
+        ],
+        "text": "The backward pass produces one gradient per parameter, also in fp16: another 2 bytes each, 15 GB. Weights and gradients together are 30 GB, still well inside one GPU, and the optimizer has not been counted yet.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "g0": "30 GB so far"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "fp16 gradients",
+            "15 GB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
+          "title": "so far",
+          "text": "weights    2 bytes x 7.5e9 = 15 GB\ngradients  2 bytes x 7.5e9 = 15 GB"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "batch",
+              "g0"
             ],
-            "label": "work submitted",
+            "label": "backward pass",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "b",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Gradients for every weight."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow operational tradeoffs",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Optimizer state, gradients, activations and communication add memory. Data parallel replication alone does not divide parameter storage per replica. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
-        "show": [],
+        "title": "The optimizer's copies",
+        "subtitle": "90 GB more.",
+        "focus": [
+          "g0"
+        ],
+        "text": "Mixed-precision Adam keeps an fp32 master copy of every weight, plus a momentum and a variance, each 4 bytes: 12 bytes per parameter. ZeRO calls this K = 12. For 7.5 billion parameters, 90 GB.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "g0": "optimizer: 90 GB"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "Optimizer states",
+            "12 bytes a parameter"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
+          "title": "ZeRO, section 3.1",
+          "text": "2 + 2 + K = 2 + 2 + 12 = 16 bytes per parameter"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "batch",
+              "g0"
             ],
-            "label": "work submitted",
+            "label": "Adam update",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "c",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Reads all three."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow calculation",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The baseline first quantity is 40 and the second quantity is 8. The result is 5.00 parameter GiB per rank. Doubling the first quantity gives 10.00; doubling the second gives 2.50. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
-        "show": [],
+        "title": "The total",
+        "subtitle": "120 GB in all.",
+        "focus": [
+          "g0"
+        ],
+        "text": "2 + 2 + 12 = 16 bytes per parameter: 120 GB of model states. That is ZeRO's own example, and it is before the activations each layer keeps for the backward pass. An 80 GB GPU cannot hold it.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "g0": "out of memory"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "Model states",
+            "120 GB"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "batch",
+              "g0"
             ],
-            "label": "work submitted",
+            "label": "load model states",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "a",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "120 GB do not fit."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model scope",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "This experiment isolates the relationship described in the worked example. Values are illustrative and require workload measurements before operational use. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
-        "show": [],
+        "title": "More GPUs, same problem",
+        "subtitle": "Copies do not help.",
+        "text": "Data parallelism adds GPUs by copying the whole model to each, so 8 GPUs each still need 120 GB. The fix is to stop copying: shard the states, split each layer, or split the layers. PyTorch's guide says the same: DDP when the model fits, FSDP when it does not.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "g1": "also 120 GB"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "Per GPU, 8 copies",
+            "120 GB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
+          "title": "PyTorch guidance",
+          "text": "model fits on one GPU      -> DistributedDataParallel\nmodel does not fit         -> FullyShardedDataParallel\nstill hitting limits       -> add tensor / pipeline parallel"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "g0",
+              "g1"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "b",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "same 120 GB",
+            "kind": "internal",
+            "info": "On every copy."
           }
         ]
       }
     ]
   },
   {
-    "id": "changed-setting",
-    "title": "Change one setting",
-    "summary": "Double parameters gib. The result becomes 10.00 parameter GiB per rank.",
-    "level": "associate",
+    "id": "choose-split",
+    "title": "Four ways to train 7.5B on 8 GPUs",
+    "summary": "Data parallel runs out of memory; sharding, tensor and pipeline parallelism all fit, and pay in traffic or idle time.",
+    "level": "professional",
     "kind": "tradeoff",
     "overview": {
-      "text": "Data parallelism replicates a model across batches, tensor parallelism splits operations and pipeline parallelism assigns layers to stages. The result becomes 10.00 parameter GiB per rank.",
+      "text": "Eight 80 GB GPUs, a 7.5B-parameter model, a batch of 16 sequences of 2,048 tokens. Compare what each strategy costs per GPU per step, using this lesson's model.",
       "facts": [
         [
-          "Scenario",
-          "Double parameters gib."
+          "Model states",
+          "120 GB"
         ],
         [
-          "Metric",
-          "parameter GiB per rank"
+          "GPUs",
+          "8 x 80 GB"
         ],
         [
-          "Model scope",
-          "Illustrative arithmetic model with assumptions explained in the worked example."
+          "Batch",
+          "32,768 tokens"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Data parallelism replicates a model across batches, tensor parallelism splits operations and pipeline parallelism assigns layers to stages. The result becomes 10.00 parameter GiB per rank. The settings for this example are x=80.0, y=8.0.",
+        "title": "Data parallel",
+        "subtitle": "Does not fit.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "batch",
+          "g0",
+          "g1",
+          "g2",
+          "g3"
         ],
+        "text": "Every GPU holds all 120 GB and would send 26.3 GB of gradients per step. It cannot start: 120 GB is more than 80. Data parallelism only helps once the model already fits on a single GPU.",
         "callouts": {
-          "result": "parameter GiB per rank: 10.00"
+          "g0": "120 GB: no"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "10.00"
+            "Per GPU",
+            "120 GB"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 80.0\ny = 8.0\nparameter GiB per rank = 10.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "batch",
+              "g0"
             ],
-            "label": "work submitted",
+            "label": "load all states",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Out of memory."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "g0",
+              "g1"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "all-reduce grads",
+            "kind": "internal",
+            "info": "Would be 26.3 GB."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The lab evenly shards forty GiB of parameter storage across eight tensor ranks. Each rank holds five GiB of parameters in this ideal split. The result becomes 10.00 parameter GiB per rank. The settings for this example are x=80.0, y=8.0.",
-        "show": [],
+        "title": "Fully sharded",
+        "subtitle": "15 GB, 39.4 GB sent.",
+        "focus": [
+          "g0",
+          "g1"
+        ],
+        "text": "Each GPU keeps an eighth of every state: 15 GB. Before each layer runs, forward and backward, it gathers that layer's weights from the other seven, and it reduce-scatters the gradients: 39.4 GB per step, 1.5 times data parallelism.",
         "callouts": {
-          "result": "parameter GiB per rank: 10.00"
+          "g1": "gather, scatter"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "10.00"
+            "Sent per GPU",
+            "39.4 GB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 80.0\ny = 8.0\nparameter GiB per rank = 10.00"
+          "title": "per GPU per step",
+          "text": "states  120 GB / 8          = 15 GB\nsent    1.5 x 2 x 7/8 x 15 GB = 39.4 GB"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "g1",
+              "g0"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "b",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "gather a layer",
+            "kind": "internal",
+            "info": "Then drop it."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow operational tradeoffs",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Optimizer state, gradients, activations and communication add memory. Data parallel replication alone does not divide parameter storage per replica. The result becomes 10.00 parameter GiB per rank. The settings for this example are x=80.0, y=8.0.",
-        "show": [],
+        "title": "Tensor parallel",
+        "subtitle": "15 GB, 67.6 GB sent.",
+        "focus": [
+          "g0",
+          "g1",
+          "g2",
+          "g3"
+        ],
+        "text": "Each GPU holds an eighth of every matrix and sees the whole batch. Every layer needs 2 all-reduces forward and 2 backward of the 268 MB activation tensor: 36 x 4 of them, 67.6 GB per GPU per step, in small pieces between every layer.",
         "callouts": {
-          "result": "parameter GiB per rank: 10.00"
+          "g2": "144 all-reduces"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "10.00"
+            "Sent per GPU",
+            "67.6 GB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 80.0\ny = 8.0\nparameter GiB per rank = 10.00"
+          "title": "per GPU per step",
+          "text": "36 layers x 4 all-reduces x 2 x 7/8 x 268 MB = 67.6 GB"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "g0",
+              "g1"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "all-reduce",
+            "kind": "internal",
+            "info": "4 per layer."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "batch",
+              "g0"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "whole batch",
+            "kind": "request",
+            "info": "On every GPU."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow calculation",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The baseline first quantity is 40 and the second quantity is 8. The result is 5.00 parameter GiB per rank. Doubling the first quantity gives 10.00; doubling the second gives 2.50. The result becomes 10.00 parameter GiB per rank. The settings for this example are x=80.0, y=8.0.",
-        "show": [],
+        "title": "Pipeline parallel",
+        "subtitle": "15 GB, little traffic.",
+        "focus": [
+          "g0",
+          "g3"
+        ],
+        "text": "With 8 stages each GPU holds 4 or 5 of the 36 layers, 15 GB, and sends only the activations at its boundary, about 0.5 GB a step. The cost is time: with 16 microbatches each stage is idle 7 / 23 = 30.4% of the step.",
         "callouts": {
-          "result": "parameter GiB per rank: 10.00"
+          "g3": "idle 30.4%"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "10.00"
+            "Idle, 16 microbatches",
+            "30.4%"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 80.0\ny = 8.0\nparameter GiB per rank = 10.00"
+          "title": "pipeline, 8 stages",
+          "text": "states  120 GB / 8 = 15 GB per GPU\nsent    2 x 268 MB = 0.5 GB per middle stage\nidle    (8 - 1) / (16 + 8 - 1) = 30.4%"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "g0",
+              "g1",
+              "g2",
+              "g3"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "activations",
+            "kind": "internal",
+            "info": "At stage boundaries."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "g3",
+              "g2",
+              "g1",
+              "g0"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "gradients",
+            "kind": "internal",
+            "info": "On the way back."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model scope",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "This experiment isolates the relationship described in the worked example. Values are illustrative and require workload measurements before operational use. The result becomes 10.00 parameter GiB per rank. The settings for this example are x=80.0, y=8.0.",
-        "show": [],
+        "title": "How to choose",
+        "subtitle": "Match traffic to links.",
+        "text": "Megatron-LM's advice: tensor parallelism inside a server, where GPUs share fast NVLink, up to the server's GPU count; pipeline parallelism across servers, where its small boundary traffic suits slower links; data parallelism, or sharding, to scale out further. Measure the step time on your own hardware.",
         "callouts": {
-          "result": "parameter GiB per rank: 10.00"
+          "g1": "NVLink for tensor"
         },
         "facts": [
           [
-            "Example",
-            "2"
+            "Tensor",
+            "within a server"
           ],
           [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "10.00"
+            "Pipeline",
+            "across servers"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 80.0\ny = 8.0\nparameter GiB per rank = 10.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "g0",
+              "g1"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "b",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "fast link",
+            "kind": "internal",
+            "info": "For tensor parallelism."
           }
         ]
       }
     ]
   },
   {
-    "id": "comparison",
-    "title": "Compare a second setup",
-    "summary": "Restore parameters gib and double tensor ranks. The result becomes 2.50 parameter GiB per rank.",
-    "level": "associate",
-    "kind": "tradeoff",
+    "id": "bubble",
+    "title": "A pipeline that sits idle",
+    "summary": "A 4-stage pipeline with one microbatch leaves each GPU idle three quarters of the time. Microbatches, and the right schedule, fix most of it.",
+    "level": "professional",
+    "kind": "failure",
     "overview": {
-      "text": "Data parallelism replicates a model across batches, tensor parallelism splits operations and pipeline parallelism assigns layers to stages. The result becomes 2.50 parameter GiB per rank.",
+      "text": "A team splits a 7.5B model into 4 pipeline stages. Memory is fine, but training is barely faster than on one GPU. Find the bubble and shrink it.",
       "facts": [
         [
-          "Scenario",
-          "Restore parameters gib and double tensor ranks."
+          "Stages",
+          "4"
         ],
         [
-          "Metric",
-          "parameter GiB per rank"
+          "Microbatches",
+          "1"
         ],
         [
-          "Model scope",
-          "Illustrative arithmetic model with assumptions explained in the worked example."
+          "Idle",
+          "75%"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Data parallelism replicates a model across batches, tensor parallelism splits operations and pipeline parallelism assigns layers to stages. The result becomes 2.50 parameter GiB per rank. The settings for this example are x=40.0, y=16.0.",
+        "title": "One microbatch",
+        "subtitle": "Only one stage works.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "batch",
+          "g0",
+          "g1",
+          "g2",
+          "g3"
         ],
+        "text": "With the whole batch as one microbatch, stage 1 waits for stage 0 to finish its forward pass, stage 2 for stage 1, and so on; the backward pass runs the other way. At any moment one stage of four is working.",
         "callouts": {
-          "result": "parameter GiB per rank: 2.50"
+          "g2": "waiting"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "2.50"
+            "Idle per stage",
+            "75%"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 16.0\nparameter GiB per rank = 2.50"
+          "title": "p = 4, m = 1",
+          "text": "idle share = (p - 1) / (m + p - 1) = 3 / 4 = 75%"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "g0",
+              "g1"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "activations",
+            "kind": "internal",
+            "info": "Stage 1 can start."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "batch",
+              "g0"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "one big batch",
+            "kind": "request",
+            "info": "A single microbatch."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The lab evenly shards forty GiB of parameter storage across eight tensor ranks. Each rank holds five GiB of parameters in this ideal split. The result becomes 2.50 parameter GiB per rank. The settings for this example are x=40.0, y=16.0.",
-        "show": [],
+        "title": "Cut the batch",
+        "subtitle": "Microbatches overlap.",
+        "focus": [
+          "g0",
+          "g1"
+        ],
+        "text": "Cut the 16 sequences into microbatches. As soon as stage 0 hands microbatch 1 to stage 1, it starts microbatch 2. With 4 microbatches the idle share falls to 3 / 7, 42.9%; only the fill at the start and the drain at the end are wasted.",
         "callouts": {
-          "result": "parameter GiB per rank: 2.50"
+          "g0": "next microbatch"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "2.50"
+            "4 microbatches",
+            "42.9% idle"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 16.0\nparameter GiB per rank = 2.50"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "batch",
+              "g0"
             ],
-            "label": "work submitted",
+            "label": "microbatch 2",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "b",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "While stage 1 works on 1."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow operational tradeoffs",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Optimizer state, gradients, activations and communication add memory. Data parallel replication alone does not divide parameter storage per replica. The result becomes 2.50 parameter GiB per rank. The settings for this example are x=40.0, y=16.0.",
-        "show": [],
+        "title": "Many microbatches",
+        "subtitle": "GPipe's rule.",
+        "focus": [
+          "batch"
+        ],
+        "text": "With 16 microbatches the idle share is 3 / 19, 15.8%. Megatron-LM writes the same bubble as (p - 1) / m of the ideal time and says m must be much larger than p; GPipe found the overhead negligible once microbatches are at least 4 times the stages.",
         "callouts": {
-          "result": "parameter GiB per rank: 2.50"
+          "batch": "16 microbatches"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "2.50"
+            "16 microbatches",
+            "15.8% idle"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 16.0\nparameter GiB per rank = 2.50"
+          "title": "idle share, 4 stages",
+          "text": "m = 1: 75%   m = 4: 42.9%   m = 16: 15.8%"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "g0",
+              "g1",
+              "g2",
+              "g3"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "c",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "steady flow",
+            "kind": "internal",
+            "info": "All stages busy."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow calculation",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The baseline first quantity is 40 and the second quantity is 8. The result is 5.00 parameter GiB per rank. Doubling the first quantity gives 10.00; doubling the second gives 2.50. The result becomes 2.50 parameter GiB per rank. The settings for this example are x=40.0, y=16.0.",
-        "show": [],
+        "title": "The memory catch",
+        "subtitle": "Activations pile up.",
+        "focus": [
+          "g0"
+        ],
+        "text": "GPipe's schedule runs every microbatch forward before any backward, so each stage stores activations for all m microbatches at once. Megatron-LM notes this high memory footprint and uses the PipeDream-Flush schedule instead, alternating one forward and one backward so at most p microbatches are in flight.",
         "callouts": {
-          "result": "parameter GiB per rank: 2.50"
+          "g0": "m sets of activations"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "2.50"
+            "Schedule",
+            "1F1B, PipeDream-Flush"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 16.0\nparameter GiB per rank = 2.50"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "g3",
+              "g2"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "a",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "backward early",
+            "kind": "internal",
+            "info": "Frees activations sooner."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model scope",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "This experiment isolates the relationship described in the worked example. Values are illustrative and require workload measurements before operational use. The result becomes 2.50 parameter GiB per rank. The settings for this example are x=40.0, y=16.0.",
-        "show": [],
+        "title": "Interleaving",
+        "subtitle": "Smaller bubbles still.",
+        "text": "Megatron-LM's interleaved schedule gives each GPU several smaller chunks of layers instead of one block, cutting the bubble to (1 / v)(p - 1) / m for v chunks, at the cost of more communication. Microbatch count, schedule and chunking are all levers; the model's memory is not.",
         "callouts": {
-          "result": "parameter GiB per rank: 2.50"
+          "g1": "v chunks per GPU"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "2.50"
+            "Interleaved bubble",
+            "(1/v)(p - 1)/m"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 16.0\nparameter GiB per rank = 2.50"
+          "title": "Megatron-LM 2.2.2",
+          "text": "bubble = (1 / v) x (p - 1) / m"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "g1",
+              "g2"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "b",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "more, smaller sends",
+            "kind": "internal",
+            "info": "The price of interleaving."
           }
         ]
       }
     ]
   },
   {
-    "id": "level-example",
-    "title": "The baseline system",
-    "summary": "Press play at the defaults. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5.",
+    "id": "combine",
+    "title": "Combining splits for larger models",
+    "summary": "Past one server, no single strategy is enough: Megatron-LM's rules for composing tensor, pipeline and data parallelism.",
     "level": "expert",
-    "kind": "normal",
+    "kind": "tradeoff",
     "overview": {
-      "text": "Data parallelism replicates a model across batches, tensor parallelism splits operations and pipeline parallelism assigns layers to stages. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5.",
+      "text": "An 18.4B-parameter model needs 294.4 GB of model states. Use this lesson's model and Megatron-LM's takeaways to decide how to split it over servers of 8 GPUs, and then grow it to more data.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "Model states",
+          "294.4 GB"
         ],
         [
-          "Metric",
-          "parameter GiB per rank"
+          "Server",
+          "8 GPUs on NVLink"
         ],
         [
-          "Model scope",
-          "Illustrative arithmetic model with assumptions explained in the worked example."
+          "Paper",
+          "Megatron-LM, SC 2021"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Data parallelism replicates a model across batches, tensor parallelism splits operations and pipeline parallelism assigns layers to stages. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
+        "title": "Tensor within a server",
+        "subtitle": "Up to 8 GPUs.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "batch",
+          "g0",
+          "g1",
+          "g2",
+          "g3"
         ],
+        "text": "Megatron-LM's first takeaway: use tensor parallelism up to the number of GPUs in a server. Its per-layer all-reduces need the fast NVLink between them. Tensor parallel 8 puts 36.8 GB of the 18.4B model on each GPU, but every GPU sends about 113 GB a step.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "g0": "36.8 GB"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "Tensor 8",
+            "36.8 GB per GPU"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
+          "title": "this lesson's model, 18.4B",
+          "text": "tensor 4: 73.6 GB per GPU, 96.6 GB sent\ntensor 8: 36.8 GB per GPU, 112.7 GB sent"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "g0",
+              "g1"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "a",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "all-reduce",
+            "kind": "internal",
+            "info": "Over NVLink, in the server."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The lab evenly shards forty GiB of parameter storage across eight tensor ranks. Each rank holds five GiB of parameters in this ideal split. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
-        "show": [],
+        "title": "Pipeline across servers",
+        "subtitle": "Small, regular traffic.",
+        "focus": [
+          "g0",
+          "g3"
+        ],
+        "text": "Pipeline stages exchange only boundary activations, so they suit the slower links between servers. Splitting the layers further lets bigger models fit: Megatron-LM's trillion-parameter run used tensor parallel 8 inside each server and 64 pipeline stages across servers.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "g3": "next server"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "1T run",
+            "tensor 8 x pipeline 64"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "g0",
+              "g1",
+              "g2",
+              "g3"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "activations",
+            "kind": "internal",
+            "info": "Across servers."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "g3",
+              "g2",
+              "g1",
+              "g0"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "gradients",
+            "kind": "internal",
+            "info": "Back across servers."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow operational tradeoffs",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Optimizer state, gradients, activations and communication add memory. Data parallel replication alone does not divide parameter storage per replica. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
-        "show": [],
+        "title": "Data parallel to scale",
+        "subtitle": "Copies of the whole arrangement.",
+        "focus": [
+          "batch"
+        ],
+        "text": "Once one tensor-by-pipeline group holds the model, the second takeaway applies: add data parallelism to use more GPUs. Megatron-LM's 1T run had 8 x 64 = 512 GPUs per copy and 6 copies, 3,072 GPUs.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "batch": "6 replicas"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "GPUs",
+            "3,072"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
+          "title": "Megatron-LM Table 1, last row",
+          "text": "1008B params  tensor 8  pipeline 64  GPUs 3072\nbatch 3072    163 TFLOP/s per GPU   52% of peak   502 PF/s"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "batch",
+              "g0"
             ],
-            "label": "work submitted",
+            "label": "1/6 of the batch",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "c",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Per replica."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow calculation",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The baseline first quantity is 40 and the second quantity is 8. The result is 5.00 parameter GiB per rank. Doubling the first quantity gives 10.00; doubling the second gives 2.50. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
-        "show": [],
+        "title": "Watch the links",
+        "subtitle": "Bandwidth decides.",
+        "focus": [
+          "g1",
+          "g2"
+        ],
+        "text": "The paper measured the fabric during that run: an effective bisection bandwidth of 892 GB/s for pipeline traffic and 13 TB/s for data-parallel traffic, and warns that slower interconnects or more communication-heavy partitionings would hurt scaling.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "g1": "892 GB/s pipeline"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "Data parallel",
+            "13 TB/s"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
+          "title": "effective bisection bandwidth, 1T run",
+          "text": "pipeline-parallel traffic    892 GB/s\ndata-parallel traffic       13 TB/s"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "g1",
+              "g2"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "a",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "pipeline traffic",
+            "kind": "internal",
+            "info": "892 GB/s effective."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model scope",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "This experiment isolates the relationship described in the worked example. Values are illustrative and require workload measurements before operational use. With Parameters GiB = 40, Tensor ranks = 8, the parameter GiB per rank reading is 5. The settings for this example are x=40.0, y=8.0.",
-        "show": [],
+        "title": "The microbatch knob",
+        "subtitle": "Tune it per model.",
+        "text": "The same paper finds the best microbatch size depends on the model and can change throughput by 15%. A larger microbatch does more work per kernel; more microbatches shrink the bubble. Try several on the real cluster rather than trusting a formula.",
         "callouts": {
-          "result": "parameter GiB per rank: 5.00"
+          "batch": "microbatch size"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "parameter GiB per rank"
-          ],
-          [
-            "Expected after setup",
-            "5.00"
+            "Throughput effect",
+            "up to 15%"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "x = 40.0\ny = 8.0\nparameter GiB per rank = 5.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "batch",
+              "g0"
             ],
-            "label": "work submitted",
+            "label": "microbatch",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "b",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Size is a tuning knob."
           }
         ]
       }

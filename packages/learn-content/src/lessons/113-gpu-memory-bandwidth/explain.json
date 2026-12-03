@@ -2,14 +2,14 @@
   {
     "idea": "overview",
     "kind": "storyboard",
-    "title": "Where GPU transfer time comes from",
+    "title": "Where a kernel's time goes",
     "setup": {
       "surface": "board",
       "parts": [
         {
           "id": "memory",
-          "label": "Device memory",
-          "detail": "The worked example starts with 40 GiB of tensor data in device memory.",
+          "label": "HBM: weights and inputs",
+          "detail": "The GPU's main memory: 80 GB on an H100 SXM, read at up to 3.35 TB/s. The layer's 1,024 x 4,096 weight matrix takes 8 MiB in fp16.",
           "at": [
             215,
             180
@@ -22,8 +22,8 @@
         },
         {
           "id": "gpu",
-          "label": "Compute units",
-          "detail": "The GPU needs operands before arithmetic. The lesson isolates transfer time and makes no assumption about compute duration.",
+          "label": "Tensor cores",
+          "detail": "The streaming multiprocessors' tensor cores do about 989 trillion fp16 operations a second on dense matrices, but only on data that has arrived from memory.",
           "at": [
             449,
             210
@@ -36,8 +36,8 @@
         },
         {
           "id": "output",
-          "label": "Output buffer",
-          "detail": "Results can be written to a buffer in device memory. The illustrated input transfer does not include this write.",
+          "label": "Output in HBM",
+          "detail": "The layer writes one row of 4,096 results per token back to HBM, where the next kernel reads it.",
           "at": [
             670,
             260
@@ -60,25 +60,31 @@
         ]
       ],
       "comparison": {
-        "action": "Double the bandwidth",
+        "action": "Batch 512 tokens",
         "step": 3,
         "beats": {
           "3": {
             "result": {
-              "label": "Ideal transfer time",
-              "value": "2.5 s"
+              "label": "Kernel time",
+              "value": "4.34 µs"
             },
             "states": {
               "gpu": {
-                "text": "16 GiB/s",
+                "text": "512 tokens: math limited",
                 "tone": "ok"
               }
             }
           },
           "4": {
             "result": {
-              "label": "Ideal transfer time",
-              "value": "2.5 s"
+              "label": "Kernel time",
+              "value": "4.34 µs"
+            },
+            "states": {
+              "gpu": {
+                "text": "busy 100%",
+                "tone": "ok"
+              }
             }
           }
         }
@@ -86,352 +92,588 @@
     },
     "steps": [
       {
-        "title": "Tensor data starts in memory",
-        "say": "Follow a 40 GiB input from device memory to the GPU’s compute units.",
+        "title": "The weights start in memory",
+        "say": "A linear layer from 1,024 inputs to 4,096 outputs keeps its 8 MiB of fp16 weights in HBM. One token's input is 2 KiB.",
         "focus": [
           "memory"
         ],
         "states": {
           "memory": {
-            "text": "40 GiB to move"
+            "text": "8 MiB of weights"
           }
         }
       },
       {
-        "title": "Memory bandwidth sets the transfer rate",
-        "say": "The memory bus moves tensors to the compute units. This example assumes a sustained rate of 8 GiB per second.",
+        "title": "Every weight is read once",
+        "say": "To compute the output for one token, the tensor cores need every weight: 8.4 MB cross from HBM at up to 3.35 TB/s, for 8.4 million operations.",
         "moves": [
           {
             "from": "memory",
             "to": "gpu",
-            "label": "Read tensors over the memory bus"
+            "label": "Read 8.4 MB of weights and input"
           }
         ],
         "states": {
           "memory": {
-            "text": "40 GiB"
+            "text": "3.35 TB/s"
           },
           "gpu": {
-            "text": "8 GiB/s",
-            "tone": "ok"
+            "text": "1 token"
           }
         }
       },
       {
-        "title": "The input data reaches the compute units",
-        "say": "Divide 40 GiB by the sustained transfer rate. Try doubling bandwidth with the same input. Real kernels can overlap transfer and computation.",
+        "title": "The reading sets the time",
+        "say": "Reading takes 2.51 µs; the arithmetic would take 0.0085 µs. The kernel is memory limited, and the tensor cores are busy 0.3% of the time. Try a batch of 512 tokens, which shares the same read of the weights.",
         "focus": [
           "gpu"
         ],
         "result": {
-          "label": "Ideal transfer time",
-          "value": "5 s"
+          "label": "Kernel time",
+          "value": "2.51 µs"
         },
         "states": {
           "gpu": {
-            "text": "8 GiB/s",
-            "tone": "ok"
+            "text": "busy 0.3%",
+            "tone": "bad"
           }
         }
       },
       {
-        "title": "The GPU writes results to an output buffer",
-        "say": "The compute units can store their results separately. The measured time here covers only the original movement of 40 GiB.",
+        "title": "The output goes back to memory",
+        "say": "The results, 8 KiB for one token, are written back to HBM. Whichever was longer, moving bytes or doing arithmetic, set the kernel's time.",
         "moves": [
           {
             "from": "gpu",
             "to": "output",
-            "label": "Store results",
+            "label": "Write the output rows",
             "tone": "ok"
           }
         ],
         "states": {
           "output": {
-            "text": "Results stored",
+            "text": "Output stored",
             "tone": "ok"
           }
         },
         "result": {
-          "label": "Ideal transfer time",
-          "value": "5 s"
+          "label": "Kernel time",
+          "value": "2.51 µs"
         }
       }
     ]
   },
   {
-    "kind": "sequence",
-    "title": "Worked example",
+    "kind": "grid",
+    "idea": "bytes-and-operations",
+    "title": "Arithmetic intensity of three operations",
     "setup": {
-      "actors": [
+      "cols": [
+        "operations",
+        "bytes",
+        "FLOP/B"
+      ],
+      "rows": [
+        "linear, B=1",
+        "linear, B=512",
+        "ReLU"
+      ],
+      "rowHeading": "operation"
+    },
+    "steps": [
+      {
+        "say": "A linear layer from 1,024 inputs to 4,096 outputs, one token: 2 x 1,024 x 4,096 = 8.4 million operations.",
+        "cells": [
+          [
+            "8.4 M",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "a multiply and an add per weight"
+      },
+      {
+        "say": "It reads the 1,024 x 4,096 weight matrix, 8 MiB in fp16, plus 2 KiB of input and 8 KiB of output: about 1 operation per byte.",
+        "cells": [
+          [
+            "8.4 M",
+            "8.4 MB",
+            {
+              "t": "1",
+              "tone": "bad"
+            }
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "NVIDIA's Table 1: 1 FLOPS/B"
+      },
+      {
+        "say": "With 512 tokens the same weights are read once and used 512 times: 4.3 billion operations over 13.6 MB, 315 per byte.",
+        "cells": [
+          [
+            "8.4 M",
+            "8.4 MB",
+            "1"
+          ],
+          [
+            "4.3 G",
+            "13.6 MB",
+            {
+              "t": "315",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "NVIDIA's Table 1: 315 FLOPS/B"
+      },
+      {
+        "say": "A ReLU reads each 2-byte value, compares it with 0, and writes 2 bytes: 1 operation for 4 bytes, whatever the batch.",
+        "cells": [
+          [
+            "8.4 M",
+            "8.4 MB",
+            "1"
+          ],
+          [
+            "4.3 G",
+            "13.6 MB",
+            "315"
+          ],
+          [
+            "1 per value",
+            "4 per value",
+            {
+              "t": "0.25",
+              "tone": "bad"
+            }
+          ]
+        ],
+        "note": "element-wise operations stay memory limited"
+      }
+    ]
+  },
+  {
+    "kind": "bars",
+    "idea": "the-ops-byte-ratio",
+    "title": "Operations per byte of bandwidth",
+    "setup": {
+      "bars": [
         {
-          "id": "s0",
-          "label": "Device memory"
+          "id": "v",
+          "label": "V100",
+          "max": 300,
+          "unit": ""
         },
         {
-          "id": "s1",
-          "label": "Memory bus"
+          "id": "a",
+          "label": "A100 80GB",
+          "max": 300,
+          "unit": ""
         },
         {
-          "id": "s2",
-          "label": "Compute units"
-        },
-        {
-          "id": "s3",
-          "label": "Output buffer"
+          "id": "h",
+          "label": "H100 SXM",
+          "max": 300,
+          "unit": ""
         }
       ]
     },
     "steps": [
       {
-        "say": "Forty GiB transferred at eight GiB per second takes five seconds, or 5000 milliseconds, under an ideal sustained bandwidth assumption."
+        "say": "V100: 125 fp16 tensor TFLOPS and about 900 GB/s. It can do 139 operations in the time it moves one byte.",
+        "values": {
+          "v": 139
+        }
       },
       {
-        "say": "Device memory → Memory bus. Read tensors.",
-        "msgs": [
-          {
-            "from": "s0",
-            "to": "s1",
-            "label": "Read tensors",
-            "tone": "now"
-          }
-        ]
+        "say": "A100 80GB: 312 TFLOPS and 2,039 GB/s, a ratio of 153. Bandwidth grew almost as fast as arithmetic.",
+        "values": {
+          "v": 139,
+          "a": 153
+        }
       },
       {
-        "say": "Memory bus → Compute units. Feed arithmetic.",
-        "msgs": [
-          {
-            "from": "s1",
-            "to": "s2",
-            "label": "Feed arithmetic",
-            "tone": "now"
-          }
-        ]
+        "say": "H100 SXM: 989 dense TFLOPS (1,979 with sparsity) and 3.35 TB/s, a ratio of 295. Arithmetic grew faster than memory.",
+        "values": {
+          "v": 139,
+          "a": 153,
+          "h": 295
+        },
+        "tones": {
+          "h": "slow"
+        }
       },
       {
-        "say": "Compute units → Output buffer. Store results.",
-        "msgs": [
-          {
-            "from": "s2",
-            "to": "s3",
-            "label": "Store results",
-            "tone": "ok"
-          }
-        ]
+        "say": "A kernel whose arithmetic intensity is below the ratio is memory limited. The higher the ratio, the more operations each byte must feed.",
+        "values": {
+          "v": 139,
+          "a": 153,
+          "h": 295
+        },
+        "note": "intensity < ratio: memory limited"
       }
-    ],
-    "idea": "worked-example"
+    ]
   },
   {
     "kind": "grid",
-    "title": "Operational tradeoffs",
+    "idea": "batch-size",
+    "title": "The same layer on an H100, by batch",
     "setup": {
       "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
+        "FLOP/B",
+        "time µs",
+        "limited by"
       ],
       "rows": [
-        "Transfer GiB",
-        "Bandwidth GiB per second",
-        "transfer ms"
+        "1",
+        "8",
+        "64",
+        "256",
+        "512"
       ],
-      "layout": "comparison"
+      "rowHeading": "tokens"
     },
     "steps": [
       {
-        "say": "Real kernels can overlap work and transfers.",
+        "say": "One token: 1 operation per byte, 2.51 µs, all of it reading weights.",
         "cells": [
           [
-            "40",
-            "80",
-            "40"
+            "1",
+            "2.51",
+            "memory"
           ],
           [
-            "8",
-            "8",
-            "16"
+            "",
+            "",
+            ""
           ],
           [
-            "5000",
-            "10000",
-            "2500"
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
           ]
         ],
-        "note": "Read across the columns to compare transfer ms."
+        "note": "tensor cores busy 0.3%"
       },
       {
-        "say": "Cache reuse and arithmetic intensity determine whether bandwidth limits runtime."
-      },
-      {
-        "say": "Keep the same example in view and check the assumptions for this idea."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
-      }
-    ],
-    "idea": "operational-tradeoffs"
-  },
-  {
-    "kind": "grid",
-    "title": "Compare transfer ms",
-    "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Transfer GiB",
-        "Bandwidth GiB per second",
-        "transfer ms"
-      ],
-      "layout": "comparison"
-    },
-    "steps": [
-      {
-        "say": "Baseline reads 5000 for transfer ms. Settings are Transfer GiB = 40, Bandwidth GiB per second = 8.",
+        "say": "8 and 64 tokens share the same 8 MiB read. The time barely moves.",
         "cells": [
           [
-            "40",
+            "1",
+            "2.51",
+            "memory"
+          ],
+          [
+            "7.9",
+            "2.53",
+            "memory"
+          ],
+          [
+            "59",
+            "2.70",
+            "memory"
+          ],
+          [
+            "",
             "",
             ""
           ],
           [
-            "8",
+            "",
             "",
             ""
+          ]
+        ],
+        "note": "64 times the work, 8% more time"
+      },
+      {
+        "say": "256 tokens: 195 operations per byte, still below the H100's 295. Memory limited, tensor cores busy 66%.",
+        "cells": [
+          [
+            "1",
+            "2.51",
+            "memory"
+          ],
+          [
+            "7.9",
+            "2.53",
+            "memory"
+          ],
+          [
+            "59",
+            "2.70",
+            "memory"
+          ],
+          [
+            "195",
+            "3.29",
+            "memory"
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ],
+        "note": "an A100 would be math limited here"
+      },
+      {
+        "say": "512 tokens: 315 per byte. The arithmetic, 4.34 µs, now outlasts the reading, 4.07 µs, and the GPU runs at its peak.",
+        "cells": [
+          [
+            "1",
+            "2.51",
+            "memory"
+          ],
+          [
+            "7.9",
+            "2.53",
+            "memory"
+          ],
+          [
+            "59",
+            "2.70",
+            "memory"
+          ],
+          [
+            "195",
+            "3.29",
+            "memory"
           ],
           [
             {
-              "t": "5000",
+              "t": "315",
               "tone": "ok"
             },
-            "",
-            ""
-          ]
-        ],
-        "note": "transfer ms · 5000"
-      },
-      {
-        "say": "Setup 1 reads 10000 for transfer ms. Settings are Transfer GiB = 80, Bandwidth GiB per second = 8.",
-        "cells": [
-          [
-            "40",
-            "80",
-            ""
-          ],
-          [
-            "8",
-            "8",
-            ""
-          ],
-          [
-            "5000",
+            "4.34",
             {
-              "t": "10000",
-              "tone": "ok"
-            },
-            ""
-          ]
-        ],
-        "note": "transfer ms · 10000"
-      },
-      {
-        "say": "Setup 2 reads 2500 for transfer ms. Settings are Transfer GiB = 40, Bandwidth GiB per second = 16.",
-        "cells": [
-          [
-            "40",
-            "80",
-            "40"
-          ],
-          [
-            "8",
-            "8",
-            "16"
-          ],
-          [
-            "5000",
-            "10000",
-            {
-              "t": "2500",
+              "t": "math",
               "tone": "ok"
             }
           ]
         ],
-        "note": "transfer ms · 2500"
-      },
-      {
-        "say": "Compare transfer ms using the same example. Baseline 5000 · Setup 1 10000 · Setup 2 2500.",
-        "cells": [
-          [
-            "40",
-            "80",
-            "40"
-          ],
-          [
-            "8",
-            "8",
-            "16"
-          ],
-          [
-            "5000",
-            "10000",
-            "2500"
-          ]
-        ],
-        "note": "Read across the columns to compare transfer ms."
+        "note": "989.5 TFLOPS achieved"
       }
-    ],
-    "idea": "calculation"
+    ]
   },
   {
-    "kind": "grid",
-    "title": "Model scope",
+    "kind": "bars",
+    "idea": "fewer-bytes-per-weight",
+    "title": "Weights in 16 or 8 bits, on an H100",
     "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Transfer GiB",
-        "Bandwidth GiB per second",
-        "transfer ms"
-      ],
-      "layout": "comparison"
+      "bars": [
+        {
+          "id": "a",
+          "label": "1 token, fp16",
+          "max": 5,
+          "unit": "µs"
+        },
+        {
+          "id": "b",
+          "label": "1 token, int8",
+          "max": 5,
+          "unit": "µs"
+        },
+        {
+          "id": "c",
+          "label": "512 tokens, fp16",
+          "max": 5,
+          "unit": "µs"
+        },
+        {
+          "id": "d",
+          "label": "512 tokens, int8",
+          "max": 5,
+          "unit": "µs"
+        }
+      ]
     },
     "steps": [
       {
-        "say": "This experiment isolates the relationship described in the worked example.",
+        "say": "One token, fp16 weights: 2.51 µs, almost all spent reading 8 MiB of weights.",
+        "values": {
+          "a": 2.51
+        },
+        "tones": {
+          "a": "slow"
+        }
+      },
+      {
+        "say": "The same layer with 8-bit weights reads 4 MiB: 1.26 µs. Half the bytes, half the time.",
+        "values": {
+          "a": 2.51,
+          "b": 1.26
+        },
+        "tones": {
+          "b": "ok"
+        }
+      },
+      {
+        "say": "512 tokens in fp16: 4.34 µs, math limited.",
+        "values": {
+          "a": 2.51,
+          "b": 1.26,
+          "c": 4.34
+        }
+      },
+      {
+        "say": "512 tokens with 8-bit weights: still 4.34 µs. The reading got shorter, but the arithmetic was already the longer part.",
+        "values": {
+          "a": 2.51,
+          "b": 1.26,
+          "c": 4.34,
+          "d": 4.34
+        },
+        "note": "smaller weights help memory-limited kernels"
+      }
+    ]
+  },
+  {
+    "kind": "grid",
+    "idea": "effective-bandwidth",
+    "title": "Theoretical and effective bandwidth",
+    "setup": {
+      "cols": [
+        "GB/s",
+        "source"
+      ],
+      "rows": [
+        "V100 theory",
+        "V100 copy",
+        "stride 2",
+        "H100, B=1"
+      ],
+      "rowHeading": "case"
+    },
+    "steps": [
+      {
+        "say": "The CUDA guide computes the V100's theoretical bandwidth from its memory clock and bus: 0.877 GHz x 4,096 bits / 8 x 2 for double data rate = 898 GB/s.",
         "cells": [
           [
-            "40",
-            "80",
-            "40"
+            "898",
+            "clock x bus"
           ],
           [
-            "8",
-            "8",
-            "16"
+            "",
+            ""
           ],
           [
-            "5000",
-            "10000",
-            "2500"
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
           ]
         ],
-        "note": "Read across the columns to compare transfer ms."
+        "note": "theoretical: from the hardware"
       },
       {
-        "say": "Values are illustrative and require workload measurements before operational use."
+        "say": "Effective bandwidth is measured: (bytes read + bytes written) / time. An aligned copy kernel on the V100 reached about 790 GB/s.",
+        "cells": [
+          [
+            "898",
+            "clock x bus"
+          ],
+          [
+            "790",
+            "measured"
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ],
+        "note": "effective: from a timed kernel"
       },
       {
-        "say": "Keep the same example in view and check the assumptions for this idea."
+        "say": "Memory moves in 32-byte transactions. Reading every other 4-byte value uses half of each: 50% load efficiency, and half the effective bandwidth.",
+        "cells": [
+          [
+            "898",
+            "clock x bus"
+          ],
+          [
+            "790",
+            "measured"
+          ],
+          [
+            {
+              "t": "half",
+              "tone": "bad"
+            },
+            "CUDA guide"
+          ],
+          [
+            "",
+            ""
+          ]
+        ],
+        "note": "non-unit strides waste transactions"
       },
       {
-        "say": "Use the worked example to compare the inputs and measured result."
+        "say": "In this lesson's model the batch-1 layer gets 3,350 GB/s with contiguous access and 1,675 GB/s with a stride of 2, taking 5.01 µs instead of 2.51.",
+        "cells": [
+          [
+            "898",
+            "clock x bus"
+          ],
+          [
+            "790",
+            "measured"
+          ],
+          [
+            "half",
+            "CUDA guide"
+          ],
+          [
+            {
+              "t": "1,675",
+              "tone": "bad"
+            },
+            "stride 2"
+          ]
+        ],
+        "note": "compare effective with theoretical"
       }
-    ],
-    "idea": "model-scope"
+    ]
   }
 ]
