@@ -10,6 +10,9 @@ import { parallelConfig, parallelCycle, parallelStats } from './parallelism'
 import { netConfig, netCycle, netStats } from './clusternet'
 import { ckptConfig, ckptCycle, ckptStats } from './checkpoint'
 import { powerConfig, powerCycle, powerStats } from './aipower'
+import { rackConfig, rackCycle, rackStats } from './torrack'
+import { hvConfig, hvCycle, hvStats } from './hypervisor'
+import { placeConfig, placeCycle, placeStats } from './placement'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -396,6 +399,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'gpu-cluster-networks': { cycle: netCycle, stats: netStats, config: netConfig },
   'training-checkpoints': { cycle: ckptCycle, stats: ckptStats, config: ckptConfig },
   'ai-power-cooling': { cycle: powerCycle, stats: powerStats, config: powerConfig },
+  'racks-top-of-rack': { cycle: rackCycle, stats: rackStats, config: rackConfig },
+  'hypervisors': { cycle: hvCycle, stats: hvStats, config: hvConfig },
+  'vm-placement': { cycle: placeCycle, stats: placeStats, config: placeConfig },
 }
 
 const rebuiltScenario = cycledScenario

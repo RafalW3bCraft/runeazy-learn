@@ -3,6 +3,9 @@ const KEEP = new Set(['API', 'DNS', 'CDN', 'US', 'EU', 'DB', 'LB', 'TTL', 'IP', 
 /** Names that are not written like ordinary words. */
 const NAMES: Record<string, string> = {
   GPUS: 'GPUs',
+  VMS: 'VMs',
+  GIB: 'GiB',
+  'I/O': 'I/O',
   NICS: 'NICs',
   NVLINK: 'NVLink',
   NVSWITCH: 'NVSwitch',
