@@ -94,6 +94,7 @@ import { natScenario } from './scenarios/nat'
 import { tlsScenario } from './scenarios/tls'
 import { mtuScenario } from './scenarios/mtu'
 import { debugScenario } from './scenarios/netdebug'
+import { amdahlScenario } from './scenarios/amdahl'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -305,7 +306,7 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   'testing-distributed-systems': computingScenario('testing-distributed-systems'),
   'threads-processes': computingScenario('threads-processes'),
   'locks-races': computingScenario('locks-races'),
-  'amdahls-law': computingScenario('amdahls-law'),
+  'amdahls-law': amdahlScenario,
   'simd-gpus': computingScenario('simd-gpus'),
   'ai-gpus': computingScenario('ai-gpus'),
   'cluster-scheduling': computingScenario('cluster-scheduling'),

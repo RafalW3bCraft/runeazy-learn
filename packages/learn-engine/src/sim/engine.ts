@@ -24,6 +24,11 @@ export interface EngineInput {
   failed: string[]
   /** The mission being played, if any. Only its check is evaluated. */
   mission?: { id: string; hold: number } | null
+  /**
+   * Draw packets without motion (the reader asked for reduced motion): each packet is shown at the part it is
+   * heading for instead of sliding along the link. Timing, stats and logs are unchanged.
+   */
+  still?: boolean
 }
 
 /** Everything needed to draw the packets for one frame. Plain typed arrays, cheap to post from a worker. */
@@ -289,9 +294,10 @@ export class SimEngine {
       } else {
         const a = p.path[p.seg]
         const b = p.path[p.seg + 1]
-        x = a[0] + (b[0] - a[0]) * p.t
+        const t = this.input.still ? 1 : p.t
+        x = a[0] + (b[0] - a[0]) * t
         y = PACKET_Y
-        z = a[2] + (b[2] - a[2]) * p.t
+        z = a[2] + (b[2] - a[2]) * t
       }
       positions.set([x, y, z], i * 3)
       colors.set(p.dying > 0 ? RED : p.rgb, i * 3)

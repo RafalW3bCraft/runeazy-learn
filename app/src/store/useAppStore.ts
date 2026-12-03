@@ -1305,15 +1305,19 @@ export const crowdFor = (node: SceneNode) => (s: AppState) =>
 export const hotParts = (s: AppState) =>
   !showsNumbers(s) ? '' : [...new Set(s.stats.filter((stat) => stat.node && stat.tone === 'bad').map((stat) => stat.node))].join(',')
 
+const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+
 export function engineInput(): EngineInput {
   const s = useAppStore.getState()
-  const key = [s.params, s.failedNodes, s.activeMission, s.lessonId]
+  const still = reducedMotion()
+  const key = [s.params, s.failedNodes, s.activeMission, s.lessonId, still]
   if (lastInput && lastInput.key.every((k, i) => k === key[i])) return lastInput.input
   const hold = getLesson(s.lessonId)?.missions.find((m) => m.id === s.activeMission)?.hold ?? DEFAULT_HOLD
   const input: EngineInput = {
     params: s.params,
     failed: s.failedNodes,
     mission: s.activeMission ? { id: s.activeMission, hold } : null,
+    ...(still ? { still } : {}),
   }
   lastInput = { key, input }
   return input

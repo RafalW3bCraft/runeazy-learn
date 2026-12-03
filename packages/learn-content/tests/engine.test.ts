@@ -23,6 +23,30 @@ describe('SimEngine', () => {
     expect(ui.time).toBeCloseTo(5, 1)
   })
 
+  it('draws packets at the part they are heading for, without motion, when asked for reduced motion', () => {
+    const scene = lesson('load-balancer')
+    const parts = scene.nodes.map((n) => `${n.pos[0]},${n.pos[2]}`)
+    const engine = new SimEngine(scene, 7)
+    const input: EngineInput = { params: defaults(scene), failed: [], still: true }
+    run(engine, 5, input)
+    const frame = engine.frame()
+    let moving = 0
+    for (let i = 0; i < frame.count; i++) {
+      if (frame.scales[i] === 0) continue
+      const at = `${frame.positions[i * 3]},${frame.positions[i * 3 + 2]}`
+      if (!parts.includes(at)) moving++
+    }
+    expect(frame.count).toBeGreaterThan(0)
+    expect(moving).toBe(0)
+    // The same run without the flag has packets between parts.
+    const free = new SimEngine(scene, 7)
+    run(free, 5, { ...input, still: false })
+    const f2 = free.frame()
+    let between = 0
+    for (let i = 0; i < f2.count; i++) if (!parts.includes(`${f2.positions[i * 3]},${f2.positions[i * 3 + 2]}`)) between++
+    expect(between).toBeGreaterThan(0)
+  })
+
   it('is deterministic for a given seed once a scenario uses ctx.rand()', () => {
     const snapshot = (seed: number) => {
       const engine = new SimEngine(lesson('load-balancer'), seed)
