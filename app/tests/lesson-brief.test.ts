@@ -50,9 +50,9 @@ describe('Guided activity context and outcomes', () => {
   })
 
   it('labels an illustrative model based on a reference without implying a production deployment', () => {
-    const lesson = getLesson('embedding-pipelines')!
+    const lesson = getLesson('pg-cloud-multi-tenancy')!
     const policy = lessonBrief(lesson, 'real')
-    expect(policy.title).toBe('The documented idea behind Embedding pipelines')
+    expect(policy.title).toBe('The documented idea behind Multi-tenancy')
     expect(policy.outcome).toContain('assumption')
   })
 })

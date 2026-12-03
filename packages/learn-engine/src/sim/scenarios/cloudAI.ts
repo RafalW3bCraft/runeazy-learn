@@ -31,6 +31,9 @@ import { sampConfig, sampCycle, sampStats } from './sampling'
 import { cotConfig, cotCycle, cotStats } from './cot'
 import { loraConfig, loraCycle, loraStats } from './lora'
 import { ragConfig, ragCycle, ragStats } from './ragswap'
+import { reactConfig, reactCycle, reactStats } from './react'
+import { mmluConfig, mmluCycle, mmluStats } from './mmlu'
+import { pipeConfig, pipeCycle, pipeStats } from './sbertpipe'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -438,6 +441,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'prompting': { cycle: cotCycle, stats: cotStats, config: cotConfig },
   'fine-tuning': { cycle: loraCycle, stats: loraStats, config: loraConfig },
   'retrieval-augmented-generation': { cycle: ragCycle, stats: ragStats, config: ragConfig },
+  'agents-tool-use': { cycle: reactCycle, stats: reactStats, config: reactConfig },
+  'evaluating-ai': { cycle: mmluCycle, stats: mmluStats, config: mmluConfig },
+  'embedding-pipelines': { cycle: pipeCycle, stats: pipeStats, config: pipeConfig },
 }
 
 const rebuiltScenario = cycledScenario
