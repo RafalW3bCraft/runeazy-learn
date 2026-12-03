@@ -22,6 +22,9 @@ import { secConfig, secCycle, secStats } from './sharedsec'
 import { dbConfig, dbCycle, dbStats } from './rdsha'
 import { costConfig, costCycle, costStats } from './pricing'
 import { lockConfig, lockCycle, lockStats } from './lockin'
+import { spamConfig, spamCycle, spamStats } from './spamml'
+import { nnConfig, nnCycle, nnStats } from './tinynn'
+import { tiConfig, tiCycle, tiStats } from './traininf'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -420,6 +423,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'managed-databases': { cycle: dbCycle, stats: dbStats, config: dbConfig },
   'cloud-cost': { cycle: costCycle, stats: costStats, config: costConfig },
   'multi-cloud-lock-in': { cycle: lockCycle, stats: lockStats, config: lockConfig },
+  'machine-learning': { cycle: spamCycle, stats: spamStats, config: spamConfig },
+  'neural-networks': { cycle: nnCycle, stats: nnStats, config: nnConfig },
+  'training-inference': { cycle: tiCycle, stats: tiStats, config: tiConfig },
 }
 
 const rebuiltScenario = cycledScenario
