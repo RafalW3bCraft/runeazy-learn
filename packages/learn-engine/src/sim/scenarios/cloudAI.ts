@@ -25,6 +25,9 @@ import { lockConfig, lockCycle, lockStats } from './lockin'
 import { spamConfig, spamCycle, spamStats } from './spamml'
 import { nnConfig, nnCycle, nnStats } from './tinynn'
 import { tiConfig, tiCycle, tiStats } from './traininf'
+import { tokConfig, tokCycle, tokStats } from './tokenize'
+import { embConfig, embCycle, embStats } from './embed'
+import { sampConfig, sampCycle, sampStats } from './sampling'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -426,6 +429,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'machine-learning': { cycle: spamCycle, stats: spamStats, config: spamConfig },
   'neural-networks': { cycle: nnCycle, stats: nnStats, config: nnConfig },
   'training-inference': { cycle: tiCycle, stats: tiStats, config: tiConfig },
+  'tokens': { cycle: tokCycle, stats: tokStats, config: tokConfig },
+  'embeddings': { cycle: embCycle, stats: embStats, config: embConfig },
+  'large-language-models': { cycle: sampCycle, stats: sampStats, config: sampConfig },
 }
 
 const rebuiltScenario = cycledScenario
