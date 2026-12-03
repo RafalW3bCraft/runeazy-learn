@@ -19,6 +19,9 @@ import { ctlConfig, ctlCycle, ctlStats } from './ctlplane'
 import { elasticConfig, elasticCycle, elasticStats } from './elastic'
 import { stackConfig, stackCycle, stackStats } from './stackmodel'
 import { secConfig, secCycle, secStats } from './sharedsec'
+import { dbConfig, dbCycle, dbStats } from './rdsha'
+import { costConfig, costCycle, costStats } from './pricing'
+import { lockConfig, lockCycle, lockStats } from './lockin'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -414,6 +417,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'what-a-cloud-is': { cycle: elasticCycle, stats: elasticStats, config: elasticConfig },
   'iaas-paas-saas': { cycle: stackCycle, stats: stackStats, config: stackConfig },
   'shared-responsibility': { cycle: secCycle, stats: secStats, config: secConfig },
+  'managed-databases': { cycle: dbCycle, stats: dbStats, config: dbConfig },
+  'cloud-cost': { cycle: costCycle, stats: costStats, config: costConfig },
+  'multi-cloud-lock-in': { cycle: lockCycle, stats: lockStats, config: lockConfig },
 }
 
 const rebuiltScenario = cycledScenario
