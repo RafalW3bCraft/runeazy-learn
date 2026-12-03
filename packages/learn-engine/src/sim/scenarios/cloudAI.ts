@@ -13,6 +13,9 @@ import { powerConfig, powerCycle, powerStats } from './aipower'
 import { rackConfig, rackCycle, rackStats } from './torrack'
 import { hvConfig, hvCycle, hvStats } from './hypervisor'
 import { placeConfig, placeCycle, placeStats } from './placement'
+import { sdnConfig, sdnCycle, sdnStats } from './sdn'
+import { blockConfig, blockCycle, blockStats } from './blockvol'
+import { ctlConfig, ctlCycle, ctlStats } from './ctlplane'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -402,6 +405,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'racks-top-of-rack': { cycle: rackCycle, stats: rackStats, config: rackConfig },
   'hypervisors': { cycle: hvCycle, stats: hvStats, config: hvConfig },
   'vm-placement': { cycle: placeCycle, stats: placeStats, config: placeConfig },
+  'software-defined-networking': { cycle: sdnCycle, stats: sdnStats, config: sdnConfig },
+  'network-block-storage': { cycle: blockCycle, stats: blockStats, config: blockConfig },
+  'control-data-plane': { cycle: ctlCycle, stats: ctlStats, config: ctlConfig },
 }
 
 const rebuiltScenario = cycledScenario
