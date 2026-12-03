@@ -16,6 +16,9 @@ import { placeConfig, placeCycle, placeStats } from './placement'
 import { sdnConfig, sdnCycle, sdnStats } from './sdn'
 import { blockConfig, blockCycle, blockStats } from './blockvol'
 import { ctlConfig, ctlCycle, ctlStats } from './ctlplane'
+import { elasticConfig, elasticCycle, elasticStats } from './elastic'
+import { stackConfig, stackCycle, stackStats } from './stackmodel'
+import { secConfig, secCycle, secStats } from './sharedsec'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -408,6 +411,9 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'software-defined-networking': { cycle: sdnCycle, stats: sdnStats, config: sdnConfig },
   'network-block-storage': { cycle: blockCycle, stats: blockStats, config: blockConfig },
   'control-data-plane': { cycle: ctlCycle, stats: ctlStats, config: ctlConfig },
+  'what-a-cloud-is': { cycle: elasticCycle, stats: elasticStats, config: elasticConfig },
+  'iaas-paas-saas': { cycle: stackCycle, stats: stackStats, config: stackConfig },
+  'shared-responsibility': { cycle: secCycle, stats: secStats, config: secConfig },
 }
 
 const rebuiltScenario = cycledScenario
