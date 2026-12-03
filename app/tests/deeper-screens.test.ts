@@ -27,7 +27,7 @@ describe('deeper: the real system margin (15)', () => {
     }
   })
   it('lists more from the same company, with the topic number and both doors', () => {
-    expect(text(html)).toContain('More from Facebook 11 more systems')
+    expect(text(html)).toContain('More from Facebook 12 more systems')
     expect(html).toContain('href="/learn/topic/storage-engines/real"')
     expect(html).toContain('href="/learn/topic/storage-engines/try"')
   })

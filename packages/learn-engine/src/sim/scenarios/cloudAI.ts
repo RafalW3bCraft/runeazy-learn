@@ -34,6 +34,8 @@ import { ragConfig, ragCycle, ragStats } from './ragswap'
 import { reactConfig, reactCycle, reactStats } from './react'
 import { mmluConfig, mmluCycle, mmluStats } from './mmlu'
 import { pipeConfig, pipeCycle, pipeStats } from './sbertpipe'
+import { dcpConfig, dcpCycle, dcpStats } from './powerchain'
+import { capConfig, capCycle, capStats } from './kvcap'
 import { quantConfig, quantCycle, quantStats } from './quantise'
 import { rooflineConfig, rooflineCycle, rooflineStats } from './roofline'
 import { zoneConfig, zoneCycle, zoneStats } from './zones'
@@ -444,6 +446,8 @@ export const CLOUD_AI_REBUILT: Partial<Record<CloudAITopic, Rebuilt>> = {
   'agents-tool-use': { cycle: reactCycle, stats: reactStats, config: reactConfig },
   'evaluating-ai': { cycle: mmluCycle, stats: mmluStats, config: mmluConfig },
   'embedding-pipelines': { cycle: pipeCycle, stats: pipeStats, config: pipeConfig },
+  'inside-data-centre': { cycle: dcpCycle, stats: dcpStats, config: dcpConfig },
+  'ai-cost-capacity': { cycle: capCycle, stats: capStats, config: capConfig },
 }
 
 const rebuiltScenario = cycledScenario
