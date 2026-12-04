@@ -30,3 +30,10 @@ With 60 jobs waiting and 4 new jobs/s, two workers doing 2 jobs/s each can only 
 ## Sources
 
 - [RabbitMQ publisher confirms and consumer acknowledgements](https://www.rabbitmq.com/docs/confirms)
+
+## Sources
+
+- [LinkedIn, Introducing Northguard and Xinfra (25 June 2025)](https://www.linkedin.com/blog/engineering/infrastructure/introducing-northguard-and-xinfra): over 32 trillion records and 17 PB a day on 400,000 topics, 10,000+ machines in 150 clusters; uses from logging to database replication; reprocessing after fixes; topics moving to Northguard
+- [LinkedIn, Running Kafka At Scale (20 March 2015)](https://engineering.linkedin.com/kafka/running-kafka-scale): tracking events; TrackerProducer; a distributed commit log kept for days; Samza and Hadoop consumers; the Kafka Console Auditor
+- [Apache Kafka, Introduction](https://kafka.apache.org/intro) and [Design](https://kafka.apache.org/42/design/design/): producers never wait for consumers; order within a partition; consumers pull and catch up; a position is one offset, and consumers can rewind to re-consume
+- [RabbitMQ docs: Confirms](https://www.rabbitmq.com/docs/confirms), [Queue Length Limit](https://www.rabbitmq.com/docs/maxlength) and [Quorum Queues](https://www.rabbitmq.com/docs/quorum-queues): publisher confirms and consumer acknowledgements are independent; prefetch caps unacknowledged deliveries; unacked messages are requeued when a channel closes; drop-head by default, reject-publish answers with basic.nack; Raft-based quorum queues confirm after replication; delivery limit 20 by default from 4.0; dead-lettering at most once by default

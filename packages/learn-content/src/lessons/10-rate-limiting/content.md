@@ -24,3 +24,10 @@ GitHub's REST API gives each user a request quota per hour and reports what is l
 3. Turn the limiter back on, then raise **Allowed per client** to 10. The bot now gets 10 req/s through, which still overloads the API. A limit only works if it is set below what the server can handle.
 4. Set **Allowed per client** to 1. The normal user sends about 1.5 req/s, so now they get some 429s too. Raise **Burst allowance** to 10 and set **Bot speed** to 0 to watch **Bot tokens left** fill up to the burst size.
 5. Put **Allowed per client** back to 3, **Burst allowance** to 5 and **Bot speed** to 10. Click **RATE LIMITER** and press **Simulate failure**. Here the limiter fails open: all traffic goes straight to the API, just like turning it off. Press **Bring back online** or **Reset** to recover.
+
+## Sources
+
+- [GitHub Docs, Rate limits for the REST API](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api): 60 requests an hour per originating IP without authentication, 5,000 for an authenticated user; 403 or 429 with x-ratelimit-remaining 0; the x-ratelimit headers, reset in UTC epoch seconds; do not retry before the reset; integrations may be banned; values can vary across regions
+- [Stripe docs, Rate limits](https://docs.stripe.com/rate-limits): 429 Too Many Requests when limits are exceeded
+- [NGINX, ngx_http_limit_req_module](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html) and [its source](https://github.com/nginx/nginx/blob/master/src/http/modules/ngx_http_limit_req_module.c): the leaky bucket method; rate and burst kept in thousandths; excess = excess - rate x ms / 1000 + 1000; a red-black tree and an LRU queue; rejects with 503 unless limit_req_status is set
+- [Redis docs, INCR](https://redis.io/docs/latest/commands/incr/): rate limiter patterns with INCR and EXPIRE, the leaked-key race, and the Lua or MULTI fix
