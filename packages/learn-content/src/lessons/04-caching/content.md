@@ -25,3 +25,10 @@ A classic failure: the cache goes down or restarts empty, every read suddenly hi
 3. Turn off **Cache enabled**. Every request is orange, and **Database reads / s** rises to match **Traffic**.
 4. Turn the cache back on. Click **CACHE (REDIS)** and press **Simulate failure**. All traffic falls through to the database, and **Database reads / s** matches **Traffic**, as if there were no cache. Press **Bring back online**.
 5. Now fail the **DATABASE**. Misses flash red and **Failed reads** appears. Popular items the cache still holds come back green. A cache that has only just come back holds nothing yet, and then every read fails. Press **Reset** when you are done.
+
+## Sources
+
+- [Nishtala et al., Scaling Memcache at Facebook (NSDI 2013)](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala): billions of requests per second, trillions of items; users consume an order of magnitude more content than they create; a demand-filled look-aside cache; delete on write, because deletes are idempotent; 521 distinct items for a popular page; hundreds of memcached servers per cluster; gets over UDP bypassing mcrouter, about 20% lower latency; sets and deletes over TCP through mcrouter on the web server's machine
+- [Facebook Engineering, Introducing mcrouter (15 September 2014)](https://engineering.fb.com/2014/09/15/web/introducing-mcrouter-a-memcached-protocol-router-for-scaling-memcached-deployments/): at peak, close to 5 billion requests per second
+- [Linux Foundation, Valkey announcement (28 March 2024)](https://www.linuxfoundation.org/press/linux-foundation-launches-open-source-valkey-community) and [Redis, AGPLv3 (1 May 2025)](https://redis.io/blog/agplv3/): Valkey continues Redis 7.2.4 under BSD-3-Clause after Redis's licence change; Redis 8 adds the AGPLv3 as a licence option
+- [Redis source, expire.c and evict.c](https://github.com/redis/redis/tree/unstable/src) and [Redis key eviction](https://redis.io/docs/latest/develop/reference/eviction/): active expiry at server.hz, usually 10 hertz, up to 20 keys per loop and 25% of CPU time; approximated LRU from 5 samples with a 16-entry eviction pool

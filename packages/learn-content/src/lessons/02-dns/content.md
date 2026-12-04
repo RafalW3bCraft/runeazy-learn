@@ -14,9 +14,9 @@ Every visit to a website starts with this lookup, before the browser can send a 
 
 ## Real world
 
-There are 13 named root server identities (a.root-servers.net to m.root-servers.net), but each one is served by many machines around the world using anycast, so no single box carries the load.
+There are 13 named root server identities (a.root-servers.net to m.root-servers.net), run by 12 organisations, but each one is answered by many server instances around the world: 2,047 in all on 4 December 2026, so no single box carries the load.
 
-DNS outages hurt. In October 2016, a large DDoS attack on the DNS provider Dyn made sites like Twitter, Netflix and Reddit unreachable for many users, even though their own servers were running fine.
+DNS outages hurt. In October 2016, a large DDoS attack on the DNS provider Dyn made sites such as Twitter, Spotify and Reddit unreachable for many users, even though their own servers were running fine.
 
 ## Try it
 
@@ -25,3 +25,12 @@ DNS outages hurt. In October 2016, a large DDoS attack on the DNS provider Dyn m
 3. Turn it back on and drag **Answer valid for (TTL)** to 15s. Purple lookups become rare and **Needed a DNS lookup** drops. Drag it to 1s and they come back.
 4. Drag **Answer valid for (TTL)** back to 15s, then click the **DNS RESOLVER** and press **Simulate failure**. Pages keep loading while the browser's saved answer is still valid. Once the TTL runs out, lookups flash red, **Failed lookups** climbs and **Page loads / s** falls to 0, even though the web server is fine.
 5. Press **Bring back online**, or **Reset** to start fresh.
+
+## Sources
+
+- [root-servers.org](https://root-servers.org/): 13 root name servers operated by 12 independent organisations; 2,047 operational instances as of 2026-12-04
+- [IANA, Root Servers](https://www.iana.org/domains/root/servers): hundreds of servers in many countries, configured as 13 named authorities
+- [RFC 2308, Negative Caching of DNS Queries (March 1998)](https://www.rfc-editor.org/rfc/rfc2308): a negative answer's TTL is the minimum of the SOA MINIMUM field and the SOA's own TTL (sections 3 and 5)
+- [Krebs on Security, DDoS on Dyn Impacts Twitter, Spotify, Reddit (21 October 2016)](https://krebsonsecurity.com/2016/10/ddos-on-dyn-impacts-twitter-spotify-reddit/): outages for Dyn customers including Twitter, SoundCloud, Spotify and Reddit; Flashpoint reported a Mirai-based botnet
+- [NLnet Labs, Unbound timeout information](https://www.nlnetlabs.nl/documentation/unbound/info-timeout/) and [unbound.conf(5)](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html): 400 ms RTT band, 376 ms for an unknown server, exponential backoff, probing past 12 seconds, infra-host-ttl 900, infra-cache-max-rtt 120 seconds
+- [Chromium, net/dns/host_resolver_manager_job.cc and host_cache.cc](https://github.com/chromium/chromium/tree/main/net/dns): kMinimumTTLSeconds = kCacheEntryTTLSeconds = 60 for DNS results, 60 s for system lookups; network-change staleness and EvictOneEntry
