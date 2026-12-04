@@ -14,6 +14,21 @@ function fabricPaths(params: Params) {
   return SPINE_IDS.slice(0, count).map((id, i) => ({ id, name: `Spine ${i + 1}`, up: i >= failures }))
 }
 
+/**
+ * RFC 7938 section 8.2.1: when one of two equal-cost links fails, the remaining link carries double the load. `load` is
+ * the offered cross-leaf traffic as a percentage of the full fabric's capacity; ECMP spreads it over the surviving
+ * spines. Section 7.1: a physical link failure is often detected in milliseconds (fast fallover); relying on the BGP
+ * hold timer, whose minimum is three seconds, leaves convergence "on the order of multiple seconds".
+ */
+export function fabricLoad(params: Params) {
+  const paths = fabricPaths(params)
+  const up = paths.filter((path) => path.up).length
+  const load = Number(p(params, 'load', 40))
+  const linkUse = up ? Math.round((load * paths.length) / up) : 0
+  const detect = String(p(params, 'detect', 'link'))
+  return { up, load, linkUse, overloaded: up > 0 && linkUse > 100, detect, detectText: detect === 'hold' ? '3 s or more' : 'milliseconds' }
+}
+
 /** Reference counts of immutable block identities, including the live disk and retained snapshot. */
 export function snapshotBlocks(writes: number, deleted: boolean) {
   const snapshot = ['base-0', 'base-1', 'base-2', 'base-3']
@@ -264,6 +279,13 @@ export function cloudBuildingScenario(topic: CloudBuildTopic): Scenario<State> {
       const observation = cloudBuildingReading(topic, ctx.params)
       if (fabric) return [
         { node: 'result', label: observation.label, value: String(observation.value), num: observation.value },
+        ...(() => {
+          const f = fabricLoad(ctx.params)
+          return [
+            { node: 'client', label: 'Spine link use', value: f.up ? `${f.linkUse}%` : 'none', num: f.linkUse, tone: f.overloaded || !f.up ? 'bad' : 'good' } as Stat,
+            { node: 'client', label: 'Failure detected in', value: f.detectText, tone: f.detect === 'hold' ? 'bad' : 'good' } as Stat,
+          ]
+        })(),
         ...fabricPaths(ctx.params).map(({ id, up, name }): Stat => ({
           node: id, label: 'Route', value: up ? 'Available' : 'Withdrawn', tone: up ? 'good' : 'bad',
           failure: up ? undefined : `${name} withdrawn`,
@@ -277,7 +299,11 @@ export function cloudBuildingScenario(topic: CloudBuildTopic): Scenario<State> {
     },
     config(_state, ctx) {
       const observation = cloudBuildingReading(topic, ctx.params)
-      return [{ node: fabric ? 'client' : 'control', path: '/example/cloud-operation.txt', text: `Teaching example; no cloud resources are allocated\n${observation.trace.join('\n')}\n${observation.label}=${observation.value}` }]
+      if (fabric) {
+        const f = fabricLoad(ctx.params)
+        return [{ node: 'client', path: 'ecmp', text: `${observation.trace.join('\n')}\noffered load ${f.load}% of full fabric over ${f.up} path${f.up === 1 ? '' : 's'}: ${f.up ? `${f.linkUse}% per spine link` : 'no route'}\nfailure detection: ${f.detect === 'hold' ? 'BGP hold timer (minimum 3 s)' : 'link-down trigger (fast fallover)'}` }]
+      }
+      return [{ node: 'control', path: '/example/cloud-operation.txt', text: `Teaching example; no cloud resources are allocated\n${observation.trace.join('\n')}\n${observation.label}=${observation.value}` }]
     },
     cutEdges: fabric ? (params) => fabricPaths(params).filter(({ up }) => !up)
       .flatMap(({ id }): [string, string][] => [['client', id], [id, 'result']]) : undefined,

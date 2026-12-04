@@ -1,35 +1,30 @@
 ## Overview
 
-A leaf-spine fabric connects server-facing switches through several spine switches. Multiple paths provide capacity and resilience while routing protocols distribute reachability. Physical path availability and routing convergence are related but separate parts of recovery.
+A modern data-centre network connects every top-of-rack **leaf** switch to every **spine** switch. Traffic from one rack to another crosses exactly one spine, so there are as many equal paths between two racks as there are spines. **BGP** tells each switch which prefixes sit behind which neighbour, and **equal-cost multipath (ECMP)** spreads flows across all the paths. RFC 7938 describes running EBGP as the only routing protocol in such a fabric; Facebook built its 2014 data-centre fabric that way.
 
 ## How it works
 
-- **Mechanism:** In a simple two-tier topology each leaf connects to every spine. Two leaves and two spines yield two paths between the leaves. BGP can distribute routes and equal-cost multipath can use several eligible next hops, subject to configuration, policy and convergence behavior.
-- **Worked example:** Two leaf switches each connect to both spines, giving two independent two-hop paths between leaves. Losing one spine leaves one path. Losing both removes every modeled cross-leaf path; equal-cost routing still needs convergence and sufficient capacity in a real fabric.
-- **Operational decisions:** Validate failure domains, link budgets, oversubscription and route policy before adding switches. A surviving path may have insufficient capacity for the original traffic. The experiment counts explicit two-hop paths and omits routing timers, packet loss during convergence and flow hashing.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-leaf-A -> spine-1 -> leaf-B
-leaf-A -> spine-2 -> leaf-B
-fail spine-1: one remaining path
-fail both spines: no cross-leaf path
-```
+- **Leaf and spine:** each leaf has one uplink to each spine and no links to other leaves; each spine has one link to each leaf. In RFC 7938's terms this is a Clos topology.
+- **Equal-cost paths:** the number of ECMP paths between two top-of-rack switches equals the number of spines. Each leaf hashes every flow onto one of them, so a flow keeps its order while different flows spread out.
+- **BGP as the only protocol:** RFC 7938 uses EBGP on every link: all spines share one private AS number, and each top-of-rack switch gets its own, from the private range 64512-65534. BGP floods less than a link-state protocol and keeps no periodic refresh.
+- **Losing a spine:** its paths are withdrawn and the leaves rehash flows onto the rest. Capacity shrinks with it: RFC 7938 notes that losing one of two links doubles the utilisation of the other. A surviving path is not proof the traffic fits.
+- **Detecting failure:** a switch that sees its link go down can withdraw routes within milliseconds. A failure the link does not show, such as a hung peer, waits for the BGP hold timer, at least three seconds, so convergence takes multiple seconds; BFD can detect it in under a second.
+- **Facebook fabric:** pods of 48 racks, each top-of-rack switch with 4 x 40G uplinks to four fabric switches, and four planes of spine switches, 12 per plane at first out of a possible 48, routed with BGP4 only. The starting rack-to-rack oversubscription was 4:1.
 
 ## Try it
 
-1. Press play at the defaults. With Spine switches = 2, Failed spine switches = 0, the Available fabric paths reading is 2.
-2. Fail one spine. With Spine switches = 2, Failed spine switches = 1, the Available fabric paths reading is 1.
-3. Fail both spines in the two-spine fabric. With Spine switches = 2, Failed spine switches = 2, the Available fabric paths reading is 0.
+1. Press play at the defaults: two spines, none failed, traffic at 40% of the fabric. **Available fabric paths** reads 2 and **Spine link use** 40%.
+2. Set **Failed spine switches** to 1. **Available fabric paths** reads 1 and **Spine link use** 80%.
+3. Set **Traffic between racks** to 60% of fabric. **Spine link use** reads 120%: the surviving path cannot carry it.
+4. Set **Spine switches** to 4. **Available fabric paths** reads 3 and **Spine link use** 80%.
+5. Set **Failed spine switches** to 2. **Available fabric paths** reads 2 and **Spine link use** 120%.
+6. Set **Failure detection** to BGP hold timer. **Failure detected in** reads 3 s or more.
 
 ## Model limits
 
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+The model has two leaves and up to four spines, a single tier with no pods or planes. It spreads traffic perfectly evenly, while real ECMP hashes flows and can leave some links busier than others. Link use is offered load divided by surviving capacity; queues, drops and the traffic lost during convergence are not modelled, and nor are BGP timers beyond naming the detection method.
 
 ## Sources
 
-- [Primary reference](https://www.rfc-editor.org/rfc/rfc7938)
+- [Lapukhov, Premji and Mitchell, RFC 7938: Use of BGP for Routing in Large-Scale Data Centers (IETF, August 2016)](https://www.rfc-editor.org/rfc/rfc7938): sections 3.2 (Clos topology, Tier 1 spines, Tier 3 top-of-rack switches), 5.1 (why EBGP: less flooding than link-state IGPs, no periodic refresh), 5.2.1 (private ASNs 64512-65534; one ASN for all Tier 1 devices, a unique ASN per Tier 3 device), 6.1 (ECMP paths between Tier 3 devices equal the Tier 1 devices), 7.1 (hold timer minimum three seconds, convergence of multiple seconds; interface failure often detected in milliseconds; BFD), 8.2.1 (one link failing doubles the utilisation of the remaining link)
+- [Andreyev, Introducing data center fabric, the next-generation Facebook data center network (Facebook Engineering, 14 November 2014)](https://engineering.fb.com/2014/11/14/production-engineering/introducing-data-center-fabric-the-next-generation-facebook-data-center-network/): pods of 48 racks; four fabric switches per pod; 4 x 40G uplinks per top-of-rack switch; four spine planes, up to 48 spines each, 12 per plane at first; 4:1 rack-to-rack oversubscription at the start; BGP4 as the only routing protocol

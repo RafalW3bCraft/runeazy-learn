@@ -95,6 +95,9 @@ import { tlsScenario } from './scenarios/tls'
 import { mtuScenario } from './scenarios/mtu'
 import { debugScenario } from './scenarios/netdebug'
 import { amdahlScenario } from './scenarios/amdahl'
+import { cycledScenario } from './scenarios/cycled'
+import { ecCycle, ecStats, ecConfig } from './scenarios/ecvault'
+import { bqCycle, bqStats, bqConfig } from './scenarios/borgquota'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -102,6 +105,9 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   ...Object.fromEntries((Object.keys(CACHE_LEARNING_TOPICS) as (keyof typeof CACHE_LEARNING_TOPICS)[]).map((id) => [id, cacheLearningScenario(id)])),
   ...Object.fromEntries((Object.keys(MANAGED_CACHE_TOPICS) as (keyof typeof MANAGED_CACHE_TOPICS)[]).map((id) => [id, managedCacheScenario(id)])),
   ...Object.fromEntries((Object.keys(CLOUD_BUILD_TOPICS) as (keyof typeof CLOUD_BUILD_TOPICS)[]).map((id) => [id, cloudBuildingScenario(id)])),
+  // Rebuilt from their sources: these two override the shared cloud-building model.
+  'cloud-build-erasure-coding': cycledScenario({ cycle: ecCycle, stats: ecStats, config: ecConfig }),
+  'cloud-build-quotas-and-limits': cycledScenario({ cycle: bqCycle, stats: bqStats, config: bqConfig }),
   ...Object.fromEntries((Object.keys(POSTGRES_TOPICS) as (keyof typeof POSTGRES_TOPICS)[]).map((id) => [id, postgresScenario(id)])),
   'client-server': clientServer,
   // Overrides the story model: the crash points between PostgreSQL and Valkey need their own state.

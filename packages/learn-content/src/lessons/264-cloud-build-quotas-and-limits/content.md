@@ -1,36 +1,31 @@
 ## Overview
 
-Quotas bound customer allocations while rate limits and admission controls bound different kinds of demand. A cloud needs all of them to protect finite shared capacity. An allocation quota is not a guarantee that the requested hardware is available at this moment.
+A shared cloud must decide two things about every request: is this customer **allowed** this much, and is there **room** for it now. A **quota** answers the first, before anything is scheduled; a **limit** caps what a running workload may use; a **rate limit** caps how often an API may be called. Google's Borg makes the split explicit: quota checking is part of admission control, not scheduling. A job with insufficient quota is rejected the moment it is submitted, and quota alone does not promise a machine unless it was sold against real capacity.
 
 ## How it works
 
-- **Mechanism:** Check requested work against both tenant policy and the shared available budget. The example illustrates admission slots, with tenant A arriving first and tenant B sharing the remaining capacity. Lowering A admission cap can leave room for B, but it cannot increase the total physical budget.
-- **Worked example:** Tenant A requests eight work slots first and tenant B requests four. With eight total slots and no tighter cap, A consumes them all. A cap of four leaves four for B; a smaller shared budget can still constrain both.
-- **Operational decisions:** Track reservations atomically enough to avoid concurrent requests exceeding a quota, release them on confirmed failure and reconcile abandoned operations. Keep quota scope and units explicit. The slot experiment explains bounded admission, while persistent CPU, memory and volume allocations need their own ledgers.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-shared-admission-budget: 8 slots
-tenant-A-demand: 8 slots
-tenant-A-cap: 4 slots
-tenant-B-demand: 4 slots
-allocation-quota-and-API-rate-limit: separate policies
-```
+- **Admission, not scheduling:** Borg checks quota when a job is submitted. Jobs with insufficient quota are rejected immediately; admitted jobs then wait for the scheduler to find machines.
+- **Quota is a vector:** a Borg quota is an amount of each resource, CPU, RAM, disk and so on, at a priority, for a period of time, typically months: for example, 20 TiB of RAM at production priority until the end of July in one cell.
+- **Prod quota is real capacity:** Borg limits production-priority quota to the resources the cell actually has, so a production job that fits its quota can expect to run, apart from fragmentation and placement constraints. Allocation is tied to capacity planning, outside Borg itself.
+- **Over-sold low priority:** many users buy more quota than they need. Borg over-sells lower priorities instead: every user has unlimited quota at priority zero, but such a job may be admitted and then sit pending because the machines are full.
+- **Limits at run time:** a Borg job's resource limit is checked against quota at admission and against free machine resources at placement. At run time Borg normally kills a task that uses more RAM or disk than it asked for and throttles CPU to its request.
+- **Cloud quotas:** OpenStack Nova enforces quotas per project and per user, counting usage at the moment of each operation and optionally rechecking afterwards to catch races. AWS defines a service quota as the maximum number of resources or operations per account or Region; many can be raised on request.
 
 ## Try it
 
-1. Press play at the defaults. With Available work slots = 8, Tenant A admission cap = 8, the Tenant B admitted work reading is 0.
-2. Cap tenant A at four slots. With Available work slots = 8, Tenant A admission cap = 4, the Tenant B admitted work reading is 4.
-3. Reduce shared capacity to four with the same cap. With Available work slots = 4, Tenant A admission cap = 4, the Tenant B admitted work reading is 0.
+1. Press play at the defaults: production priority, 10 TiB requested. **Admitted** and **Running** read Yes; **Prod quota left (TiB)** reads 10.
+2. Set **RAM requested** to 30 TiB. **Admitted** reads No: the job is rejected on submission.
+3. Set **RAM requested** to 20 TiB. **Admitted** reads Yes and **Prod quota left (TiB)** reads 0.
+4. Set **Priority** to Priority zero (free) and **RAM requested** to 30 TiB. **Admitted** and **Running** read Yes.
+5. Set **Spare RAM in cell** to 5 TiB. **Admitted** reads Yes but **Running** reads No: the job is pending.
+6. Set **Priority** to Production and **RAM requested** to 20 TiB. **Running** reads Yes: production quota was sold against real capacity.
 
 ## Model limits
 
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+The model has one user, one resource and one cell with a fixed 20 TiB production quota, the example the Borg paper gives. It treats an admitted production job as always placed; real Borg can still leave it pending for fragmentation or constraints, and can preempt lower-priority work to make room. Rate limits, quota reservations and their release after failed requests are not modelled.
 
 ## Sources
 
-- [Primary reference](https://docs.openstack.org/nova/latest/admin/quotas.html)
+- [Verma et al., Large-scale cluster management at Google with Borg (EuroSys 2015)](https://research.google/pubs/large-scale-cluster-management-at-google-with-borg/): section 2.5: quota decides which jobs to admit; a vector of resource quantities at a priority for a period of time, typically months, e.g. 20 TiB of RAM at prod priority; quota checking is part of admission control, not scheduling, and jobs with insufficient quota are rejected on submission; prod quota limited to the cell's actual resources; over-selling at lower priorities, infinite quota at priority zero, and admitted low-priority jobs that stay pending; quota allocation tied to capacity planning outside Borg. Section 5.5: the resource limit is used for both the quota and the placement check; Borg kills tasks that use more RAM or disk than requested and throttles CPU. PDF text extracted locally
+- [OpenStack Nova documentation, Manage quotas (last updated 2023-10-02)](https://docs.openstack.org/nova/latest/admin/quotas.html): quotas enforced at project and project-user level; usage counted at the point of each operation; quota.recheck_quota performs a second check; the database quota driver is deprecated in favour of unified limits
+- [AWS, What is Service Quotas?](https://docs.aws.amazon.com/servicequotas/latest/userguide/intro.html): a service quota is the maximum number of service resources or operations for an account or a Region; services set default values; adjustable quotas can be increased on request; VPCs per Region is a Region-based quota. No date shown
