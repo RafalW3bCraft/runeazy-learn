@@ -18,7 +18,7 @@ On its own, HTTP travels as readable text. Every machine on the path between you
 
 ## Real world
 
-Almost all of the web is HTTPS today: Google reports that well over 90% of the pages Chrome loads use it. Certificates once cost money and were installed by hand. Free, automated certificate authorities such as Let's Encrypt changed that, and browsers now label plain HTTP pages "Not secure".
+Almost all of the web is HTTPS today: HTTP Archive's 2024 Web Almanac found 98% of requests on mobile sent over HTTPS, and 95.6% of mobile home pages. Certificates once cost money and were installed by hand. Free, automated certificate authorities such as Let's Encrypt changed that, and browsers now label plain HTTP pages "Not secure".
 
 HTTP itself has moved on too. **HTTP/1.1** sends one request at a time on each connection. **HTTP/2** sends many requests at once down a single connection. **HTTP/3** does the same over QUIC, a newer transport that runs on UDP and has TLS 1.3 built in, so connecting and encrypting take one round trip together. Methods, headers and status codes are the same in all three.
 
@@ -29,3 +29,12 @@ HTTP itself has moved on too. **HTTP/1.1** sends one request at a time on each c
 3. Turn **HTTPS** back on, then turn off **Reuse connections (keep-alive)**. Now a blue handshake goes out and back before every single request. **TLS handshakes / s** climbs to match **Answered / s**, and **Average wait** rises from about 60 ms to 130 ms.
 4. Turn keep-alive back on and wait a few seconds, then turn on **Certificate has expired**. Requests on connections that are already open still get answers. If keep-alive was turned on only a moment before, no connection is open yet, so the failures start at once. Every new handshake reaches the **WEB SERVER**, the certificate comes back, and it flashes red at the browser. Within twenty seconds **Answered / s** falls to 0 and **Failed / s** climbs, although the server is healthy.
 5. Turn the expired certificate off, click the **WEB SERVER** and press **Simulate failure**. This time packets flash red at the server itself: nothing answers at all. Soon **Answered / s** reads 0 and **Failed / s** about 3. Press **Bring back online** when you have seen it.
+
+## Sources
+
+- [RFC 9112, HTTP/1.1](https://www.rfc-editor.org/rfc/rfc9112.html): start line, header lines, empty line, optional body; Content-Length
+- [RFC 8446, TLS 1.3 (August 2018)](https://www.rfc-editor.org/rfc/rfc8446): the full handshake of section 2, which section 2.3 calls the 1-RTT handshake
+- [HTTP Archive, Web Almanac 2024: Security](https://almanac.httparchive.org/en/2024/security): 98% of requests on mobile over TLS; 95.6% of mobile home pages over HTTPS
+- [Let's Encrypt: How It Works](https://letsencrypt.org/how-it-works/), [Challenge Types](https://letsencrypt.org/docs/challenge-types/), [Getting Started](https://letsencrypt.org/getting-started/), [Integration Guide](https://letsencrypt.org/docs/integration-guide/) and [Chains of Trust](https://letsencrypt.org/certificates/): ACME with an account key pair; HTTP-01 file at /.well-known/acme-challenge/ holding the token and a key thumbprint; validation from multiple network perspectives; CSR signed by the private key; CT logs; Certbot recommended for most people; renew with a third of the lifetime left; chains up to ISRG Root X1
+- [Let's Encrypt, 2025 annual letter (29 December 2025)](https://letsencrypt.org/2025/12/29/eoy-letter-2025) and [From 90 to 45 (2 December 2025)](https://letsencrypt.org/2025/12/02/from-90-to-45): 762 million websites and ten million certificates on some days; 90-day certificates, 64 days from 10 February 2027 and 45 days from 16 February 2028
+- [Chromium, client_socket_pool_manager.cc](https://github.com/chromium/chromium/blob/main/net/socket/client_socket_pool_manager.cc) and [NGINX, keepalive_timeout](https://nginx.org/en/docs/http/ngx_http_core_module.html#keepalive_timeout): up to 6 connections per host; keepalive_timeout 75 s by default
