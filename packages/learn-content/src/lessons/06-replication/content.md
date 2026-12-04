@@ -25,3 +25,11 @@ MySQL and PostgreSQL replicate asynchronously by default, and both can be config
 3. Turn off **Send reads to replicas**. Every read now goes to the primary: **Reads served by replicas** falls to 0% and **Primary load / s** jumps.
 4. Turn it back on. Click **REPLICA 1** and press **Simulate failure**. Reads keep flowing, now all from **REPLICA 2**.
 5. Click **REPLICA 1** and press **Bring back online**. Click **PRIMARY** and press **Simulate failure**. Writes turn red and **Failed writes** starts counting, while reads still work from the replicas. This scene has no automatic failover, so nothing is promoted. Press **Reset** to bring everything back.
+
+## Sources
+
+- [GitHub, Upgrading GitHub.com to MySQL 8.0 (7 December 2023)](https://github.blog/engineering/infrastructure/upgrading-github-com-to-mysql-8-0/): 1,200+ MySQL hosts, 300+ TB, 5.5 million queries per second, 50+ clusters, each a primary plus replicas
+- [GitHub, MySQL High Availability at GitHub (2018, updated 2020)](https://github.blog/engineering/infrastructure/mysql-high-availability-at-github/): GLB on HAProxy with a one-server writer pool; semi-synchronous replication to local replicas with a 500 ms timeout; orchestrator, Consul and consul-template; 10 to 13 seconds of outage in most cases; old-primary connections terminated; lossless failover expected, not strictly enforced; no false positives observed
+- [GitHub, Context-aware MySQL pools via HAProxy (17 August 2016)](https://github.blog/engineering/infrastructure/context-aware-mysql-pools-via-haproxy/): reads routed to replicas; lagging replicas leave the pool; lag typically does not exceed 1 second
+- [PostgreSQL docs: replication settings](https://www.postgresql.org/docs/current/runtime-config-replication.html) and [pg_stat_replication](https://www.postgresql.org/docs/current/monitoring-stats.html): asynchronous unless synchronous_standby_names is set; max_slot_wal_keep_size -1 (unlimited) by default; wal_receiver_status_interval 10 seconds; sent, write, flush and replay positions; the cancel warning in syncrep.c
+- [MySQL 8.4 Reference Manual, Replication](https://dev.mysql.com/doc/refman/8.4/en/replication.html): replication is asynchronous by default
