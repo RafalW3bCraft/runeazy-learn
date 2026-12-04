@@ -17,7 +17,10 @@ A time-series database stores measurements that arrive in time order and answers
 
 ## Sources
 
-- [Prometheus: storage (blocks, WAL, retention, bytes per sample)](https://prometheus.io/docs/prometheus/latest/storage/)
-- [Prometheus: data model (metric names, labels, series)](https://prometheus.io/docs/concepts/data_model/)
-- [Prometheus: querying basics (range vector selectors)](https://prometheus.io/docs/prometheus/latest/querying/basics/)
-- [Ganesh Vernekar: Prometheus TSDB, the head block](https://ganeshvernekar.com/blog/prometheus-tsdb-the-head-block/)
+- [Storage | Prometheus (docs for release 3.16)](https://prometheus.io/docs/prometheus/latest/storage/): two-hour blocks with chunks, index and meta.json; in-memory head; WAL in 128MB segments; compaction up to 10% of retention or 31 days; retention 15d by default; whole expired blocks removed in the background; 1-2 bytes per sample
+- [Data model | Prometheus](https://prometheus.io/docs/concepts/data_model/): a series is identified by metric name and labels; changing a label value makes a new series; millisecond-precision timestamps
+- [Querying basics | Prometheus](https://prometheus.io/docs/prometheus/latest/querying/basics/): range selectors select samples back from the evaluation time over a left-open, right-closed interval; the offset modifier
+- [Query functions | Prometheus](https://prometheus.io/docs/prometheus/latest/querying/functions/): absent() returns 1 when a selector has no series, for alerting on missing metrics; rate()
+- [Prometheus TSDB (Part 1): The Head Block, Ganesh Vernekar (2020-09-19)](https://ganeshvernekar.com/blog/prometheus-tsdb-the-head-block/): head chunks cut at 120 samples or the 2h chunk range; WAL; oldest 2h of the head compacted into a block
+- [Prometheus source: tsdb/head.go, cmd/prometheus/main.go, config/config.go, promql/engine.go (main, read 2026-12-04)](https://github.com/prometheus/prometheus): DefaultSamplesPerChunk = 120; query.max-samples default 50000000; default scrape_interval 1m; the 'query processing would load too many samples into memory' error
+- [Prometheus TSDB chunks format (tsdb/docs/format/chunks.md)](https://github.com/prometheus/prometheus/blob/main/tsdb/docs/format/chunks.md): XOR chunks store delta-of-delta timestamps and values XORed with the previous value; index postings are sorted lists of series references (index.md)

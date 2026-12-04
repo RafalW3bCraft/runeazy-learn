@@ -21,3 +21,12 @@ A job scheduler turns "run this every night at 02:00" into exactly one run of ea
 - [Airflow: DAG runs, catchup and run IDs](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dag-run.html)
 - [Airflow: Celery executor](https://airflow.apache.org/docs/apache-airflow-providers-celery/stable/celery_executor.html)
 - [PostgreSQL: SELECT ... FOR UPDATE SKIP LOCKED](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE)
+- [Project, Airflow 3.4.0 Documentation](https://airflow.apache.org/docs/apache-airflow/stable/project.html): started at Airbnb in October 2014, Apache top-level project in January 2019
+- [Apache Airflow 2.0 is here! (December 17, 2020)](https://airflow.apache.org/blog/airflow-two-point-oh-is-here/): more than one scheduler supported from 2.0; MySQL 5 and MariaDB excluded at the time
+- [Apache Airflow 3 is Generally Available! (April 22, 2025)](https://airflow.apache.org/blog/airflow-three-point-oh-is-here/): Airflow 3 release, Task Execution Interface, other-language task SDKs
+- [Upgrading to Airflow 3, Airflow 3.4.0 Documentation](https://airflow.apache.org/docs/apache-airflow/stable/installation/upgrading_to_airflow3.html): no direct metadata database access from task code; heartbeats and state go through the API server
+- [Configuration Reference, Airflow 3.4.0 Documentation](https://airflow.apache.org/docs/apache-airflow/stable/configurations-ref.html): use_row_level_locking True, task_instance_heartbeat_timeout 300 s, catchup_by_default False
+- [airflow-core/src/airflow/models/dagrun.py (main)](https://raw.githubusercontent.com/apache/airflow/main/airflow-core/src/airflow/models/dagrun.py): UniqueConstraint on (dag_id, run_id), scheduled__ run ID format
+- [airflow-core/src/airflow/models/dag.py (main)](https://raw.githubusercontent.com/apache/airflow/main/airflow-core/src/airflow/models/dag.py): next_dagrun_create_after, due DAGs selected with skip_locked=True
+- [The Airflow 2.0 Scheduler, Astronomer (Dec 17, 2020)](https://www.astronomer.io/blog/airflow-2-scheduler/): active/active schedulers coordinating through the shared metadata database
+- [Kubernetes Executor, cncf.kubernetes provider 11.1.0](https://airflow.apache.org/docs/apache-airflow-providers-cncf-kubernetes/stable/kubernetes_executor.html): each task instance runs in its own pod

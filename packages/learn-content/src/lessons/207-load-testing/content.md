@@ -19,8 +19,14 @@ A load test sends a controlled amount of traffic at a system and measures what c
 
 ## Sources
 
-- [k6: Open and closed models](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/)
-- [k6: constant-arrival-rate](https://grafana.com/docs/k6/latest/using-k6/scenarios/executors/constant-arrival-rate/)
-- [k6: Dropped iterations](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/dropped-iterations/)
-- [k6: Thresholds](https://grafana.com/docs/k6/latest/using-k6/thresholds/)
-- [Gunicorn: settings, backlog](https://docs.gunicorn.org/en/stable/settings.html#backlog)
+- [Open and closed models](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/): closed-model iterations start only when the last one finishes, so response time influences throughput; the tapering off is known as coordinated omission; arrival-rate executors use the open model
+- [Constant arrival rate](https://grafana.com/docs/k6/latest/using-k6/scenarios/executors/constant-arrival-rate/): iterations started at a fixed rate whatever the response times, while VUs are available; rate, timeUnit, preAllocatedVUs, maxVUs
+- [Dropped iterations](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/dropped-iterations/): arrival-rate iterations drop when no VU is free, counted in dropped_iterations; causes are too few VUs or a system that cannot keep up
+- [Thresholds](https://grafana.com/docs/k6/latest/using-k6/thresholds/): pass/fail criteria such as p(95)<500 on http_req_duration; a failed threshold makes k6 exit with a non-zero code
+- [k6/errext/exitcodes/codes.go (master)](https://github.com/grafana/k6/blob/master/errext/exitcodes/codes.go): ThresholdsHaveFailed is exit code 99
+- [k6/internal/cmd/run.go (master)](https://github.com/grafana/k6/blob/master/internal/cmd/run.go): crossed thresholds end the run with "thresholds on metrics ... have been crossed" and that exit code
+- [k6/lib/executor/constant_arrival_rate.go (master)](https://github.com/grafana/k6/blob/master/lib/executor/constant_arrival_rate.go): the "Insufficient VUs, reached %d active VUs and cannot initialize more" warning and a dropped_iterations sample per skipped iteration
+- [k6/metrics/sink.go (master)](https://github.com/grafana/k6/blob/master/metrics/sink.go): trend percentiles are linearly interpolated at index pct x (count - 1) of the sorted values
+- [Prometheus remote write](https://grafana.com/docs/k6/latest/results-output/real-time/prometheus-remote-write/): the experimental-prometheus-rw output; k6_ prefix, _total counters, trend stats such as k6_http_req_duration_p95
+- [Settings - Gunicorn](https://gunicorn.org/reference/settings/#backlog): backlog default 2048 pending connections; sync is the default worker class
+- [grafana/k6 README](https://github.com/grafana/k6): k6 is a load-testing tool from Grafana Labs, AGPL-3.0, Go with an embedded JavaScript engine

@@ -17,8 +17,14 @@ A video call needs every voice and face to arrive within a few hundred milliseco
 
 ## Sources
 
-- [LiveKit docs: SFU internals and simulcast](https://docs.livekit.io/home/get-started/intro-to-livekit/)
-- [LiveKit docs: self-hosting, ports and firewall](https://docs.livekit.io/home/self-hosting/ports-firewall/)
-- [LiveKit docs: access tokens](https://docs.livekit.io/home/get-started/authentication/)
-- [RFC 8656: TURN](https://www.rfc-editor.org/rfc/rfc8656)
-- [Discord engineering: how Discord handles voice with WebRTC (2018)](https://discord.com/blog/how-discord-handles-two-and-half-million-concurrent-voice-users-using-webrtc)
+- [LiveKit SFU (LiveKit docs, internals)](https://docs.livekit.io/reference/internals/livekit-sfu.md): each publisher sends one copy; the SFU forwards to each subscriber without decoding or re-encoding, picking the quality layer that fits; each self-hosted room fits on one node and Redis records which node hosts it
+- [Codecs and more (LiveKit docs)](https://docs.livekit.io/transport/media/advanced.md): simulcast enabled by default in all LiveKit SDKs; dynacast pauses layers no subscriber consumes
+- [LiveKit client-sdk-js: track options (source)](https://github.com/livekit/client-sdk-js/blob/main/src/room/track/options.ts): simulcast defaults to true and publishes up to three versions of a stream (h180, h360 plus the original)
+- [Ports and firewall (LiveKit docs)](https://docs.livekit.io/home/self-hosting/ports-firewall/): 7880 API/WebSocket behind a TLS load balancer, 7881 ICE/TCP fallback, UDP 50000-60000 by default, TURN/TLS 5349 by default or 443 without a load balancer
+- [LiveKit config-sample.yaml (source)](https://github.com/livekit/livekit/blob/master/config-sample.yaml): port, rtc.tcp_port, port range, use_external_ip, Redis for distributed mode, embedded TURN with TLS, API key/secret pairs
+- [Distributed multi-region (LiveKit docs)](https://docs.livekit.io/transport/self-hosting/distributed.md): Redis required in distributed mode; a room must fit on a single node
+- [Access tokens & grants (LiveKit docs)](https://docs.livekit.io/frontends/reference/tokens-grants.md): JWTs signed with the API secret; identity, room, roomJoin and canPublish grants; expiry
+- [LiveKit server (GitHub README)](https://github.com/livekit/livekit): written in Go on Pion WebRTC, Apache License 2.0, simulcast, JWT authentication, UDP/TCP/TURN connectivity
+- [RFC 8656: Traversal Using Relays around NAT (TURN) (February 2020)](https://www.rfc-editor.org/rfc/rfc8656): a TURN server relays packets for a client behind NAT, over UDP, TCP, TLS over TCP or DTLS
+- [RFC 8827: WebRTC Security Architecture (January 2021)](https://www.rfc-editor.org/rfc/rfc8827): media secured with SRTP, keyed with DTLS-SRTP
+- [How Discord Handles Two and Half Million Concurrent Voice Users using WebRTC (September 10, 2018)](https://discord.com/blog/how-discord-handles-two-and-half-million-concurrent-voice-users-using-webrtc): another production WebRTC SFU, Discord's own written in C++

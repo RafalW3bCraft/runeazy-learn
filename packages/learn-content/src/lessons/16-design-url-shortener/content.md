@@ -29,3 +29,13 @@ The same shape, a small key that looks up a longer value on a path that is almos
 3. Drag **Clicks on popular links** down to 20%. Clicks are now spread thin over hundreds of links, and the cache has room for only 40. **Cache hit rate** settles at about 20% and **Database reads / s** at about 4. A cache pays off because clicks are lopsided: drag the slider up to 95% and nearly every click comes back green. Then drag it back to 80%.
 4. Click **APP SERVER 1** and press **Simulate failure**. The load balancer sends everything to **APP SERVER 2**. **Redirects / s** stays at about 5 and **Failed / s** at 0, and **Cache hit rate** is about 80%, because app servers keep no data: the links are in the cache and the database. Press **Bring back online**.
 5. Click **DATABASE** and press **Simulate failure**. Links that are in the cache still come back green, so **Redirects / s** stays above 3. Cache misses and every pink **New link** flash red at the database, and **Failed / s** wobbles around 1. The cache hides a database failure for popular links only. Press **Bring back online**.
+
+## Sources
+
+- [Bitly for Small Businesses and Marketers (bitly.com/pages/about)](https://bitly.com/pages/about): over 3 million customers, over 2 billion links and QR codes created and over 100 billion clicks and scans a year, 99.99% uptime (figures read from the page's counter values)
+- [Bitly URL shortener (product page FAQ)](https://bitly.com/pages/products/url-shortener/): Bitly issues a 301 redirect and does not reuse or modify shortened links
+- [Bitly API reference (Bitly API 4.0.0)](https://dev.bitly.com/api-reference/): POST /v4/shorten on api-ssl.bitly.com, long_url required, default domain bit.ly, 200/201 responses and fields, Bitlink = domain and hash, clicks/summary with total_clicks and units minute to month
+- [RFC 9110: HTTP Semantics (June 2022)](https://www.rfc-editor.org/rfc/rfc9110.html): 301 is heuristically cacheable, 302 tells the client to keep using the original URI, 307 and 308 keep the method
+- [RabbitMQ: Consumer Acknowledgements and Publisher Confirms](https://www.rabbitmq.com/docs/confirms): unacked deliveries are requeued on channel close, to their original position if possible, flagged as redeliveries; prefetch caps unacked deliveries
+- [postgres/src/backend/commands/sequence.c](https://github.com/postgres/postgres/blob/master/src/backend/commands/sequence.c): SEQ_LOG_VALS is 32; a crash can skip that many values
+- [PostgreSQL 19: 9.18. Sequence Manipulation Functions](https://www.postgresql.org/docs/current/functions-sequence.html): values from nextval are not reclaimed when a transaction aborts, so sequences have gaps

@@ -17,7 +17,10 @@ Every deploy, scale-in and node drain stops processes that are serving traffic. 
 
 ## Sources
 
-- [Kubernetes: Pod lifecycle, termination of Pods](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination)
-- [Kubernetes: Container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/)
-- [Go: net/http Server.Shutdown](https://pkg.go.dev/net/http#Server.Shutdown)
-- [Envoy: access log response flags](https://www.envoyproxy.io/docs/envoy/latest/configuration/observability/access_log/usage#response-flags)
+- [Termination of Pods (Kubernetes documentation)](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/): Terminating, the kubelet runs preStop then sends TERM, the control plane updates EndpointSlices at the same time (terminating endpoints are not ready), default grace period 30 s, SIGKILL to processes still running when it expires
+- [Container Lifecycle Hooks (Kubernetes documentation)](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/): Exec, HTTP and Sleep handlers; preStop must complete before TERM; the grace period countdown starts before preStop runs
+- [KEP-3960: Pod lifecycle sleep action](https://www.kubernetes.dev/resources/keps/3960/): the `sleep` action, alpha in 1.29, beta in 1.30, stable in 1.34
+- [net/http server.go, Server.Shutdown (Go source)](https://raw.githubusercontent.com/golang/go/master/src/net/http/server.go): closes listeners, then idle connections, then waits for connections to go idle; returns the context's error if it expires first
+- [os/signal (Go standard library)](https://pkg.go.dev/os/signal): SIGTERM makes a program exit by default; Notify delivers it to a channel instead; SIGKILL cannot be caught
+- [Substitution Formatter, %RESPONSE_FLAGS% (Envoy 1.41.0-dev documentation)](https://www.envoyproxy.io/docs/envoy/latest/configuration/advanced/substitution_formatter): UF upstream connection failure and UC upstream connection termination, each with 503
+- [kuberuntime_container.go (Kubernetes source)](https://raw.githubusercontent.com/kubernetes/kubernetes/master/pkg/kubelet/kuberuntime/kuberuntime_container.go): the kubelet's Normal `Killing` event, "Stopping container <name>"

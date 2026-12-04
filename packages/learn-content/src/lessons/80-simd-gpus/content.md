@@ -21,4 +21,5 @@ One logical 32-lane warp with equal-cost disjoint paths. No occupancy, instructi
 
 ## Sources
 
-- [Primary reference](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html)
+- [1.2. Programming Model — CUDA Programming Guide (v13.5, last updated Oct 31, 2026)](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html): warps of 32 threads, SIMT execution, threads off the active branch masked (warp divergence), utilization highest when a warp follows one path
+- [CUDA C++ Best Practices Guide (v13.5)](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html): global memory accesses of a warp coalesced into as few transactions as possible; occupancy is active warps per multiprocessor over the maximum; higher occupancy does not always mean higher performance

@@ -19,7 +19,7 @@ The hard part is the index. A database index sorts by one value, and a point on 
 
 ## Real world
 
-Every map and delivery app runs a service like this, with different grids. Uber built **H3** for pricing and dispatch and open-sourced it in 2018. Google uses **S2** in Maps and its databases, and MongoDB, Redis and Elasticsearch all ship geospatial indexes: Redis stores each point's 52-bit geohash as the score of a sorted set, and its `GEOSEARCH` command looks at the point's cell and the 8 around it.
+Every map and delivery app runs a service like this, with different grids. Uber built **H3** for pricing and dispatch and open-sourced it in 2018. Google's open-source **S2** library is tested on Google's own geographic data, and MongoDB, Redis and Elasticsearch all ship geospatial indexes: Redis stores each point's 52-bit geohash as the score of a sorted set, and its `GEOSEARCH` command looks at the point's cell and the 8 around it.
 
 Most teams never write a geohash function. They store points in PostGIS, Elasticsearch or Redis and let it choose the cells. The ideas still matter: precision against radius, the 8 neighbours, how stale the index may be, and whether a cell's places come from memory, a cache or the database decide whether that search takes 2 ms or 200.
 
@@ -30,3 +30,16 @@ Most teams never write a geohash function. They store points in PostGIS, Elastic
 3. Set **Index** to Geohash, own cell only. **Cells searched** falls to 1 and **Places scanned** to about 150, but answers turn orange: **Missed results** rises above 30%. A search near the edge of its cell finds nothing past the border, even a café 50 m away. Set it back to Geohash, cell and 8 neighbours and misses stop. Then drag **Search radius** to 2 km: they come back, because cells of precision 6 are smaller than the radius. **Geohash precision** 5 fixes it.
 4. Set **Index** to Quadtree in memory. Searches never leave the location services: **Queries / s** on the replica falls to 0. **Missed results** stays at 0%, **Places scanned** is below 900, close to the number of results, and **Query latency** is under 3 ms. Drag **Places in the city** to 1000k: the tree grows from about 4,200 leaves to about 21,000, the cells in the centre get smaller, and each search still reads only a few dozen of them.
 5. With **Index** on Quadtree in memory, click **PLACES REPLICA** and press **Simulate failure**. Searches carry on: **Errors / s** stays at 0, because each tree is in memory. But updates no longer reach the trees: **Places not in index** on both location services keeps climbing, since every rebuild fails. Take **LOCATION SERVICE 1** down and bring it back: it cannot load places to build its tree, so it stays out until the replica returns.
+
+## Sources
+
+- [H3: Uber's Hexagonal Hierarchical Spatial Index (Isaac Brodsky, June 27, 2018)](https://www.uber.com/blog/h3/): built for pricing, dispatch and analysis, surge measured per hexagon per city, hexagons minimise quantisation error, icosahedron, 122 base cells with 12 pentagons, 16 resolutions each a seventh the area, approximate containment, 64-bit ids, California 10,633 cells compacted to 901, open-sourced in 2018
+- [Tables of Cell Statistics Across Resolutions, H3 docs](https://h3geo.org/docs/core-library/restable/): resolution 9 average hexagon 0.105 km², edge about 0.2 km, 4.84 billion cells
+- [Grid traversal functions, H3 docs](https://h3geo.org/docs/api/traversal/): gridDisk and gridRing
+- [redis/src/geohash.h, geohash.c, geohash_helper.c and geo.c (unstable branch)](https://github.com/redis/redis/blob/unstable/src/geohash_helper.c): GEO_STEP_MAX 26 (52 bits), interleave64(), geohashCalculateAreasByShapeWGS84() with geohashEstimateStepsByRadius() and centre + 8 areas
+- [Redis geospatial, Redis docs](https://redis.io/docs/latest/develop/data-types/geospatial/): GEOADD and GEOSEARCH (since 6.2.0)
+- [Key eviction, Redis docs](https://redis.io/docs/latest/develop/reference/eviction/): allkeys-lru, approximated LRU by sampling keys
+- [Combining Multiple Indexes, PostgreSQL docs](https://www.postgresql.org/docs/current/indexes-bitmap-scans.html): bitmap scans per index, ANDed or ORed, table visited in physical order
+- [Spatial Indexing, PostGIS workshop](https://postgis.net/workshops/postgis-intro/indexing.html): R-tree of bounding boxes built with USING GIST, ST_DWithin uses the index
+- [S2 Cell Hierarchy, S2 Geometry](https://s2geometry.io/devguide/s2cell_hierarchy) and [S2 Geometry home](https://s2geometry.io/): cube faces projected onto the sphere, Hilbert-curve cell ids, tested on Google's geographic data
+- [Quadtree.java, JTS](https://github.com/locationtech/jts/blob/master/modules/core/src/main/java/org/locationtech/jts/index/quadtree/Quadtree.java) and [GEOS](https://libgeos.org/): quadtree of envelopes; GEOS is a C++ port of JTS and a core dependency of PostGIS

@@ -17,8 +17,12 @@ A node cannot see that another node has crashed. It can only see that nothing ha
 
 ## Sources
 
-- [Hayashibara, Défago, Yared and Katayama: The phi accrual failure detector (SRDS 2004)](https://doi.org/10.1109/RELDIS.2004.1353004)
-- [Apache Cassandra documentation: gossip and failure detection](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html)
-- [Apache Cassandra documentation: cassandra.yaml (phi_convict_threshold, max_hint_window)](https://cassandra.apache.org/doc/latest/cassandra/managing/configuration/cass_yaml_file.html)
-- [Apache Cassandra source: FailureDetector.java](https://github.com/apache/cassandra/blob/trunk/src/java/org/apache/cassandra/gms/FailureDetector.java)
-- [Akka documentation: phi accrual failure detector](https://doc.akka.io/libraries/akka-core/current/typed/failure-detector.html)
+- [The φ accrual failure detector, Hayashibara, Défago, Yared, Katayama (JAIST research report IS-RR-2004-010, 2004-05-10)](https://dspace02.jaist.ac.jp/dspace/bitstream/10119/4784/1/IS-RR-2004-010.pdf): a continuous suspicion level instead of trust or suspect, thresholds chosen per application, phi = -log10 of the probability of a later heartbeat, normal distribution in the original
+- [FailureDetector.java (Apache Cassandra, trunk)](https://raw.githubusercontent.com/apache/cassandra/trunk/src/java/org/apache/cassandra/gms/FailureDetector.java): window of 1000 intervals, phi = silence / mean interval scaled by 1 / ln 10, conviction when above phi_convict_threshold
+- [Gossiper.java (Apache Cassandra, trunk)](https://raw.githubusercontent.com/apache/cassandra/trunk/src/java/org/apache/cassandra/gms/Gossiper.java): gossip every 1000 ms to a random live member, sometimes an unreachable node or a seed; newer heartbeats reported to the detector; "is now DOWN" and "is now UP" log lines
+- [cassandra.yaml file configuration | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/managing/configuration/cass_yaml_file.html): phi_convict_threshold default 8, hinted_handoff_enabled true, max_hint_window 3h, write_request_timeout 2000ms
+- [Hints | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/hints.html): hints kept for a down replica and replayed when it returns
+- [Adding, replacing, moving and removing nodes | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/topo_changes.html): nodetool removenode and replacing a dead node
+- [Internode communication through gossip (DataStax Enterprise 6.8)](https://docs.datastax.com/en/dse/6.8/architecture/database-architecture/gossip-about.html): raising phi_convict_threshold to 10 or 12 on unstable or congested networks
+- [events.go (gocql driver)](https://raw.githubusercontent.com/apache/cassandra-gocql-driver/trunk/events.go): the driver handles UP and DOWN events and stops using a host marked down
+- [Phi Accrual Failure Detector (Akka documentation)](https://doc.akka.io/libraries/akka-core/current/typed/failure-detector.html): Akka Cluster's detector uses a normal distribution, acceptable-heartbeat-pause and a default threshold of 8

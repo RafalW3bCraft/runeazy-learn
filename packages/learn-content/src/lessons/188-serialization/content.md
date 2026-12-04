@@ -21,3 +21,8 @@ Serialization turns a value in memory into bytes that another program can decode
 - [Protocol Buffers: updating a message type](https://protobuf.dev/programming-guides/proto3/#updating)
 - [Apache Avro 1.12 specification: binary encoding and schema resolution](https://avro.apache.org/docs/1.12.0/specification/)
 - [Confluent Schema Registry: wire format](https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/index.html#wire-format)
+- [Protocol Buffers: overview](https://protobuf.dev/overview/): open sourced in 2008; used at Google for inter-server communication and archival storage
+- [Protocol Buffers v3.5.0 release notes (2017-11-13)](https://github.com/protocolbuffers/protobuf/releases/tag/v3.5.0): unknown fields preserved in proto3 for most language implementations
+- [Confluent Schema Registry API reference](https://docs.confluent.io/platform/current/schema-registry/develop/api.html): POST /subjects/{subject}/versions returns 409 for an incompatible schema
+- [Confluent: Schema Evolution and Compatibility](https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html): BACKWARD is the default compatibility mode
+- [Go encoding/binary: AppendUvarint](https://pkg.go.dev/encoding/binary#AppendUvarint): the varint loop shown in the lesson

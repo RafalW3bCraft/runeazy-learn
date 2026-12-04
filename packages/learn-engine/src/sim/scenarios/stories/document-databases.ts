@@ -18,7 +18,7 @@ const story: Story = {
       back: true,
       backColor: 'hit',
       backTag: (r) => `${r.value} KiB`,
-      log: { node: 'primary', line: (r, i) => `shop.orders find {_id: ${order(i)}} planSummary: IDHACK keysExamined:1 docsExamined:1 nreturned:1 (${HEADER} + ${r.x} x ${r.y} = ${r.value} KiB)` },
+      log: { node: 'primary', line: (r, i) => `shop.orders find {_id: ${order(i)}} planSummary: EXPRESS_IXSCAN { _id: 1 } keysExamined:1 docsExamined:1 nreturned:1 (${HEADER} + ${r.x} x ${r.y} = ${r.value} KiB)` },
     },
     {
       hops: ['page', 'api', 'primary'],

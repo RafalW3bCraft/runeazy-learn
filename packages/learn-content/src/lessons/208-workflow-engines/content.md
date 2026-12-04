@@ -19,8 +19,14 @@ A workflow engine runs a multi-step business process, such as reserve stock, cha
 
 ## Sources
 
-- [Temporal: Workflow Execution and Event History](https://docs.temporal.io/workflow-execution)
-- [Temporal: Activity Execution and idempotency](https://docs.temporal.io/activity-execution)
-- [Temporal: Retry Policies](https://docs.temporal.io/encyclopedia/retry-policies)
-- [Temporal: Detecting Activity failures, Start-To-Close Timeout](https://docs.temporal.io/encyclopedia/detecting-activity-failures)
-- [Stripe: Idempotent requests](https://docs.stripe.com/api/idempotent_requests)
+- [Temporal Workflow Execution overview](https://docs.temporal.io/workflow-execution): actions are recorded as Events in the Event History; Replay resumes a Workflow Execution from the recorded events
+- [Events and Event History](https://docs.temporal.io/workflow-execution/event): an append-only log, durably persisted so application state survives crashes; ActivityTaskStarted is written together with the terminal event such as ActivityTaskCompleted
+- [What is a Temporal Retry Policy?](https://docs.temporal.io/encyclopedia/retry-policies): Activity defaults of 1 second initial interval, backoff coefficient 2.0, maximum interval 100 x initial, unlimited attempts; Workflows do not retry by default
+- [Detecting Activity failures](https://docs.temporal.io/encyclopedia/detecting-activity-failures): Start-To-Close Timeout is the maximum time for one attempt; always set it; the server does not detect a crashed Worker and relies on this timeout to retry
+- [Activity Definition](https://docs.temporal.io/activity-definition#idempotency): Temporal recommends idempotent Activities because they may run more than once; Workflow Run ID plus Activity ID as an idempotency key
+- [What is a Temporal Worker?](https://docs.temporal.io/workers): Workers poll Task Queues and run the code; Workers are stateless and a blocked execution can resume on a different Worker; the Temporal Service runs none of your code
+- [Workflow basics - Go SDK](https://docs.temporal.io/develop/go/workflows/basics): workflow logic must be deterministic; workflow.Now() and workflow.Sleep() replace time.Now() and time.Sleep()
+- [temporalio/temporal README](https://github.com/temporalio/temporal): a durable execution platform, originated as a fork of Uber's Cadence, MIT licence
+- [Temporal Server](https://docs.temporal.io/temporal-service/temporal-server): Frontend, History, Matching and Worker services
+- [Persistence](https://docs.temporal.io/temporal-service/persistence): PostgreSQL, MySQL and Cassandra are supported stores
+- [Idempotent requests](https://docs.stripe.com/api/idempotent_requests): Stripe saves the status code and body of the first request with a key and returns it for retries; Idempotency-Key header; keys can be pruned once at least 24 hours old

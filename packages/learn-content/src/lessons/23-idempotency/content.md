@@ -18,9 +18,9 @@ In this lesson a phone app pays through a **Node.js** API at `shop.example.com`,
 
 ## Real world
 
-Payment APIs are where most developers meet idempotency keys. Stripe's API accepts an `Idempotency-Key` header on every `POST` and suggests a random UUID as the value, and an IETF HTTPAPI working group draft proposes standardising that header. Other services use other names for the same thing: Amazon EC2 calls such as RunInstances take a "client token".
+Payment APIs are where most developers meet idempotency keys. Stripe's v1 API accepts an `Idempotency-Key` header on every `POST` and suggests a random UUID as the value, and an IETF HTTPAPI working group draft proposes standardising that header. Other services use other names for the same thing: Amazon EC2 calls such as RunInstances take a "client token".
 
-The idea reaches well beyond HTTP. A Kafka producer can number its messages so that the broker drops a repeat. A careful database script says `CREATE TABLE IF NOT EXISTS`, so that running it twice does no harm. Tools that deploy servers describe the state you want and not the steps to get there, for the same reason: "make it so" can be repeated, and "do this" cannot.
+The idea reaches well beyond HTTP. A Kafka producer with idempotence on (the default) makes sure a retried message is written only once. A careful database script says `CREATE TABLE IF NOT EXISTS`, so that running it twice does no harm. Tools that deploy servers describe the state you want and not the steps to get there, for the same reason: "make it so" can be repeated, and "do this" cannot.
 
 ## Try it
 
@@ -32,4 +32,11 @@ The idea reaches well beyond HTTP. A Kafka producer can number its messages so t
 
 ## Sources
 
-- [Stripe’s idempotent request and key-retention behavior](https://docs.stripe.com/api/idempotent_requests)
+- [Idempotent requests (Stripe API reference)](https://docs.stripe.com/api/idempotent_requests): every v1 `POST` accepts a key, V4 UUIDs suggested, keys up to 255 characters, removable after at least 24 hours, parameters compared on reuse, saved results include 500 errors
+- [The Idempotency-Key HTTP Header Field (draft-ietf-httpapi-idempotency-key-header-09, 21 November 2026)](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/): HTTPAPI working group draft; 422 for a reused key with a different payload, 409 while the original is in progress, 400 when a required key is missing
+- [Ensuring idempotency in Amazon EC2 API requests (AWS documentation)](https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-idempotency.html): client tokens, RunInstances among the actions that take one
+- [RFC 9110: HTTP Semantics, section 9.2.2 Idempotent Methods](https://www.rfc-editor.org/rfc/rfc9110.txt): PUT, DELETE and safe methods are idempotent
+- [ProducerConfig.java, ENABLE_IDEMPOTENCE_DOC (Apache Kafka trunk)](https://raw.githubusercontent.com/apache/kafka/trunk/clients/src/main/java/org/apache/kafka/clients/producer/ProducerConfig.java): an idempotent producer writes exactly one copy of each message; enabled by default if nothing conflicts
+- [PostgreSQL documentation: INSERT](https://www.postgresql.org/docs/current/sql-insert.html) and [nodeModifyTable.c](https://github.com/postgres/postgres/blob/master/src/backend/executor/nodeModifyTable.c): ON CONFLICT DO NOTHING, the INSERT oid count tag, speculative insertion in ExecInsert
+- [Consumer Acknowledgements and Publisher Confirms (RabbitMQ documentation)](https://www.rabbitmq.com/docs/confirms): unacked deliveries are requeued on close, the redeliver flag, consumers must handle redeliveries
+- [Building Resilient GraphQL APIs Using Idempotency (Shopify Engineering, August 27, 2019)](https://shopify.engineering/building-resilient-graphql-apis-using-idempotency): the Payment Service, idempotency key per mutation, lock on client and key, 409, IncomingRequest records, progress by side-effect kind

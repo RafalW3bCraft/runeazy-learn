@@ -22,4 +22,7 @@ Equal-sized streams; one selected loss per batch; one RTT recovery; no handshake
 
 ## Sources
 
-- [RFC 9114: HTTP/3](https://www.rfc-editor.org/rfc/rfc9114.html)
+- [RFC 9114: HTTP/3 (June 2022)](https://www.rfc-editor.org/rfc/rfc9114.html): same HTTP semantics over QUIC, a TCP loss stalls all HTTP/2 transactions, Alt-Svc discovery, fall back to TCP-based HTTP if QUIC fails, QPACK can still cause some head-of-line blocking
+- [RFC 9000: QUIC: A UDP-Based Multiplexed and Secure Transport (May 2021)](https://www.rfc-editor.org/rfc/rfc9000.html): ordered delivery within a stream, no ordering between streams
+- [RFC 9113: HTTP/2 (June 2022)](https://www.rfc-editor.org/rfc/rfc9113.html): frames carry a stream identifier and streams are interleaved on one TCP connection
+- [The QUIC Transport Protocol: Design and Internet-Scale Deployment (Langley et al., SIGCOMM 2017)](https://storage.googleapis.com/gweb-research2023-media/pubtools/4102.pdf): Google's deployment, 8.0% and 3.6% lower Search Latency, 18.0% and 15.3% fewer rebuffers, over 30% of Google's egress and about 7% of the internet, 4.4% of clients unable to use QUIC, the 300 ms head start, Chrome in June 2013

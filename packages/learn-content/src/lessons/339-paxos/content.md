@@ -17,7 +17,15 @@ Paxos lets a group of machines choose one value even when messages are delayed o
 
 ## Sources
 
-- [Leslie Lamport, Paxos Made Simple (2001)](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf)
-- [Apache Cassandra CQL: conditional statements (lightweight transactions)](https://cassandra.apache.org/doc/latest/cassandra/developing/cql/dml.html)
-- [CEP-14: Paxos improvements (Cassandra 4.1)](https://cwiki.apache.org/confluence/display/CASSANDRA/CEP-14%3A+Paxos+Improvements)
-- [Chandra, Griesemer, Redstone, Paxos Made Live (Google, 2007)](https://research.google/pubs/paxos-made-live-an-engineering-perspective/)
+- [Paxos Made Simple, Leslie Lamport (01 Nov 2001)](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf): proposers, acceptors and learners; phase 1 prepare and promise, phase 2 accept with the value of the highest-numbered reported proposal; majorities; acceptors persist state before replying; distinguished proposer for progress and running phase 1 for many instances at once
+- [StorageProxy.java, Apache Cassandra 4.0](https://raw.githubusercontent.com/apache/cassandra/cassandra-4.0/src/java/org/apache/cassandra/service/StorageProxy.java): lightweight transactions are Paxos without leader election among the key's replicas; timeUUID ballots; prepare, read, accept and commit; SERIAL or LOCAL_SERIAL; the current row returned when the condition fails
+- [SystemKeyspace.java, Apache Cassandra 4.0](https://raw.githubusercontent.com/apache/cassandra/cassandra-4.0/src/java/org/apache/cassandra/db/SystemKeyspace.java): system.paxos stores in-progress ballot and accepted proposal
+- [cassandra.yaml, Apache Cassandra 4.1](https://raw.githubusercontent.com/apache/cassandra/cassandra-4.1/conf/cassandra.yaml): paxos_variant v1 (default, 4 round trips for a write) and v2 (2 for a write); cas_contention_timeout
+- [CEP-14: Paxos Improvements (last updated Jul 13, 2022)](https://cwiki.apache.org/confluence/display/CASSANDRA/CEP-14%3A+Paxos+Improvements): four to fewer round trips, reduced contention, released in 4.1
+- [Guarantees | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/architecture/guarantees.html): lightweight transactions are linearizable and implemented with Paxos
+- [Data Manipulation | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/developing/cql/dml.html): IF NOT EXISTS and IF conditions use Paxos at a non-negligible cost
+- [Paxos Made Live - An Engineering Perspective (June 26, 2007)](https://static.googleusercontent.com/media/research.google.com/en//archive/paxos_made_live.pdf): a typical Chubby cell has five replicas and one master; Multi-Paxos; disk corruption, master leases, snapshots, testing
+- [Spanner: Google's Globally-Distributed Database (OSDI 2012)](https://static.googleusercontent.com/media/research.google.com/en//archive/spanner-osdi2012.pdf): Spanner replicates each tablet with Paxos
+- [Raft Consensus Algorithm](https://raft.github.io/): Raft is a consensus algorithm equivalent to Paxos in fault tolerance, with a log on each server
+- [My TLA+ Home Page](https://lamport.azurewebsites.net/tla/tla.html): TLA+ is a modelling language checked with the TLC model checker
+- [Jepsen README](https://raw.githubusercontent.com/jepsen-io/jepsen/main/README.md): Jepsen tests run operations while a nemesis introduces faults

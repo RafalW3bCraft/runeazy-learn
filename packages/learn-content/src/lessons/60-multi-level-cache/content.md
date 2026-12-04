@@ -28,3 +28,11 @@ Other common shapes: Caffeine or Guava in front of Redis in Java services, and S
 3. Turn it back on, set **Price changes** to 60 / min and **Local TTL** to 60 s. Orange answers start to come straight back from the app servers: those are old prices from a copy the server kept. **Stale pages** on **SHOPPERS** climbs past 10%, often 20% or more.
 4. Turn on **Invalidate over pub/sub**. The servers restart with the new code, so their caches start empty. Now each price change is followed by blue messages from **SHARED CACHE (REDIS)** to the other two servers, which drop their copy at once, and **Stale pages** falls to about 0. Turn it off again and try **Local TTL** at 2 s instead: stale pages fall too, but so does the **Local hit rate**.
 5. Turn pub/sub off and set **What is cached** to **Per-user carts**: 300 shoppers, each reading only their own cart. **Local hit rate** falls below 20%, the local caches fill with carts nobody asks for again on that server, **Database reads / s** rises above 2 while Redis warms up, and **Average fetch time** rises above 2.5 ms.
+
+## Sources
+
+- [Stack Overflow: How We Do App Caching - 2019 Edition (Aug 6, 2019)](https://nickcraver.com/blog/2019/08/06/stack-overflow-how-we-do-app-caching/): local memory then Redis read order, ~100 ns memory vs 0.17 ms Redis round trip, DEL/UNLINK then publish to purge other servers, 2 Redis servers per data centre with 256 GB, 86,982 commands/s peak, 18-20 ms question pages
+- [Stack Overflow: The Architecture - 2016 Edition (Feb 17, 2016)](https://nickcraver.com/blog/2016/02/17/stack-overflow-the-architecture-2016-edition/): 9 primary web servers, L1 local cache and L2 Redis, pub/sub to clear L1s, SQL Server AlwaysOn clusters
+- [Client-side caching reference (Redis docs)](https://redis.io/docs/latest/develop/reference/client-side-caching/): Redis 6 added client-side caching; CLIENT TRACKING default mode remembers keys a client read and sends invalidations
+- [Redis Pub/sub (Redis docs)](https://redis.io/docs/latest/develop/pubsub/): at-most-once delivery; a disconnected subscriber loses the message
+- [isaacs/node-lru-cache source (src/index.ts)](https://github.com/isaacs/node-lru-cache): key/value arrays with next/prev index arrays, ttl and ttlAutopurge options

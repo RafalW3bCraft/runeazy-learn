@@ -26,3 +26,8 @@ A cluster scheduler decides which machine runs each piece of work. In Kubernetes
 - [Kubernetes: Scheduling Framework](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/)
 - [Kubernetes: Reserve Compute Resources for System Daemons](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/)
 - [Verma et al., Large-scale cluster management at Google with Borg (EuroSys 2015)](https://research.google/pubs/large-scale-cluster-management-at-google-with-borg/)
+- [Scheduler Configuration](https://kubernetes.io/docs/reference/scheduling/config/): NodeResourcesFit scoring strategies, LeastAllocated as default, default score plugins
+- [Scheduler Performance Tuning](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduler-perf-tuning/): percentageOfNodesToScore stops the search once enough feasible nodes are found
+- [Pod Priority and Preemption](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/): the scheduling queue orders pending pods by priority; preemption evicts lower-priority pods
+- [kube-scheduler source: framework interface.go and default_plugins.go](https://github.com/kubernetes/kubernetes/tree/master/pkg/scheduler): score plugins return 0 to 100; default plugin weights; `0/%v nodes are available` and `Insufficient cpu`/`Insufficient memory` messages
+- [Borg: The Predecessor to Kubernetes (2015-04-23)](https://kubernetes.io/blog/2015/04/borg-predecessor-to-kubernetes/): Kubernetes traces its lineage directly from Borg

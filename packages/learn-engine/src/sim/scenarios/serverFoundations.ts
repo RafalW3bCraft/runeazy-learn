@@ -178,7 +178,7 @@ function poolCycle(_k: number, ctx: SimContext) {
     ctx.log('hikari', `HikariPool-1 - Failed to fill pool: ${pool.opened} of ${size} connections open, FATAL 53300 from PostgreSQL`, 'err')
   }
   const rounds = pool.opened ? Math.ceil(clients / pool.opened) : 0
-  ctx.log('hikari', `HikariPool-1 - Pool stats (total=${pool.opened}, active=${pool.leased}, idle=${pool.opened - pool.leased}, waiting=${pool.queued})`, pool.queued ? 'warn' : 'info')
+  ctx.log('hikari', `HikariPool-1 - Pool stats (total=${pool.opened}/${size}, idle=${pool.opened - pool.leased}/${size}, active=${pool.leased}, waiting=${pool.queued})`, pool.queued ? 'warn' : 'info')
   ctx.log('app', `${clients} requests served in ${rounds} round${rounds === 1 ? '' : 's'} of ${pool.opened}; slowest ${rounds * POOL_QUERY_MS} ms`, pool.queued ? 'warn' : 'ok')
   return start + Math.max(1, rounds) * round + front + 2.5
 }

@@ -21,4 +21,5 @@ Two logical operations under a chosen interleaving. This is a language-neutral s
 
 ## Sources
 
-- [Primary reference](https://hpc-tutorials.llnl.gov/posix/mutex_variables/)
+- [Mutex Variables Overview (LLNL HPC Tutorials)](https://hpc-tutorials.llnl.gov/posix/mutex_variables/): mutex means mutual exclusion, only one thread can own a mutex at a time, race example where two deposits read the same balance and one is lost
+- [Multi-threaded executions and data races (cppreference)](https://en.cppreference.com/w/cpp/language/multithread): definition of a data race in C++; a data race makes the behavior undefined

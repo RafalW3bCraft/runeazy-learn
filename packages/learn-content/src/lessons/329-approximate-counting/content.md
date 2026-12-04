@@ -17,8 +17,9 @@ Counting distinct things exactly means remembering every one of them. HyperLogLo
 
 ## Sources
 
-- [Valkey: PFADD](https://valkey.io/commands/pfadd/)
-- [Valkey: PFCOUNT (standard error, 12 KB, sparse and dense)](https://valkey.io/commands/pfcount/)
-- [Valkey: PFMERGE](https://valkey.io/commands/pfmerge/)
-- [Salvatore Sanfilippo: Redis new data structure, the HyperLogLog](http://antirez.com/news/75)
-- [Flajolet, Fusy, Gandouet and Meunier: HyperLogLog (2007)](https://algo.inria.fr/flajolet/Publications/FlFuGaMe07.pdf)
+- [Valkey Command · PFADD](https://valkey.io/commands/pfadd/): returns 1 if at least one internal register was altered, 0 otherwise
+- [Valkey Command · PFCOUNT](https://valkey.io/commands/pfcount/): standard error 0.81%; 12k bytes per key; dense form is 12288 bytes of 16384 6-bit counters; sparse and dense representations; several keys are merged into a temporary sketch; a HyperLogLog is a String readable with GET and restorable with SET
+- [Valkey Command · PFMERGE](https://valkey.io/commands/pfmerge/): merges sketches into one approximating the union
+- [Valkey source: src/hyperloglog.c, valkey.conf, README.md (unstable, read 2026-12-04)](https://github.com/valkey-io/valkey/blob/unstable/src/hyperloglog.c): HLL_P 14 (16,384 registers) of 6 bits; 'HYLL' magic header; merge keeps the maximum per register; Ertl's improved estimator; hll-sparse-max-bytes default 3000; Valkey forked from open-source Redis before its licence change
+- [Redis new data structure: the HyperLogLog, Salvatore Sanfilippo (about 2014-04-01)](http://antirez.com/news/75): 16384 registers, 12 kbytes per key, standard error 0.81%; shipped in Redis 2.8.9
+- [HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm, Flajolet, Fusy, Gandouet and Meunier (AofA 2007)](https://algo.inria.fr/flajolet/Publications/FlFuGaMe07.pdf): standard error about 1.04/sqrt(m); rho as the position of the leftmost 1-bit; small-range correction m log(m/V) while registers are empty

@@ -20,8 +20,14 @@ A browser keeps responses in its HTTP cache and decides on every use whether it 
 
 ## Sources
 
-- [RFC 9111: HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111.html)
-- [RFC 8246: HTTP Immutable Responses](https://www.rfc-editor.org/rfc/rfc8246.html)
-- [NGINX: the etag directive](https://nginx.org/en/docs/http/ngx_http_core_module.html#etag)
-- [NGINX: add_header and expires](https://nginx.org/en/docs/http/ngx_http_headers_module.html)
-- [MDN: Cache-Control](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control)
+- [RFC 9111: HTTP Caching (June 2022)](https://www.rfc-editor.org/rfc/rfc9111.html): fresh while freshness_lifetime > current_age (4.2); a 304 updates the stored header fields (4.3.4); max-age (5.2.2.1); no-cache forbids reuse without validation (5.2.2.4); no-store forbids storing (5.2.2.5)
+- [RFC 8246: HTTP Immutable Responses](https://www.rfc-editor.org/rfc/rfc8246.html): the immutable extension says a fresh response will not change, so it need not be revalidated
+- [Module ngx_http_core_module: etag](https://nginx.org/en/docs/http/ngx_http_core_module.html#etag): etag on by default since 1.3.3, automatic ETag for static resources
+- [nginx src/http/ngx_http_core_module.c (master)](https://github.com/nginx/nginx/blob/master/src/http/ngx_http_core_module.c): the ETag is "%xT-%xO", last-modified time and content length in hex
+- [nginx src/http/modules/ngx_http_not_modified_filter_module.c (master)](https://github.com/nginx/nginx/blob/master/src/http/modules/ngx_http_not_modified_filter_module.c): a matching If-None-Match turns the response into 304 Not Modified
+- [Module ngx_http_headers_module](https://nginx.org/en/docs/http/ngx_http_headers_module.html): expires sets Expires and Cache-Control; add_header adds a field for 200, 304 and other listed codes
+- [Cache-Control header - HTTP | MDN](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control): no-cache stores but validates before each reuse; no-store; immutable; cache busting with max-age=31536000, immutable
+- [This browser tweak saved 60% of requests to Facebook (26 January 2017)](https://engineering.fb.com/web/this-browser-tweak-saved-60-of-requests-to-facebook/): Chrome's reload stopped revalidating cached subresources; Firefox added Cache-Control: immutable
+- [Intent to prototype and ship: Changing cache re-validation on a soft reload (29 April 2021)](https://groups.google.com/a/mozilla.org/g/dev-platform/c/IiuvO7eHBME): Firefox never revalidates immutable resources; Chrome's relaxed soft-reload policy
+- [devtools-frontend NetworkDataGridNode.ts (main)](https://github.com/ChromeDevTools/devtools-frontend/blob/main/front_end/panels/network/NetworkDataGridNode.ts): the Network panel's "(disk cache)" and "(memory cache)" size labels
+- [rsync(1) manpage](https://download.samba.org/pub/rsync/rsync.1): -a is -rlptgoD; -t preserves modification times

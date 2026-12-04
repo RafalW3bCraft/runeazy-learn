@@ -18,7 +18,11 @@ A server has to handle many requests at once, and most of a typical request is s
 
 ## Sources
 
-- [Node.js: Don’t block the event loop (or the worker pool)](https://nodejs.org/en/learn/asynchronous-work/dont-block-the-event-loop)
-- [Gunicorn: Design, server model and worker types](https://docs.gunicorn.org/en/stable/design.html)
-- [Node.js: perf_hooks.monitorEventLoopDelay](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions)
-- [Python: the global interpreter lock](https://docs.python.org/3/glossary.html#term-global-interpreter-lock)
+- [Don't Block the Event Loop (or the Worker Pool) (Node.js)](https://nodejs.org/en/learn/asynchronous-work/dont-block-the-event-loop): one Event Loop thread and a Worker Pool; network I/O stays on the loop; fs, dns.lookup, some crypto and zlib use libuv's threadpool; fast when each client's work is small; REDOS and JSON.parse block the loop; partition or offload
+- [Thread pool work scheduling (libuv documentation)](https://docs.libuv.org/en/v1.x/threadpool.html): default size 4, set with `UV_THREADPOOL_SIZE`, maximum 1024
+- [Design overview (libuv documentation)](https://docs.libuv.org/en/v1.x/design.html): non-blocking sockets polled with epoll, kqueue, event ports or IOCP; file I/O on a thread pool
+- [Design (Gunicorn)](https://gunicorn.org/design/): pre-fork model with an arbiter managing worker processes; sync workers handle one request at a time; (2 x cores) + 1 workers as a starting point
+- [Settings (Gunicorn)](https://gunicorn.org/reference/settings/): `worker_class` default `sync`, `workers` default 1, `backlog` default 2048, `timeout` default 30 s (silent workers are killed and restarted)
+- [perf_hooks.monitorEventLoopDelay (Node.js API)](https://nodejs.org/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions): a histogram that samples event loop delay
+- [Worker threads (Node.js API)](https://nodejs.org/api/worker_threads.html): threads for CPU-intensive JavaScript, not much help for I/O
+- [Glossary: global interpreter lock (Python 3.15 documentation)](https://docs.python.org/3/glossary.html#term-global-interpreter-lock): only one thread executes Python bytecode at a time; can be disabled with the `--disable-gil` build since 3.13

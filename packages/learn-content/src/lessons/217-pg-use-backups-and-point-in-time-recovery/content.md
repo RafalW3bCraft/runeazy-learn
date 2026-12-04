@@ -32,4 +32,5 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/continuous-archiving.html)
+- [25.3. Continuous Archiving and Point-in-Time Recovery (PITR) (PostgreSQL 17 docs)](https://www.postgresql.org/docs/17/continuous-archiving.html): recovery needs a continuous sequence of archived WAL back to the start of the base backup; pg_dump and pg_dumpall dumps are logical and cannot be used for WAL replay
+- [25.3. Continuous Archiving and Point-in-Time Recovery (PITR) (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/continuous-archiving.html): the same rules in the current release; replay can stop at a recovery target (time, restore point or transaction); each archive recovery starts a new timeline; archive_mode, archive_command and pg_stat_archiver; archived WAL contains effectively everything in the database, so protect the archive

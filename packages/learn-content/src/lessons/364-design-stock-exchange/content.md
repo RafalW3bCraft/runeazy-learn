@@ -1,6 +1,6 @@
 ## Overview
 
-An exchange's core is a matching engine: it keeps an order book per instrument and turns crossing buy and sell orders into trades, in a strict order everyone can audit. It must be fast, never lose an acknowledged order and be able to rebuild its exact state after a crash. The LMAX Exchange architecture, described by Martin Fowler in 2011, is a well-known public design: a single-threaded in-memory engine fed by a journalled, replicated stream of input events.
+An exchange's core is a matching engine: it keeps an order book per instrument and turns crossing buy and sell orders into trades, in a strict order everyone can audit. It must be fast, keep every acknowledged order when a machine fails and be able to rebuild its exact state after a crash. The LMAX Exchange architecture, described by Martin Fowler in 2011, is a well-known public design: a single-threaded in-memory engine fed by a journalled, replicated stream of input events.
 
 ## How it works
 
@@ -19,4 +19,8 @@ An exchange's core is a matching engine: it keeps an order book per instrument a
 
 - [Martin Fowler: The LMAX Architecture (2011)](https://martinfowler.com/articles/lmax.html)
 - [LMAX Disruptor: technical paper and documentation](https://lmax-exchange.github.io/disruptor/)
-- [FIX Trading Community: FIX protocol (NewOrderSingle, ExecutionReport)](https://www.fixtrading.org/standards/)
+- [Standards – FIX Trading Community](https://www.fixtrading.org/standards/): FIX as an open specification for electronic trading
+- [LMAX Disruptor: High performance alternative to bounded queues for exchanging data between concurrent threads (May 2011)](https://lmax-exchange.github.io/disruptor/disruptor.html): preallocated ring buffer, lagging consumers catch up in batches
+- [LMAX Disruptor User Guide](https://lmax-exchange.github.io/disruptor/user-guide/index.html): handleEventsWith(...).then(...), ring size a power of 2, application consumer waits for journal and replication consumers
+- [New Order Single <D> message, FIX 4.4, Onix Solutions](https://www.onixs.biz/fix-dictionary/4.4/msgType_D_68.html): NewOrderSingle fields; Side 1 = Buy, OrdType 2 = Limit, TimeInForce 0 = Day on the tag pages
+- [Execution Report <8> message, FIX 4.4, Onix Solutions](https://www.onixs.biz/fix-dictionary/4.4/msgType_8_8.html): OrdStatus (39 = 1 partially filled), LastQty 32, LastPx 31, LeavesQty 151

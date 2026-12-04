@@ -1,6 +1,6 @@
 ## Overview
 
-Some requests take longer than a client, proxy or load balancer will wait: a report export, a video transcode, a database restore. An asynchronous API accepts the work at once with **202 Accepted**, gives the client a status URL and a **Retry-After** hint, and lets a worker do the slow part. Azure Resource Manager runs every long operation this way. Here an export takes 6 seconds and the client polls every 2: 3 polls, and the result is seen as soon as it exists.
+Some requests take longer than a client, proxy or load balancer will wait: a report export, a video transcode, a database restore. An asynchronous API accepts the work at once with **202 Accepted**, gives the client a status URL and a **Retry-After** hint, and lets a worker do the slow part. Azure Resource Manager runs its long-running operations this way. Here an export takes 6 seconds and the client polls every 2: 3 polls, and the result is seen as soon as it exists.
 
 ## How it works
 
@@ -17,6 +17,9 @@ Some requests take longer than a client, proxy or load balancer will wait: a rep
 
 ## Sources
 
-- [Microsoft Learn: Track asynchronous Azure operations](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/async-operations)
-- [Azure Architecture Center: Asynchronous Request-Reply pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply)
-- [RFC 9110: HTTP Semantics, 202 Accepted and Retry-After](https://www.rfc-editor.org/rfc/rfc9110)
+- [Status of asynchronous operations - Azure Resource Manager (2026-02-27)](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/async-operations): 201 or 202 for asynchronous operations; Azure-AsyncOperation, Location and Retry-After headers; Location answers 202 while running and 200 when done; status InProgress until Succeeded, Failed or Canceled, with an error code and message on failure
+- [What is Azure Resource Manager? (2026-08-04)](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/overview): requests from every Azure API, tool and SDK go through Resource Manager, which forwards them to resource providers
+- [Asynchronous Request-Reply Pattern - Azure Architecture Center (updated 2026-11-19)](https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply): 202 with Location and Retry-After, status endpoint answering 200 while pending and 303 See Other when done, Idempotency-Key to avoid a second work item
+- [Understand Common Response Types in the Azure SDK for Python (2025-12-09)](https://learn.microsoft.com/en-us/azure/developer/python/sdk/fundamentals/common-types-response): `begin_` methods return an LROPoller; `poller.result()` waits for completion
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110): 202 Accepted (section 15.3.3), 303 See Other (15.4.4), Retry-After delay-seconds (10.2.3)
+- [The Idempotency-Key HTTP Header Field, draft-ietf-httpapi-idempotency-key-header-09 (2026-11-21)](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/): a unique client-generated key, UUID recommended, lets the server recognise retries

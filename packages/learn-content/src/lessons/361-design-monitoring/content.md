@@ -21,3 +21,7 @@ A monitoring system answers two questions all day: what is every part of the sys
 - [Prometheus: jobs and instances (the automatic series per scrape)](https://prometheus.io/docs/concepts/jobs_instances/)
 - [Prometheus: metric and label naming (cardinality)](https://prometheus.io/docs/practices/naming/)
 - [Alertmanager: configuration (group_wait, group_interval, repeat_interval)](https://prometheus.io/docs/alerting/latest/configuration/)
+- [Overview | Prometheus](https://prometheus.io/docs/introduction/overview/): built at SoundCloud, in use since 2012, joined the CNCF in 2016, pull model over HTTP
+- [Cloud Native Computing Foundation announces Prometheus graduation (August 9, 2018)](https://www.cncf.io/announcements/2018/08/09/prometheus-graduates/): second CNCF project to graduate, after Kubernetes
+- [Query functions | Prometheus](https://prometheus.io/docs/prometheus/latest/querying/functions/): rate() is a per-second rate that adjusts for counter resets
+- [Alerting rules | Prometheus](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/): the for clause keeps an alert pending before it fires; alerts go to Alertmanager

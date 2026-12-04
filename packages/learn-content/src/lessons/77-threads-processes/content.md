@@ -21,4 +21,5 @@ The three visible worker parts summarize the configured worker or processor coun
 
 ## Sources
 
-- [Primary reference](https://www.man7.org/linux/man-pages/man7/pthreads.7.html)
+- [pthreads(7) — Linux manual page (man-pages 6.19, 2026-02-08)](https://www.man7.org/linux/man-pages/man7/pthreads.7.html): threads share global memory (data and heap) and file descriptors; each has its own stack, thread ID, signal mask and errno
+- [fork(2) — Linux manual page (man-pages 6.19)](https://www.man7.org/linux/man-pages/man2/fork.2.html): parent and child run in separate memory spaces; Linux implements fork() with copy-on-write pages

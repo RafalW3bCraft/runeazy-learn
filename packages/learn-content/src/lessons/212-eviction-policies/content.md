@@ -21,8 +21,12 @@ Redis used as a cache is given a memory limit, `maxmemory`, and a rule for what 
 
 ## Sources
 
-- [Redis: Key eviction](https://redis.io/docs/latest/develop/reference/eviction/)
-- [Valkey: Key eviction](https://valkey.io/topics/lru-cache/)
-- [Redis: OBJECT FREQ](https://redis.io/docs/latest/commands/object-freq/)
-- [Redis: INFO](https://redis.io/docs/latest/commands/info/)
-- [redis.conf, MEMORY MANAGEMENT section](https://github.com/redis/redis/blob/unstable/redis.conf)
+- [Key eviction (Redis docs)](https://redis.io/docs/latest/develop/reference/eviction/): memory is checked when a command adds data and keys are evicted until back under the limit; maxmemory 0 means no limit on 64-bit; the policy list; volatile-* act like noeviction without TTL keys; sampling with a candidate pool, 10 samples close to true LRU; keyspace_hits, keyspace_misses and evicted_keys in INFO stats; LFU log factor table, decay every minute by default
+- [Key eviction (Valkey docs)](https://valkey.io/topics/lru-cache/): Valkey has the same maxmemory, policies, sampling and LFU settings
+- [redis.conf, MEMORY MANAGEMENT and LFU sections](https://github.com/redis/redis/blob/unstable/redis.conf): default maxmemory-policy noeviction; maxmemory-samples 5; 8-bit LFU counter, max 255, initial value 5; lfu-log-factor 10 and lfu-decay-time 1 by default
+- [valkey.conf](https://github.com/valkey-io/valkey/blob/unstable/valkey.conf): the same defaults in Valkey (noeviction, 5 samples, lfu-log-factor 10, lfu-decay-time 1)
+- [src/evict.c (Redis)](https://github.com/redis/redis/blob/unstable/src/evict.c): eviction pool of 16 (EVPOOL_SIZE); the 24-bit field split into 16 bits of time and 8 bits of counter; LFULogIncr and LFUDecrAndReturn
+- [src/server.c (Valkey)](https://github.com/valkey-io/valkey/blob/unstable/src/server.c): performEvictions runs in processCommand before the command; the error text OOM command not allowed when used memory > 'maxmemory'.
+- [OBJECT FREQ (Redis docs)](https://redis.io/docs/latest/commands/object-freq/): returns the logarithmic access frequency counter, only under an LFU policy
+- [Redis administration (Redis docs)](https://redis.io/docs/latest/operate/oss_and_stack/management/admin/): leave memory headroom; RDB save or AOF rewrite can use up to twice the memory
+- [Linux Foundation Launches Open Source Valkey Community (March 28, 2024)](https://www.linuxfoundation.org/press/linux-foundation-launches-open-source-valkey-community): Valkey continues development from Redis 7.2.4

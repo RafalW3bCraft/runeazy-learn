@@ -17,6 +17,6 @@ File sync keeps one folder the same on every device while sending as few bytes a
 
 ## Sources
 
-- [Dropbox Tech Blog: Streaming File Synchronization (2014)](https://dropbox.tech/infrastructure/streaming-file-synchronization)
-- [Dropbox API: content hash](https://www.dropbox.com/developers/reference/content-hash)
-- [Dropbox Tech Blog: Rewriting the heart of our sync engine (2020)](https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine)
+- [Streaming File Synchronization (Dropbox Tech Blog, Nipunn Koorapati, July 10, 2014)](https://dropbox.tech/infrastructure/streaming-file-synchronization): 4MB blocks (last one smaller) hashed with SHA-256; blockserver is a key-value store of hash to encrypted contents; metaserver holds users, namespaces and the Server File Journal; commit, need blocks, store_batch, commit again, and only then a new SFJ row; idle clients longpoll a notification server and list with per-namespace cursors; streaming sync prefetch with pending blocklists in memcache, up to 2x faster and about 25% in the post's test with large files
+- [Content Hash (Dropbox API documentation)](https://docs.dropboxapi.com/dropbox-api/docs/technical-reference/content-hash): 4 MB blocks of 4,194,304 bytes, the last possibly smaller; SHA-256 of each block, concatenated, then SHA-256 of that, in hex
+- [Rewriting the heart of our sync engine (Dropbox Tech Blog, Sujay Jayakar, March 9, 2020)](https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine): Sync Engine Classic (Python) replaced by Nucleus, written in Rust; concurrent folder-move example; deterministic, heavily randomised testing

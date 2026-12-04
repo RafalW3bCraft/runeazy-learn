@@ -19,7 +19,7 @@ The shop, shop.example.com, serves 2,000 requests a second. Its SLO is 99.9% of 
 
 ## Real world
 
-Most teams build alerting from the same parts: Prometheus or a hosted metrics service for the rules, Alertmanager or the provider's own router for grouping and routing, and a paging service such as PagerDuty or incident.io for rotations, acknowledgement and escalation.
+Many teams build alerting from the same parts: Prometheus or a hosted metrics service for the rules, Alertmanager or the provider's own router for grouping and routing, and a paging service such as PagerDuty or incident.io for rotations, acknowledgement and escalation.
 
 GitLab's SRE team pages its on-call when a service burns its error budget too fast, with many SLIs per service. In 2022 one degraded service could page up to 10 times and a site-wide outage more than 50. The team grouped alerts by service in Alertmanager and declared which services depend on which, so an upstream failure inhibits the alerts it causes downstream. One example service went from 11 pages to 1.
 
@@ -30,3 +30,11 @@ GitLab's SRE team pages its on-call when a service burns its error budget too fa
 3. Set **Problem** to **Slow leak: 0.5% errors** and **Alert rule** to **Burn rate**. The error rate never crosses 1%, so the old rules stay silent, but **Burn rate** shows 5.0x and **Budget lasts** 6 days. About 11 minutes in, a ticket opens: **Tickets, last hour** shows 1, and nobody is woken.
 4. Set **Problem** to **Database outage** with **Cause alerts** on **Page**. Now 40% of requests fail and 11 alerts fire: **Pages, last 30 min** shows 11, one for each. Turn on **Group and inhibit** to play the outage again: one new page, and **Held back, 30 min** counts the other 10.
 5. Keep the outage grouped, set **Cause alerts** to **Open a ticket** and turn off **Primary answers**. Nobody acknowledges, so after 5 minutes the page escalates: **Escalated pages** shows 1, the **SECONDARY ON-CALL** answers and **Acked after** reads 7 min. Turn on **Runbook linked**: the outage is fixed 8 minutes after the acknowledgement, not 25, and **Outage minutes** falls from 35 to 18.
+
+## Sources
+
+- [How we improved on-call life by reducing pager noise (July 19, 2022)](https://about.gitlab.com/blog/2022/07/19/reducing-pager-fatigue-and-improving-on-call-life/): GitLab.com's 3 to 5 SLIs per service, web-pages 99.5% apdex, 30-day error budget, 11 pages in 5 minutes, up to 10 per service and 50+ site-wide, grouping by type and env, patroni dependencies, inhibit rules from the metrics catalog and their guard rails, 5 to 10 pages after
+- [Prometheus: Alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/): the for clause and the pending state, keep_firing_for
+- [Prometheus: Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/): deduplication, grouping, inhibition, silences
+- [Google SRE Workbook: Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/): page at a 14.4 burn rate over 1 hour and 5 minutes, tickets for slower burns
+- [Google SRE Book: Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/): catch symptoms rather than causes, every page actionable, too many pages get ignored

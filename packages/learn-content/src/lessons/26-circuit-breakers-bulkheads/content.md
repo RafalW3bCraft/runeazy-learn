@@ -18,7 +18,7 @@ In this lesson a **Spring Boot** API on Tomcat, with 20 workers, builds each pag
 
 ## Real world
 
-The patterns were named by Michael Nygard in his book *Release It!* (2007), and Netflix made them common with Hystrix, a Java library its API team began in 2011 and has since put in maintenance mode. Today Java services use Resilience4j, .NET services use Polly, and many frameworks have a breaker built in. A breaker lives in the caller, one per dependency, and every instance of the caller keeps its own.
+The patterns were popularised by Michael Nygard in his book *Release It!*, and Netflix spread them with Hystrix, a Java library that grew out of work its API team began in 2011 and is now in maintenance mode. Today Java services often use Resilience4j, .NET services Polly, and many frameworks have a breaker built in. A breaker lives in the caller, one per dependency, and every instance of the caller keeps its own.
 
 Proxies offer the same protection without code changes. Envoy, the proxy under Istio, calls its connection limits per upstream cluster "circuit breaking" (`max_connections`, `max_pending_requests`, `max_requests`), which works as a bulkhead. It also has **outlier detection**, which takes a host that keeps returning errors out of the pool for a while, much like a breaker per server (see Health checks and failover).
 
@@ -32,4 +32,12 @@ Proxies offer the same protection without code changes. Envoy, the proxy under I
 
 ## Sources
 
-- [Resilience4j semaphore bulkheads and wait duration](https://resilience4j.readme.io/docs/bulkhead)
+- [Bulkhead (Resilience4j documentation)](https://resilience4j.readme.io/docs/bulkhead): SemaphoreBulkhead and FixedThreadPoolBulkhead, maxWaitDuration 0 by default, queueCapacity 100
+- [CircuitBreaker (Resilience4j documentation)](https://resilience4j.readme.io/docs/circuitbreaker): failureRateThreshold 50, slowCallRateThreshold 100, slowCallDurationThreshold 60 s, slidingWindowSize and minimumNumberOfCalls 100, waitDurationInOpenState 60 s, CallNotPermittedException, all exceptions count as failures by default
+- [Getting Started, Spring Boot (Resilience4j documentation)](https://resilience4j.readme.io/docs/getting-started-3): default aspect order Retry(CircuitBreaker(RateLimiter(TimeLimiter(Bulkhead(Function)))))
+- Resilience4j source: [FixedThreadPoolBulkhead.java](https://github.com/resilience4j/resilience4j/blob/master/resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/FixedThreadPoolBulkhead.java), [FixedSizeSlidingWindowMetrics.java](https://github.com/resilience4j/resilience4j/blob/master/resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/FixedSizeSlidingWindowMetrics.java), [CircuitBreakerStateMachine.java](https://github.com/resilience4j/resilience4j/blob/master/resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java)
+- [Hystrix wiki: Home](https://github.com/Netflix/Hystrix/wiki), [How it Works](https://github.com/Netflix/Hystrix/wiki/How-it-Works) and [Configuration](https://github.com/Netflix/Hystrix/wiki/Configuration): work begun by the Netflix API team in 2011, the 30-dependency sum, 40+ thread pools of 5 to 20 threads, 10+ billion executions a day, single half-open request, defaults 1000 ms, 20 requests, 50%, 5000 ms, 10 s window
+- [Netflix/Hystrix README](https://github.com/Netflix/Hystrix): maintenance mode, adaptive concurrency limits, resilience4j for new projects
+- [CircuitBreaker (Martin Fowler, 6 March 2014)](https://martinfowler.com/bliki/CircuitBreaker.html) and [Release It! Second Edition (Pragmatic Bookshelf)](https://pragprog.com/titles/mnee2/release-it-second-edition/): Nygard's book popularised the breaker; Circuit Breaker and Bulkheads among its stability patterns
+- [Polly (App-vNext/Polly on GitHub)](https://github.com/App-vNext/Polly): a .NET resilience library with a circuit breaker
+- [Circuit breaking (Envoy documentation)](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/circuit_breaking): connection, pending request and request limits per upstream cluster

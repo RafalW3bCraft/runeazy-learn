@@ -17,7 +17,14 @@ Collaborative editing lets several people type into the same document at once, i
 
 ## Sources
 
-- [Yjs documentation: document updates and state vectors](https://docs.yjs.dev/api/document-updates)
-- [Yjs source: Item.integrate, the conflict rule](https://github.com/yjs/yjs/blob/main/src/structs/Item.js)
-- [Hocuspocus documentation](https://tiptap.dev/docs/hocuspocus/introduction)
-- [Nicolaescu et al.: Near Real-Time Peer-to-Peer Shared Editing on Extensible Data Types (YATA, 2016)](https://www.researchgate.net/publication/310212186_Near_Real-Time_Peer-to-Peer_Shared_Editing_on_Extensible_Data_Types)
+- [Document Updates (Yjs docs)](https://docs.yjs.dev/api/document-updates): encodeStateVector describes what a client has; encodeStateAsUpdate with a target state vector writes only the missing differences; updates are commutative, associative and idempotent
+- [INTERNALS.md (Yjs, GitHub main)](https://github.com/yjs/yjs/blob/main/INTERNALS.md): every insert gets an ID (clientID, clock); random client ID; the clock counts up by one per inserted character; runs from one client are stored as one Item; the algorithm is from the YATA paper with improvements
+- [Item.js (Yjs, GitHub main)](https://github.com/yjs/yjs/blob/main/src/structs/Item.js): origin and rightOrigin are the items originally left and right; in integrate, among conflicting items with the same origin the lower client ID goes left
+- [StructStore.js (Yjs, GitHub main)](https://github.com/yjs/yjs/blob/main/src/utils/StructStore.js): the state vector maps each client to the next expected clock
+- [Yjs README (GitHub)](https://github.com/yjs/yjs): a CRDT implementation, MIT licensed, with bindings for ProseMirror, Tiptap, CodeMirror, Monaco and others; implements a modified YATA algorithm
+- [PROTOCOL.md (y-protocols, GitHub)](https://github.com/yjs/y-protocols/blob/master/PROTOCOL.md): SyncStep1 carries the local state vector, SyncStep2 the updates the peer is missing, later changes go as Update messages
+- [Hocuspocus (Tiptap docs)](https://tiptap.dev/docs/hocuspocus/introduction): open-source WebSocket backend built on Yjs; scales with Redis
+- [Configure Hocuspocus Server (Tiptap docs)](https://tiptap.dev/docs/hocuspocus/server/configuration): debounce 2000 ms and maxDebounce 10000 ms for onStoreDocument
+- [Redis (Hocuspocus extension docs)](https://tiptap.dev/docs/hocuspocus/server/extensions/redis) and [Redis.ts (Hocuspocus, GitHub main)](https://github.com/ueberdosis/hocuspocus/blob/main/packages/extension-redis/src/Redis.ts): updates propagated to all other instances through Redis pub/sub; Redlock lock before storing; default key prefix "hocuspocus"
+- [Database (Hocuspocus extension docs)](https://tiptap.dev/docs/hocuspocus/server/extensions/database) and [Database.ts (Hocuspocus, GitHub main)](https://github.com/ueberdosis/hocuspocus/blob/main/packages/extension-database/src/Database.ts): fetch returns a Yjs Uint8Array; store receives Y.encodeStateAsUpdate of the document
+- [Near Real-Time Peer-to-Peer Shared Editing on Extensible Data Types (Nicolaescu, Jahns, Derntl, Klamma; GROUP '16, November 13, 2016)](https://doi.org/10.1145/2957276.2957310): the YATA paper (bibliographic record checked via Crossref; full text not opened)

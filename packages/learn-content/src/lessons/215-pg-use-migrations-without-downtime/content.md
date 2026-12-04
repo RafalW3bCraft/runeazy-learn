@@ -19,8 +19,11 @@ Most PostgreSQL schema changes take a table lock, and the danger is rarely the c
 
 ## Sources
 
-- [PostgreSQL: Explicit Locking (table-level lock modes)](https://www.postgresql.org/docs/current/explicit-locking.html)
-- [PostgreSQL: lock_timeout](https://www.postgresql.org/docs/current/runtime-config-client.html)
-- [PostgreSQL: CREATE INDEX, Building Indexes Concurrently](https://www.postgresql.org/docs/current/sql-createindex.html)
-- [PostgreSQL: ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html)
-- [PostgreSQL: log_lock_waits](https://www.postgresql.org/docs/current/runtime-config-logging.html)
+- [13.3. Explicit Locking (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/explicit-locking.html): eight table-level lock modes; SELECT takes ACCESS SHARE, UPDATE/INSERT/DELETE ROW EXCLUSIVE, CREATE INDEX SHARE, CREATE INDEX CONCURRENTLY SHARE UPDATE EXCLUSIVE, many ALTER TABLE forms ACCESS EXCLUSIVE; the conflict table
+- [src/backend/storage/lmgr/README (PostgreSQL source)](https://github.com/postgres/postgres/blob/master/src/backend/storage/lmgr/README): a request is granted at once only if it conflicts with no held or waiting request; conflicting requests are granted in order of arrival
+- [19.11. Client Connection Defaults (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/runtime-config-client.html): lock_timeout aborts a statement that waits too long for a lock, default 0 (disabled), not recommended in postgresql.conf; idle_in_transaction_session_timeout
+- [CREATE INDEX (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/sql-createindex.html): a plain build blocks writes but not reads; CONCURRENTLY does two scans, waits for existing transactions, cannot run in a transaction block, and leaves an INVALID index that still costs updates if it fails
+- [ALTER TABLE (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/sql-altertable.html): ACCESS EXCLUSIVE unless noted; VALIDATE CONSTRAINT takes SHARE UPDATE EXCLUSIVE; NOT VALID skips the scan; a non-volatile default needs no table rewrite
+- [PostgreSQL 11.0 release notes (2018-10-18)](https://www.postgresql.org/docs/release/11.0/): ADD COLUMN with a constant non-null default no longer rewrites the table
+- [19.8. Error Reporting and Logging and 19.12. Lock Management (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/runtime-config-logging.html): log_lock_waits (default on) logs waits longer than deadlock_timeout, default 1 s
+- [src/backend/storage/lmgr/proc.c and src/backend/tcop/postgres.c (PostgreSQL source)](https://github.com/postgres/postgres/blob/master/src/backend/storage/lmgr/proc.c): the texts process ... still waiting for ... after ... ms and canceling statement due to lock timeout

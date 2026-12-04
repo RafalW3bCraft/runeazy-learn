@@ -23,4 +23,6 @@ Two eligible transit paths, primary preferred; a single global convergence timer
 
 ## Sources
 
-- [RFC 4271: BGP-4](https://www.rfc-editor.org/rfc/rfc4271.html)
+- [RFC 4271: A Border Gateway Protocol 4 (BGP-4) (January 2006)](https://www.rfc-editor.org/rfc/rfc4271.html): UPDATE carries withdrawn routes, attributes and NLRI; NEXT_HOP mandatory; own AS prepended for external peers; routes containing the local AS excluded; degree of preference (LOCAL_PREF) computed before AS_PATH length breaks ties
+- [RFC 6811: BGP Prefix Origin Validation (January 2013)](https://www.rfc-editor.org/rfc/rfc6811.html): origin AS, prefix and maximum length checked against ROAs; the AS path is not validated
+- [More details about the October 4 outage (Meta Engineering, October 5, 2021)](https://engineering.fb.com/2021/10/05/networking-traffic/outage-details/): maintenance command took down the backbone, audit tool bug, DNS servers withdrew BGP advertisements and became unreachable while still operational, internal tools broken, engineers sent onsite

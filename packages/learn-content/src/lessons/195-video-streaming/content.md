@@ -17,6 +17,9 @@ Streaming video over HTTP means sending a film as thousands of small files. With
 
 ## Sources
 
-- [Apple Developer: HTTP Live Streaming (HLS) authoring specification for Apple devices](https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices)
-- [RFC 8216: HTTP Live Streaming](https://www.rfc-editor.org/rfc/rfc8216)
-- [hls.js API documentation: ABR configuration](https://github.com/video-dev/hls.js/blob/master/docs/API.md)
+- [HTTP Live Streaming (HLS) authoring specification for Apple devices (revised 2025-06-26)](https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices): 6-second target durations, IDR at the start of each video segment and every two seconds, segment boundaries aligned across variants, fMP4 or MPEG-TS, CODECS, RESOLUTION, BANDWIDTH and AVERAGE-BANDWIDTH on each variant, an example bit rate ladder, TLS recommended
+- [RFC 8216: HTTP Live Streaming (August 2017, Informational)](https://www.rfc-editor.org/rfc/rfc8216): edited by R. Pantos (Apple); master playlists list variant streams, media playlists list segments; EXT-X-TARGETDURATION, EXTINF, EXT-X-MAP
+- [HTTP Live Streaming 2nd Edition, draft-pantos-hls-rfc8216bis-22](https://datatracker.ietf.org/doc/draft-pantos-hls-rfc8216bis/): Low-Latency Mode combines Partial Segments, Blocking Playlist Reload and preload hints
+- [hls.js API documentation](https://github.com/video-dev/hls.js/blob/master/docs/API.md): abrBandWidthFactor 0.95, abrBandWidthUpFactor 0.7, EWMA bandwidth estimates, maxBufferLength 30 s
+- [hls.js README](https://github.com/video-dev/hls.js): an HLS client built on HTML5 video and Media Source Extensions; Safari plays HLS natively
+- [FFmpeg Formats Documentation, hls muxer](https://ffmpeg.org/ffmpeg-formats.html): hls_time, hls_playlist_type vod, hls_segment_type fmp4, hls_segment_filename, init.mp4 default

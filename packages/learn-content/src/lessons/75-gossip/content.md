@@ -20,8 +20,10 @@ Gossip spreads information through a cluster the way rumours spread: each node t
 
 ## Sources
 
-- [HashiCorp memberlist (GitHub)](https://github.com/hashicorp/memberlist)
-- [memberlist config.go: DefaultLANConfig](https://github.com/hashicorp/memberlist/blob/master/config.go)
-- [Consul: Gossip protocol](https://developer.hashicorp.com/consul/docs/architecture/gossip)
-- [Das, Gupta and Motivala, SWIM: Scalable Weakly-consistent Infection-style Process Group Membership Protocol (DSN 2002)](https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf)
-- [Dadgar, Phillips and Currey, Lifeguard: Local Health Awareness for More Accurate Failure Detection (2017)](https://arxiv.org/abs/1707.00788)
+- [hashicorp/memberlist README (GitHub)](https://github.com/hashicorp/memberlist): Go library for membership and failure detection by gossip, based on SWIM, with Lifeguard extensions
+- [memberlist config.go: DefaultLANConfig (GitHub)](https://github.com/hashicorp/memberlist/blob/master/config.go): GossipInterval 200 ms, GossipNodes 3, RetransmitMult 4, PushPullInterval 30 s over TCP, ProbeInterval 1 s, ProbeTimeout 500 ms, IndirectChecks 3
+- [memberlist util.go and state.go (GitHub)](https://github.com/hashicorp/memberlist/blob/master/util.go): retransmit limit RetransmitMult x ceil(log10(n + 1)); gossip packs queued broadcasts into UDP packets for GossipNodes random members
+- [go.mod files of hashicorp/serf, hashicorp/consul and hashicorp/nomad (GitHub)](https://github.com/hashicorp/nomad/blob/main/go.mod): Serf, Consul and Nomad depend on memberlist
+- [Gossip | Consul | HashiCorp Developer](https://developer.hashicorp.com/consul/docs/architecture/gossip): Consul gossips through Serf, LAN pool per datacenter, WAN pool between datacenters, Lifeguard enhancements
+- [Das, Gupta and Motivala, SWIM: Scalable Weakly-consistent Infection-style Process Group Membership Protocol](https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf): randomized probing, suspicion before declaring failure, membership updates piggybacked infection-style
+- [Dadgar, Phillips and Currey, Lifeguard: Local Health Awareness for More Accurate Failure Detection (arXiv, 2017)](https://arxiv.org/abs/1707.00788): extensions to SWIM that reduce false failure detections

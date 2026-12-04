@@ -17,7 +17,6 @@ A delayed message is accepted now and handed to consumers later: a reminder in 1
 
 ## Sources
 
-- [RabbitMQ docs: quorum queues (delayed messages, delayed retry, delivery limit, dead lettering)](https://www.rabbitmq.com/docs/quorum-queues)
-- [RabbitMQ docs: publisher confirms](https://www.rabbitmq.com/docs/confirms)
-- [RabbitMQ docs: consumer prefetch](https://www.rabbitmq.com/docs/consumer-prefetch)
-- [rabbitmq-delayed-message-exchange README (no longer maintained)](https://github.com/rabbitmq/rabbitmq-delayed-message-exchange)
+- [Quorum Queues | RabbitMQ (docs version 4.4)](https://www.rabbitmq.com/docs/quorum-queues): x-opt-delivery-time since 4.4 (ms since epoch, routed and replicated at once, available at that time, counts toward length limits, no plugin); delayed retry since 4.3 with delayed-retry-type/min/max and min(min_delay x delivery_count, max_delay); basic.reject increments delivery-count, basic.nack does not; delivery limit 20 by default since 4.0; at-least-once dead lettering needs overflow reject-publish
+- [Consumer Acknowledgements and Publisher Confirms | RabbitMQ](https://www.rabbitmq.com/docs/confirms): for quorum queues the confirm is sent once a quorum of replicas has accepted the message; basic.reject requeues count toward the delivery limit
+- [rabbitmq-delayed-message-exchange README](https://github.com/rabbitmq/rabbitmq-delayed-message-exchange): Team RabbitMQ no longer maintains it; delayed messages are kept in Mnesia with a single disk replica on the current node

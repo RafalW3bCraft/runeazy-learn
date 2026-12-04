@@ -4,8 +4,8 @@ AWS Lambda runs a function in execution environments that it creates on demand, 
 
 ## How it works
 
-- **One request per environment:** an execution environment processes one request at a time. A request that finds every environment busy needs a new one, so in the first second of a 20-a-second burst Lambda creates 20 environments.
-- **Cold starts:** a new environment starts the runtime and runs the code outside the handler, logged as `Init Duration`, before the request runs; init may take up to 10 seconds. Later requests reuse the environment warm. All 20 environments of the default burst cold-start.
+- **One request per environment:** a standard (not Managed Instances) execution environment processes one request at a time. A request that finds every environment busy needs a new one, so in the first second of a 20-a-second burst Lambda creates 20 environments.
+- **Cold starts:** a new environment starts the runtime and runs the code outside the handler, logged as `Init Duration`, before the request runs; on-demand init is limited to 10 seconds. Later requests reuse the environment warm. All 20 environments of the default burst cold-start.
 - **Concurrency is rate times duration:** AWS gives concurrency as requests per second times the average duration in seconds: 20 x 0.4 = 8 environments busy once the burst settles. During the burst, init time adds to each new environment's busy time, so far more are created.
 - **Reserved concurrency and throttling:** reserved concurrency guarantees a function that many environments and caps it there. Beyond it, a synchronous Invoke fails with 429 `TooManyRequestsException`: 10 requests in the first second at a cap of 10. Asynchronous invokes are queued and retried by Lambda.
 - **Provisioned concurrency:** environments initialised before traffic arrives, billed while they wait. Ten provisioned environments remove every cold start from the default burst and leave 10 environments in all.
@@ -26,3 +26,7 @@ AWS Lambda runs a function in execution environments that it creates on demand, 
 - [AWS Lambda: configuring reserved concurrency](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html)
 - [AWS Lambda: configuring provisioned concurrency](https://docs.aws.amazon.com/lambda/latest/dg/provisioned-concurrency.html)
 - [AWS Lambda API: Invoke errors](https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html)
+- [Invoking a Lambda function asynchronously](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async.html): asynchronous events are queued before Lambda sends them to the function
+- [Retry behavior (AWS SDKs and Tools Reference Guide)](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html): SDKs retry TooManyRequestsException as a throttling error, 3 attempts by default
+- [PostgreSQL documentation: Connections and Authentication](https://www.postgresql.org/docs/current/runtime-config-connection.html): max_connections is typically 100 by default
+- [Firecracker: Lightweight Virtualization for Serverless Applications (NSDI 2020)](https://www.usenix.org/conference/nsdi20/presentation/agache): Firecracker microVMs run AWS Lambda

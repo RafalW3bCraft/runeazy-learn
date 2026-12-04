@@ -17,5 +17,6 @@ A ride-hailing dispatcher turns a pickup point into a short list of nearby free 
 
 ## Sources
 
-- [Uber: H3, Uber's hexagonal hierarchical spatial index](https://www.uber.com/blog/h3/)
-- [H3: table of cell sizes by resolution](https://h3geo.org/docs/core-library/restable/)
+- [H3: Uber's Hexagonal Hierarchical Spatial Index (Uber Engineering, June 27, 2018)](https://www.uber.com/blog/h3/): open-sourced in 2018; sixteen resolutions, each finer cell one seventh the area; one centre-to-neighbour distance for hexagons; used to optimise ride pricing and dispatch, with surge pricing computed from supply and demand in hexagons
+- [Tables of Cell Statistics Across Resolutions (H3 docs)](https://h3geo.org/docs/core-library/restable/): resolutions 0 to 15; resolution 8 average hexagon area 0.737 km² and edge 0.53 km
+- [Grid traversal functions (H3 docs, v4)](https://h3geo.org/docs/api/traversal/): gridDisk returns every cell within grid distance k, including the origin; ring size 6k, so 7 cells for k = 1 and 19 for k = 2 (fewer near pentagons)

@@ -17,8 +17,16 @@ Replicas drift apart. A node that is down longer than the hint window misses wri
 
 ## Sources
 
-- [DeCandia et al.: Dynamo, Amazon's highly available key-value store (SOSP 2007), section 4.7](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf)
-- [Apache Cassandra documentation: repair](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/repair.html)
-- [Apache Cassandra documentation: Dynamo architecture and anti-entropy](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html)
-- [Apache Cassandra documentation: compaction and tombstones (gc_grace_seconds)](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/index.html)
-- [Cassandra Reaper](https://cassandra-reaper.io/)
+- [Dynamo: Amazon's Highly Available Key-value Store (SOSP 2007), section 4.7 Handling permanent failures: Replica synchronization](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf): a Merkle tree per key range, leaves hash individual keys, parents hash children, compare roots and descend only where hashes differ
+- [Repair | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/repair.html): repair compares Merkle trees for common token ranges and streams differences; incremental repair is the default, --full repairs everything; repair often enough that gc grace never expires on unrepaired data
+- [Tombstones | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/tombstones.html): gc_grace_seconds defaults to 864000 seconds (ten days); a replica that missed a delete can bring the data back as a zombie
+- [ValidationManager.java (Apache Cassandra, trunk)](https://raw.githubusercontent.com/apache/cassandra/trunk/src/java/org/apache/cassandra/repair/ValidationManager.java): validation compaction builds trees sized from the estimated partition count, capped by the memory budget
+- [cassandra.yaml, Apache Cassandra 4.1](https://raw.githubusercontent.com/apache/cassandra/cassandra-4.1/conf/cassandra.yaml): repair_session_space limits Merkle tree memory; small trees over-stream, so raise it or use subrange repair
+- [SyncTask.java](https://raw.githubusercontent.com/apache/cassandra/trunk/src/java/org/apache/cassandra/repair/SyncTask.java) and [RepairSession.java](https://raw.githubusercontent.com/apache/cassandra/trunk/src/java/org/apache/cassandra/repair/RepairSession.java) (Apache Cassandra, trunk): "range(s) out of sync", "are consistent" and "Received merkle tree" log lines
+- [Repair.java, nodetool (Apache Cassandra, trunk)](https://raw.githubusercontent.com/apache/cassandra/trunk/src/java/org/apache/cassandra/tools/nodetool/Repair.java): -st, -et and --full options
+- [Adding, replacing, moving and removing nodes | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/topo_changes.html): replacing a dead node with -Dcassandra.replace_address_first_boot
+- [Deletes and tombstones (DataStax Enterprise 6.8)](https://docs.datastax.com/en/dse/6.8/architecture/database-internals/about-deletes.html): a node down longer than the grace period must be wiped and replaced
+- [Reaper for Cassandra repairs | K8ssandra](https://docs.k8ssandra.io/components/reaper/): Reaper splits repairs into evenly sized token subranges (segments) and schedules them
+- [Reaper: Easy Repair Management for Apache Cassandra](https://cassandra-reaper.io/): Reaper schedules and runs Cassandra repairs
+- [Active Anti-Entropy (Riak KV documentation)](https://docs.riak.com/riak/kv/latest/learn/concepts/active-anti-entropy/index.html): Riak AAE exchanges Merkle tree hashes and compares level by level
+- [RFC 6962: Certificate Transparency](https://www.rfc-editor.org/rfc/rfc6962): logs use a binary Merkle Hash Tree for efficient auditing

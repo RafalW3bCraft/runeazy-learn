@@ -29,3 +29,13 @@ In June 2022 Google Cloud Armor blocked an HTTPS flood of 46 million requests a 
 3. Set **Attack** to **Volumetric flood** and turn off **Anycast**. All 1,200 Gbps lands on **EDGE · FRANKFURT**, its **Link used** reaches 200%, and **Shoppers served** falls to about 50%. Turn **Anycast** back on: the flood splits across the PoPs and **Shoppers served** returns to 100%.
 4. Set **Attack** to **HTTP flood** and drag **Rate limit per IP** to 60 req/min. The flood is 2 million searches a second. Each bot is limited to 1 a second, so **Rate-limited / s** climbs at every PoP, **App CPU** settles near 75%, and **Shoppers served** stays above 95%.
 5. Turn on **Origin address leaked**. The bots aim straight at the origin, past the edge and its rate limit: **App CPU** hits 100% and **Shoppers served** falls to nearly 0. Set **Origin accepts** to **Edge addresses only** and the shop recovers.
+
+## Sources
+
+- [How Google Cloud blocked the largest Layer 7 DDoS attack at 46 million rps (Google Cloud blog, 19 August 2022)](https://cloud.google.com/blog/products/identity-security/how-google-cloud-blocked-largest-layer-7-ddos-attack-at-46-million-rps): 1 June 2022 attack, timeline 9:45 to 10:54 a.m. PT, 10,000 to 100,000 to 46 million rps, 76% above the previous record, 5,256 IPs in 132 countries, Tor exit nodes, Meris, Adaptive Protection, preview then throttle, stopped at Google's edge
+- [Google mitigated the largest DDoS attack to date, peaking above 398 million rps (Google Cloud blog, 11 October 2023)](https://cloud.google.com/blog/products/identity-security/google-cloud-mitigated-largest-ddos-attack-peaking-above-398-million-rps): HTTP/2 Rapid Reset, coordinated cross-industry disclosure
+- [HTTP/2 Rapid Reset: deconstructing the record-breaking attack (Cloudflare blog, 10 October 2023)](https://blog.cloudflare.com/technical-breakdown-http2-rapid-reset-ddos-attack/): 201 million rps peak, coordinated disclosure with Google and AWS
+- [Anomaly Scoring (CRS Documentation)](https://coreruleset.org/docs/2-how-crs-works/2-1-anomaly_scoring/): OWASP CRS inbound anomaly threshold 5 by default
+- [Rate Limiting Rule Parameters (Cloudflare docs)](https://developers.cloudflare.com/waf/rate-limiting-rules/parameters/): count by IP, header, cookie and more; period; requests per period; block, challenge or log actions
+- [IP Ranges (Cloudflare)](https://www.cloudflare.com/ips/) and [Cloudflare network (348 cities)](https://www.cloudflare.com/network/): published edge ranges for origin allowlisting; PoPs in hundreds of cities
+- [Linux kernel IP sysctl documentation](https://docs.kernel.org/networking/ip-sysctl.html): tcp_syncookies sends SYN cookies when the SYN backlog overflows, default 1

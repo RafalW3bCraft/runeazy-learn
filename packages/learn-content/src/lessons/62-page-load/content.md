@@ -18,7 +18,7 @@ You will see where those 3.1 s go, which files hold the page back, why the numbe
 
 ## Real world
 
-Every browser does these steps for every page, so every site that cares about its visitors measures them. Chrome reports Core Web Vitals from real users to the Chrome UX Report, which Google Search uses as one signal among many, and tools such as Lighthouse, PageSpeed Insights and WebPageTest draw the waterfall.
+Every browser does these steps for every page, so every site that cares about its visitors measures them. Chrome reports Core Web Vitals from real users to the Chrome UX Report, which Google Search uses to inform its page experience ranking, and tools such as Lighthouse, PageSpeed Insights and WebPageTest draw the waterfall.
 
 Vodafone tested exactly this, and published the result with Google in 2021. It split paid traffic to a landing page 50/50 between the old page and a faster copy that looked and worked the same. The faster copy rendered a widget on the server instead of with render-blocking JavaScript, sent server-rendered HTML, resized the hero image and did not load images out of view. LCP measured on real visitors fell 31%, from 8.3 s to 5.7 s, and the faster page made 8% more sales.
 
@@ -29,3 +29,12 @@ Vodafone tested exactly this, and published the result with Google in 2021. It s
 3. Turn on **Serve through a CDN**. A **CDN EDGE** appears and answers the CSS, the script and the photos itself. **Round trips** stays at 7, but each is now 75 ms, **Time to First Byte** falls to about 500 ms, **Largest Contentful Paint** to about 1,961 ms, and **Requests per page** on the shop server drops from 12 to 1.
 4. Turn on **Returning visitor** and **Cache static files**. The browser has the address and every static file already, so only the HTML crosses the network: **Downloaded** falls from 1,060 KB to 60 KB and **Largest Contentful Paint** to about 616 ms.
 5. Turn off **Returning visitor**, then turn on **Compress text** and **Lazy-load images**. A first visit now downloads 351 KB instead of 1,060 KB, **Answered at the edge** falls from 11 to 3, and **Largest Contentful Paint** falls to about 1,084 ms.
+
+## Sources
+
+- [Vodafone: A 31% improvement in LCP increased sales by 8% (web.dev, 17 March 2021)](https://web.dev/case-studies/vodafone): 50/50 split of paid traffic, about 100K clicks and 34K visits a day each, server-rendered widget and HTML, resized hero image, LCP 8.3 s to 5.7 s, DOMContentLoaded 3.52 s vs 4.05 s, 8% more sales, lead-to-visit +15%, cart-to-visit +11%, LCP measured with PerformanceObserver
+- [Web Vitals (web.dev, updated 31 October 2024)](https://web.dev/articles/vitals): LCP 2.5 s, INP 200 ms, CLS 0.1, judged at the 75th percentile
+- [Time to First Byte (TTFB) (web.dev)](https://web.dev/articles/ttfb): good TTFB is 0.8 s or less
+- [First Contentful Paint (FCP) (web.dev)](https://web.dev/articles/fcp): good FCP is 1.8 s or less
+- [Overview of CrUX (Chrome for Developers)](https://developer.chrome.com/docs/crux): real Chrome users' Web Vitals, used by Google Search to inform the page experience ranking factor
+- [RFC 6928: Increasing TCP's Initial Window (April 2013)](https://www.rfc-editor.org/rfc/rfc6928): initial window of 10 segments, about 14 KB; Linux include/net/tcp.h sets TCP_INIT_CWND to 10

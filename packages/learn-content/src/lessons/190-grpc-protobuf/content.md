@@ -21,3 +21,7 @@ gRPC is a remote procedure call framework: a service and its methods are written
 - [gRPC: deadlines](https://grpc.io/docs/guides/deadlines/)
 - [gRPC: status codes](https://grpc.io/docs/guides/status-codes/)
 - [gRPC over HTTP/2 protocol](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md)
+- [gRPC Motivation and Design Principles (2015-09-08)](https://grpc.io/blog/principles/): gRPC as the rework of Google's internal Stubby RPC system
+- [gRPC FAQ](https://grpc.io/docs/what-is-grpc/faq/): gRPC is a CNCF project
+- [gRPC status codes (statuscodes.md)](https://github.com/grpc/grpc/blob/master/doc/statuscodes.md): code numbers and when the library produces them
+- [gRPC: retry](https://grpc.io/docs/guides/retry/): retryPolicy with retryableStatusCodes in the service config

@@ -19,7 +19,7 @@ This topic is about planning for the worst day: how much data you may lose and h
 
 ## Real world
 
-On 5 April 2022 a maintenance script at Atlassian was given the IDs of 883 whole customer sites instead of the IDs of one old app to remove. In 23 minutes it deleted the sites of 775 customers, with their Jira and Confluence data. Atlassian had immutable backups with point-in-time recovery, and it met its one-hour RPO: no customer lost more than five minutes of data.
+On 5 April 2022 a maintenance script at Atlassian was given the IDs of 883 whole customer sites instead of the IDs of one old app to remove. In 23 minutes it deleted the sites of 775 customers, with their Jira and Confluence data. Atlassian had immutable backups with point-in-time recovery, and it met its one-hour RPO: almost every site came back to within five minutes of the deletion.
 
 It missed its RTO by a wide margin. Its recovery plans and drills covered one site at a time, not hundreds, and each site had to be rebuilt across many services, from identity and licences to attachments and third-party apps. The first customers were back after 3 days, the last after 13, on 18 April. Atlassian's review promised universal soft deletes, automated multi-site restores, and drills at that scale.
 
@@ -30,3 +30,12 @@ It missed its RTO by a wide margin. Its recovery plans and drills covered one si
 3. Set **Backups kept in** to **Other account and region, locked**, then set **Disaster** to **London region lost**. Orange restore traffic runs from **BACKUPS** to Ireland, but **Shoppers served** sits at 0% and **Down for** climbs past 5 h. **Data lost** shows 24 h of orders. **Expected RTO** is 12 h: half of it is a failed restore nobody had practised.
 4. Set **Strategy** to **Warm standby** and drag **Replication lag** to 120 s. London is lost again, and the shop is back within 40 minutes: promote the Ireland replica, scale up, switch DNS. **Data lost** is now 2 min of orders, the replication lag, and **DR cost / month** rises to $4,100.
 5. Set **Disaster** to **Account taken over** and **Backups kept in** to **Same account and region**. The attacker deletes London, Ireland and the backups alike: **Shoppers served** stays at 0%, **Data lost** shows every order, and **Recovery step** says none possible. Set **Backups kept in** to **Other account and region, locked** and a rebuild in a clean account starts.
+
+## Sources
+
+- [Post-Incident Review on the Atlassian April 2022 outage](https://www.atlassian.com/engineering/post-incident-review-april-2022-outage): 883 sites of 775 customers deleted from 07:38 to 08:01 UTC on 5 April, the legacy app and the site IDs, 30-day immutable backups with point-in-time recovery, one-hour RPO met (57 early restores went back more than five minutes), about 70 steps then over 30, 112 and 771 sites, all restored by 18 April, RTO missed, planned fixes
+- [Disaster recovery options in the cloud (AWS whitepaper)](https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html): backup and restore, pilot light, warm standby and multi-site active/active; replicas do not protect against corruption or deletion; cross-account backups
+- [PostgreSQL: The Cumulative Statistics System (pg_stat_replication)](https://www.postgresql.org/docs/current/monitoring-stats.html): write_lag, flush_lag and replay_lag per standby
+- [PostgreSQL: System Administration Functions](https://www.postgresql.org/docs/current/functions-admin.html): pg_last_xact_replay_timestamp
+- [PostgreSQL: Continuous Archiving and Point-in-Time Recovery (PITR)](https://www.postgresql.org/docs/current/continuous-archiving.html): restore a base backup and replay archived WAL to a recovery target
+- [3-2-1 Backup Rule Explained: Do I Need One? (Veeam, February 5, 2024, updated July 3, 2026)](https://www.veeam.com/blog/321-backup-rule.html): the 3-2-1 rule and the 3-2-1-1-0 extension with one immutable copy and zero recovery errors

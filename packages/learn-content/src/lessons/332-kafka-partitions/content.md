@@ -17,8 +17,11 @@ A Kafka topic is split into partitions, and a consumer group reads it by giving 
 
 ## Sources
 
-- [Apache Kafka design: consumer groups and partitions](https://kafka.apache.org/41/design/design/)
-- [Apache Kafka consumer configs (partition.assignment.strategy, session.timeout.ms, max.poll.interval.ms)](https://kafka.apache.org/41/configuration/consumer-configs/)
-- [Apache Kafka operations: managing consumer groups](https://kafka.apache.org/41/operations/basic-kafka-operations/)
-- [RangeAssignor source code](https://github.com/apache/kafka/blob/trunk/clients/src/main/java/org/apache/kafka/clients/consumer/RangeAssignor.java)
-- [KIP-848: the next generation of the consumer rebalance protocol](https://cwiki.apache.org/confluence/display/KAFKA/KIP-848%3A+The+Next+Generation+of+the+Consumer+Rebalance+Protocol)
+- [Design | Apache Kafka (4.1)](https://kafka.apache.org/41/design/design/): a topic is a set of totally ordered partitions, each consumed by exactly one consumer in each subscribing group at a time
+- [Consumer and Share Consumer Configs | Apache Kafka (4.4)](https://kafka.apache.org/44/configuration/consumer-configs/): partition.assignment.strategy [RangeAssignor, CooperativeStickyAssignor], session.timeout.ms 45 s, heartbeat.interval.ms 3 s, max.poll.interval.ms 5 min, max.poll.records 500, group.protocol classic by default
+- [Broker Configs | Apache Kafka (4.4)](https://kafka.apache.org/44/configuration/broker-configs/): group.consumer.assignors uniform,range; offsets.topic.num.partitions 50
+- [Basic Kafka Operations | Apache Kafka (4.4)](https://kafka.apache.org/44/operations/basic-kafka-operations/): kafka-consumer-groups.sh --describe columns CURRENT-OFFSET, LOG-END-OFFSET, LAG; adding partitions moves where keys go
+- [RangeAssignor.java (Apache Kafka source)](https://raw.githubusercontent.com/apache/kafka/trunk/clients/src/main/java/org/apache/kafka/clients/consumer/RangeAssignor.java): per-topic ranges, consumers in lexicographic order, the first ones take one extra
+- [ConsumerCoordinator.java (Apache Kafka source)](https://raw.githubusercontent.com/apache/kafka/trunk/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerCoordinator.java): the eager protocol revokes all partitions before rejoining
+- [GroupCoordinatorService.java (Apache Kafka source)](https://raw.githubusercontent.com/apache/kafka/trunk/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorService.java): the offsets topic is created with cleanup.policy=compact
+- [KIP-848: The Next Generation of the Consumer Rebalance Protocol](https://cwiki.apache.org/confluence/display/KAFKA/KIP-848%3A+The+Next+Generation+of+the+Consumer+Rebalance+Protocol): coordinator-computed assignment with uniform and range assignors, no global barrier, GA in Kafka 4.0

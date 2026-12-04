@@ -33,4 +33,8 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/mvcc-intro.html)
+- [13.1. Introduction, Concurrency Control (PostgreSQL 17 docs)](https://www.postgresql.org/docs/17/mvcc-intro.html): each statement sees a snapshot of the data as it was some time ago; reading never blocks writing and writing never blocks reading
+- [13.2. Transaction Isolation (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/transaction-iso.html): Read Committed takes a snapshot per query, so two SELECTs can differ; Repeatable Read keeps the snapshot from the first statement of the transaction
+- [5.6. System Columns (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/ddl-system-columns.html): xmin is the inserting transaction of a row version, xmax the deleting one; each update creates a new row version; cmin/cmax hold command identifiers
+- [9.28. System Information Functions and Operators (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/functions-info.html): a snapshot has xmin, xmax and the list of in-progress transactions (xip_list)
+- [24.1. Routine Vacuuming (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/routine-vacuuming.html): UPDATE and DELETE leave the old row version, which must not be removed while still potentially visible to other transactions

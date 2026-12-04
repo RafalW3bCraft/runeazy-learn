@@ -20,7 +20,7 @@ All three tools cut both ways. Without a timeout, one slow dependency ties up ev
 
 Defaults are rarely right. Python's `requests` library waits forever unless you pass `timeout`. NGINX waits up to 60 seconds between two reads from a server behind it (`proxy_read_timeout`). Envoy gives a whole request 15 seconds, retries included, and when retries are switched on it waits a random, growing time between them by itself. Read the defaults of every client and proxy on the path, then set your own.
 
-The client libraries of large platforms retry for you: the AWS SDKs make up to three attempts, with backoff, jitter and a budget for retries. A **circuit breaker** goes one step further and stops calling a dependency that keeps failing: that is the topic Circuit breakers and bulkheads. Taking a broken server out of rotation is the topic Health checks and failover.
+The client libraries of large platforms retry for you: the AWS SDKs in standard mode make up to three attempts, with backoff, jitter and a budget for retries. A **circuit breaker** goes one step further and stops calling a dependency that keeps failing: that is the topic Circuit breakers and bulkheads. Taking a broken server out of rotation is the topic Health checks and failover.
 
 ## Try it
 
@@ -33,3 +33,16 @@ The client libraries of large platforms retry for you: the AWS SDKs make up to t
 ## Sources
 
 - [gRPC deadlines, propagation and cancellation](https://grpc.io/docs/guides/deadlines/)
+- [Retry behavior (AWS SDKs and Tools Reference Guide)](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html): standard mode, max attempts 3, transient vs throttling vs non-retryable errors, full-jitter formula capped at 20 s, 50 ms and 1,000 ms base delays, 500-token retry quota per client, the 1,000-client example (the page describes the updated 2026 behaviour)
+- [Announcing updated retry behavior for AWS SDKs and Tools (AWS Developer Tools Blog, 20 May 2026)](https://aws.amazon.com/blogs/developer/announcing-updated-retry-behavior-for-aws-sdks-and-tools/): opt-in with AWS_NEW_RETRIES_2026, planned default from November 2026; earlier base delays varied by SDK
+- [Timeouts, retries, and backoff with jitter (Amazon Builders' Library, December 5, 2019)](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/): timeout on every remote call, p99.9 for a 0.1% false-timeout rate, 243 times the load across five layers, retry at a single point
+- [Exponential Backoff and Jitter (AWS Architecture Blog, 4 March 2015)](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/): with 100 contending clients, jitter cut the call count by more than half
+- [Introducing Retry Throttling (AWS Developer Tools Blog, 22 March 2016)](https://aws.amazon.com/blogs/developer/introducing-retry-throttling/): retry throttling in the AWS SDK for Java; 30-minute test ramping to a 100% error rate
+- [Requests: Advanced Usage](https://requests.readthedocs.io/en/latest/user/advanced/): requests do not time out unless a timeout is set; retries via urllib3 Retry
+- [urllib3 util/retry.py](https://github.com/urllib3/urllib3/blob/main/src/urllib3/util/retry.py): POST is not in the default allowed methods; the first retry has no backoff
+- [NGINX ngx_http_proxy_module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) and [ngx_http_upstream_module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html): proxy_read_timeout 60s between two reads; proxy_next_upstream default `error timeout`, POST/LOCK/PATCH not passed on once sent; max_fails 1 and fail_timeout 10s, ignored for a single server
+- [nginx/src/http/ngx_http_upstream.c](https://github.com/nginx/nginx/blob/master/src/http/ngx_http_upstream.c): ngx_http_upstream_next() frees the peer as failed, 504 for a timeout, 502 for most errors
+- [Envoy RouteAction timeout (route_components.proto)](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto), [Envoy router filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter) and [circuit_breaker.proto](https://github.com/envoyproxy/envoy/blob/main/api/envoy/config/cluster/v3/circuit_breaker.proto): 15 s route timeout including retries; fully jittered exponential back-off, 25 ms base; retry budget
+- [gRPC proposal A6: client retries](https://github.com/grpc/proposal/blob/master/A6-client-retries.md): retry throttling with token_count, maxTokens / 2 threshold, example 10 and 0.1
+- [gRPC over HTTP2 protocol](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md): the grpc-timeout header
+- [RFC 9110: HTTP Semantics (June 2022)](https://www.rfc-editor.org/rfc/rfc9110.html) and [RFC 6585 (April 2012)](https://www.rfc-editor.org/rfc/rfc6585.html): Retry-After with 503; 429 Too Many Requests may carry Retry-After

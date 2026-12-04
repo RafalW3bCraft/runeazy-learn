@@ -18,8 +18,15 @@ A container packages an application with everything it needs and runs it as an i
 
 ## Sources
 
-- [Kubernetes: Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/)
-- [Kubernetes: Resource management for pods and containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
-- [Kubernetes: Kubernetes scheduler](https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/)
-- [Kubernetes: Taints and tolerations, taint-based evictions](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions)
-- [Kubernetes: Pods, working with pods](https://kubernetes.io/docs/concepts/workloads/pods/#working-with-pods)
+- [Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/): a Deployment describes desired state and its controller moves actual state toward it; its ReplicaSet creates the pods set by `.spec.replicas`
+- [ReplicaSet](https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/): a ReplicaSet maintains a stable set of replica pods, creating and deleting pods to reach the desired number
+- [Kubernetes Scheduler](https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/): filtering by resource requests, scoring, binding to the highest score, random choice among equal scores, unschedulable pods stay unscheduled
+- [Scheduler Configuration](https://kubernetes.io/docs/reference/scheduling/config/): NodeResourcesFit scores with LeastAllocated by default
+- [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/): the scheduler sums requests even when real usage is low; CPU request as a cgroup weighting; memory limit enforced by the kernel OOM killer; OOMKilled with exit code 137; FailedScheduling with insufficient cpu
+- [Pod Quality of Service Classes](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/): memory.max is the cgroup v2 hard limit
+- [Taints and Tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions): not-ready and unreachable taints; automatic tolerations with tolerationSeconds=300 keep pods bound for 5 minutes
+- [Node Status](https://kubernetes.io/docs/reference/node/node-status/): the kubelet renews its Lease every 10 seconds by default
+- [Pods](https://kubernetes.io/docs/concepts/workloads/pods/#working-with-pods): pods are relatively ephemeral, disposable entities; when a node fails, a controller creates a replacement pod and the scheduler places it
+- [Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/): a pod is never rescheduled to a different node; pods on a dead node are marked for deletion after a timeout
+- [kubectl run](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_run/): creates and runs an image in a pod
+- [Node Autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/): autoscalers provision nodes, most commonly virtual machines, for pods that cannot be scheduled

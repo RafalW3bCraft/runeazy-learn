@@ -2,7 +2,7 @@
 
 When replicas in two regions both accept writes (see Replication, and the AP choice in CAP), a network split lets them drift apart. Each side keeps working, and when the link comes back the two versions must be merged. The usual rule, **last writer wins**, keeps one version and throws away whatever only the other one had. No error is raised.
 
-A **conflict-free replicated data type** (CRDT) is a data type built so that the merge always works. Every replica accepts writes on its own, and any two replicas that have received the same updates hold the same value, in whatever order and however often those updates arrived. Shapiro and his co-authors (2011) named this guarantee **strong eventual consistency**. The data type, not a leader or a vote, resolves the conflicts.
+A **conflict-free replicated data type** (CRDT) is a data type built so that the merge always works. Every replica accepts writes on its own, and any two replicas that have received the same updates hold the same value, in whatever order and however often those updates arrived. This guarantee is called **strong eventual consistency**; Shapiro and his co-authors formalised CRDTs in 2011. The data type, not a leader or a vote, resolves the conflicts.
 
 In this lesson one product's like counter lives in an **EU** and a **US** replica, and shoppers like it in both regions. You can merge the two with last writer wins or with a **G-counter**, cut the link between the regions, and watch which likes survive.
 
@@ -17,7 +17,7 @@ In this lesson one product's like counter lives in an **EU** and a **US** replic
 
 ## Real world
 
-Several databases ship CRDTs as built-in types. Riak KV has counters, sets and maps that merge by themselves after a split. Redis Enterprise's Active-Active databases use CRDTs to merge writes made in different regions. Collaborative editors such as Automerge and Yjs use CRDTs for shared text, so that two people can type in the same document offline and merge later.
+Several databases ship CRDTs as built-in types. Riak KV has counters, sets and maps that merge by themselves after a split. Redis Enterprise's Active-Active databases use CRDTs to merge writes made in different regions. Collaboration libraries such as Automerge and Yjs are CRDTs for shared documents, so that two people can edit the same document, even offline, and merge later.
 
 Many replicated stores fall back to last writer wins. Cassandra resolves two writes to the same column by their timestamps, and DynamoDB global tables, in their default multi-Region eventual consistency mode, reconcile concurrent updates to an item with last writer wins. That is fine for "set the email address to x", where the latest value is the right one. It is wrong for anything several writers add to: counters, carts, lists, tags.
 
@@ -28,3 +28,17 @@ Many replicated stores fall back to last writer wins. Cassandra resolves two wri
 3. With **Last writer wins**, turn on **Cut the link between regions**. Every state packet now flashes red at the cut. Each replica counts only its own region's likes, and **Not merged in yet** climbs by about 2 a second on both. After 20 seconds, turn the link back on. Within a few seconds both replicas show nearly the same number, and **Lost in merges** on one of them jumps by dozens: every like that only that replica held. The replicas agree, and one region's work is gone.
 4. Set **How replicas merge** to **G-counter (CRDT)** and turn on **Cut the link between regions**. Again each replica counts only its own likes, and **Not merged in yet** climbs. **Stored as** shows why: on the **EU REPLICA** the US count is frozen at the last value it heard, while the EU count keeps growing. After 20 seconds, turn the link back on. Within a second or two **Likes counted** on both replicas jumps to include every like from both sides, **Not merged in yet** drops back to 0 to 4, and **Lost in merges** does not move.
 5. Turn the link back on, click the **EU REPLICA** and press **Simulate failure**. EU likes now flash red at the replica, and **Refused / s** on **EU SHOPPERS** matches its **Likes / s**. The **US REPLICA** keeps counting its own likes, and **Not merged in yet** on the **EU REPLICA** climbs. Press **Bring back online**: with the first states that cross, the **EU REPLICA** catches up in one merge, and **Not merged in yet** drops back to 0 to 4. It needs no list of the messages it missed, only the other replica's latest state.
+
+## Sources
+
+- [Roshi: a CRDT system for timestamped events (Peter Bourgon, SoundCloud Backstage, 2014-05-09)](https://developers.soundcloud.com/blog/roshi-a-crdt-system-for-timestamped-events): fan-out on write in Cassandra before, fan-in on read, about a hundred gigabytes, 5000 lines of Go (2300 tests), six developer months, Redis ZSETs
+- [soundcloud/roshi README](https://github.com/soundcloud/roshi), [package farm](https://github.com/soundcloud/roshi/tree/master/farm), [package cluster](https://github.com/soundcloud/roshi/tree/master/cluster), [roshi-server](https://github.com/soundcloud/roshi/tree/master/roshi-server) and [roshi-walker](https://github.com/soundcloud/roshi/tree/master/roshi-walker): Insert/Delete/Select, farms of at least three clusters, LWW-element-set after Shapiro et al., key+ and key-, no-op writes, SendAllReadAll union and read-repair, bias toward adds, port 6302, 51% write quorum default, walker and -once, client timestamps, not a source of truth
+- [Conflict-free Replicated Data Types (Shapiro, Preguiça, Baquero, Zawirski, SSS 2011), listed at crdt.tech](https://crdt.tech/papers.html): CRDTs formalised in 2011
+- [Active-Active geo-distributed Redis (Redis Software docs)](https://redis.io/docs/latest/operate/rs/databases/active-active/): Active-Active databases use only CRDTs, strong eventual consistency
+- [Data Types (Riak KV docs)](https://docs.riak.com/riak/kv/latest/developing/data-types/index.html): counters, sets, maps based on CRDTs
+- [How DynamoDB global tables work (AWS docs)](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/V2globaltables_HowItWorks.html): MREC is the default mode and resolves concurrent updates by last writer wins
+- [Dynamo (Apache Cassandra docs)](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html): last write wins per column
+- [Automerge: Welcome](https://automerge.org/docs/hello/) and [Yjs docs](https://docs.yjs.dev/): CRDT libraries for collaborative, local-first applications
+- [basho/riak_dt: riak_dt_gcounter.erl, riak_dt_orswot.erl, riak_dt_lwwreg.erl](https://github.com/basho/riak_dt/tree/develop/src): G-counter entries per actor, add-wins OR-set without tombstones with birth dots, LWW register merge
+- [AntidoteDB/antidote_crdt: antidote_crdt_counter_b.erl](https://github.com/AntidoteDB/antidote_crdt/blob/master/src/antidote_crdt_counter_b.erl): operation-based bounded counter, permission transfers, no_permissions error
+- [Keeping CALM: When Distributed Consistency is Easy (Hellerstein and Alvaro, arXiv 2019)](https://arxiv.org/abs/1901.01930): the CALM theorem

@@ -17,6 +17,10 @@ A notification system turns "tell these users about n-77" into one push per devi
 
 ## Sources
 
-- [Firebase Cloud Messaging: error codes and retry advice](https://firebase.google.com/docs/reference/fcm/rest/v1/ErrorCode)
-- [Firebase Cloud Messaging: collapsible messages](https://firebase.google.com/docs/cloud-messaging/customize-messages/collapsible-message-types)
-- [Firebase Cloud Messaging: message lifespan](https://firebase.google.com/docs/cloud-messaging/customize-messages/setting-message-lifespan)
+- [FCM error codes (Firebase Cloud Messaging HTTP v1 reference)](https://firebase.google.com/docs/reference/fcm/rest/v1/ErrorCode): UNREGISTERED 404, remove the token; QUOTA_EXCEEDED 429, exponential backoff with a minimum initial delay of 1 minute; UNAVAILABLE 503, honour Retry-After, back off, add jitter, senders that cause problems risk being denylisted
+- [Lifetime of a message (Firebase Cloud Messaging)](https://firebase.google.com/docs/cloud-messaging/customize-messages/setting-message-lifespan): messages for offline devices are stored; TTL from 0 to 2,419,200 seconds (28 days), four weeks by default
+- [Collapsible message types (Firebase Cloud Messaging)](https://firebase.google.com/docs/cloud-messaging/customize-messages/collapsible-message-types): a collapsible message may be replaced by a newer one before delivery; FCM keeps at most four collapse keys; apns-collapse-id on ApnsConfig
+- [projects.messages and messages.send (FCM HTTP v1 reference)](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages): AndroidNotification.tag replaces a notification already shown with the same tag; POST .../v1/{parent=projects/*}/messages:send
+- [Sending notification requests to APNs (Apple Developer)](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns): apns-collapse-id merges repeated notifications into one, at most 64 bytes
+- [Manage FCM registrations (Firebase Cloud Messaging)](https://firebase.google.com/docs/cloud-messaging/manage-tokens): FCM is transitioning from registration tokens to Firebase Installation IDs, both co-supported; delete registrations that return UNREGISTERED
+- [Set up an FCM client app on Apple platforms (Firebase)](https://firebase.google.com/docs/cloud-messaging/ios/client): Apple apps receive messages through FCM's APNs interface after uploading an APNs key

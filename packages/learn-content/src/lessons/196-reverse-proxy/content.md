@@ -17,6 +17,9 @@ A reverse proxy is the one server the outside world talks to. It accepts the req
 
 ## Sources
 
-- [NGINX: ngx_http_proxy_module, proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)
-- [NGINX: ngx_http_core_module, location](https://nginx.org/en/docs/http/ngx_http_core_module.html#location)
-- [NGINX: how nginx processes a request](https://nginx.org/en/docs/http/request_processing.html)
+- [Module ngx_http_proxy_module (nginx.org)](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass): proxy_pass with a URI replaces the matched part of the normalized URI, without one passes it as sent; default `Host $proxy_host` and `Connection close`; proxy_read_timeout and proxy_connect_timeout 60s; Date and Server not passed from the upstream; `$proxy_add_x_forwarded_for` appends `$remote_addr`
+- [Module ngx_http_core_module: location (nginx.org)](https://nginx.org/en/docs/http/ngx_http_core_module.html#location): longest matching prefix remembered, then regular expressions in order of appearance, `^~` and `=` modifiers
+- [How nginx processes a request (nginx.org)](https://nginx.org/en/docs/http/request_processing.html): the Host header picks the server block; prefix locations regardless of order, then regex in order
+- [Module ngx_http_upstream_module: embedded variables (nginx.org)](https://nginx.org/en/docs/http/ngx_http_upstream_module.html#variables): `$upstream_addr` and `$upstream_status`
+- [nginx/nginx src/http/ngx_http_upstream.c (master)](https://github.com/nginx/nginx/blob/master/src/http/ngx_http_upstream.c): "connect() failed" logged while "connecting to upstream"; a connection error becomes 502 Bad Gateway and a timeout, logged as "upstream timed out", becomes 504
+- [Usage Statistics and Market Share of Web Servers, December 2026 (W3Techs, 4 December 2026)](https://w3techs.com/technologies/overview/web_server): Nginx on 29.6% of websites, second to Cloudflare Server

@@ -21,3 +21,4 @@ An ad click aggregator turns a firehose of taps into numbers people are billed o
 - [Apache Flink: Kafka connector, exactly-once delivery](https://nightlies.apache.org/flink/flink-docs-stable/docs/connectors/datastream/kafka/)
 - [Apache Flink: windows](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/windows/)
 - [Apache Pinot: upsert](https://docs.pinot.apache.org/manage-data/data-import/upsert-and-dedup/upsert)
+- [Checkpointing, Apache Flink 2.3](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/fault-tolerance/checkpointing/): checkpointing is off by default with no default interval; checkpoint timeout defaults to 10 min

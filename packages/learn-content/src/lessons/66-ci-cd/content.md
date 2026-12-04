@@ -19,7 +19,7 @@ The shop, shop.example.com, has ten developers who push about 20 small changes a
 
 ## Real world
 
-GitHub ships GitHub.com from one large monorepo. In 2024 GitHub wrote that over 500 engineers merge about 2,500 pull requests a month into it. They used to batch changes into deploy **trains** of about 15 pull requests, run by a person called the conductor; a conflict could knock a change off a train after a wait of 8 hours or more.
+GitHub ships GitHub.com from one large monorepo. In 2024 GitHub wrote that over 500 engineers merge about 2,500 pull requests a month into it. They used to batch changes into deploy **trains** of about 15 pull requests, run by a person called the conductor; a conflict between two of its pull requests could pull a whole train after a wait of 8 hours or more.
 
 Now every pull request joins a **merge queue**. The queue tests each one together with main and the pull requests ahead of it, using GitHub Actions, and never lets main move to a commit that fails its checks. A failing pull request is taken out and the rest are tested again without it. GitHub says this cut the average wait to ship a change by 33%, and a deploy can now safely carry 30 or more changes.
 
@@ -30,3 +30,13 @@ Now every pull request joins a **merge queue**. The queue tests each one togethe
 3. Drag **Parallel jobs** to 1 and turn off **Dependency cache**. **Build time** goes from 3 to 9 min, the tests from 8 to 29 min, and **Pipeline time** from 17 to 44 min. Wait a minute: **Lead time** climbs past 35 min, and changes pile up in the test stages.
 4. Set **Flaky failures** to 30% of runs. Good changes now turn red for no reason and go back to their developers, who re-run them. **Reruns / hour** climbs to about 6, and every one of them is a full pipeline's wait added to a change that had nothing wrong with it.
 5. Set **Production deploys** to **Continuous delivery, every 30 min**. Changes wait at **ARGO CD** until someone presses deploy. **Deploys / hour** falls to 2, **Changes per deploy** rises to about 10, and **Lead time** climbs above 25 min. Each deploy now carries 10 changes, so when one has a bug, more is at risk and it is harder to find.
+
+## Sources
+
+- [How GitHub uses merge queue to ship hundreds of changes every day (GitHub Blog, Will Smythe and Lawrence Gripper, 6 March 2024)](https://github.blog/engineering/engineering-principles/how-github-uses-merge-queue-to-ship-hundreds-of-changes-every-day/): over 500 engineers, 2,500 PRs a month, trains of up to 15 PRs run by a conductor, 8+ hour waits ending in a pulled train, mid-2021 trials and monorepo by 2023, one-click queueing, tests via GitHub Actions, main never updated to a failing commit, 33% shorter average wait, 30+ changes per deploy, 30,000+ PRs and 4.5 million CI runs before GA
+- [Managing a merge queue (GitHub Docs)](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue): gh-readonly-queue branches, merge_group event, build concurrency 1-100, failing entries removed and the rest rebuilt
+- [About protected branches (GitHub Docs)](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches): required status checks, optional up-to-date requirement
+- [Flaky Tests at Google and How We Mitigate Them (Google Testing Blog, 27 May 2016)](https://testing.googleblog.com/2016/05/flaky-tests-at-google-and-how-we.html): about 1.5% of all test runs report a flaky result
+- [DORA's software delivery performance metrics (dora.dev)](https://dora.dev/guides/dora-metrics/) and [A history of DORA's software delivery metrics (2 January 2026)](https://dora.dev/insights/dora-metrics-history/): the five metrics, deployment rework rate added in 2024, top performers do well on all five
+- [Jest CLI: --shard](https://jestjs.io/docs/cli#--shard) and [jest-test-sequencer source](https://github.com/jestjs/jest/blob/main/packages/jest-test-sequencer/src/index.ts): shard syntax; default sharding by a hash of the test path
+- [docker image pull: pull an image by digest (Docker Docs)](https://docs.docker.com/reference/cli/docker/image/pull/#pull-an-image-by-digest-immutable-identifier): a digest pins exactly which image version is pulled

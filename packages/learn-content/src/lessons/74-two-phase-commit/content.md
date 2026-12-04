@@ -20,8 +20,8 @@ Two-phase commit makes one transaction atomic across several databases. A coordi
 
 ## Sources
 
-- [PostgreSQL: PREPARE TRANSACTION](https://www.postgresql.org/docs/current/sql-prepare-transaction.html)
-- [PostgreSQL: COMMIT PREPARED](https://www.postgresql.org/docs/current/sql-commit-prepared.html)
-- [PostgreSQL: Two-Phase Transactions](https://www.postgresql.org/docs/current/two-phase.html)
-- [PostgreSQL: pg_prepared_xacts](https://www.postgresql.org/docs/current/view-pg-prepared-xacts.html)
-- [PostgreSQL: max_prepared_transactions](https://www.postgresql.org/docs/current/runtime-config-resource.html)
+- [PREPARE TRANSACTION (PostgreSQL 19 documentation)](https://www.postgresql.org/docs/current/sql-prepare-transaction.html): state stored on disk, no longer tied to the session, failure becomes ROLLBACK, meant for external transaction managers, held locks, VACUUM and wraparound caution
+- [COMMIT PREPARED (PostgreSQL 19 documentation)](https://www.postgresql.org/docs/current/sql-commit-prepared.html): finishes a prepared transaction from any session, by the same user or a superuser
+- [67.4. Two-Phase Transactions (PostgreSQL 19 documentation)](https://www.postgresql.org/docs/current/two-phase.html): intended for external transaction management systems, follows the X/Open XA model
+- [53.18. pg_prepared_xacts (PostgreSQL 19 documentation)](https://www.postgresql.org/docs/current/view-pg-prepared-xacts.html): gid, prepared time, owner and database columns
+- [19.4. Resource Consumption (PostgreSQL 19 documentation)](https://www.postgresql.org/docs/current/runtime-config-resource.html): max_prepared_transactions defaults to 0 (disabled), set at server start, at least max_connections when used

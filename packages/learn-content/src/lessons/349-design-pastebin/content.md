@@ -17,6 +17,8 @@ A pastebin stores a piece of text under a short random id and serves it to anyon
 
 ## Sources
 
-- [PrivateBin, an open-source zero-knowledge pastebin](https://github.com/PrivateBin/PrivateBin)
-- [PrivateBin sample configuration: expiry, size limit and purge](https://github.com/PrivateBin/PrivateBin/blob/master/cfg/conf.sample.php)
-- [Redis: SET with EX, a key that expires](https://redis.io/docs/latest/commands/set/)
+- [PrivateBin README (GitHub)](https://github.com/PrivateBin/PrivateBin): open-source pastebin where the server has zero knowledge of stored data; 256-bit AES in Galois/Counter mode in the browser; key in the URL fragment after #; expiry including "forever" and burn after reading
+- [PrivateBin cfg/conf.sample.php (GitHub)](https://github.com/PrivateBin/PrivateBin/blob/master/cfg/conf.sample.php): sizelimit 10485760 bytes; expiry options 5min to never, default 1week; traffic limit 10 s per IP; purge at most every 300 s, checked on creation, batchsize 10, raise it for a large site; Filesystem model by default, Database (MySQL, SQLite, PostgreSQL), GoogleCloudStorage and S3Storage
+- [RFC 3986: Uniform Resource Identifier (URI): Generic Syntax (January 2005)](https://www.rfc-editor.org/rfc/rfc3986#section-3.5): the fragment is separated before a dereference and handled solely by the user agent
+- [SET (Redis docs)](https://redis.io/docs/latest/commands/set/): EX sets the expire time in seconds
+- [Appendix A. PostgreSQL Error Codes (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/errcodes-appendix.html): 23505 is unique_violation

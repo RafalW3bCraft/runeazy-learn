@@ -21,4 +21,4 @@ Illustrative costs of 4 ms or 1 ms per item plus a fixed launch/transfer cost. N
 
 ## Sources
 
-- [Primary reference](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html)
+- [Matrix Multiplication Background User's Guide (NVIDIA Docs, last updated Feb 1, 2023)](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html): GEMMs underlie fully-connected, recurrent and convolutional layers; 2*M*N*K FLOPs; arithmetic intensity decides math- or memory-limited; Tensor Core alignment of M, N, K; thread blocks compute output tiles and larger tiles reuse more data

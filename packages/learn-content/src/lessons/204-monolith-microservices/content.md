@@ -18,8 +18,9 @@ A monolith deploys its whole application as one unit; microservices split it int
 
 ## Sources
 
-- [Shopify Engineering: Deconstructing the monolith](https://shopify.engineering/deconstructing-monolith-designing-software-maximizes-developer-productivity)
-- [Shopify Engineering: Under deconstruction, the state of Shopify’s monolith](https://shopify.engineering/shopify-monolith)
-- [Packwerk](https://github.com/Shopify/packwerk)
-- [gRPC: Deadlines](https://grpc.io/docs/guides/deadlines/)
-- [Go: golang.org/x/sync/errgroup](https://pkg.go.dev/golang.org/x/sync/errgroup)
+- [Deconstructing the Monolith: Designing Software that Maximizes Developer Productivity (Shopify Engineering, 21 February 2019)](https://shopify.engineering/deconstructing-monolith-designing-software-maximizes-developer-productivity): one of the largest Rails codebases; fragile code and simple changes needing a lot of context; microservices' costs (pipelines, per-service overhead, network latency and reliability); a modular monolith with components by domain and public APIs
+- [Under Deconstruction: The State of Shopify's Monolith (Shopify Engineering, 16 September 2020)](https://shopify.engineering/shopify-monolith): each component owned by a team; Packwerk analyses static constant references in pull requests; storefront rendering and card vaulting run as separate services
+- [Packwerk (GitHub)](https://github.com/Shopify/packwerk), [its USAGE.md](https://github.com/Shopify/packwerk/blob/main/USAGE.md) and [v3.0.0 release notes (1 March 2023)](https://github.com/Shopify/packwerk/releases/tag/v3.0.0): repository and gem 1.0.0 published 23 September 2020; `bin/packwerk check` reports dependency violations and prints "No offenses detected"; privacy checking removed from core in 3.0.0 and kept in packwerk-extensions
+- [Deadlines (gRPC)](https://grpc.io/docs/guides/deadlines/) and [gRPC over HTTP2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md): no deadline by default; DEADLINE_EXCEEDED on the client; the server sees the deadline and should stop work; `grpc-timeout` header; messages in HTTP/2 DATA frames
+- [Language Guide (proto 3) (Protocol Buffers)](https://protobuf.dev/programming-guides/proto3/): field numbers identify fields on the wire, cannot change once in use and should never be reused; old binaries ignore new fields
+- [errgroup (golang.org/x/sync)](https://pkg.go.dev/golang.org/x/sync/errgroup): goroutines for subtasks of a common task; `Wait` returns the first error; `WithContext` cancels on the first error

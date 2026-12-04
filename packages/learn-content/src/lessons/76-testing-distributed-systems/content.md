@@ -20,8 +20,8 @@ Bugs in distributed systems hide in rare orderings of messages, crashes and time
 
 ## Sources
 
-- [Zhou et al., FoundationDB: A Distributed Unbundled Transactional Key Value Store (SIGMOD 2021)](https://www.foundationdb.org/files/fdb-paper.pdf)
-- [FoundationDB: Simulation and Testing](https://apple.github.io/foundationdb/testing.html)
-- [Jepsen: distributed systems safety research](https://jepsen.io/)
-- [Jepsen: Knossos linearizability checker](https://github.com/jepsen-io/knossos)
-- [Kingsbury and Alvaro, Elle: Inferring Isolation Anomalies from Experimental Observations (VLDB 2020)](https://arxiv.org/abs/2003.10554)
+- [Zhou et al., FoundationDB: A Distributed Unbundled Transactional Key Value Store (SIGMOD '21, June 2021)](https://www.foundationdb.org/files/fdb-paper.pdf): simulator built before the database, whole cluster in one process, Flow actors, nondeterminism abstracted, fault injection, buggification, extreme stability
+- [Simulation and Testing (FoundationDB documentation)](https://apple.github.io/foundationdb/testing.html): deterministic simulation of a whole cluster in a single-threaded process, perfect repeatability
+- [Distributed Systems Safety Research (Jepsen)](https://jepsen.io/): Jepsen safety testing library and published analyses of individual systems
+- [jepsen-io/knossos (GitHub)](https://github.com/jepsen-io/knossos): checks whether a history is linearizable against a model; :info operations have unknown outcome
+- [Kingsbury and Alvaro, Elle: Inferring Isolation Anomalies from Experimental Observations (arXiv, March 2020)](https://arxiv.org/abs/2003.10554): infers isolation anomalies from dependency graphs of observed transactions

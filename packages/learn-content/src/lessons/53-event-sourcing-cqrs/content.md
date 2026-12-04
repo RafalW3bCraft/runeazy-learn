@@ -19,9 +19,9 @@ Replaying a log to answer every question would be slow, so event sourcing usuall
 
 ## Real world
 
-EventStoreDB, renamed KurrentDB in 2025, is built for event sourcing: streams, expected versions and subscriptions to `$all` are its basic operations. Many teams build the same thing on PostgreSQL, with an append-only events table and a unique key on stream and version, or on Kafka, which keeps the log well but cannot check an expected version per stream, so it is better as the transport to the projectors than as the store itself.
+EventStoreDB, renamed KurrentDB in 2025, is built for event sourcing: streams, expected versions and subscriptions to `$all` are its basic operations. Many teams build the same thing on PostgreSQL, with an append-only events table and a unique key on stream and version, or on Kafka, which keeps the log well but has no built-in check of an expected version per stream (a conditional-publish proposal, KIP-27, never left discussion), so it is better as the transport to the projectors than as the store itself.
 
-The best-known account is LMAX, a London financial exchange, written up by Martin Fowler. Its business logic runs on one thread, in memory, with no database at all: its state is rebuilt from a journal of input events, from a snapshot taken every night. That is the "one writer per product" setting of this stage, taken all the way.
+The best-known account is LMAX, a London retail financial trading platform, written up by Martin Fowler in 2011. Its business logic runs on one thread, in memory, with no database at all: its state is rebuilt from a journal of input events, from a snapshot taken every night. That is the "one writer per product" setting of this stage, taken all the way.
 
 ## Try it
 
@@ -30,3 +30,14 @@ The best-known account is LMAX, a London financial exchange, written up by Marti
 3. Set **Concurrent writers** to Any handler, no version check, and drag **Checkouts per second** to 6. **Version conflicts / s** on the **COMMAND HANDLER** falls to 0, and **Oversold** climbs every few seconds: two handlers both saw the last kettle, both appended `StockReserved`, and the stream went below 0. **Events appended / s** rises to about 6. The expected version is optimistic concurrency: the store refuses an append decided on a version the stream has moved on from. Set it back to Any handler, expected version, and **Oversold** stops. Or try One writer per product, which keeps each stream's state in memory.
 4. Drag **Projector speed** to 2 events/s. Events arrive at about 3 a second and each projection applies only 2: **Behind by** on the **STOCK VIEW** and the **SEARCH VIEW** climbs by about 1 a second, and **Projection lag** climbs past 5 s. **Stale reads** on the **QUERY API** goes to 100%: the page reads its product before the projector has applied the event it just wrote, and shows the old stock. Checkouts still succeed: **Events appended / s** stays at about 3 a second. The views are eventually consistent. Drag it back to 20 events/s and the projector reads on from its checkpoint.
 5. Turn on **Rebuild search view**. A second projection starts at position 0 of `$all` and replays all 34,000 events into a new index, `products_v2`, in batches of 500: **Replayed / s** on the **PROJECTORS** shows about 2,000, and **Rebuild progress** on the **SEARCH VIEW** climbs to 100% in about 17 seconds. Searches are answered from `products_v1` all the while: **Failed queries / s** on the **QUERY API** stays at 0. Once `products_v2` has caught up, the alias moves to it. Any view can be thrown away and built again from history.
+
+## Sources
+
+- [The LMAX Architecture (12 July 2011)](https://martinfowler.com/articles/lmax.html): single-threaded business logic processor, 6 million orders/s, JVM, no database (state derived from input events), 20 million / 4 million slot ring buffers, journaler/replicator/unmarshaler, nightly snapshots and restarts, a day of journals replayed in under a minute, two processors in the main data centre plus one at a DR site, reporting on a replicate model
+- [KurrentDB 25.0 release (March 13, 2025)](https://kurrentdb.kurrent.io/releases/kurrentdb/25-0/): first release of the database under the KurrentDB name
+- [What's New, KurrentDB v25.0 docs](https://docs.kurrent.io/server/v25.0/quick-start/whatsnew): EventStoreDB has been renamed to KurrentDB
+- [Appending events, KurrentDB .NET client docs](https://docs.kurrent.io/clients/dotnet/v1.0/appending-events): expected stream state or revision on append, used for optimistic concurrency
+- [Appending events, EventStoreDB TCP .NET client 21.2](https://docs.kurrent.io/clients/tcp/dotnet/21.2/appending.html): a failed check throws `WrongExpectedVersionException`
+- [Catch-up subscriptions, KurrentDB .NET client docs](https://docs.kurrent.io/clients/dotnet/v1.0/subscriptions): subscribing to `$all`, checkpoints as `$all` positions, checkpoint notification every 32 non-system events by default
+- [KIP-27 - Conditional Publish](https://cwiki.apache.org/confluence/display/KAFKA/KIP-27+-+Conditional+Publish): expected-offset publish for Kafka, still "Under Discussion"
+- [Aliases, Elastic docs](https://www.elastic.co/docs/manage-data/data-store/aliases): several alias actions in one atomic operation; a swap has no downtime and never points at both

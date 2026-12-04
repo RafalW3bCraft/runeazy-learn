@@ -17,7 +17,13 @@ A video platform turns one uploaded original into several renditions that any pl
 
 ## Sources
 
-- [PeerTube: remote runners](https://docs.joinpeertube.org/admin/remote-runners)
-- [PeerTube: peertube-runner CLI](https://docs.joinpeertube.org/maintain/tools)
-- [PeerTube: production.yaml.example (transcoding, object storage)](https://github.com/Chocobozzz/PeerTube/blob/develop/config/production.yaml.example)
-- [RFC 8216: HTTP Live Streaming](https://www.rfc-editor.org/rfc/rfc8216)
+- [Remote Runners (PeerTube documentation)](https://docs.joinpeertube.org/admin/remote-runners): with remote runners enabled PeerTube stops processing those jobs locally; runners request, accept and process jobs and post results back; runner registration tokens; job states include waiting for parent job
+- [CLI tools guide (PeerTube documentation)](https://docs.joinpeertube.org/maintain/tools): peertube-runner installed with npm, registered with a ptrrt- token, notified of jobs over a WebSocket; config at ~/.config/peertube-runner-nodejs/default/config.toml with concurrency = 2, ffmpeg threads = 0 (ffmpeg chooses) and nice = 20; job types include vod-hls-transcoding and live-rtmp-hls-transcoding
+- [production.yaml.example (PeerTube, develop branch)](https://github.com/Chocobozzz/PeerTube/blob/develop/config/production.yaml.example): resolutions 0p to 2160p all false by default and only created if the original is higher; always_transcode_original_resolution true; remote_runners off by default; HLS on; object storage prefix streaming-playlists/, base_url, max_upload_part 100MB
+- [abstract-job-builder.ts and transcoding-runner-job-builder.ts (PeerTube, develop branch)](https://github.com/Chocobozzz/PeerTube/tree/develop/server/core/lib/transcoding/shared/job-builders): a parent job at the source resolution, then lower resolutions (strictly lower than the input) as child jobs
+- [keys.ts (PeerTube, develop branch)](https://github.com/Chocobozzz/PeerTube/blob/develop/server/core/lib/object-storage/keys.ts): HLS objects are stored under hls/<video uuid>/
+- [support/nginx/peertube (PeerTube, develop branch)](https://github.com/Chocobozzz/PeerTube/blob/develop/support/nginx/peertube): the upload-resumable location has client_max_body_size 0 and proxy_request_buffering off
+- [openapi.yaml (PeerTube REST API, develop branch)](https://github.com/Chocobozzz/PeerTube/blob/develop/support/doc/api/openapi.yaml): POST /api/v1/videos/upload-resumable returns an upload_id; PUT sends chunks with Content-Range, 308 with Range while incomplete, 200 with the video on the last chunk
+- [Architecture (PeerTube documentation)](https://docs.joinpeertube.org/contribute/architecture): server in TypeScript on Node.js (Express), PostgreSQL and Redis; HLS segments from HTTP or from other viewers over WebRTC (P2P Media Loader)
+- [PeerTube README (GitHub)](https://github.com/Chocobozzz/PeerTube): developed by Framasoft; free, decentralized video platform; viewers share load over P2P with WebRTC
+- [RFC 8216: HTTP Live Streaming (August 2017)](https://www.rfc-editor.org/rfc/rfc8216): EXT-X-STREAM-INF with RESOLUTION and BANDWIDTH (peak segment bit rate) followed by the media playlist URI; EXT-X-BYTERANGE sub-ranges; fMP4 segments with EXT-X-MAP; clients switch variants to adapt to the network

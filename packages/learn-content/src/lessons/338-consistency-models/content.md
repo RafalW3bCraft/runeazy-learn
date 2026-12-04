@@ -17,7 +17,16 @@ A consistency model says which values a read may return given the writes before 
 
 ## Sources
 
-- [Apache Cassandra: tunable consistency (dynamo architecture)](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html)
-- [Apache Cassandra: hints](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/hints.html)
-- [Apache Cassandra: read repair](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/read_repair.html)
-- [Jepsen: consistency models (linearizable, read your writes, monotonic reads)](https://jepsen.io/consistency)
+- [Dynamo | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html): consistency levels ONE, TWO, THREE, QUORUM, ALL, LOCAL_QUORUM, EACH_QUORUM, LOCAL_ONE; writes always sent to all replicas regardless of level; W + R > RF; hinted handoff, read repair and Merkle-tree anti-entropy repair
+- [Hints | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/hints.html): max_hint_window defaults to 3h; hints are replayed when the replica returns
+- [Read repair | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/read_repair.html): the coordinator repairs stale replicas involved in a read; blocking read repair gives monotonic quorum reads; no read repair at ONE
+- [Repair | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/repair.html): nodetool repair compares Merkle trees for common token ranges and sends the differences
+- [Storage Engine | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/architecture/storage-engine.html): writes go to the commit log and the memtable
+- [Guarantees | Apache Cassandra Documentation](https://cassandra.apache.org/doc/latest/cassandra/architecture/guarantees.html): lightweight transactions give linearizable consistency and are implemented with Paxos
+- [native_protocol_v4.spec (Apache Cassandra)](https://raw.githubusercontent.com/apache/cassandra/trunk/doc/native_protocol_v4.spec): the serial phase of conditional updates runs at SERIAL or LOCAL_SERIAL
+- [reference.conf (Java driver for Apache Cassandra 4.x)](https://raw.githubusercontent.com/apache/cassandra-java-driver/4.x/core/src/main/resources/reference.conf): default request consistency LOCAL_ONE
+- [Retries (Java driver manual)](https://raw.githubusercontent.com/apache/cassandra-java-driver/4.x/manual/core/retries/README.md): Unavailable when too few live replicas; after a write timeout it is unknown whether the write was applied
+- [frame.go (gocql driver)](https://raw.githubusercontent.com/apache/cassandra-gocql-driver/trunk/frame.go): gocql.One, gocql.Quorum and gocql.All consistency constants
+- [Linearizability (Jepsen)](https://jepsen.io/consistency/models/linearizable): operations take effect atomically in real-time order
+- [Read Your Writes (Jepsen)](https://jepsen.io/consistency/models/read-your-writes): a process's read observes its own earlier write
+- [Monotonic Reads (Jepsen)](https://jepsen.io/consistency/models/monotonic-reads): a process's reads cannot go backwards

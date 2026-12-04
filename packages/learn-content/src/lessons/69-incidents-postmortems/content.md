@@ -19,9 +19,9 @@ Noticing the problem is the job of alerting (see Alerting and on-call), finding 
 
 ## Real world
 
-Most large providers publish their postmortems, and many follow the same shape: a timeline, the contributing factors, and dated action items. Google's SRE books describe the incident commander roles and blameless postmortems many teams copy. PagerDuty and Atlassian publish their incident response guides openly.
+Many large providers publish their postmortems, and many follow the same shape: a timeline, the contributing factors, and dated action items. Google's SRE books describe the incident commander roles and blameless postmortems many teams copy. PagerDuty and Atlassian publish their incident response guides openly.
 
-On 2 July 2019 a single new WAF rule took Cloudflare's network down for 27 minutes. A regular expression in it used up every CPU that served web traffic, worldwide, as soon as it was deployed. The team declared its top severity at once, turned the WAF off everywhere with a global kill switch to stop the harm, and only then fixed the rule. Its postmortem listed eleven things that went wrong, not one root cause, and an action item for each.
+On 2 July 2019 a single new WAF rule took Cloudflare's network down for 27 minutes. A regular expression in it used up every CPU that served web traffic, worldwide, as soon as it was deployed. The team declared its top severity at once, turned the WAF off everywhere with a global kill switch to stop the harm, and only then fixed the rule. Its postmortem listed eleven things that went wrong, not one root cause, and action items for most of them.
 
 ## Try it
 
@@ -30,3 +30,14 @@ On 2 July 2019 a single new WAF rule took Cloudflare's network down for 27 minut
 3. Turn the alert back on, set **Declare an incident** to **After 20 min alone** and turn off **Separate roles (IC, ops, comms)**. The on-call engineer works alone and answers everyone's questions: **Interruptions / min** shows 3. **Time to mitigate** grows to 46 min and **Support tickets** to nearly 500.
 4. Put both back, then set **First move** to **Find the root cause first**. The team digs for 35 minutes before it changes anything. **Time to mitigate** reaches 58 min and **Orders lost** about 3,480, more than three times as many.
 5. Set **First move** back to **Roll back the deploy** and turn off **Status page updates**. The fix comes as fast as before, but customers are never told: **Support tickets** reaches 216 instead of 119.
+
+## Sources
+
+- [Details of the Cloudflare outage on July 2, 2019 (July 12, 2019)](https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/): 27-minute outage, timeline from 13:31 to 14:09 UTC, the regex fragment, simulate mode, global push through Quicksilver, P0 declared at once, global terminate at 14:07, internal tools behind the edge, slow status page, eleven contributing factors, 3,868 rules inspected, re2 or Rust by July 31
+- [Cloudflare outage caused by bad software deploy (updated) (July 2, 2019)](https://blog.cloudflare.com/cloudflare-outage/): traffic dropped by 82% at worst, 502 errors, CPU spike worldwide
+- [Google SRE Book: Managing Incidents](https://sre.google/sre-book/managing-incidents/): incident command, operations and communication roles, a recognized command post, a living incident document, explicit handoff, declare early
+- [Google SRE Book: Postmortem Culture: Learning from Failure](https://sre.google/sre-book/postmortem-culture/): blameless postmortems focus on contributing causes, blame makes people hide problems, follow-up actions recorded
+- [Argo CD: argocd app rollback](https://argo-cd.readthedocs.io/en/stable/user-guide/commands/argocd_app_rollback/): roll back to a previous deployed version by history id
+- [Argo CD source: server/application/application.go](https://raw.githubusercontent.com/argoproj/argo-cd/master/server/application/application.go): rollback refused while auto-sync is enabled
+- [PagerDuty Incident Response Guide](https://docs.pagerduty.com/ops-guides/incident-response-guide): PagerDuty's public incident response process
+- [The Atlassian Incident Management Handbook](https://www.atlassian.com/incident-management/handbook): Atlassian's public incident handbook

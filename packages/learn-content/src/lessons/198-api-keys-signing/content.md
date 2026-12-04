@@ -7,7 +7,7 @@ A public API has to answer four questions about every request: who sent it, whet
 - **An API key is an id and a secret:** the key id (`ak_7Q`) travels with every request; the secret never does. The server needs the raw secret to recompute an HMAC, so it stores it encrypted rather than hashed, next to the key’s status and scopes. Revoking is one `UPDATE` of the status, and every later request with that id gets 401 before any other check.
 - **Sign the request, not just the key:** `Signature-Input` names the covered components (`@method`, `@authority`, `@path`, `content-digest`, `content-type`) and parameters (`created`, `keyid`, `nonce`, `alg`). Both sides build the same signature base from them, one `"name": value` line each, and the gateway recomputes HMAC-SHA256 over the request it actually received. Changing the method, path or body (through `Content-Digest`) changes the HMAC, and the request gets 401.
 - **Freshness: created and nonce:** a valid signature on a captured request stays valid, so the gateway also checks that `created` is at most 300 seconds old and not in the future, and records the nonce with `SET nonce:<keyid>:<nonce> 1 NX EX 300` in Redis. A replay inside the window finds its nonce and gets 401; a replay after it fails the `created` check, which is why nonces only need keeping for 300 seconds. RFC 9421 leaves the window and nonce policy to the application.
-- **Authentication is not authorisation:** a valid signature proves the caller holds `ak_7Q`’s secret. Whether that key may create orders is a separate check against its scopes: a read-only key gets 403 with the missing scope, not 401, and retrying will never help.
+- **Authentication is not authorisation:** a valid signature proves the caller holds `ak_7Q`’s secret. Whether that key may create orders is a separate check against its scopes: a read-only key gets 403 with the missing scope, not 401, and retrying with the same key will not help.
 
 ## Try it
 
@@ -18,6 +18,8 @@ A public API has to answer four questions about every request: who sent it, whet
 
 ## Sources
 
-- [RFC 9421: HTTP Message Signatures](https://www.rfc-editor.org/rfc/rfc9421.html)
-- [RFC 9530: Digest Fields (Content-Digest)](https://www.rfc-editor.org/rfc/rfc9530.html)
-- [Redis: SET with NX and EX](https://redis.io/docs/latest/commands/set/)
+- [RFC 9421: HTTP Message Signatures (February 2024)](https://www.rfc-editor.org/rfc/rfc9421.html): Signature-Input and Signature fields; derived components such as `@method`, `@authority`, `@path`; parameters `created`, `expires`, `nonce`, `alg`, `keyid`, `tag`; one `"name": value` line per component ending with `@signature-params`; algorithms including `hmac-sha256`, `ed25519`, `ecdsa-p256-sha256`; maximum age and nonce uniqueness are application requirements (3.2.1); verifiers must also check Content-Digest (7.2.8)
+- [RFC 9530: Digest Fields (February 2024)](https://www.rfc-editor.org/rfc/rfc9530.html): Content-Digest is a hash of the message content, `sha-256` and `sha-512` active
+- [SET (Redis documentation)](https://redis.io/docs/latest/commands/set/): NX sets only if the key does not exist, EX sets an expiry in seconds, a nil reply when NX stops the write
+- [RFC 9110: HTTP Semantics (June 2022)](https://www.rfc-editor.org/rfc/rfc9110.txt): 401 for missing or invalid credentials, 403 when credentials are insufficient and the client should not repeat the request with the same credentials
+- [hmac package (Go standard library)](https://pkg.go.dev/crypto/hmac): `Equal` compares MACs without leaking timing information

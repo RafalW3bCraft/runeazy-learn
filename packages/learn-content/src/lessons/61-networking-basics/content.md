@@ -30,3 +30,14 @@ Google's 2017 paper reports that QUIC cut Google Search latency by 8.0% on deskt
 3. Drag **Bandwidth** from 20 to 100 Mbit/s. Five times the bandwidth, and **Page load time** only falls from 1,500 to 1,420 ms. Sending 250 KB took 100 ms and now takes 20 ms, but the 7 round trips still take 1,400 ms.
 4. Drag **Packet loss** to 5%. **Retransmissions / s** on the server climbs and **Page load time** rises to about 3,000 ms: each lost packet is sent again, and that costs one more round trip of 200 ms. The UDP call does not wait: **Frames lost** shows a few percent, and **Call delay** stays near 105 ms.
 5. Set **Call sent over** to **TCP**. **Frames lost** falls to 0%, but **Late frames** climbs, often past 20%, and **Call delay** grows. TCP resends each lost frame and holds back every frame behind it until it arrives, so the picture freezes.
+
+## Sources
+
+- [The QUIC Transport Protocol: Design and Internet-Scale Deployment (Langley et al., SIGCOMM 2017)](https://storage.googleapis.com/gweb-research2023-media/pubtools/4102.pdf): Search latency -8.0% desktop / -3.6% mobile, YouTube rebuffers -18.0% / -15.3%, over 30% of Google egress and ~7% of internet traffic, June 2013 Chrome start, <0.025% in early 2014, YouTube app September 2016 (15% to over 30%), 95.3% / 4.4% (corporate firewalls), TCP delayed up to 300 ms, TLS adding two round trips
+- [RFC 9000: QUIC: A UDP-Based Multiplexed and Secure Transport (May 2021)](https://www.rfc-editor.org/rfc/rfc9000.html): QUIC standardised in 2021
+- [RFC 6928: Increasing TCP's Initial Window (April 2013)](https://www.rfc-editor.org/rfc/rfc6928.html): initial window of 10 segments, about 14 KB
+- [RFC 1918: Address Allocation for Private Internets](https://www.rfc-editor.org/rfc/rfc1918.html): the 10/8, 172.16/12 and 192.168/16 private ranges
+- [RFC 9438: CUBIC for Fast and Long-Distance Networks (August 2023)](https://www.rfc-editor.org/rfc/rfc9438.html): CUBIC is the Linux default, beta 0.7 vs Reno's 0.5
+- [NGINX ngx_http_core_module: listen](https://nginx.org/en/docs/http/ngx_http_core_module.html#listen): backlog defaults to 511 outside FreeBSD, DragonFly BSD and macOS
+- [Linux Documentation/networking/ip-sysctl.rst](https://github.com/torvalds/linux/blob/master/Documentation/networking/ip-sysctl.rst): tcp_syn_retries default 6, initial RTO 1 s, tcp_syn_linear_timeouts, tcp_syncookies default 1
+- Linux source (torvalds/linux master): [fib_trie.c](https://github.com/torvalds/linux/blob/master/net/ipv4/fib_trie.c) longest-prefix match in fib_table_lookup; [tcp_input.c](https://github.com/torvalds/linux/blob/master/net/ipv4/tcp_input.c) out_of_order_queue red-black tree

@@ -7,7 +7,7 @@ import type { Story } from '../systemDesignStories'
 // feed, gets 206 and a regeneration job. Fan-out writes = x + 1 + y. Same numbers as tools/rollout/social-graph.py.
 const AUTHOR = 109
 const STATUS = '113508412345678901'
-const CAP = 400
+const CAP = 800
 const SHOWN = 8
 const follower = (i: number) => 4401 + i
 const SERVERS = ['fosstodon.org', 'hachyderm.io', 'infosec.exchange', 'mstdn.social', 'chaos.social', 'social.coop', 'toot.community', 'mas.to', 'ruby.social', 'techhub.social']

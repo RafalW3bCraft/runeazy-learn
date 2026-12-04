@@ -21,5 +21,5 @@ Three fixed replicas; this model shows set overlap, not concurrent versions, slo
 
 ## Sources
 
-- [Primary reference](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf)
-- [Apache Cassandra · Replica placement and consistency levels](https://cassandra.apache.org/doc/stable/cassandra/architecture/dynamo)
+- [Dynamo: Amazon's Highly Available Key-value Store (DeCandia et al., SOSP 2007)](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf): R and W with R + W > N give a quorum-like system, the common (3,2,2) configuration, higher W lowers availability, sloppy quorum on the first N healthy nodes with hinted handoff
+- [Dynamo | Apache Cassandra Documentation](https://cassandra.apache.org/doc/stable/cassandra/architecture/dynamo): replication factor, ONE, QUORUM and ALL, W + R > RF makes quorums overlap

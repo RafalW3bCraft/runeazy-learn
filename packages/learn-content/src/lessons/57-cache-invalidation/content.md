@@ -29,3 +29,13 @@ Meta wrote in 2022 how it measures and fixes cache consistency in TAO, its graph
 3. Set **TTL** to 10 s. **Longest stale** now stays under 15 s, the 10 s TTL plus the 4 s pause: every key, stale or not, is dropped 10 s after it was set and read again. The cost shows at once: **Hit rate** falls from about 90% to under 75%, and **Database reads / s** about doubles.
 4. Turn on **Lease: fill only if unchanged**. Red refused fills appear, and **Fills refused** climbs. **Stale sets** stops climbing: a late fill whose key was deleted after the miss is refused, and the next read fills the new price.
 5. Turn on **Price script writes to the DB**. The **PRICE SCRIPT** changes prices straight in MySQL, past the app, and **Lost invalidations** climbs: nothing deletes those keys. Set **Invalidate from** to **Binlog (CDC)**: blue change events flow from the database through **CDC (DEBEZIUM)**, **KAFKA** and the **INVALIDATOR**, **Lost invalidations** stops climbing, and **Binlog lag** stays under 1 s.
+
+## Sources
+
+- [Cache made consistent, Engineering at Meta (Lu Pan, June 8, 2022)](https://engineering.fb.com/2022/06/08/core-infra/cache-made-consistent/): TAO serves more than one quadrillion queries a day (over 10 trillion fills at a 99% hit rate), the late-fill race, versions and the eviction caveat, Polaris and its 1/5/10 minute timescales, six nines to ten nines within five minutes, consistency tracing, the drop_cache(key, version) bug found in under 30 minutes
+- [Scaling Memcache at Facebook (NSDI 2013)](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf): delete rather than update because deletes are idempotent; leases, 64-bit tokens invalidated by a delete, to stop stale sets
+- [Transactions, Redis docs](https://redis.io/docs/latest/develop/using-commands/transactions/): WATCH gives check-and-set; a transaction aborts if a watched key changed
+- [Scripting with Lua, Redis docs](https://redis.io/docs/latest/develop/programmability/eval-intro/): scripts execute atomically, blocking other server activity
+- [Debezium connector for MySQL (Debezium 3.7 docs)](https://debezium.io/documentation/reference/stable/connectors/mysql.html): reads the binlog with replication privileges and a server ID, emits row-level change events with before and after, records the binlog position and resumes from it
+- [Maxwell's daemon README](https://github.com/zendesk/maxwell): reads MySQL binlogs and writes changes to Kafka and others
+- [Using a MySQL-compatible database as a source for AWS DMS](https://docs.aws.amazon.com/dms/latest/userguide/CHAP_Source.MySQL.html): CDC requires binary logging
