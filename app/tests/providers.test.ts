@@ -43,9 +43,30 @@ import { gcdnOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpCdn'
 import { gtopicOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpTopics'
 import { gbqOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpBigQuery'
 import { gmonOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpMonitoring'
+import { azsubOutcome } from '@runeazy/learn-engine/sim/scenarios/azureSub'
+import { azzoneOutcome, azzonePlacement } from '@runeazy/learn-engine/sim/scenarios/azureZones'
+import { azvnetOutcome } from '@runeazy/learn-engine/sim/scenarios/azureVnet'
+import { azvmOutcome } from '@runeazy/learn-engine/sim/scenarios/azureVmss'
+import { azappOutcome } from '@runeazy/learn-engine/sim/scenarios/azureAppService'
+import { azfnOutcome } from '@runeazy/learn-engine/sim/scenarios/azureFunctions'
+import { aksOutcome, aksSurgeNodes } from '@runeazy/learn-engine/sim/scenarios/azureAks'
+import { acaOutcome } from '@runeazy/learn-engine/sim/scenarios/azureContainerApps'
+import { azblobOutcome } from '@runeazy/learn-engine/sim/scenarios/azureBlob'
+import { azsqlOutcome } from '@runeazy/learn-engine/sim/scenarios/azureSql'
+import { cosmosOutcome } from '@runeazy/learn-engine/sim/scenarios/azureCosmos'
+import { azredisOutcome } from '@runeazy/learn-engine/sim/scenarios/azureRedis'
+import { azconsOutcome } from '@runeazy/learn-engine/sim/scenarios/azureConsistency'
+import { azlbOutcome } from '@runeazy/learn-engine/sim/scenarios/azureLb'
+import { afdOutcome } from '@runeazy/learn-engine/sim/scenarios/azureFrontDoor'
+import { azdnsOutcome } from '@runeazy/learn-engine/sim/scenarios/azureDns'
+import { azsbOutcome } from '@runeazy/learn-engine/sim/scenarios/azureServiceBus'
+import { azehOutcome } from '@runeazy/learn-engine/sim/scenarios/azureEventHubs'
+import { azmonOutcome } from '@runeazy/learn-engine/sim/scenarios/azureMonitor'
+import { bicepOutcome } from '@runeazy/learn-engine/sim/scenarios/azureBicep'
+import { azdiskOutcome } from '@runeazy/learn-engine/sim/scenarios/azureDisk'
+import { azrbacOutcome } from '@runeazy/learn-engine/sim/scenarios/azureRbac'
 import { controlDefaults } from '@runeazy/learn-engine/sceneData'
 import { getScenario } from '@runeazy/learn-engine/sim/registry'
-import { presentScene } from '@runeazy/learn-engine/sceneData'
 import { SimEngine } from '@runeazy/learn-engine/sim/engine'
 import { parseRoute, topicPath } from '../src/lib/route'
 
@@ -101,21 +122,6 @@ describe('cloud provider topics', () => {
         }
       }
     }
-  })
-
-  it.each([
-    'azure-regions-and-availability-zones',
-  ])('%s draws distinct zone replicas and routes only to survivors', (topic) => {
-    const scene = getLesson(topic)!.scene
-    const params = { x: 3, y: 2 }
-    const engine = new SimEngine(scene, 1)
-    for (let tick = 0; tick < 100; tick++) engine.step(.05, { params, failed: [] })
-    const present = presentScene(scene, params)
-    expect(present.edges).toEqual([
-      ['client', 'result'], ['control', 'result'], ['result', 'a'], ['result', 'b'], ['result', 'c'],
-    ])
-    expect(engine.drain().cut).toEqual([['result', 'a'], ['result', 'b']])
-    expect(new Set(engine.frame().tags.map(({ text }) => text))).toEqual(new Set(['Zone 3']))
   })
 
   it('runs every rebuilt AWS lesson\'s experiments through its own model', () => {
@@ -553,6 +559,237 @@ describe('cloud provider topics', () => {
     expect(gmonOutcome({ exclude: 'debug', retention: 130, archive: true }).charge).toBe(55)
     expect(gmonOutcome({ exclude: 'none', retention: 10, archive: false })).toMatchObject({ charge: 275, errorDays: 10 })
     expect(gmonOutcome({ exclude: 'app', retention: 90, archive: true })).toMatchObject({ archived: 20, logAlert: false })
+  })
+
+  it('inherits a lock down the scopes, blocks a whole group delete for one locked resource, and blocks POST under ReadOnly only (Azure locks docs)', () => {
+    expect(azsubOutcome({ scope: 'none', lock: 'CanNotDelete', op: 'delete-rg' })).toMatchObject({ blocked: false, deleted: 4, groupLeft: 0, blockedOps: 0 })
+    expect(azsubOutcome({ scope: 'storage', lock: 'CanNotDelete', op: 'delete-rg' })).toMatchObject({ blocked: true, deleted: 0, groupLeft: 4, groupLock: 'None', storageLock: 'CanNotDelete' })
+    expect(azsubOutcome({ scope: 'sub', lock: 'CanNotDelete', op: 'listkeys' })).toMatchObject({ blocked: false, blockedOps: 2, groupLock: 'CanNotDelete (inherited)' })
+    expect(azsubOutcome({ scope: 'sub', lock: 'ReadOnly', op: 'listkeys' })).toMatchObject({ blocked: true, blockedOps: 4, method: 'POST' })
+    expect(azsubOutcome({ scope: 'rg', lock: 'ReadOnly', op: 'blob' })).toMatchObject({ blocked: false, plane: 'data' })
+    expect(azsubOutcome({ scope: 'mg', lock: 'ReadOnly', op: 'delete-rg' })).toMatchObject({ placed: false, refused: true, blocked: false, deleted: 4 })
+    expect(azsubOutcome({ scope: 'rg', lock: 'CanNotDelete', op: 'update' }).blocked).toBe(false)
+    expect(azsubOutcome({ scope: 'none', lock: 'ReadOnly', op: 'delete-sa' })).toMatchObject({ deleted: 1, groupLeft: 3 })
+  })
+
+  it('loses what shares the failed rack or zone: zonal, nonzonal, availability set or across zones (Azure availability zone, availability set and VM SLA docs)', () => {
+    expect(azzonePlacement({ model: 'set', vms: 6, fault: 'none' }).map((v) => v.fd)).toEqual([0, 1, 2, 0, 1, 2])
+    expect(azzonePlacement({ model: 'set', vms: 6, fault: 'none' }).map((v) => v.ud)).toEqual([0, 1, 2, 3, 4, 0])
+    expect(azzonePlacement({ model: 'zones', vms: 4, fault: 'none' }).map((v) => v.zone)).toEqual([1, 2, 3, 1])
+    expect(azzoneOutcome({ model: 'zonal', vms: 3, fault: 'zone' })).toMatchObject({ serving: 0, down: 3, sla: 0, zonesUsed: 1 })
+    expect(azzoneOutcome({ model: 'zones', vms: 3, fault: 'zone' })).toMatchObject({ serving: 2, down: 1, sla: 99.99, zonesUsed: 3, capacity: 67 })
+    expect(azzoneOutcome({ model: 'set', vms: 3, fault: 'zone' })).toMatchObject({ serving: 0, sla: 99.95, faultDomains: 3 })
+    expect(azzoneOutcome({ model: 'set', vms: 3, fault: 'rack' })).toMatchObject({ serving: 2, down: 1 })
+    expect(azzoneOutcome({ model: 'set', vms: 6, fault: 'rack' })).toMatchObject({ serving: 4, down: 2, updateDomains: 5 })
+    expect(azzoneOutcome({ model: 'regional', vms: 4, fault: 'zone' })).toMatchObject({ serving: 0, sla: 0 })
+    expect(azzoneOutcome({ model: 'zones', vms: 1, fault: 'zone' })).toMatchObject({ serving: 0, sla: 0 })
+    expect(azzoneOutcome({ model: 'zones', vms: 6, fault: 'none' })).toMatchObject({ serving: 6, down: 0, capacity: 100 })
+  })
+
+  it('processes NSG rules lowest priority first, the subnet NSG before the NIC NSG, and needs both to allow (Azure NSG docs)', () => {
+    expect(azvnetOutcome({ nic: 'defaults', denyAll: false, priority: 4000 })).toMatchObject({ wanted: 1, allowed: 1, httpsChecked: 4, sshOpen: false })
+    expect(azvnetOutcome({ nic: 'defaults', denyAll: false, priority: 4000 }).flows.map((f) => `${f.at}:${f.rule}`)).toEqual(['nic:DenyAllInbound', 'nic:AllowVNetInBound', 'subnet:DenyAllInbound'])
+    expect(azvnetOutcome({ nic: 'none', denyAll: false, priority: 4000 })).toMatchObject({ wanted: 2, httpsChecked: 1 })
+    expect(azvnetOutcome({ nic: 'https', denyAll: false, priority: 4000 })).toMatchObject({ wanted: 2, httpsChecked: 2 })
+    expect(azvnetOutcome({ nic: 'none', denyAll: true, priority: 4000 }).flows[1]).toMatchObject({ ok: false, at: 'subnet', rule: 'Deny-Everything', priority: 4000 })
+    expect(azvnetOutcome({ nic: 'https', denyAll: true, priority: 400 })).toMatchObject({ wanted: 1, customRules: 2 })
+    expect(azvnetOutcome({ nic: 'none', denyAll: true, priority: 200 })).toMatchObject({ wanted: 0, allowed: 0, httpsChecked: 1 })
+  })
+
+  it('skips or trims a scale-in that would trigger a scale-out, within inclusive limits (Azure Monitor autoscale docs)', () => {
+    expect(azvmOutcome({ scaleIn: 30, step: 1, max: 10 })).toMatchObject({ peakN: 8, peakCpu: 65, dropped: 0, quietN: 5, quietCpu: 30, scaleIns: 3, skipped: 0, adjusted: 0 })
+    expect(azvmOutcome({ scaleIn: 60, step: 1, max: 10 })).toMatchObject({ quietN: 3, quietCpu: 50, skipped: 30, blockedEstimate: 75, log: 'Flapping' })
+    expect(azvmOutcome({ scaleIn: 45, step: 1, max: 10 })).toMatchObject({ quietN: 3, skipped: 0, adjusted: 0 })
+    expect(azvmOutcome({ scaleIn: 45, step: 3, max: 10 })).toMatchObject({ quietN: 3, skipped: 0, adjusted: 1, quietMinutes: 10, log: 'FlappingOccurred' })
+    expect(azvmOutcome({ scaleIn: 30, step: 1, max: 4 })).toMatchObject({ peakN: 4, peakCpu: 100, dropped: 120, quietN: 4 })
+    expect(azvmOutcome({ scaleIn: 45, step: 1, max: 4 }).quietN).toBe(3)
+    expect(azvmOutcome({ scaleIn: 30, step: 1, max: 10 }).events.slice(0, 2).map((e) => [e.t, e.to])).toEqual([[5, 5], [10, 8]])
+  })
+
+  it('warms the source slot before switching routing and swaps settings not marked sticky (App Service deployment slot docs)', () => {
+    expect(azappOutcome({ release: 'custom', sticky: true, load: 20 })).toMatchObject({ cold: 0, warmed: 3, prodDb: 'orders-prod', wrongDb: 0, applied: 1 })
+    expect(azappOutcome({ release: 'direct', sticky: true, load: 20 })).toMatchObject({ cold: 9000, window: 30, warmed: 0, prodDb: 'orders-prod' })
+    expect(azappOutcome({ release: 'root', sticky: true, load: 20 })).toMatchObject({ cold: 6000, window: 20, warmed: 3 })
+    expect(azappOutcome({ release: 'custom', sticky: false, load: 20 })).toMatchObject({ cold: 0, prodDb: 'orders-staging', stagingDb: 'orders-prod', wrongDb: 300, applied: 0 })
+    expect(azappOutcome({ release: 'direct', sticky: false, load: 20 }).prodDb).toBe('orders-prod')
+    expect(azappOutcome({ release: 'root', sticky: true, load: 40 }).cold).toBe(12000)
+    expect(azappOutcome({ release: 'root', sticky: true, load: 0 }).cold).toBe(0)
+  })
+
+  it('bounds an execution by the plan timeout and an HTTP response by 230 seconds (Azure Functions hosting docs)', () => {
+    expect(azfnOutcome({ plan: 'consumption', minutes: 8, design: 'http' })).toMatchObject({ wait: 230, cutOff: true, timeout: 5, timedOut: 1, received: 0 })
+    expect(azfnOutcome({ plan: 'consumption', minutes: 8, design: 'queue' })).toMatchObject({ wait: 0, executions: 5, retries: 4, poison: 1, computeMinutes: 25, received: 0 })
+    expect(azfnOutcome({ plan: 'consumption', minutes: 8, design: 'raised' })).toMatchObject({ timeout: 10, executions: 1, timedOut: 0, received: 1 })
+    expect(azfnOutcome({ plan: 'consumption', minutes: 20, design: 'raised' })).toMatchObject({ timeout: 10, timedOut: 5, computeMinutes: 50 })
+    expect(azfnOutcome({ plan: 'flex', minutes: 20, design: 'raised' })).toMatchObject({ timeout: 60, timedOut: 0, computeMinutes: 20, warm: 0 })
+    expect(azfnOutcome({ plan: 'premium', minutes: 5, design: 'http' })).toMatchObject({ wait: 230, timedOut: 0, received: 0, warm: 1 })
+    expect(azfnOutcome({ plan: 'flex', minutes: 3, design: 'http' })).toMatchObject({ wait: 180, response: '200 OK', received: 1 })
+  })
+
+  it('surges 1 node by default, rounds a percentage up and fails a drain the PDB will not allow (AKS rolling upgrade, PDB troubleshooting docs)', () => {
+    expect(aksSurgeNodes('1', 6)).toBe(1)
+    expect(aksSurgeNodes('33%', 6)).toBe(2)
+    expect(aksSurgeNodes('33%', 10)).toBe(4)
+    expect(aksSurgeNodes('100%', 6)).toBe(6)
+    expect(aksSurgeNodes('5', 3)).toBe(3)
+    expect(aksOutcome({ surge: '1', pdb: true, replicas: 4 })).toMatchObject({ surgeNodes: 1, batches: 6, minutes: 60, peakNodes: 7, allowed: 2, minReady: 3, status: 'Succeeded' })
+    expect(aksOutcome({ surge: '33%', pdb: true, replicas: 4 })).toMatchObject({ surgeNodes: 2, batches: 3, minutes: 30, peakNodes: 8, minReady: 2 })
+    expect(aksOutcome({ surge: '100%', pdb: false, replicas: 4 })).toMatchObject({ surgeNodes: 6, minutes: 10, peakNodes: 12, allowed: null, minReady: 0 })
+    expect(aksOutcome({ surge: '100%', pdb: true, replicas: 4 }).minReady).toBe(2)
+    expect(aksOutcome({ surge: '1', pdb: true, replicas: 2 })).toMatchObject({ allowed: 0, status: 'UpgradeFailed', minutes: 30, upgraded: 0, minReady: 2 })
+    expect(aksOutcome({ surge: '1', pdb: true, replicas: 3 })).toMatchObject({ allowed: 1, status: 'Succeeded', minReady: 2 })
+  })
+
+  it('scales a Container Apps queue worker by ceil(queue / messageCount) in doubling steps and waits 300 s to scale in (Container Apps scaling docs)', () => {
+    expect(acaOutcome({ target: 5, min: 0, max: 10 })).toMatchObject({ firstDesired: 600, capped: true, peak: 10, firstWait: 50, drained: 401, back: 690, coldStarts: 10, replicaSeconds: 6090, idle: 0, done: 3000 })
+    expect(acaOutcome({ target: 5, min: 0, max: 10 }).polls.slice(0, 4).map((x) => x.replicas)).toEqual([1, 4, 8, 10])
+    expect(acaOutcome({ target: 5, min: 0, max: 30 })).toMatchObject({ peak: 30, drained: 241, back: 540, replicaSeconds: 11850 })
+    expect(acaOutcome({ target: 5, min: 0, max: 30 }).polls.slice(0, 5).map((x) => x.replicas)).toEqual([1, 4, 8, 16, 30])
+    expect(acaOutcome({ target: 500, min: 0, max: 30 })).toMatchObject({ firstDesired: 6, capped: false, peak: 6, drained: 630, replicaSeconds: 3630 })
+    expect(acaOutcome({ target: 5, min: 1, max: 10 })).toMatchObject({ firstWait: 0, idle: 1, drained: 369, back: 660, coldStarts: 9 })
+    expect(acaOutcome({ target: 500, min: 1, max: 10 }).peak).toBe(6)
+    expect(acaOutcome({ target: 5, min: 3, max: 10 }).polls[0].replicas).toBe(6)
+  })
+
+  it('keeps Archive offline until rehydrated and charges the rest of its 180 days on Set Blob Tier (Azure access tiers, rehydration docs)', () => {
+    expect(azblobOutcome({ policy: 'archive', day: 120, rehydrate: 'tier-standard' })).toMatchObject({ tier: 'Archive', daysInTier: 30, wait: 15, earlyDays: 150, rearchived: true, copies: 1 })
+    expect(azblobOutcome({ policy: 'archive', day: 120, rehydrate: 'tier-high' })).toMatchObject({ wait: 1, earlyDays: 150 })
+    expect(azblobOutcome({ policy: 'archive', day: 120, rehydrate: 'copy-high' })).toMatchObject({ wait: 1, earlyDays: 0, rearchived: false, copies: 2 })
+    expect(azblobOutcome({ policy: 'cold', day: 120, rehydrate: 'copy-high' })).toMatchObject({ tier: 'Cold', wait: 0, earlyDays: 0, op: 'Get Blob' })
+    expect(azblobOutcome({ policy: 'archive', day: 90, rehydrate: 'tier-high' })).toMatchObject({ tier: 'Cool', wait: 0 })
+    expect(azblobOutcome({ policy: 'archive', day: 270, rehydrate: 'tier-standard' })).toMatchObject({ daysInTier: 180, earlyDays: 0, rearchived: true })
+    expect(azblobOutcome({ policy: 'none', day: 360, rehydrate: 'tier-standard' })).toMatchObject({ tier: 'Hot', wait: 0 })
+  })
+
+  it('fails over by policy and grace period, and only the listener follows the primary (Azure SQL failover group docs)', () => {
+    expect(azsqlOutcome({ policy: 'automatic', grace: 1, target: 'server' })).toMatchObject({ failoverAt: 60, downtime: 150, lost: 600 })
+    expect(azsqlOutcome({ policy: 'automatic', grace: 1, target: 'listener' })).toMatchObject({ failoverAt: 60, downtime: 61.5, lost: 600, pointsTo: 'West US' })
+    expect(azsqlOutcome({ policy: 'automatic', grace: 2, target: 'listener' }).downtime).toBe(121.5)
+    expect(azsqlOutcome({ policy: 'automatic', grace: 3, target: 'listener' })).toMatchObject({ failoverAt: null, downtime: 150, lost: 0, pointsTo: 'East US' })
+    expect(azsqlOutcome({ policy: 'manual', grace: 3, target: 'listener' })).toMatchObject({ failoverAt: 15, downtime: 16.5, lost: 600 })
+    expect(azsqlOutcome({ policy: 'manual', grace: 1, target: 'server' })).toMatchObject({ downtime: 150, oldPrimaryRole: 'secondary' })
+  })
+
+  it('divides RU/s evenly over physical partitions of 10,000 and rate limits a hot key (Azure Cosmos DB partitioning docs)', () => {
+    expect(cosmosOutcome({ key: 'tenant', ru: 30000, hot: 60 })).toMatchObject({ partitions: 3, budget: 10000, p1Load: 14667, otherLoad: 2667, limited: 467, p1Normalized: 100, otherNormalized: 27 })
+    expect(cosmosOutcome({ key: 'tenant', ru: 60000, hot: 60 })).toMatchObject({ partitions: 6, limited: 333, used: 28, neverFits: true })
+    expect(cosmosOutcome({ key: 'tenantUser', ru: 30000, hot: 60 })).toMatchObject({ p1Load: 6667, limited: 0 })
+    expect(cosmosOutcome({ key: 'tenantUser', ru: 25000, hot: 60 })).toMatchObject({ budget: 8333, p1Normalized: 80, limited: 0 })
+    expect(cosmosOutcome({ key: 'tenant', ru: 40000, hot: 50 }).limited).toBe(250)
+    expect(cosmosOutcome({ key: 'tenant', ru: 30000, hot: 70 }).overStorage).toBe(true)
+  })
+
+  it('reserves 10% twice, evicts only TTL keys under volatile-lru and refuses writes when none is left (Azure Cache for Redis memory docs)', () => {
+    expect(azredisOutcome({ reserve: 10, policy: 'volatile-lru', ttl: 10 })).toMatchObject({ reserved: 5.3, frag: 5.3, limit: 42.4, excess: 7.6, evictable: 5, evicted: 5, refused: 2.6, oom: true, usedPct: 80 })
+    expect(azredisOutcome({ reserve: 10, policy: 'volatile-lru', ttl: 30 })).toMatchObject({ evicted: 7.6, refused: 0, oom: false })
+    expect(azredisOutcome({ reserve: 30, policy: 'volatile-lru', ttl: 30 })).toMatchObject({ reserved: 15.9, limit: 31.8, excess: 18.2, evicted: 15, refused: 3.2, usedPct: 60 })
+    expect(azredisOutcome({ reserve: 30, policy: 'allkeys-lru', ttl: 30 })).toMatchObject({ evicted: 18.2, refused: 0, noTtlEvicted: 12.74 })
+    expect(azredisOutcome({ reserve: 20, policy: 'volatile-lru', ttl: 10 })).toMatchObject({ limit: 37.1, refused: 7.9 })
+    expect(azredisOutcome({ reserve: 10, policy: 'volatile-lru', ttl: 0 }).refused).toBe(azredisOutcome({ reserve: 10, policy: 'noeviction', ttl: 50 }).refused)
+    expect(azredisOutcome({ reserve: 5, policy: 'volatile-lru', ttl: 10 }).reserved).toBe(5.3)
+    expect(azredisOutcome({ reserve: 60, policy: 'volatile-lru', ttl: 100 })).toMatchObject({ limit: 15.9, evicted: 34.1, refused: 0 })
+  })
+
+  it('reads two replicas at strong and bounded staleness, throttles writes past T and gives sessions their own writes (Cosmos DB consistency docs)', () => {
+    expect(azconsOutcome({ level: 'session', lag: 120, bound: 300 })).toMatchObject({ otherLag: 120, sessionLag: 0, readRU: 1, retried: true, held: 0 })
+    expect(azconsOutcome({ level: 'bounded', lag: 120, bound: 300 })).toMatchObject({ readRU: 2, readsPerSecond: 5000, sessionLag: 120, held: 0 })
+    expect(azconsOutcome({ level: 'bounded', lag: 600, bound: 300 })).toMatchObject({ held: 50, otherLag: 300, rpo: 300 })
+    expect(azconsOutcome({ level: 'bounded', lag: 600, bound: 900 })).toMatchObject({ held: 0, otherLag: 600, rpo: 900 })
+    expect(azconsOutcome({ level: 'strong', lag: 0, bound: 300 })).toMatchObject({ writeP99: 146, readRU: 2, otherLag: 0, rpo: 0, held: 0 })
+    expect(azconsOutcome({ level: 'strong', lag: 120, bound: 300 }).held).toBe(50)
+    expect(azconsOutcome({ level: 'eventual', lag: 240, bound: 300 })).toMatchObject({ sessionLag: 240, readsPerSecond: 10000, rpo: 900 })
+    expect(azconsOutcome({ level: 'bounded', lag: 780, bound: 500 }).otherLag).toBe(500)
+  })
+
+  it('routes by URL path only at layer 7 and leaves a burst above capacity until new gateway instances arrive (Microsoft Learn)', () => {
+    expect(azlbOutcome({ front: 'agw', min: 2, burst: 1 })).toMatchObject({ before: 2, after: 2, overScaling: 0, wrongPool: 0, videoPool: 300, webPool: 700, reserved: 20 })
+    expect(azlbOutcome({ front: 'agw', min: 2, burst: 3 })).toMatchObject({ before: 2, after: 6, added: 4, overScaling: 2000, overAfter: 0, videoPool: 900 })
+    expect(azlbOutcome({ front: 'agw', min: 6, burst: 3 })).toMatchObject({ before: 6, after: 6, overScaling: 0, reserved: 60 })
+    expect(azlbOutcome({ front: 'lb', min: 6, burst: 3 })).toMatchObject({ overScaling: 0, hashed: 3000, wrongPool: 900, videoPool: 0, webPool: 3000, reserved: 0 })
+    expect(azlbOutcome({ front: 'agw', min: 3, burst: 6 })).toMatchObject({ before: 3, after: 10, overScaling: 4500, overAfter: 1000 })
+    expect(azlbOutcome({ front: 'agw', min: 0, burst: 1 })).toMatchObject({ before: 2, reserved: 0 })
+    expect(azlbOutcome({ front: 'agw', min: 10, burst: 6 })).toMatchObject({ overScaling: 1000, overAfter: 1000, reserved: 100 })
+  })
+
+  it('keeps healthy origins, then the top priority, then those within the latency sensitivity, split by weight (Azure Front Door docs)', () => {
+    expect(afdOutcome({ sens: 0, fail: 'none', interval: 30 })).toMatchObject({ weu: 100, neu: 0, eus: 0, detect: 0, errorsBefore: 0, probes: 200 })
+    expect(afdOutcome({ sens: 30, fail: 'none', interval: 30 })).toMatchObject({ weu: 30, neu: 70, eus: 0, range: 45 })
+    expect(afdOutcome({ sens: 10, fail: 'none', interval: 30 })).toMatchObject({ weu: 100, neu: 0 })
+    expect(afdOutcome({ sens: 30, fail: 'weu', interval: 30 })).toMatchObject({ weu: 0, neu: 100, eus: 0, detect: 90, errorsBefore: 16200 })
+    expect(afdOutcome({ sens: 30, fail: 'europe', interval: 30 })).toMatchObject({ eus: 100, detect: 90, recover: 90, errorsBefore: 54000, errorRate: 0 })
+    expect(afdOutcome({ sens: 30, fail: 'europe', interval: 10 })).toMatchObject({ detect: 30, errorsBefore: 18000, probes: 600 })
+    expect(afdOutcome({ sens: 50, fail: 'all', interval: 30 })).toMatchObject({ weu: 33, neu: 33, eus: 33, allDown: true, errorRate: 100 })
+    expect(afdOutcome({ sens: 20, fail: 'none', interval: 60 })).toMatchObject({ weu: 30, probes: 100 })
+  })
+
+  it('empties an alias when its public IP is deleted while a plain record dangles until removed (Azure DNS alias records docs)', () => {
+    expect(azdnsOutcome({ record: 'static', ttl: 3600, cleanup: 1440 })).toMatchObject({ servedMin: 1440, windowMin: 1500, toOld: 30000, toStranger: 29400, failed: 600, dangling: true })
+    expect(azdnsOutcome({ record: 'alias', ttl: 3600, cleanup: 1440 })).toMatchObject({ servedMin: 1, windowMin: 61, toStranger: 620, answer: 'empty record set', dangling: false })
+    expect(azdnsOutcome({ record: 'alias', ttl: 300, cleanup: 1440 })).toMatchObject({ windowMin: 6, toOld: 120, toStranger: 0 })
+    expect(azdnsOutcome({ record: 'static', ttl: 300, cleanup: 60 })).toMatchObject({ windowMin: 65, toStranger: 700 })
+    expect(azdnsOutcome({ record: 'static', ttl: 3600, cleanup: 60 }).toStranger).toBe(1800)
+    expect(azdnsOutcome({ record: 'alias', ttl: 60, cleanup: 10080 })).toMatchObject({ windowMin: 2, toStranger: 0 })
+  })
+
+  it('drops a resend whose MessageId is still in the window and lets later or re-identified copies through (Service Bus duplicate detection docs)', () => {
+    expect(azsbOutcome({ mode: 'orderid', window: 10, resend: 8 })).toMatchObject({ chargedTwice: 0, dropped: 300, history: 12000 })
+    expect(azsbOutcome({ mode: 'orderid', window: 10, resend: 13 })).toMatchObject({ chargedTwice: 180, dropped: 120, expired: 180 })
+    expect(azsbOutcome({ mode: 'orderid', window: 20, resend: 13 })).toMatchObject({ chargedTwice: 0, history: 24000 })
+    expect(azsbOutcome({ mode: 'guid', window: 20, resend: 13 })).toMatchObject({ chargedTwice: 300, dropped: 0 })
+    expect(azsbOutcome({ mode: 'off', window: 10, resend: 8 })).toMatchObject({ chargedTwice: 300, history: 0 })
+    expect(azsbOutcome({ mode: 'orderid', window: 5, resend: 9 }).chargedTwice).toBe(240)
+  })
+
+  it('throttles ingress beyond the throughput units and idles processors beyond the partitions (Event Hubs scalability docs)', () => {
+    expect(azehOutcome({ tus: '2', partitions: 8, processors: 4 })).toMatchObject({ tus: 2, accepted: 2000, throttled: 2000, idle: 0, behind: 0, expireHours: null })
+    expect(azehOutcome({ tus: 'auto', partitions: 8, processors: 4 })).toMatchObject({ tus: 4, throttled: 0, processed: 2400, behind: 1600, expireHours: 2.5 })
+    expect(azehOutcome({ tus: 'auto', partitions: 8, processors: 8 })).toMatchObject({ active: 8, processed: 4000, behind: 0, alerts: 20 })
+    expect(azehOutcome({ tus: 'auto', partitions: 4, processors: 8 })).toMatchObject({ active: 4, idle: 4, behind: 1600, partitionLimited: true })
+    expect(azehOutcome({ tus: '1', partitions: 8, processors: 4 }).throttled).toBe(3000)
+    expect(azehOutcome({ tus: '4', partitions: 32, processors: 16 })).toMatchObject({ throttled: 0, idle: 0, behind: 0 })
+  })
+
+  it('fires later from logs than metrics and notifies once only when stateful (Azure Monitor alerts docs)', () => {
+    expect(azmonOutcome({ signal: 'metric', freq: 1, resolve: true })).toMatchObject({ detect: 2, notices: 2, resolveAfterFix: 18 })
+    expect(azmonOutcome({ signal: 'logs', freq: 1, resolve: true })).toMatchObject({ detect: 6, quiet: 10, resolveAfterFix: 29 })
+    expect(azmonOutcome({ signal: 'logs', freq: 1, resolve: false })).toMatchObject({ notices: 44, exact: true, resolvedAt: 0 })
+    expect(azmonOutcome({ signal: 'logs', freq: 10, resolve: false })).toMatchObject({ detect: 15, notices: 4, checksPerHour: 6 })
+    expect(azmonOutcome({ signal: 'logs', freq: 5, resolve: true })).toMatchObject({ detect: 10, resolveAfterFix: 30 })
+    expect(azmonOutcome({ signal: 'metric', freq: 1, resolve: false })).toMatchObject({ notices: 44, fewest: 8, exact: false })
+    expect(azmonOutcome({ signal: 'metric', freq: 10, resolve: true })).toMatchObject({ detect: 11, quiet: 30, resolveAfterFix: 41 })
+  })
+
+  it('leaves, deletes or detaches what the template omits by mode and stack, and stops at what-if (ARM deployment modes, what-if and deployment stacks docs)', () => {
+    expect(bicepOutcome({ mode: 'incremental', remove: true, whatif: false })).toMatchObject({ storageChange: 'Ignore', logsChange: 'Ignore', deleted: 0, orphaned: 1, mistakes: 0, created: 1, modified: 1, untouched: 3 })
+    expect(bicepOutcome({ mode: 'complete', remove: true, whatif: false })).toMatchObject({ storageChange: 'Delete', logsChange: 'Delete', deleted: 2, orphaned: 0, mistakes: 1, untouched: 1, result: 'Succeeded' })
+    expect(bicepOutcome({ mode: 'complete', remove: true, whatif: true })).toMatchObject({ previewDeletes: 2, result: 'Cancelled at what-if', deleted: 0, mistakes: 0, created: 0, untouched: 4 })
+    expect(bicepOutcome({ mode: 'complete', remove: false, whatif: false })).toMatchObject({ deleted: 1, mistakes: 1 })
+    expect(bicepOutcome({ mode: 'detach', remove: true, whatif: false })).toMatchObject({ storageChange: 'Detach', deleted: 0, orphaned: 1, mistakes: 0 })
+    expect(bicepOutcome({ mode: 'delete', remove: true, whatif: true })).toMatchObject({ storageChange: 'Delete', logsChange: 'not in stack', previewDeletes: 1, deleted: 1, orphaned: 0, mistakes: 0, result: 'Succeeded' })
+    expect(bicepOutcome({ mode: 'delete', remove: false, whatif: false })).toMatchObject({ deleted: 0, orphaned: 0 })
+  })
+
+  it('caps striped Premium SSDs at the VM size\'s uncached IOPS limit and at the disks\' own (Azure VM and disk performance docs)', () => {
+    expect(azdiskOutcome({ vm: 'D4s_v3', size: 'P30', disks: 4 })).toMatchObject({ diskTotal: 20000, vmLimit: 6400, delivered: 6400, cappedBy: 'VM limit', aboveVm: 13600, vmPct: 100, diskPct: 32, short: 11600 })
+    expect(azdiskOutcome({ vm: 'D16s_v3', size: 'P30', disks: 4 })).toMatchObject({ delivered: 18000, cappedBy: 'target met', vmPct: 70, diskPct: 90, short: 0 })
+    expect(azdiskOutcome({ vm: 'D16s_v3', size: 'P20', disks: 4 })).toMatchObject({ diskTotal: 9200, delivered: 9200, cappedBy: 'disk limits', diskPct: 100 })
+    expect(azdiskOutcome({ vm: 'D16s_v3', size: 'P20', disks: 8 })).toMatchObject({ diskTotal: 18400, delivered: 18000, attached: 8, refused: 0 })
+    expect(azdiskOutcome({ vm: 'D8s_v3', size: 'P30', disks: 4 })).toMatchObject({ delivered: 12800, aboveVm: 7200 })
+    expect(azdiskOutcome({ vm: 'D2s_v3', size: 'P30', disks: 8 })).toMatchObject({ attached: 4, refused: 4, delivered: 3200 })
+    expect(azdiskOutcome({ vm: 'D2s_v3', size: 'P30', disks: 1 }).delivered).toBe(3200)
+    expect(azdiskOutcome({ vm: 'D16s_v3', size: 'P40', disks: 2 }).diskTotal).toBe(azdiskOutcome({ vm: 'D16s_v3', size: 'P50', disks: 2 }).diskTotal)
+  })
+
+  it('keeps Actions apart from DataActions and lets listKeys reach data until Shared Key is disallowed (Azure RBAC role definitions docs)', () => {
+    expect(azrbacOutcome({ role: 'contributor', scope: 'subscription', sharedKey: true })).toMatchObject({ allowed: 4, control: 2, viaKey: 2, viaEntra: 0, payroll: true, deletes: true, assigns: false })
+    expect(azrbacOutcome({ role: 'contributor', scope: 'subscription', sharedKey: false })).toMatchObject({ allowed: 2, viaKey: 0, report: 'denied', payroll: false, deletes: true })
+    expect(azrbacOutcome({ role: 'blobreader', scope: 'subscription', sharedKey: false })).toMatchObject({ allowed: 2, control: 0, viaEntra: 2, payroll: true })
+    expect(azrbacOutcome({ role: 'blobreader', scope: 'account', sharedKey: true })).toMatchObject({ allowed: 1, viaEntra: 1, payroll: false, report: 'via Entra ID' })
+    expect(azrbacOutcome({ role: 'owner', scope: 'group', sharedKey: false })).toMatchObject({ allowed: 3, control: 3, assigns: true, payroll: false })
+    expect(azrbacOutcome({ role: 'owner', scope: 'subscription', sharedKey: true }).allowed).toBe(5)
+    expect(azrbacOutcome({ role: 'owner', scope: 'account', sharedKey: true })).toMatchObject({ allowed: 3, assigns: false })
+    expect(azrbacOutcome({ role: 'reader', scope: 'subscription', sharedKey: true })).toMatchObject({ allowed: 1, viaKey: 0, report: 'denied' })
+    expect(azrbacOutcome({ role: 'contributor', scope: 'group', sharedKey: true }).decisions.map((x) => x.d)).toEqual(['allow', 'allow-key', 'allow', 'out-of-scope', 'not-actions'])
   })
 
   it('routes by longest prefix and needs reply rules in a stateless ACL (Amazon VPC docs)', () => {

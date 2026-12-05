@@ -1,32 +1,28 @@
 ## Overview
 
-Azure Monitor collects and analyzes telemetry including metrics and logs. Alert rules evaluate conditions and action groups define notification or response actions.
+Azure Monitor alert rules watch a signal from your resources and, when a condition is met, fire an alert that runs an action group: an email, an SMS, a webhook. Here a web app on App Service returns HTTP 5xx errors for 30 minutes before it is fixed, and one alert rule watches it with a 15-minute lookback. You choose the signal (the Http5xx platform metric with a metric alert, or AppServiceHTTPLogs rows in Log Analytics with a log search alert), how often the rule checks, and whether it resolves automatically. Watch when the first alert fires, how many notifications reach the on-call engineer, and when the alert resolves.
 
 ## How it works
 
-- **Request and resource flow:** Each completed request contributes to either the successful or failed count. Divide successes by all completed requests and multiply by one hundred to calculate success percentage. The example uses counts from one common observation window so the numerator and denominator describe the same traffic.
-- **Worked calculation:** The example uses successful requests = 40 and failed requests = 8. The displayed success percent is 83.33. The arithmetic rule is 100*x/(x+y), where x is the first control and y is the second. Keep the workload fixed when comparing configurations.
-- **Operating the service:** The exercise computes request success percentage from completed and failed requests. Verify time windows and missing data before acting on a threshold. Check the documented configuration for the chosen region and deployment mode.
-- **Model assumptions:** The stage uses a small illustrative workload to isolate the relationship between the two controls. Provider quotas, pricing, latency and failure behavior depend on service configuration and need separate measurement. The linked documentation describes the actual service boundary.
-
-## Worked calculation
-
-The example uses successful requests = 40 and failed requests = 8. The displayed success percent is 83.33. The arithmetic rule is 100*x/(x+y), where x is the first control and y is the second. Keep the workload fixed when comparing configurations.
-
-## Operating the service
-
-The exercise computes request success percentage from completed and failed requests. Verify time windows and missing data before acting on a threshold.
+- **Alert rules check on a schedule:** a rule runs every Check every period (the evaluation frequency) and looks back over the Lookback period (the window size) each time. A metric alert in the template sample can check every 1, 5, 10, 15 or 30 minutes or every hour; a log search alert anywhere from every minute to once a day. In the worst case new data lands just after a check and waits a whole period.
+- **Metrics arrive within a minute:** Azure platform metrics are available in the metrics database in under a minute, so a metric alert on Http5xx sees the outage almost at once. This model rounds that delay up to 1 minute: with 1-minute checks the first alert fires 2 minutes in.
+- **Logs arrive minutes later:** resource logs usually reach a Log Analytics workspace 3 to 10 minutes after they happen, end to end (5 in this example). A log search alert retries until the data arrives, then fires: 6 minutes at best here. Microsoft suggests metric alerts if fired alerts lag more than 4 minutes.
+- **The lookback holds the alert:** each check looks back over its whole window, so errors from the last minutes of the outage keep meeting the condition for 15 minutes after the fix. Only then can the alert start counting quiet checks towards resolving.
+- **Stateful alerts fire once:** with Automatically resolve on, an alert is stateful: it fires once, stays fired, and sends a resolved notification when it clears. A metric alert resolves after three consecutive checks that don't meet the condition; a log search alert after 10 minutes at a 1-minute frequency, or three frequency periods at 5 to 15 minutes.
+- **Stateless alerts keep firing:** with it off, an alert is stateless and fires each time the condition is met. A stateless log search alert notifies at every check that sees errors; a stateless metric alert notifies every 1 to 6 minutes under a 5-minute frequency, otherwise every one to two frequencies. No resolved notification follows.
 
 ## Try it
 
-1. Press play at the defaults and inspect the displayed result. With Successful requests = 40, Failed requests = 8, the Success percent reading is 83.33.
-2. Double successful requests. The model reports 90.91 for success percent.
-3. Restore successful requests and double failed requests. The model reports 71.43 for success percent.
-
-## Model assumptions
-
-The live calculation isolates two quantities. Timing, billing, policy evaluation and full provider service behavior require the documented configuration and workload measurements.
+1. Press play at the defaults: a metric alert, Check every 1 minute, Automatically resolve on. **First alert after** reads 2 min, **Notifications sent** 2 and **Resolved after fix** 18 min.
+2. Set **Signal** to Resource logs (log search alert). **First alert after** reads 6 min and **Resolved after fix** 29 min.
+3. Turn **Automatically resolve** off. **Notifications sent** reads 44 and **Resolved notification** no.
+4. Set **Check every** to 10 minutes. **Notifications sent** reads 4, but **First alert after** is now 15 min.
 
 ## Sources
 
-- [Azure Monitor overview (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-monitor/fundamentals/overview)
+- [Overview of Azure Monitor alerts (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-monitor/alerts/alerts-overview): stateful and stateless alerts; when stateful metric and log search alerts are resolved; notification spacing for stateless metric alerts
+- [Create Azure Monitor metric alert rules (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-monitor/alerts/alerts-create-metric-alert-rule): aggregation type, Check every and Lookback period; Automatically resolve makes the alert stateful
+- [Create Azure Monitor log search alert rules (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-monitor/alerts/alerts-create-log-alert-rule): frequency from one minute to one day, aggregation granularity, resolve time ranges, mute actions
+- [Log data ingestion time in Azure Monitor (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/data-ingestion-time): platform metrics in under a minute; resource logs usually 3 to 10 minutes end to end
+- [Troubleshoot log alerts in Azure Monitor (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-monitor/alerts/alerts-troubleshoot-log): logs are more latent than metrics; consider metric alerts with more than a 4-minute delay; evaluations retry until data arrives
+- [Azure Monitor service limits (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-monitor/fundamentals/service-limits): notification rate limits per alert rule, email address and phone number

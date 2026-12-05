@@ -39,15 +39,14 @@ describe('Guided activity context and outcomes', () => {
     expect(lessonBrief(lesson, 'inside').outcome).toContain('getProduct')
   })
 
-  it('uses a documented control and reading in provider worked examples', () => {
-    // A provider lesson that still uses the two-number template; rebuilt lessons take their brief from their own examples.
+  it('takes a rebuilt provider lesson\'s worked example from its own walkthroughs', () => {
+    // Every provider lesson now has its own model; none falls back to the two-number template text.
     const lesson = getLesson('azure-container-apps')!
     const example = lessonBrief(lesson, 'watch')
-    expect(example.context).toContain('Concurrent request slots')
-    expect(example.context).toContain('requests per second')
-    expect(example.context).toContain('at 4')
-    expect(example.context).toContain('to 8')
-    expect(lessonBrief(lesson, 'inside').outcome).toContain('requests per second')
+    expect(example.title).toBe('A burst with the defaults')
+    expect(example.context).toContain('5 messages per replica')
+    expect(example.context).not.toContain('Concurrent request slots')
+    expect(lessonBrief(lesson, 'inside').title).toBe('Inside a scale decision')
   })
 
   it('labels an illustrative model based on a reference without implying a production deployment', () => {

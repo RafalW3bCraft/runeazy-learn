@@ -13,7 +13,6 @@ import { serverOperationScenario } from './scenarios/serverOperations'
 import { serverFoundationScenario } from './scenarios/serverFoundations'
 import { frontDoorScenario } from './scenarios/frontDoor'
 import { webDeliveryScenario } from './scenarios/webDelivery'
-import { providerScenario } from './scenarios/providers'
 import { cloudAIScenario } from './scenarios/cloudAI'
 import { computingScenario } from './scenarios/computing'
 import { httpMultiplexing, internetRouting } from './scenarios/networkingAdvanced'
@@ -141,6 +140,28 @@ import { gcdnCycle, gcdnStats, gcdnConfig } from './scenarios/gcpCdn'
 import { gtopicCycle, gtopicStats, gtopicConfig } from './scenarios/gcpTopics'
 import { gbqCycle, gbqStats, gbqConfig } from './scenarios/gcpBigQuery'
 import { gmonCycle, gmonStats, gmonConfig } from './scenarios/gcpMonitoring'
+import { azsubCycle, azsubStats, azsubConfig } from './scenarios/azureSub'
+import { azzoneCycle, azzoneStats, azzoneConfig } from './scenarios/azureZones'
+import { azvnetCycle, azvnetStats, azvnetConfig } from './scenarios/azureVnet'
+import { azvmCycle, azvmStats, azvmConfig } from './scenarios/azureVmss'
+import { azappCycle, azappStats, azappConfig } from './scenarios/azureAppService'
+import { azfnCycle, azfnStats, azfnConfig } from './scenarios/azureFunctions'
+import { aksCycle, aksStats, aksConfig } from './scenarios/azureAks'
+import { acaCycle, acaStats, acaConfig } from './scenarios/azureContainerApps'
+import { azblobCycle, azblobStats, azblobConfig } from './scenarios/azureBlob'
+import { azsqlCycle, azsqlStats, azsqlConfig } from './scenarios/azureSql'
+import { cosmosCycle, cosmosStats, cosmosConfig } from './scenarios/azureCosmos'
+import { azredisCycle, azredisStats, azredisConfig } from './scenarios/azureRedis'
+import { azconsCycle, azconsStats, azconsConfig } from './scenarios/azureConsistency'
+import { azlbCycle, azlbStats, azlbConfig } from './scenarios/azureLb'
+import { afdCycle, afdStats, afdConfig } from './scenarios/azureFrontDoor'
+import { azdnsCycle, azdnsStats, azdnsConfig } from './scenarios/azureDns'
+import { azsbCycle, azsbStats, azsbConfig } from './scenarios/azureServiceBus'
+import { azehCycle, azehStats, azehConfig } from './scenarios/azureEventHubs'
+import { azmonCycle, azmonStats, azmonConfig } from './scenarios/azureMonitor'
+import { bicepCycle, bicepStats, bicepConfig } from './scenarios/azureBicep'
+import { azdiskCycle, azdiskStats, azdiskConfig } from './scenarios/azureDisk'
+import { azrbacCycle, azrbacStats, azrbacConfig } from './scenarios/azureRbac'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -306,28 +327,28 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   "gcp-pub-sub": cycledScenario({ cycle: gtopicCycle, stats: gtopicStats, config: gtopicConfig }),
   "gcp-bigquery": cycledScenario({ cycle: gbqCycle, stats: gbqStats, config: gbqConfig }),
   "gcp-cloud-monitoring-and-logging": cycledScenario({ cycle: gmonCycle, stats: gmonStats, config: gmonConfig }),
-  "azure-subscriptions-and-resource-groups": providerScenario("azure-subscriptions-and-resource-groups"),
-  "azure-regions-and-availability-zones": providerScenario("azure-regions-and-availability-zones"),
-  "azure-microsoft-entra-id-and-azure-rbac": providerScenario("azure-microsoft-entra-id-and-azure-rbac"),
-  "azure-virtual-network": providerScenario("azure-virtual-network"),
-  "azure-virtual-machines-and-scale-sets": providerScenario("azure-virtual-machines-and-scale-sets"),
-  "azure-app-service": providerScenario("azure-app-service"),
-  "azure-azure-functions": providerScenario("azure-azure-functions"),
-  "azure-aks": providerScenario("azure-aks"),
-  "azure-container-apps": providerScenario("azure-container-apps"),
-  "azure-blob-storage": providerScenario("azure-blob-storage"),
-  "azure-managed-disks": providerScenario("azure-managed-disks"),
-  "azure-azure-sql-database": providerScenario("azure-azure-sql-database"),
-  "azure-cosmos-db": providerScenario("azure-cosmos-db"),
-  "azure-azure-cache-for-redis": providerScenario("azure-azure-cache-for-redis"),
-  "azure-consistency-models": providerScenario("azure-consistency-models"),
-  "azure-load-balancer-and-application-gateway": providerScenario("azure-load-balancer-and-application-gateway"),
-  "azure-front-door": providerScenario("azure-front-door"),
-  "azure-azure-dns": providerScenario("azure-azure-dns"),
-  "azure-service-bus": providerScenario("azure-service-bus"),
-  "azure-event-hubs-and-event-grid": providerScenario("azure-event-hubs-and-event-grid"),
-  "azure-azure-monitor": providerScenario("azure-azure-monitor"),
-  "azure-bicep-and-arm-templates": providerScenario("azure-bicep-and-arm-templates"),
+  "azure-subscriptions-and-resource-groups": cycledScenario({ cycle: azsubCycle, stats: azsubStats, config: azsubConfig }),
+  "azure-regions-and-availability-zones": cycledScenario({ cycle: azzoneCycle, stats: azzoneStats, config: azzoneConfig }),
+  "azure-microsoft-entra-id-and-azure-rbac": cycledScenario({ cycle: azrbacCycle, stats: azrbacStats, config: azrbacConfig }),
+  "azure-virtual-network": cycledScenario({ cycle: azvnetCycle, stats: azvnetStats, config: azvnetConfig }),
+  "azure-virtual-machines-and-scale-sets": cycledScenario({ cycle: azvmCycle, stats: azvmStats, config: azvmConfig }),
+  "azure-app-service": cycledScenario({ cycle: azappCycle, stats: azappStats, config: azappConfig }),
+  "azure-azure-functions": cycledScenario({ cycle: azfnCycle, stats: azfnStats, config: azfnConfig }),
+  "azure-aks": cycledScenario({ cycle: aksCycle, stats: aksStats, config: aksConfig }),
+  "azure-container-apps": cycledScenario({ cycle: acaCycle, stats: acaStats, config: acaConfig }),
+  "azure-blob-storage": cycledScenario({ cycle: azblobCycle, stats: azblobStats, config: azblobConfig }),
+  "azure-managed-disks": cycledScenario({ cycle: azdiskCycle, stats: azdiskStats, config: azdiskConfig }),
+  "azure-azure-sql-database": cycledScenario({ cycle: azsqlCycle, stats: azsqlStats, config: azsqlConfig }),
+  "azure-cosmos-db": cycledScenario({ cycle: cosmosCycle, stats: cosmosStats, config: cosmosConfig }),
+  "azure-azure-cache-for-redis": cycledScenario({ cycle: azredisCycle, stats: azredisStats, config: azredisConfig }),
+  "azure-consistency-models": cycledScenario({ cycle: azconsCycle, stats: azconsStats, config: azconsConfig }),
+  "azure-load-balancer-and-application-gateway": cycledScenario({ cycle: azlbCycle, stats: azlbStats, config: azlbConfig }),
+  "azure-front-door": cycledScenario({ cycle: afdCycle, stats: afdStats, config: afdConfig }),
+  "azure-azure-dns": cycledScenario({ cycle: azdnsCycle, stats: azdnsStats, config: azdnsConfig }),
+  "azure-service-bus": cycledScenario({ cycle: azsbCycle, stats: azsbStats, config: azsbConfig }),
+  "azure-event-hubs-and-event-grid": cycledScenario({ cycle: azehCycle, stats: azehStats, config: azehConfig }),
+  "azure-azure-monitor": cycledScenario({ cycle: azmonCycle, stats: azmonStats, config: azmonConfig }),
+  "azure-bicep-and-arm-templates": cycledScenario({ cycle: bicepCycle, stats: bicepStats, config: bicepConfig }),
   "serialization": webDeliveryScenario("serialization"),
   "graphql": webDeliveryScenario("graphql"),
   "grpc-protobuf": webDeliveryScenario("grpc-protobuf"),
