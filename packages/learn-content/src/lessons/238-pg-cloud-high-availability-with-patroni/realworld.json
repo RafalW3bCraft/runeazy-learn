@@ -1,30 +1,48 @@
 {
   "parts": [
-    "client"
+    "lb",
+    "db",
+    "replicas"
   ],
-  "where": "This mechanism sits between incoming work and its execution, shaping how parts communicate, share state and complete requests.",
-  "company": "Teaching models",
-  "system": "High availability with Patroni",
-  "headline": "High availability with Patroni: a teaching design for a managed PostgreSQL service.",
-  "story": "This is a managed-service teaching design rather than a report of a PostgreSQL-operated cloud product. A leader lease grants temporary authority. The linked technical reference supplies context for the underlying mechanism; the workload and numbers are illustrative.",
+  "where": "GitLab.com's PostgreSQL clusters: Patroni on every node, the leader lock in Consul, PgBouncer pools in front and asynchronous replicas.",
+  "company": "GitLab",
+  "system": "GitLab.com's Patroni clusters",
+  "headline": "GitLab.com runs PostgreSQL under Patroni with asynchronous replicas, and its runbooks guard against a failover that would lose acknowledged writes.",
+  "story": "Normally Patroni and Consul handle a failed primary on their own: the lock expires and the most up-to-date replica is promoted. GitLab's runbooks also cover the half-dead primary, whose Patroni or Consul agent is stuck while PostgreSQL keeps committing writes the replicas no longer get. There a failover would lose writes, so the runbook pauses Patroni and recovers the old primary in place, or hands its WAL to the new one first.",
   "facts": [
     [
-      "Product",
-      "PostgreSQL"
+      "Leader lock",
+      "in Consul"
     ],
     [
-      "Track",
-      "Managed service design"
+      "Replication",
+      "asynchronous"
     ],
     [
-      "Scope",
-      "Bounded teaching example"
+      "Watchdog reset",
+      "85 s after renewal"
+    ],
+    [
+      "WAL receiver",
+      "pg_receivewal --synchronous"
     ]
   ],
-  "takeaway": "Use the documented mechanism to explain the result, and measure your own workload before extrapolating the model.",
+  "takeaway": "With asynchronous replicas the newest commits may exist only on the old primary. Make sure it is fenced and know where the newest WAL is before you promote.",
   "sources": [
     {
-      "label": "Patroni docs: Replication modes",
+      "label": "GitLab runbooks: Primary unresponsive or no Leader",
+      "url": "https://gitlab.com/gitlab-com/runbooks/-/blob/master/docs/patroni/primary-unresponsive-assess-before-failover.md"
+    },
+    {
+      "label": "GitLab runbooks: WAL receiver, hand over to a new primary",
+      "url": "https://gitlab.com/gitlab-com/runbooks/-/blob/master/docs/patroni/walrecv-handover.md"
+    },
+    {
+      "label": "GitLab Docs: PostgreSQL replication and failover for Linux package installations",
+      "url": "https://docs.gitlab.com/administration/postgresql/replication_and_failover/"
+    },
+    {
+      "label": "Patroni: Replication modes",
       "url": "https://patroni.readthedocs.io/en/latest/replication_modes.html"
     }
   ],
@@ -32,394 +50,303 @@
   "scene": {
     "nodes": [
       {
-        "id": "client",
-        "type": "client",
-        "pos": [
-          -9,
-          0,
-          0
-        ],
-        "label": "FAILOVER",
-        "info": "Client: Patroni coordinates PostgreSQL leadership using an external distributed configuration store and replication state. High availability needs one authorized writer, safe promotion rules and routing that follows the leader. Merely starting a second writable database does not provide a safe failover.",
-        "failable": false
-      },
-      {
-        "id": "control",
+        "id": "pgb",
         "type": "service",
         "pos": [
           -5,
           0,
-          0
+          5
         ],
-        "label": "DCS AUTHORITY",
-        "info": "Operation: A leader lease grants temporary authority. After it expires, an eligible replacement needs DCS authority to promote, while the former leader must stop serving writes or be fenced. The fault switch deliberately models an old node ignoring fencing to expose split brain; that is an injected failure of the safety boundary.",
-        "failable": false
+        "label": "PGBOUNCER POOLS",
+        "info": "PgBouncer pools in front of each cluster. After a failover their pools must point at the new primary; GitLab's runbook checks this once traffic has recovered."
       },
       {
-        "id": "a",
-        "type": "worker",
+        "id": "consul",
+        "type": "service",
         "pos": [
-          0,
+          -4,
           0,
           -4
         ],
-        "label": "OLD PRIMARY",
-        "info": "Input state: The example is evaluated after the old lease expires. A replacement can promote only with DCS authority. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation.",
-        "failable": false
+        "label": "CONSUL",
+        "info": "Consul is the DCS. The primary renews its leader lock there; a failed primary plus a missing leader key, seen with consul kv get, means the lock has expired."
       },
       {
-        "id": "b",
+        "id": "primary",
+        "type": "database",
+        "tech": "postgresql",
+        "pos": [
+          0,
+          0,
+          1
+        ],
+        "label": "PATRONI PRIMARY",
+        "info": "The primary of a cluster such as main or ci, run by Patroni. If its Patroni or Consul agent is stuck, it can lose the lock while PostgreSQL goes on committing writes."
+      },
+      {
+        "id": "replicas",
+        "type": "database",
+        "tech": "postgresql",
+        "pos": [
+          4,
+          0,
+          -4
+        ],
+        "label": "REPLICAS",
+        "info": "Asynchronous streaming replicas. Patroni promotes the most up-to-date one when the lock expires; it has only the WAL it received before the primary stopped sending."
+      },
+      {
+        "id": "recv",
         "type": "worker",
         "pos": [
+          6.5,
           0,
-          0,
-          0
+          1.5
         ],
-        "label": "STANDBY",
-        "info": "Decision: Choose replication mode, maximum acceptable data loss and failover eligibility together. Async replication can lose acknowledged writes not present on the promoted standby. Test DCS outages, stale endpoints, watchdog behavior and rejoining a former primary. The model evaluates authority after lease expiry and does not implement Patroni timing or DCS consensus.",
-        "failable": false
-      },
-      {
-        "id": "c",
-        "type": "worker",
-        "pos": [
-          0,
-          0,
-          4
-        ],
-        "label": "FENCING",
-        "info": "Applied state: The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.",
-        "failable": false
-      },
-      {
-        "id": "result",
-        "type": "service",
-        "pos": [
-          6,
-          0,
-          0
-        ],
-        "label": "WRITER COUNT",
-        "info": "Result: The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.",
-        "failable": false
+        "label": "WAL RECEIVER",
+        "info": "A small VM per cluster, outside it, copying the primary's WAL live with pg_receivewal --synchronous. It often has the last writes even when no replica does."
       }
     ],
     "edges": [
       [
-        "client",
-        "control"
+        "pgb",
+        "primary"
       ],
       [
-        "control",
-        "a"
+        "primary",
+        "consul"
       ],
       [
-        "control",
-        "b"
+        "replicas",
+        "consul"
       ],
       [
-        "control",
-        "c"
+        "primary",
+        "replicas"
       ],
       [
-        "a",
-        "result"
+        "primary",
+        "recv"
       ],
       [
-        "b",
-        "result"
-      ],
-      [
-        "c",
-        "result"
+        "recv",
+        "replicas"
       ]
-    ],
-    "sim": {
-      "kind": "pg-cloud-high-availability-with-patroni",
-      "controls": [
-        {
-          "type": "toggle",
-          "key": "dcs",
-          "label": "DCS majority is available",
-          "default": true,
-          "target": [
-            "control"
-          ]
-        },
-        {
-          "type": "toggle",
-          "key": "oldAlive",
-          "label": "Old primary remains alive",
-          "default": false,
-          "target": [
-            "control"
-          ]
-        },
-        {
-          "type": "toggle",
-          "key": "fence",
-          "label": "Old primary obeys lease fencing",
-          "default": true,
-          "target": [
-            "control"
-          ]
-        }
-      ],
-      "legend": [
-        {
-          "color": "#ffc53d",
-          "label": "Work or request"
-        },
-        {
-          "color": "#34d399",
-          "label": "Successful result"
-        },
-        {
-          "color": "#60a5fa",
-          "label": "Peer update"
-        }
-      ]
-    }
+    ]
   },
   "walk": {
     "id": "real",
-    "title": "The mechanism in a real system",
-    "summary": "High availability with Patroni: a simplified view of the mechanism described in the primary reference.",
-    "level": "beginner",
-    "kind": "normal",
+    "title": "GitLab.com's Patroni clusters",
+    "summary": "How GitLab.com's Patroni clusters fail over, and what its runbooks do when a failover would lose writes.",
+    "level": "professional",
+    "kind": "failure",
     "overview": {
-      "text": "Teaching model: High availability with Patroni. Patroni coordinates PostgreSQL leadership using an external distributed configuration store and replication state. High availability needs one authorized writer, safe promotion rules and routing that follows the leader. Merely starting a second writable database does not provide a safe failover.",
+      "text": "GitLab publishes the runbooks its database reliability engineers use for GitLab.com's Patroni clusters: how a failover normally happens, and what to do when promoting a replica would lose acknowledged writes.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "DCS",
+          "Consul"
         ],
         [
-          "Metric",
-          "Writable primaries"
+          "Replication",
+          "asynchronous"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Clusters",
+          "main, ci and others"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Patroni coordinates PostgreSQL leadership using an external distributed configuration store and replication state. High availability needs one authorized writer, safe promotion rules and routing that follows the leader. Merely starting a second writable database does not provide a safe failover. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
+        "title": "The normal failover",
+        "subtitle": "The lock expires.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "pgb",
+          "consul",
+          "primary",
+          "replicas",
+          "recv"
         ],
+        "text": "Each GitLab.com cluster runs PostgreSQL under Patroni, with Consul as the DCS and PgBouncer pools in front. The runbook describes the normal case: the primary renews its leader lock in Consul, and if the node, PostgreSQL or Patroni goes down, the lock expires and Patroni promotes the most up-to-date replica. That is right when the old primary has stopped taking writes.",
         "callouts": {
-          "result": "PostgreSQL"
+          "consul": "leader lock"
         },
         "facts": [
           [
-            "Product",
-            "PostgreSQL"
+            "DCS",
+            "Consul"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "primary",
+              "consul"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "renew leader lock",
+            "kind": "internal",
+            "info": "Every HA cycle."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "primary",
+              "replicas"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "WAL stream",
+            "kind": "internal",
+            "info": "Asynchronous."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A leader lease grants temporary authority. After it expires, an eligible replacement needs DCS authority to promote, while the former leader must stop serving writes or be fenced. The fault switch deliberately models an old node ignoring fencing to expose split brain; that is an injected failure of the safety boundary. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "The half-dead primary",
+        "subtitle": "Writes nobody else has.",
+        "focus": [
+          "primary",
+          "replicas"
+        ],
+        "text": "The rare bad case is a primary whose Patroni or Consul agent is stuck, for example on a stalled OS disk. It loses the leader lock, but its PostgreSQL keeps running and committing writes that the replicas no longer receive. The runbook assumes asynchronous replication, so a failover now would promote a replica without those writes.",
         "callouts": {
-          "result": "Managed service design"
+          "primary": "lock lost, still writing"
         },
         "facts": [
           [
-            "Track",
-            "Managed service design"
+            "Replication",
+            "asynchronous"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "pgb",
+              "primary"
             ],
-            "label": "work submitted",
+            "label": "COMMIT",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Still accepted."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "primary",
+              "replicas"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "WAL",
+            "kind": "error",
+            "info": "No longer received."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The example is evaluated after the old lease expires. A replacement can promote only with DCS authority. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Pause, then recover in place",
+        "subtitle": "Do not fail over first.",
+        "focus": [
+          "primary",
+          "consul"
+        ],
+        "text": "The runbook's first steps disable chef on the healthy members, because a chef run removes the pause, and then run gitlab-patronictl pause so no replica promotes. The old primary is the most complete copy of the data, so it is recovered in place: a VM reset or a PostgreSQL restart, after which committed transactions are safe in the WAL on its data disk.",
         "callouts": {
-          "result": "Bounded teaching example"
+          "consul": "Patroni paused"
         },
         "facts": [
           [
-            "Scope",
-            "Bounded teaching example"
+            "Assessment",
+            "10 min at most"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "replicas",
+              "consul"
             ],
-            "label": "work submitted",
+            "label": "pause",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "No automatic failover."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "pgb",
+              "primary"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "COMMIT",
+            "kind": "error",
+            "info": "Refused during the reset."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Choose replication mode, maximum acceptable data loss and failover eligibility together. Async replication can lose acknowledged writes not present on the promoted standby. Test DCS outages, stale endpoints, watchdog behavior and rejoining a former primary. The model evaluates authority after lease expiry and does not implement Patroni timing or DCS consensus. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "The watchdog",
+        "subtitle": "Reset before the lock expires.",
+        "focus": [
+          "primary"
+        ],
+        "text": "Where a watchdog is active, it resets a primary that can no longer renew its leader lock: the Patroni ttl minus safety_margin after its last successful renewal, 85 s with GitLab.com's current settings. That is just before the lock expires, while the replicas are usually still streaming, and a replica is then promoted automatically. In GitLab's testing only writes in flight at that moment were at risk.",
         "callouts": {
-          "result": "PostgreSQL"
+          "primary": "reset at 85 s"
         },
         "facts": [
           [
-            "Product",
-            "PostgreSQL"
+            "Watchdog",
+            "ttl minus safety_margin"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "primary",
+              "consul"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "renew fails",
+            "kind": "error",
+            "info": "Watchdog fires."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "replicas",
+              "consul"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "take leader lock",
+            "kind": "request",
+            "info": "Promoted automatically."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "A WAL receiver",
+        "subtitle": "Hand its WAL over first.",
+        "focus": [
+          "recv",
+          "replicas"
+        ],
+        "text": "Some clusters have a WAL receiver: a VM outside the cluster that copies the primary's WAL live with pg_receivewal --synchronous, so it often has the last writes even when no replica does. GitLab's hand-over runbook stops the old primary's VM to fence it, gives the chosen replica everything the receiver has, waits for it to replay that WAL, and only then runs gitlab-patronictl failover.",
         "callouts": {
-          "result": "Managed service design"
+          "recv": "newest WAL"
         },
         "facts": [
           [
-            "Track",
-            "Managed service design"
+            "Fence",
+            "stop the old VM"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "primary",
+              "recv"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "WAL, live",
+            "kind": "internal",
+            "info": "pg_receivewal --synchronous."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "recv",
+              "replicas"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": ".partial WAL file",
+            "kind": "internal",
+            "info": "Copied before promotion."
           }
         ]
       }

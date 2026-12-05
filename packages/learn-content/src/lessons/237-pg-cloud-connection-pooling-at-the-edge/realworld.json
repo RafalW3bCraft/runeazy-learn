@@ -1,30 +1,48 @@
 {
   "parts": [
-    "client"
+    "client",
+    "gateway",
+    "db"
   ],
-  "where": "This mechanism sits between incoming work and its execution, shaping how parts communicate, share state and complete requests.",
-  "company": "Teaching models",
-  "system": "Connection pooling at the edge",
-  "headline": "Connection pooling at the edge: a teaching design for a managed PostgreSQL service.",
-  "story": "This is a managed-service teaching design rather than a report of a PostgreSQL-operated cloud product. Pool sizing is typically scoped by database and user, so many tenant pools can consume a large shared server-session budget. The linked technical reference supplies context for the underlying mechanism; the workload and numbers are illustrative.",
+  "where": "Every Neon compute: the -pooler hostname runs PgBouncer in transaction mode beside the direct hostname, both reaching the same Postgres compute.",
+  "company": "Neon",
+  "system": "Neon pooled connections (PgBouncer)",
+  "headline": "Neon gives every compute a -pooler hostname running PgBouncer in transaction mode, so up to 10,000 clients share a few Postgres connections.",
+  "story": "Neon caps max_connections by compute size, about 450 per CU, at most 4,000, with 7 reserved for its superuser. Its pooled hostname is the direct one with -pooler added: PgBouncer in transaction mode, 10,000 clients, and a pool of 90% of max_connections for each user and database. Neon's docs say what that breaks: SET, LISTEN, SQL PREPARE and session-level advisory locks, and a SET can leak to the next client.",
   "facts": [
     [
-      "Product",
-      "PostgreSQL"
+      "max_connections",
+      "floor(CU x 450.61), 100 to 4,000"
     ],
     [
-      "Track",
-      "Managed service design"
+      "max_client_conn",
+      "10,000"
     ],
     [
-      "Scope",
-      "Bounded teaching example"
+      "default_pool_size",
+      "90% of max_connections"
+    ],
+    [
+      "query_wait_timeout",
+      "120 s"
     ]
   ],
-  "takeaway": "Use the documented mechanism to explain the result, and measure your own workload before extrapolating the model.",
+  "takeaway": "A pooled endpoint trades sessions for scale: keep each request inside one transaction, use SET LOCAL, and keep a direct connection with free slots for migrations and pg_dump.",
   "sources": [
     {
-      "label": "PgBouncer docs: configuration",
+      "label": "Neon Docs: Connection pooling",
+      "url": "https://neon.com/docs/connect/connection-pooling"
+    },
+    {
+      "label": "Neon Docs: Postgres compatibility",
+      "url": "https://neon.com/docs/reference/compatibility"
+    },
+    {
+      "label": "PgBouncer features",
+      "url": "https://www.pgbouncer.org/features.html"
+    },
+    {
+      "label": "PgBouncer configuration",
       "url": "https://www.pgbouncer.org/config.html"
     }
   ],
@@ -32,406 +50,279 @@
   "scene": {
     "nodes": [
       {
-        "id": "client",
-        "type": "client",
-        "pos": [
-          -9,
-          0,
-          0
-        ],
-        "label": "CLIENTS",
-        "info": "Client: A managed service can offer a pooler endpoint in front of each database or cluster. It absorbs client connection churn while bounding server sessions. The platform must route authenticated clients to the correct tenant pool and preserve the semantics promised by that endpoint.",
-        "failable": false
-      },
-      {
-        "id": "control",
+        "id": "app",
         "type": "service",
         "pos": [
-          -5,
+          -7.6,
           0,
-          0
+          0.6
         ],
-        "label": "PGBOUNCER",
-        "info": "Operation: Pool sizing is typically scoped by database and user, so many tenant pools can consume a large shared server-session budget. The endpoint selects the correct destination and grants a lease within that budget. The example shows one pool and one hard backend limit, making overload visible as queued clients.",
-        "failable": false
+        "label": "YOUR APP",
+        "info": "Web and serverless apps, which Neon tells to use the pooled connection string by default: connection-per-request workloads and anything that opens many short-lived connections."
       },
       {
-        "id": "a",
+        "id": "pooler",
+        "type": "gateway",
+        "pos": [
+          -2.4,
+          0,
+          -3.4
+        ],
+        "label": "-POOLER HOSTNAME",
+        "info": "PgBouncer with pool_mode=transaction, max_client_conn=10000, default_pool_size of 90% of max_connections, max_prepared_statements=1000 and query_wait_timeout=120. Users cannot change these settings."
+      },
+      {
+        "id": "compute",
+        "type": "database",
+        "tech": "postgresql",
+        "pos": [
+          2.6,
+          0,
+          0.4
+        ],
+        "label": "POSTGRES COMPUTE",
+        "info": "max_connections = max(100, min(4000, floor(compute size x 450.61))): 112 at 0.25 CU, 450 at 1 CU, 4,000 from 9 CU. Seven connections are reserved for the Neon superuser."
+      },
+      {
+        "id": "direct",
         "type": "worker",
         "pos": [
+          -2.0,
           0,
-          0,
-          -4
+          4.4
         ],
-        "label": "WAIT QUEUE",
-        "info": "Input state: Twenty clients request a lease from five open server connections, leaving fifteen waiting. Growing the pool to ten reduces the queue to ten. Requesting twenty cannot exceed the ten available server sessions in this snapshot.",
-        "failable": false
+        "label": "DIRECT CONNECTIONS",
+        "info": "Migrations, pg_dump and pg_restore, logical replication, LISTEN and NOTIFY, session-level advisory locks, SET and other session state, and CREATE INDEX CONCURRENTLY use the direct hostname."
       },
       {
-        "id": "b",
-        "type": "worker",
-        "pos": [
-          0,
-          0,
-          0
-        ],
-        "label": "SERVER SESSIONS",
-        "info": "Decision: Provide clear pooling-mode documentation, tenant authentication, connection limits and timeout behavior. Drain or reroute endpoints during failover and certificate rotation. Observe per-tenant waiting time and pool utilization; moving pooling closer to clients does not remove network latency or make a long transaction release its backend early.",
-        "failable": false
-      },
-      {
-        "id": "c",
-        "type": "worker",
-        "pos": [
-          0,
-          0,
-          4
-        ],
-        "label": "LEASE BUDGET",
-        "info": "Applied state: The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Requesting twenty cannot exceed the ten available server sessions in this snapshot. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.",
-        "failable": false
-      },
-      {
-        "id": "result",
+        "id": "monitor",
         "type": "service",
         "pos": [
-          6,
+          7.6,
           0,
-          0
+          -2.6
         ],
-        "label": "LEASE RESULT",
-        "info": "Result: The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Requesting twenty cannot exceed the ten available server sessions in this snapshot. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.",
-        "failable": false
+        "label": "MONITORING PAGE",
+        "info": "Graphs pooler client connections (active, idle, waiting) and pooler server connections (active, idle) against default_pool_size. PgBouncer metrics also go to OpenTelemetry and Datadog."
       }
     ],
     "edges": [
       [
-        "client",
-        "control"
+        "app",
+        "pooler"
       ],
       [
-        "control",
-        "a"
+        "pooler",
+        "compute"
       ],
       [
-        "control",
-        "b"
+        "direct",
+        "compute"
       ],
       [
-        "control",
-        "c"
+        "pooler",
+        "monitor"
       ],
       [
-        "a",
-        "result"
-      ],
-      [
-        "b",
-        "result"
-      ],
-      [
-        "c",
-        "result"
+        "compute",
+        "monitor"
       ]
-    ],
-    "sim": {
-      "kind": "pg-cloud-connection-pooling-at-the-edge",
-      "controls": [
-        {
-          "type": "slider",
-          "key": "clients",
-          "label": "Simultaneous clients",
-          "min": 1,
-          "max": 40,
-          "step": 1,
-          "default": 20,
-          "unit": "",
-          "target": [
-            "control"
-          ]
-        },
-        {
-          "type": "slider",
-          "key": "pool",
-          "label": "Pool server connections",
-          "min": 1,
-          "max": 30,
-          "step": 1,
-          "default": 5,
-          "unit": "",
-          "target": [
-            "control"
-          ]
-        },
-        {
-          "type": "slider",
-          "key": "limit",
-          "label": "Available server slots",
-          "min": 1,
-          "max": 30,
-          "step": 1,
-          "default": 10,
-          "unit": "",
-          "target": [
-            "control"
-          ]
-        }
-      ],
-      "legend": [
-        {
-          "color": "#ffc53d",
-          "label": "Work or request"
-        },
-        {
-          "color": "#34d399",
-          "label": "Successful result"
-        },
-        {
-          "color": "#60a5fa",
-          "label": "Peer update"
-        }
-      ]
-    }
+    ]
   },
   "walk": {
     "id": "real",
-    "title": "The mechanism in a real system",
-    "summary": "Connection pooling at the edge: a simplified view of the mechanism described in the primary reference.",
-    "level": "beginner",
+    "title": "Neon's pooled hostname",
+    "summary": "How Neon's documentation describes its PgBouncer pooler: the hostnames, the limits it adds, and what transaction mode does not support.",
+    "level": "associate",
     "kind": "normal",
     "overview": {
-      "text": "Teaching model: Connection pooling at the edge. A managed service can offer a pooler endpoint in front of each database or cluster. It absorbs client connection churn while bounding server sessions. The platform must route authenticated clients to the correct tenant pool and preserve the semantics promised by that endpoint.",
+      "text": "Neon documents its pooler in one page: when to use the pooled or the direct connection string, how PgBouncer is configured, the limits on each side, and which Postgres features break in transaction mode.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "Pooler",
+          "PgBouncer"
         ],
         [
-          "Metric",
-          "Queued clients"
+          "Pool mode",
+          "transaction"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Requesting twenty cannot exceed the ten available server sessions in this snapshot. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Clients",
+          "up to 10,000"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A managed service can offer a pooler endpoint in front of each database or cluster. It absorbs client connection churn while bounding server sessions. The platform must route authenticated clients to the correct tenant pool and preserve the semantics promised by that endpoint. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
+        "title": "Two connection strings",
+        "subtitle": "Add -pooler to pool.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "pooler",
+          "compute",
+          "direct",
+          "monitor"
         ],
+        "focus": [
+          "app",
+          "pooler"
+        ],
+        "text": "Neon's pooled connection string is the direct one with -pooler added to the endpoint ID. The pooled endpoint is always available; the Console toggle only switches which string is shown. Neon's advice is to use the pooled one by default and switch to direct only for work that needs a single, continuous session.",
         "callouts": {
-          "result": "PostgreSQL"
+          "pooler": "ep-...-pooler"
         },
         "facts": [
           [
-            "Product",
-            "PostgreSQL"
+            "Default advice",
+            "pooled"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "pooler"
             ],
-            "label": "work submitted",
+            "label": "pooled string",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Through PgBouncer."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "direct",
+              "compute"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "direct string",
+            "kind": "request",
+            "info": "One session."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Pool sizing is typically scoped by database and user, so many tenant pools can consume a large shared server-session budget. The endpoint selects the correct destination and grants a lease within that budget. The example shows one pool and one hard backend limit, making overload visible as queued clients. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Limits by compute size",
+        "subtitle": "About 450 per CU.",
+        "focus": [
+          "compute"
+        ],
+        "text": "Each Postgres connection is an operating-system process, so Neon sets max_connections from the compute size: floor(compute size x 450.61), at least 100 and at most 4,000, using the smaller of the maximum size and 8 times the minimum when autoscaling. Seven connections are reserved for the Neon superuser, so a 0.25 CU compute leaves 105 for applications.",
         "callouts": {
-          "result": "Managed service design"
+          "compute": "450 at 1 CU"
         },
         "facts": [
           [
-            "Track",
-            "Managed service design"
+            "0.25 CU",
+            "112, 105 for apps"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "direct",
+              "compute"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "b",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "connection 106",
+            "kind": "error",
+            "info": "Slots reserved, at 0.25 CU."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Twenty clients request a lease from five open server connections, leaving fifteen waiting. Growing the pool to ten reduces the queue to ten. Requesting twenty cannot exceed the ten available server sessions in this snapshot. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Pools per user and database",
+        "subtitle": "90% of max_connections.",
+        "focus": [
+          "pooler",
+          "compute"
+        ],
+        "text": "PgBouncer keeps a separate pool for every user and database pair, each up to default_pool_size, 90% of max_connections, all drawing on the same max_connections. On a 1 CU compute a pool holds about 405. A client that finds its pool full waits, and fails after query_wait_timeout, 2 minutes. The 10,001st client connection fails with no more connections allowed.",
         "callouts": {
-          "result": "Bounded teaching example"
+          "pooler": "405 per pair at 1 CU"
         },
         "facts": [
           [
-            "Scope",
-            "Bounded teaching example"
+            "Client limit",
+            "10,000"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "app",
+              "pooler"
             ],
-            "label": "work submitted",
+            "label": "connection 406",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Waits in the queue."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "pooler",
+              "compute"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "405 server conns",
+            "kind": "internal",
+            "info": "One user, one database."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Provide clear pooling-mode documentation, tenant authentication, connection limits and timeout behavior. Drain or reroute endpoints during failover and certificate rotation. Observe per-tenant waiting time and pool utilization; moving pooling closer to clients does not remove network latency or make a long transaction release its backend early. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "What transaction mode drops",
+        "subtitle": "SET leaks to others.",
+        "focus": [
+          "pooler"
+        ],
+        "text": "Because a server connection returns to the pool after each transaction, Neon lists SET and RESET, LISTEN, WITH HOLD cursors, SQL PREPARE, some temporary tables, LOAD and session-level advisory locks as unsupported on pooled connections. A SET stays on the server connection, so another client of the same role and database can inherit it. Neon suggests SET LOCAL, schema-qualified names, ALTER ROLE ... SET or a direct connection.",
         "callouts": {
-          "result": "PostgreSQL"
+          "pooler": "no reset between clients"
         },
         "facts": [
           [
-            "Product",
-            "PostgreSQL"
+            "Restored per client",
+            "7 parameters"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "pooler",
+              "compute"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
-          },
-          {
-            "path": [
-              "result",
-              "a",
-              "control",
-              "client"
-            ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "server connection",
+            "kind": "internal",
+            "info": "Not reset on release."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Requesting twenty cannot exceed the ten available server sessions in this snapshot. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Watching the pooler",
+        "subtitle": "Clients and servers.",
+        "text": "Neon's Monitoring page has two graphs for the pooler: client connections from the app to PgBouncer, active, idle and waiting, and server connections from PgBouncer to Postgres, active and idle, against default_pool_size. Waiting clients mean a pool is full; the metrics are also exported through OpenTelemetry and Datadog.",
         "callouts": {
-          "result": "Managed service design"
+          "monitor": "waiting clients"
         },
         "facts": [
           [
-            "Track",
-            "Managed service design"
+            "Graphs",
+            "client and server"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "pooler",
+              "monitor"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "pooler metrics",
+            "kind": "internal",
+            "info": "Client and server sides."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "compute",
+              "monitor"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "connections",
+            "kind": "internal",
+            "info": "Usage over time."
           }
         ]
       }

@@ -1,32 +1,28 @@
 ## Overview
 
-A managed database restore is a customer-visible workflow built on a physical recovery chain. It needs a selected source, recoverable target, isolated destination and a verified endpoint. Backups being present is weaker than a demonstrated ability to restore the requested history.
+A managed PostgreSQL service backs up every customer database without being asked, and sells the result as a promise: you can fork your database to any minute of the last few days. Behind the promise are three settings. The backup schedule says when full and incremental backups run, the retention setting says how many full backups the repository keeps, and archive_timeout says how long a finished transaction can wait before its WAL leaves the server. Here one tenant's 100 GB database is backed up by pgBackRest into an object store. You choose the schedule, the number of full backups kept and archive_timeout, and watch the restore window, the repository size, the data a lost server would take with it and the worst-case restore time. The database size, WAL rates, backup sizes and restore speeds are this example's values.
 
 ## How it works
 
-- **Mechanism:** Select a compatible base backup and complete WAL interval on the correct timeline, create a destination, recover to the chosen target, then validate it before publishing access. A missing segment can make later targets unreachable. Recovery metadata must be scoped to the right tenant and source database.
-- **Worked example:** The physical base backup represents record four and the requested target is record ten. Recovery needs the complete intervening WAL prefix. A logical dump can restore its own contents but cannot be used as this physical WAL-replay base.
-- **Operational decisions:** Offer restore-to-new-instance behavior where appropriate so verification does not overwrite a working database. Display the available recovery interval accurately and test archive gaps. Protect credentials, encryption keys and backup access separately. The experiment shows prefix coverage only; orchestration, timestamps, timelines and validation are explained rather than simulated.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A logical dump can restore its own contents but cannot be used as this physical WAL-replay base. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```text
-{ "source": "tenant-a-db", "baseRecord": 4, "targetRecord": 10, "destination": "tenant-a-restore", "publishAfterValidation": true }
-```
+- **Full and incremental backups:** a full backup copies the whole database cluster and can be restored on its own. An incremental backup copies only the files changed since the previous backup, so it is small, 4 GB here against 100 GB, but restoring it needs every earlier backup back to the full. The schedule here is a full backup on Sunday at 02:00 and an incremental at 02:00 and 14:00 on the other days.
+- **Retention counts full backups:** with `repo1-retention-full=2` pgBackRest keeps two full backups. When one expires, every incremental that depends on it and the archived WAL before the next full go too. Expiry runs after each successful backup, so right after Sunday's full the oldest point you can restore to is last Sunday: a guaranteed window of 7 days, growing to 14 by Saturday night.
+- **One full kept leaves no window:** with `repo1-retention-full=1`, Sunday's new full expires last week's backups the moment it completes. A customer who asks at 02:30 for a fork to Friday 15:00 gets nothing: no backup ended before Friday, pgBackRest falls back to the latest one, and PostgreSQL, which can only replay forward, stops with FATAL.
+- **A timeout bounds the loss:** PostgreSQL archives only completed 16 MB WAL segments. By day this tenant fills one every 28 seconds, but at night one takes 30 minutes, so with archive_timeout off (the default) a lost server can take 30 minutes of commits with it. archive_timeout forces a switch: 5 minutes, or 1 minute at 60 s. Here the loss counts only WAL not yet archived, not the archiver's own time or a standby.
+- **Short timeouts bloat the archive:** a segment closed early by archive_timeout is still a full 16 MB file. At 60 s the night alone produces 720 files instead of 24, and the archive grows from 1,560 to 2,256 files a day, about 35 GB before compression instead of 24. The PostgreSQL documentation calls a minute or so usually reasonable.
+- **Replay sets the restore time:** a restore copies the backup, the full 100 GB whatever its type, in 10 minutes here, then replays the WAL written since that backup at 1 GB a minute. The worst case is a whole interval between backups: 22 minutes with backups every 12 hours, 34 with daily fulls and 181 with only a weekly full.
 
 ## Try it
 
-1. Press play at the defaults. With Contiguous WAL through record = 12, Requested recovery record = 10, Use a physical base backup = On, the Recovery target reached reading is 1.
-2. Lose the WAL suffix after record eight. With Contiguous WAL through record = 8, Requested recovery record = 10, Use a physical base backup = On, the Recovery target reached reading is 0.
-3. Use a logical dump instead of a physical base backup. With Contiguous WAL through record = 12, Requested recovery record = 10, Use a physical base backup = Off, the Recovery target reached reading is 0.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A logical dump can restore its own contents but cannot be used as this physical WAL-replay base. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: a full on Sunday, incrementals twice a day, two fulls kept, archive_timeout 60 s. **Restore time, worst case** reads 22 min, **Guaranteed restore window** 7 days, **Repository size** 798 GB and **Worst-case data loss** 1 min.
+2. Set **Full backups kept** to 1. **Guaranteed restore window** reads 0 days, **Fork to Friday 15:00** fails with FATAL, and **Repository size** halves to 399 GB.
+3. Set **Full backups kept** back to 2 and **Backup schedule** to Full Sunday only. **Restore time, worst case** reads 181 min and **Repository size** 694 GB.
+4. Set **Backup schedule** back to incrementals and **archive_timeout** to off. **Worst-case data loss** reads 30 min, **WAL files archived / day** 1,560 and **Repository size** 645 GB.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 25.3. Continuous Archiving and Point-in-Time Recovery (PITR)](https://www.postgresql.org/docs/17/continuous-archiving.html)
+- [pgBackRest User Guide](https://pgbackrest.org/user-guide.html): full, differential and incremental backups and what each needs to restore; a cron schedule with a full backup on Sunday; retention by count, with expiry after each successful backup and three full backups stored for a moment when two are kept; WAL expired with the backups it belongs to; a time target restored from a backup that ended after it fails with FATAL, because PostgreSQL can only play forward
+- [pgBackRest Configuration Reference](https://pgbackrest.org/configuration.html): repo-retention-full, repo-retention-full-type (count by default, or time), repo-retention-diff, repo-retention-archive and its default of expiring WAL only with full backups
+- [19.5. Write Ahead Log: archive_timeout (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/runtime-config-wal.html): archive_command runs only for completed segments; archive_timeout forces a switch after that much time if there was activity; early-closed files are still full length, so very short timeouts bloat the archive; a minute or so is usually reasonable
+- [25.3. Continuous Archiving and Point-in-Time Recovery (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/continuous-archiving.html): WAL segment files of normally 16MB; the stop point must be after the end of the base backup
+- [Crunchy Bridge: Backups](https://docs.crunchybridge.com/concepts/backups): pgBackRest; a full backup on Sunday in the maintenance hour, incrementals Monday to Saturday at that hour plus a second 12 hours later every day; WAL archived every 60 seconds or 16MB; 10 days kept
+- [Crunchy Bridge: Disaster recovery](https://docs.crunchybridge.com/concepts/disaster-recovery): restoring the backup scales with the data, replaying WAL with what was written since the backup

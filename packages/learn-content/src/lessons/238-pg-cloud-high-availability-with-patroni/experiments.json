@@ -1,76 +1,133 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: asynchronous replication, pg2 0.5 MB behind and a ttl of 30 s."
     ],
     "watch": [
-      "Writable primaries"
+      "Commits lost",
+      "Writes down, worst case",
+      "Failover"
     ],
     "see": [
-      "With DCS majority is available = On, Old primary remains alive = Off, Old primary obeys lease fencing = On, the Writable primaries reading is 1."
+      "**Commits lost** reads 128 and **Writes down, worst case** 33 s."
     ],
-    "why": "A leader lease grants temporary authority. After it expires, an eligible replacement needs DCS authority to promote, while the former leader must stop serving writes or be fenced. The fault switch deliberately models an old node ignoring fencing to expose split brain; that is an injected failure of the safety boundary.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "Nothing renews the leader key, so it lives its full 30 s; then pg2, within the 1 MB limit, takes the key and is promoted in this example's 3 s. The 0.5 MB it had not received is 128 commits that pg1 had already acknowledged.",
+    "then": "Make pg2 fall further behind.",
+    "wait": 10,
+    "idea": "Async failover loses commits",
     "expect": [
       {
-        "stat": "Writable primaries",
+        "stat": "Commits lost",
         "goes": "above",
-        "value": 0.98
+        "value": 127.5
       },
       {
-        "stat": "Writable primaries",
+        "stat": "Commits lost",
         "goes": "below",
-        "value": 1.02
+        "value": 128.5
+      },
+      {
+        "stat": "Writes down, worst case",
+        "goes": "above",
+        "value": 32.5
+      },
+      {
+        "stat": "Writes down, worst case",
+        "goes": "below",
+        "value": 33.5
       }
     ]
   },
   {
     "do": [
-      "Lose DCS majority after the old primary is gone."
+      "Set **Standby lag at the crash** to 1.5 MB."
     ],
     "watch": [
-      "Writable primaries"
+      "Failover",
+      "Commits lost"
     ],
     "see": [
-      "With DCS majority is available = Off, Old primary remains alive = Off, Old primary obeys lease fencing = On, the Writable primaries reading is 0."
+      "Both replicas are too far behind to join the race. **Failover** reads none: lag over 1 MB and **Commits lost** 0, because nothing was promoted."
     ],
-    "why": "At the baseline, the example is evaluated after the old lease expires. A replacement can promote only with DCS authority. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation.",
-    "then": "Compare this run with the third setup. Track Writable primaries as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "1.5 MB is more than maximum_lag_on_failover, 1048576 bytes, so pg2 logs My wal position exceeds maximum replication lag and stays out; pg3 is further behind still. The data is safe on pg1's disk, but writes wait for pg1 or for an operator.",
+    "then": "Keep the lag and turn on synchronous_mode.",
+    "wait": 10,
+    "idea": "A lagging replica stays out",
     "expect": [
       {
-        "stat": "Writable primaries",
+        "stat": "Commits lost",
         "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Restore authority but inject an unfenced old primary."
+      "Switch on **Synchronous mode**."
     ],
     "watch": [
-      "Writable primaries"
+      "Commits lost",
+      "Writes down, worst case"
     ],
     "see": [
-      "With DCS majority is available = On, Old primary remains alive = On, Old primary obeys lease fencing = Off, the Writable primaries reading is 2."
+      "pg2, the synchronous standby, holds every acknowledged commit. **Commits lost** reads 0 and **Writes down, worst case** 33 s."
     ],
-    "why": "Choose replication mode, maximum acceptable data loss and failover eligibility together. Async replication can lose acknowledged writes not present on the promoted standby. Test DCS outages, stale endpoints, watchdog behavior and rejoining a former primary. The model evaluates authority after lease expiry and does not implement Patroni timing or DCS consensus.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "Each commit waited for pg2 to flush it before pg1 answered, so pg2 has everything a client was told had committed; the slider now only describes pg3, which may not be promoted. The outage is still the ttl plus 3 s.",
+    "then": "Now shorten the ttl.",
+    "wait": 10,
+    "idea": "Synchronous mode promotes only a full copy",
     "expect": [
       {
-        "stat": "Writable primaries",
-        "goes": "above",
-        "value": 1.98
+        "stat": "Commits lost",
+        "goes": "zero"
       },
       {
-        "stat": "Writable primaries",
+        "stat": "Writes down, worst case",
+        "goes": "above",
+        "value": 32.5
+      },
+      {
+        "stat": "Writes down, worst case",
         "goes": "below",
-        "value": 2.02
+        "value": 33.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **ttl of the leader key** to 20 s."
+    ],
+    "watch": [
+      "Writes down, worst case",
+      "loop_wait",
+      "retry_timeout"
+    ],
+    "see": [
+      "Patroni lowers loop_wait to 1 s and retry_timeout to 9 s to keep its rule. **Writes down, worst case** reads 23 s."
+    ],
+    "why": "loop_wait + 2 * retry_timeout must stay within the ttl. Even loop_wait = 1 cannot fit retry_timeout = 10 into 20 s, so Patroni sets retry_timeout to (20 - 1) // 2 = 9. Failover is 10 s faster; a DCS outage over 9 s now demotes the primary.",
+    "then": "Try 25 s and watch loop_wait.",
+    "wait": 10,
+    "idea": "Patroni adjusts the timers",
+    "expect": [
+      {
+        "stat": "Writes down, worst case",
+        "goes": "above",
+        "value": 22.5
+      },
+      {
+        "stat": "Writes down, worst case",
+        "goes": "below",
+        "value": 23.5
+      },
+      {
+        "stat": "loop_wait",
+        "goes": "above",
+        "value": 0.5
+      },
+      {
+        "stat": "loop_wait",
+        "goes": "below",
+        "value": 1.5
       }
     ]
   }

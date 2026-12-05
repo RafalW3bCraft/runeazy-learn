@@ -1,32 +1,29 @@
 ## Overview
 
-A managed database business must turn resource observations into auditable usage. Storage, CPU time, I/O and backups have different units and pricing rules. Keep the measurement record separate from the commercial rate policy so customers can understand and dispute a charge.
+A provider that runs PostgreSQL for many customers has to turn running computes and stored bytes into numbers it can bill. Neon, a serverless PostgreSQL, meters compute in CU-hours, the compute size times the hours it runs, and storage in GB-months, measured hourly. Autoscaling changes the size with the load, and scale to zero stops the compute, and its meter, after 5 minutes without activity. Here a shop's Neon database runs for one 31-day month on the Launch plan. You choose the autoscaling minimum, how scale to zero behaves and the history window. The shop's hours, load, data size and WAL rate are this example's; the rates are Neon's Launch rates as read on 5 December 2026.
 
 ## How it works
 
-- **Mechanism:** Integrate allocated storage over time to obtain GiB-hours. Each interval contributes its quantity multiplied by its duration; changes require separate intervals. The experiment holds one allocation constant per hour, so the accumulated result can be checked directly without inventing a cloud-provider price.
-- **Worked example:** Ten allocated GiB observed for four hours produces forty GiB-hours. CPU time, I/O and backup storage require separate meters and rate policies. The example accumulates one unit without inventing a currency price or combining incompatible units.
-- **Operational decisions:** Attach tenant, resource, interval and deduplication identity to usage records. Handle late samples, retries, allocation changes and the distinction between allocated and actually used space. Reconcile the invoice to immutable usage evidence and versioned rates; a monitoring counter alone is not a complete billing ledger.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. The example accumulates one unit without inventing a currency price or combining incompatible units. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```text
-{ "resource": "db-42", "tenant": "A", "intervalHours": 4, "allocatedGiB": 10, "quantity": 40, "unit": "GiB-hour" }
-```
+- **Compute is metered in CU-hours:** a Compute Unit is about 4 GB of RAM with its CPU and local SSD, and compute size times hours running gives CU-hours: 0.25 CU for 4 hours is 1 CU-hour. Every compute counts, read replicas included. The consumption API reports it as compute_unit_seconds; the shop's 248 busy hours at 2 CU are 496 CU-hours.
+- **Autoscaling bills the size it runs at:** autoscaling keeps the compute between a minimum and a maximum, at most 8 CU apart, and resizes it without a restart. The autoscaler-agent aims to keep CPU load at or below 90%, memory at or below 75% and the working set in the compute cache. Usage is the average size times hours running. Here the busy shop needs 2 CU, and the size drops to the minimum the moment the load stops, which is simpler than the real few-second polling.
+- **Scale to zero stops the meter:** with scale to zero on, a compute that has been inactive for 5 minutes is suspended, and a suspended compute accrues no CU-hours. The next query wakes it within a few hundred milliseconds, with its session context reset: prepared statements, temporary tables and in-memory statistics are gone. The shop runs 250.58 hours of the month's 744.
+- **Any connection resets the idle timer:** each connection resets the scale-to-zero timer. A health check every minute, a cron job or a connected logical replication subscriber keeps the compute active all month: 744 hours, and 620 CU-hours even at 0.25 CU.
+- **The minimum is paid while idle:** while running with no load, the compute sits at its minimum size. Always on, a 2 CU minimum costs 1,488 CU-hours, three times the 496.65 of the default. With scale to zero the minimum is paid only in the 5-minute tails, 501.17 CU-hours, but it should still hold the working set, or the first queries after a wake read from the pageserver.
+- **Storage and history are separate meters:** a root branch is billed on its logical data size, here 20 GB, in GB-months: Neon divides byte-hours by a fixed 744-hour month and counts 1 GB as 10^9 bytes. Instant restore history is the WAL kept inside the history window, billed separately: 4 GB of WAL a day kept for 7 days is 28 GB-months, more than the data.
 
 ## Try it
 
-1. Press play at the defaults. With Allocated storage GiB = 10, Measured hours = 4, the Storage GiB-hours reading is 40.
-2. Measure only two hours. With Allocated storage GiB = 10, Measured hours = 2, the Storage GiB-hours reading is 20.
-3. Allocate twenty GiB for four hours. With Allocated storage GiB = 20, Measured hours = 4, the Storage GiB-hours reading is 80.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. The example accumulates one unit without inventing a currency price or combining incompatible units. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: minimum 0.25 CU, scale to zero after 5 minutes, a 1-day history window. **Compute CU-hours** reads 496.65, **Hours running** 250.58 h and **Bill for the month** 60.44 USD.
+2. Set **Scale to zero** to After 5 min, health check every 60 s. The compute never suspends: **Hours running** reads 744 h and **Compute CU-hours** 620.
+3. Set **Scale to zero** to Disabled and **Autoscaling minimum** to 2 CU. **Compute CU-hours** reads 1488 and **Compute charge** 157.73 USD.
+4. Set **Scale to zero** back to After 5 min idle, keep 2 CU and set **History window** to 7 days. **Compute CU-hours** reads 501.17 and **History storage** 28 GB-month.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 27.2. The Cumulative Statistics System](https://www.postgresql.org/docs/17/monitoring-stats.html)
+- [Neon plans (Neon docs)](https://neon.com/docs/introduction/plans): CU-hours = compute size x hours running; 1 CU is about 4 GB of RAM; average size x hours with autoscaling; scale to zero after 5 minutes, which Launch can disable; root branch storage on logical data size in GB-months, metered hourly; instant restore history billed only for root branches; Launch rates of $0.106 a CU-hour, $0.35 a GB-month and $0.20 a GB-month of history (read 2026-12-05); suspended computes accrue no CU-hours
+- [Scale to zero (Neon docs)](https://neon.com/docs/introduction/scale-to-zero) and [Configuring scale to zero for Neon computes (Neon docs)](https://neon.com/docs/guides/scale-to-zero-guide): suspends after 5 minutes of inactivity and wakes within a few hundred milliseconds; suspend_timeout_seconds defaults to 300, -1 never suspends, Scale allows 60 seconds to 1 week; session context resets; a logical replication subscriber keeps the compute active
+- [Autoscaling (Neon docs)](https://neon.com/docs/introduction/autoscaling) and [Understanding Neon's autoscaling algorithm (Neon docs)](https://neon.com/docs/guides/autoscaling-algorithm): a minimum and maximum at most 8 CU apart; goals of 90% CPU load, 75% memory and the working set in the cache; polling every 5 s, 20 s and 100 ms
+- [Manage computes (Neon docs)](https://neon.com/docs/manage/computes): autoscaling resizes without restarts; each connection resets the scale to zero timer; the minimum size should hold the working set
+- [History window (Neon docs)](https://neon.com/docs/introduction/history-window): defaults of 1 day on paid plans, up to 7 days on Launch; WAL outside the window is removed and stops being billed
+- [Usage and cost calculations (Neon docs)](https://neon.com/docs/introduction/usage-calculations) and [Consumption metrics (Neon docs)](https://neon.com/docs/guides/consumption-metrics): compute_unit_seconds, root_branch_bytes_month and instant_restore_bytes_month; a fixed 744-hour billing month; 1 GB is 10^9 bytes
+- [Cost optimization (Neon docs)](https://neon.com/docs/introduction/cost-optimization): connections and cron jobs that prevent scale to zero; deletes add WAL to history; a shorter history window lowers history storage

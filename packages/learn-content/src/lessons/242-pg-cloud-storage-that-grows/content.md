@@ -1,33 +1,32 @@
 ## Overview
 
-Managed storage growth crosses several layers between a cloud volume and PostgreSQL files. Provisioning more block capacity does not guarantee the file system can use it immediately. Safe automation verifies each layer and retains enough headroom to perform the growth.
+A managed PostgreSQL service sells storage that grows, but growth answers only one question: is there room for what the database keeps? Here an Amazon RDS for PostgreSQL instance has 200 GiB allocated, 160 GiB of tables and indexes, and a logical replication slot for a CDC consumer that stopped. Writes go on at this example's 2 GiB of WAL an hour, and the slot makes PostgreSQL keep every segment the consumer has not confirmed. Without help the volume is full 20 hours later and the server stops. Storage autoscaling pushes that to hour 70 and leaves the instance at its 300 GiB maximum; a cap on slot WAL keeps the disk safe by giving up the slot.
 
 ## How it works
 
-- **Mechanism:** The backing volume, partition or logical-volume layer, file system and database paths must all expose the intended capacity. The model uses the smaller of volume size and file-system size, then subtracts existing database usage. It intentionally omits provider-specific resize commands and reservations.
-- **Worked example:** The database uses eight GiB. Effective capacity is limited by both backing volume and file-system size. Expanding the volume alone leaves two GiB free; making both layers twenty GiB leaves twelve GiB before other reservations.
-- **Operational decisions:** Monitor data, WAL, temporary files and archives separately and trigger expansion before a hard limit. Confirm online-growth support for the actual storage stack, validate completion and handle quota or provider failures. Avoid treating disk growth as a repair for unbounded retention from abandoned replication slots.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Expanding the volume alone leaves two GiB free; making both layers twenty GiB leaves twelve GiB before other reservations. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SELECT pg_size_pretty(pg_database_size(current_database()));
--- Also inspect capacity and free space on the data and WAL file systems.
-```
+- **A slot keeps WAL for its reader:** a replication slot makes the primary keep WAL until its consumer has received it, even while nothing is connected, and a slot knows nothing about its consumer. AWS warns that a logical slot nobody reads can quickly fill an RDS instance's storage. Here the slot holds 2 GiB more every hour: 24 GiB after 12 hours, with 16 GiB still free.
+- **A full WAL disk stops the server:** PostgreSQL's documentation says a full data disk does not corrupt data, but if the disk holding WAL fills, a panic and shutdown might occur; a failed WAL write is a PANIC in the source. RDS shows the instance as storage-full, a critical status. With 40 GiB free and 2 GiB an hour, that happens at hour 20. The model then shows the server down until someone acts.
+- **Autoscaling grows in steps:** RDS storage autoscaling starts when free space is at most 10% of allocated storage for five minutes, the previous modification's storage optimization has finished, and fewer than four modifications happened in 24 hours. It adds the largest of 10 GiB, 10% of allocated storage and the amount by which use predicted 7 hours ahead would exceed the allocation. Here: 200 to 220 GiB at hour 10.1, then 242, 267 and 294 GiB. The 6 hours of optimization are this example's; AWS says it is usually short but can take beyond 24 hours.
+- **Autoscaling only buys time:** autoscaling never passes the maximum storage threshold, and allocated storage can never be reduced afterwards. The slot keeps growing, so at 300 GiB the volume fills at hour 70 instead of hour 20. Autoscaling bought 50 hours to find the consumer; it did not remove the cause.
+- **A size cap gives up the slot:** max_slot_wal_keep_size, -1 (unlimited) by default, caps the WAL slots may keep. When a slot falls further behind, the next checkpoint removes the old WAL and the slot's wal_status becomes lost: the server logs invalidating obsolete replication slot, and the consumer needs a new initial copy. 32GB stops the slot at hour 16 with 40 GiB free; 64GB is larger than the free space, so the disk fills first. PostgreSQL 18 added idle_replication_slot_timeout to drop slots by idle time instead.
+- **Watch slot lag before free space:** free space only says the disk is filling. pg_replication_slots says why: active is false, wal_status moves from reserved to extended once the slot holds more than max_wal_size (6 GB on RDS for PostgreSQL 16 and later with 100 GB or more allocated), and safe_wal_size shows the room left under a cap. RDS publishes OldestReplicationSlotLag and TransactionLogsDiskUsage next to FreeStorageSpace. Drop a slot whose consumer is gone for good.
 
 ## Try it
 
-1. Press play at the defaults. With Provisioned volume GiB = 10, Requested file-system size GiB = 10, the Free database GiB reading is 2.
-2. Expand only the backing volume to twenty GiB. With Provisioned volume GiB = 20, Requested file-system size GiB = 10, the Free database GiB reading is 2.
-3. Grow the file system to twenty GiB as well. With Provisioned volume GiB = 20, Requested file-system size GiB = 20, the Free database GiB reading is 12.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Expanding the volume alone leaves two GiB free; making both layers twenty GiB leaves twelve GiB before other reservations. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: the consumer stopped 12 hours ago, autoscaling is off and slots keep unlimited WAL. **Free storage** reads 16 GiB, **Retained WAL** 24 GiB and **Hours to full** 8 h.
+2. Set **Consumer stopped for** to 24 h. The volume filled at hour 20: **Free storage** reads 0 GiB, **Instance status** storage-full and the server is down.
+3. Switch on **Storage autoscaling**. Two modifications took it to 242 GiB: **Free storage** reads 34 GiB and **Hours to full** 46 h. Slide to 72 h to see it full again at 300 GiB.
+4. Switch autoscaling off and set **max_slot_wal_keep_size** to 32GB. At hour 16 the slot was given up: **Retained WAL** reads 0 GiB, **Slot wal_status** lost and **Free storage** 40 GiB.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 27.6. Monitoring Disk Usage (27.6.2 Disk Full Failure)](https://www.postgresql.org/docs/17/diskusage.html)
+- [26.2. Log-Shipping Standby Servers: 26.2.6 Replication Slots (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/warm-standby.html): slots keep WAL until every consumer has received it, even when disconnected, and can fill the space for pg_wal; max_slot_wal_keep_size limits it
+- [19.6. Replication: max_slot_wal_keep_size and idle_replication_slot_timeout (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/runtime-config-replication.html): -1, the default, keeps unlimited WAL; past the size a slot may lose required WAL; idle slots are invalidated at checkpoint
+- [53.20. pg_replication_slots (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/view-pg-replication-slots.html): wal_status reserved, extended, unreserved and lost; safe_wal_size; invalidation_reason wal_removed
+- [27.6. Monitoring Disk Usage: 27.6.2 Disk Full Failure (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/diskusage.html): a full data disk does not corrupt data; a full WAL disk might cause a panic and shutdown
+- [src/backend/replication/slot.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/replication/slot.c): the messages invalidating obsolete replication slot and You might need to increase max_slot_wal_keep_size
+- [Managing capacity automatically with Amazon RDS storage autoscaling (Amazon RDS User Guide)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PIOPS.Autoscaling.html): the 10% and five-minute trigger, optimization and four-per-24-hours limits, the increment rule, the maximum storage threshold, and no reduction
+- [Logical replication for RDS for PostgreSQL (Amazon RDS User Guide)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.LogicalReplication.html): a logical slot that is not read can quickly fill the instance's storage
+- [Viewing Amazon RDS DB instance status (Amazon RDS User Guide)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Overview.DBInstance.Status.html): storage-full and storage-optimization
+- [Amazon CloudWatch metrics for Amazon RDS (Amazon RDS User Guide)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-metrics.html): FreeStorageSpace, OldestReplicationSlotLag and TransactionLogsDiskUsage
+- [Working with parameters on your RDS for PostgreSQL DB instance (Amazon RDS User Guide)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.Parameters.html): max_wal_size is 6 GB on RDS for PostgreSQL 16 and later with 100 GB or more allocated

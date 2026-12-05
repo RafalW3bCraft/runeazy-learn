@@ -1,34 +1,29 @@
 ## Overview
 
-A managed database needs distinct controls for data in transit, stored data and network reachability. TLS, encrypted volumes and private endpoints cover different boundaries. Enabling all three still leaves authentication, authorization, key access and operational tooling to verify.
+A managed PostgreSQL service has two sides to secure every connection: the server, which decides with pg_hba.conf which connections it accepts, and the client, which decides with sslmode whether it encrypts and whether it checks who answered. Here a shop's app connects to db.shop.example 600 times a minute. You choose the app's sslmode, whether the server accepts only hostssl connections, and whether an on-path relay answers instead of the server: DNS for db.shop.example is forged to the relay's address, and the relay holds either a self-signed certificate or one a public CA issued for its own name. The relay opens its own TLS connection to the real server and passes everything through, so the app keeps working while every query is exposed. The addresses and the query rate are this example's.
 
 ## How it works
 
-- **Mechanism:** TLS protects transport when certificate verification and client settings are correct. Storage encryption protects backing media under its key-management assumptions. Network policy restricts who can attempt a connection. The experiment counts independent enabled controls as a checklist; it does not compute a security score or prove cryptographic correctness.
-- **Worked example:** The checklist tracks three independent operator controls: transport encryption, backing-storage encryption and restricted network reachability. The count reports configured checks, not a security score or a cryptographic test. Authentication and permissions need separate verification.
-- **Operational decisions:** Verify server identity from clients, require the intended connection policy, and rotate certificates and keys through rehearsed workflows. Scope customer access, backup access and operator access separately. A private network path does not by itself authenticate a caller, and encrypted storage does not prevent an authorized SQL session from reading data.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Authentication and permissions need separate verification. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```text
--- A client connection example with server identity verification:
--- psql 'host=db.example dbname=app sslmode=verify-full sslrootcert=/path/to/ca.crt'
-SHOW ssl;
-```
+- **The client chooses the sslmode:** libpq has six sslmode values. disable never uses SSL, allow tries plaintext first, prefer (the default) tries SSL first and falls back to plaintext, and require, verify-ca and verify-full use only SSL. The PostgreSQL documentation says the default prefer makes no sense from a security point of view and is kept only for backward compatibility.
+- **Encrypted is not verified:** with require the app encrypts, but it does not check the certificate it is given, so it encrypts to whoever answers. The documentation's table gives require eavesdropping protection and no MITM protection. Against the relay, require connects normally and exposes all 600 queries a minute.
+- **A public CA signs other names too:** verify-ca checks that the certificate chains to a root the app trusts. Neon's certificate comes from Let's Encrypt, so the app trusts the operating system's root store, and the relay can get a certificate from a public CA for a name it controls. verify-ca accepts it: still 600 queries a minute exposed. A self-signed certificate fails with `SSL error: certificate verify failed`.
+- **Full verification checks the host name:** verify-full also checks that the name in the certificate matches the host the app asked for. The relay's certificate names relay.attacker.example, not db.shop.example, so libpq refuses before sending a password or a query: 600 failed queries a minute instead of 600 exposed. With `sslrootcert=system`, libpq allows only verify-full.
+- **The first matching rule decides:** the server uses the first pg_hba.conf line that matches the connection type, client address, database and user, with no fall-through. A hostssl line matches only SSL connections and a host line matches both. With only a hostssl line, a plaintext connection matches nothing and gets `no pg_hba.conf entry ... no encryption`; with allow, libpq then retries with SSL, so it takes 2 attempts.
+- **Server rules see only the last hop:** pg_hba.conf sees only the connection that reaches the server. The relay's own connection uses TLS and matches the hostssl line, so enforcing SSL on the server does not protect an app that accepts plaintext or an unchecked certificate. Address rules and private networks limit who can connect to the server; they do not tell the app who answered. This model leaves out channel binding, GSSAPI and address allow-lists.
 
 ## Try it
 
-1. Press play at the defaults. With Require encrypted transport = On, Use encrypted backing storage = On, Restrict network reachability = On, the Enabled controls reading is 3.
-2. Disable encrypted transport in the checklist. With Require encrypted transport = Off, Use encrypted backing storage = On, Restrict network reachability = On, the Enabled controls reading is 2.
-3. Disable all three illustrated controls. With Require encrypted transport = Off, Use encrypted backing storage = Off, Restrict network reachability = Off, the Enabled controls reading is 0.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Authentication and permissions need separate verification. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: sslmode require, hostssl lines only, no relay. The app connects over TLS without checking the server's certificate. **Queries exposed / min** reads 0.
+2. Set **On-path relay** to Public CA cert, own name. The app connects to the relay, which connects to the server. **Queries exposed / min** reads 600 and **Failed queries / min** 0.
+3. Set **Client sslmode** to verify-ca. The relay's certificate chains to a trusted public root, so the app still accepts it. **Queries exposed / min** stays at 600.
+4. Set **Client sslmode** to verify-full. The name in the certificate is not db.shop.example, so the app refuses. **Queries exposed / min** reads 0 and **Failed queries / min** 600.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 18.9. Secure TCP/IP Connections with SSL](https://www.postgresql.org/docs/17/ssl-tcp.html)
+- [32.19. SSL Support (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/libpq-ssl.html): Table 32.1, eavesdropping and MITM protection for each sslmode; prefer is the default and is not recommended in secure deployments; with a public CA, verify-ca accepts a server somebody else registered with that CA; require behaves like verify-ca if a root CA file exists
+- [32.1. Database Connection Control Functions (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/libpq-connect.html): the six sslmode values and their order of attempts; sslrootcert=system allows only verify-full; channel_binding defaults to prefer; sslsni defaults to 1
+- [20.1. The pg_hba.conf File (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/auth-pg-hba-conf.html): the first matching record is used, with no fall-through; hostssl matches only SSL connections and host matches both; no matching record means access is denied
+- [18.9. Secure TCP/IP Connections with SSL (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/ssl-tcp.html): with ssl = on the server accepts normal and SSL connections on the same port, at the client's option unless pg_hba.conf requires SSL
+- [PostgreSQL source, REL_19_STABLE](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/interfaces/libpq/fe-connect.c): fe-connect.c retries with the next encryption method after an error during startup; auth.c writes no pg_hba.conf entry for host ..., no encryption; fe-secure-common.c writes server certificate for ... does not match host name
+- [Neon: Connect to Neon securely](https://neon.com/docs/connect/connect-securely): Neon rejects connections without TLS, like a server with only hostssl records; its certificate chains to ISRG Root X1 from Let's Encrypt; verify-full recommended; channel_binding=require in the connection strings it gives
+- [Supabase: Postgres SSL Enforcement](https://supabase.com/docs/guides/platform/ssl-enforcement): SSL enforcement is a project setting; once on, clients without SSL get no pg_hba.conf entry ... SSL off, and verify-full is recommended

@@ -1,32 +1,27 @@
 ## Overview
 
-A database platform needs both fleet visibility and tenant-level evidence. An aggregate healthy chart can hide one customer having repeated failures. Metrics must retain useful labels without exposing another tenant data or producing unbounded label cardinality.
+A provider that runs PostgreSQL for many customers has to see each customer's slow query, not only the server's health. pg_stat_statements records planning and execution statistics for every statement a server runs. Here one server holds one database per customer, shop_01 onwards, all running the same app, and a collector reads the view every 10 seconds into a dashboard. In shop_07 a migration dropped an index, and its orders report now takes 4,000 ms instead of 40 ms. You choose how many tenant databases share the server, `pg_stat_statements.max`, and how the dashboard groups what it reads. The app's statement counts, rates and times are this example's.
 
 ## How it works
 
-- **Mechanism:** Compute error rate from errors and requests over the same time window and population. Summing numerator and denominator gives the correct combined rate, while averaging arbitrary percentages can mislead. This example contrasts one tenant error rate with a combined population containing another healthy tenant.
-- **Worked example:** Tenant A has four observed requests with two failures; tenant B has four successes. A error rate is fifty percent, while combining the tenants yields twenty-five percent. Counts, observation window and tenant labels must describe the same samples.
-- **Operational decisions:** Keep per-database latency, connection pressure, replication progress, storage and backup freshness alongside fleet trends. Route alerts to actionable owners and show customers their own samples. Control labels and access, record missing telemetry explicitly, and avoid interpreting a quiet exporter as proof the database is healthy.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Counts, observation window and tenant labels must describe the same samples. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```text
-{ "tenant": "A", "window": "same-observation-window", "requests": 4, "errors": 2, "errorRate": 0.5 }
-```
+- **One table for the whole server:** pg_stat_statements keeps one row per database, user, queryid and top-level flag, in one shared table for every database on the server. Constants are replaced, so `WHERE id = 5` and `WHERE id = 6` share a row, but the same statement in two databases is two rows. 16 databases running an app with 250 distinct statements need 4,000 rows; the default `pg_stat_statements.max` is 5,000.
+- **Least executed entries go first:** when the table is full and a new statement arrives, the module discards the least-executed entries. In the source, each run adds 1 to an entry's usage, and each clean-up multiplies every usage by 0.99 and removes the lowest 5%, at least 10 rows. A report run 12 times an hour is among the least used, so its row is removed and later re-created with its counters at zero.
+- **Deltas miss what was evicted:** a collector reads the view every 10 seconds and adds up each row's differences between reads. A call made in a row that is removed before the next read is never counted. With 32 databases, 8,000 rows are needed for 5,000 places; a simulation of the module's clean-up with this workload counts only 28% of the report's calls, so it shows 13 s an hour instead of 48 s.
+- **Dealloc counts the loss:** `pg_stat_statements_info.dealloc` counts how many times entries were discarded. Zero means every statement had a row; here it climbs by about 305 an hour. The documentation adds that a high deallocation rate can leave constants visible in query texts, and suggests raising `pg_stat_statements.max`.
+- **Raise max with a restart:** `pg_stat_statements.max` can only be set at server start and the module's shared memory grows with it, so raising it means a restart. At 10,000, 32 databases fit with 2,000 rows to spare. Datadog recommends 10,000 and warns that a higher value can make its collection query slow enough to time out and leave gaps.
+- **Averages hide one tenant:** the report adds 48 s of execution an hour to shop_07. Averaged over the whole server the mean stays 0.56 ms; averaged over shop_07 it moves from 0.56 to 0.58 ms. Only the statement's own row shows the change, from 40 ms to 4,000 ms. Here an alert fires when a row's mean doubles, so only the per-statement view finds it.
 
 ## Try it
 
-1. Press play at the defaults. With Failures among tenant A four requests = 2, Aggregate with healthy tenant B = Off, the Observed error percent reading is 50.
-2. Combine both tenants in one aggregate. With Failures among tenant A four requests = 2, Aggregate with healthy tenant B = On, the Observed error percent reading is 25.
-3. Inspect A alone with one failed request. With Failures among tenant A four requests = 1, Aggregate with healthy tenant B = Off, the Observed error percent reading is 25.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Counts, observation window and tenant labels must describe the same samples. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: 16 tenant databases, `pg_stat_statements.max` of 5000, grouped by statement. **Entries needed** reads 4000, **Deallocations / hour** 0, and the report tops the list.
+2. Set **Tenant databases** to 32. 8,000 rows compete for 5,000 places. **Deallocations / hour** reads 305 and **Slow report found** No.
+3. Set **pg_stat_statements.max** to 10000. Every statement has a row again. **Deallocations / hour** reads 0 and **Slow report found** Yes.
+4. Set **Dashboard groups by** to Whole server. Every call is counted, but the report vanishes into the average. **Slow report found** reads No.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 27.2. The Cumulative Statistics System](https://www.postgresql.org/docs/17/monitoring-stats.html)
+- [F.34. pg_stat_statements (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/pgstatstatements.html): statistics across all databases of the server; one row per database ID, user ID, query ID and top-level flag; constants replaced by parameter symbols; pg_stat_statements.max, default 5000, set only at server start, least-executed statements discarded beyond it; pg_stat_statements_info.dealloc and stats_reset; stats_since per entry; shared memory proportional to pg_stat_statements.max; pg_read_all_stats needed to see other users' query text
+- [contrib/pg_stat_statements/pg_stat_statements.c (PostgreSQL REL_18_STABLE)](https://github.com/postgres/postgres/blob/REL_18_STABLE/contrib/pg_stat_statements/pg_stat_statements.c): the hash key (userid, dbid, queryid, toplevel); USAGE_EXEC adds 1 per execution; entry_dealloc multiplies usage by 0.99, sorts by usage and removes 5% of entries, at least 10; a new entry starts with zeroed counters
+- [Setting up Database Monitoring for self-hosted Postgres (Datadog docs)](https://docs.datadoghq.com/database_monitoring/setup_postgres/selfhosted/): pg_stat_statements.max 10000 recommended for high-volume databases, track_activity_query_size 4096, the datadog user with pg_monitor, one Agent for no more than 30 instances, connecting directly rather than through PgBouncer
+- [Troubleshooting DBM setup for Postgres (Datadog docs)](https://docs.datadoghq.com/database_monitoring/setup_postgres/troubleshooting/): pg_stat_statements.max may be too low when thousands of normalized queries run in 10 seconds; a value above 10000 can make the collection query time out and leave gaps
+- [Data Collected by Database Monitoring (Datadog docs)](https://docs.datadoghq.com/database_monitoring/data_collected/): per-query metrics for the top 200 normalized queries by total execution time on the host, per 10-second collection interval, and the rest as Other Queries

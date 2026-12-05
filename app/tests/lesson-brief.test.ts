@@ -49,10 +49,11 @@ describe('Guided activity context and outcomes', () => {
     expect(lessonBrief(lesson, 'inside').title).toBe('Inside a scale decision')
   })
 
-  it('labels an illustrative model based on a reference without implying a production deployment', () => {
+  it('names the real system behind a rebuilt PostgreSQL service lesson', () => {
     const lesson = getLesson('pg-cloud-multi-tenancy')!
-    const policy = lessonBrief(lesson, 'real')
-    expect(policy.title).toBe('The documented idea behind Multi-tenancy')
-    expect(policy.outcome).toContain('assumption')
+    const real = lessonBrief(lesson, 'real')
+    expect(real.title).toContain('Supabase')
+    expect(real.title).not.toContain('documented idea')
+    expect(real.outcome).toContain('Grants decide')
   })
 })

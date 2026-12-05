@@ -1,34 +1,28 @@
 ## Overview
 
-Patroni coordinates PostgreSQL leadership using an external distributed configuration store and replication state. High availability needs one authorized writer, safe promotion rules and routing that follows the leader. Merely starting a second writable database does not provide a safe failover.
+A provider runs each customer's PostgreSQL as a Patroni cluster: pg1 is the primary, pg2 and pg3 stream its WAL, and etcd holds the cluster state, including a leader key that only the primary renews. Here the host of pg1 is lost. Nothing is promoted until that key expires, and the replica that is promoted has only the WAL it had received. You choose synchronous_mode, how far pg2 is behind when pg1 dies, and the ttl of the leader key. The workload (512 commits a second, 4 KB of WAL each) and the 3 seconds for promotion and the pooler to follow are this example's values.
 
 ## How it works
 
-- **Mechanism:** A leader lease grants temporary authority. After it expires, an eligible replacement needs DCS authority to promote, while the former leader must stop serving writes or be fenced. The fault switch deliberately models an old node ignoring fencing to expose split brain; that is an injected failure of the safety boundary.
-- **Worked example:** The example is evaluated after the old lease expires. A replacement can promote only with DCS authority. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation.
-- **Operational decisions:** Choose replication mode, maximum acceptable data loss and failover eligibility together. Async replication can lose acknowledged writes not present on the promoted standby. Test DCS outages, stale endpoints, watchdog behavior and rejoining a former primary. The model evaluates authority after lease expiry and does not implement Patroni timing or DCS consensus.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```text
-# Review these policies in a tested Patroni deployment:
-# synchronous_mode, maximum_lag_on_failover, ttl, loop_wait, retry_timeout
-# Endpoint routing must follow the authorized leader.
-```
+- **The leader key has a ttl:** Patroni stores a leader lock in the DCS with a time to live, `ttl`, 30 s by default. The primary renews it on every HA cycle, every `loop_wait` (10 s by default). When the primary's host dies nobody renews it, and the replicas start a leader race only once it expires. This example assumes the worst case, a death just after a renewal, so writes stop for the full 30 s plus 3 s to promote: 33 s.
+- **Patroni adjusts the timers:** the documentation requires `loop_wait + 2 * retry_timeout <= ttl`, and Patroni enforces it by lowering `loop_wait`, then `retry_timeout`. With the minimum ttl of 20 s, `loop_wait` drops to 1 s and `retry_timeout` to 9 s: failover is 10 s faster, Patroni checks in with etcd every second, and an etcd or network problem longer than 9 s can now demote the primary.
+- **A lagging replica stays out:** a replica that is more than `maximum_lag_on_failover` (1048576 bytes by default) behind the primary's last published WAL position logs "My wal position exceeds maximum replication lag" and does not take part in the race. At 1.5 MB behind, nobody is promoted and writes wait for pg1 or for an operator. This model treats the published position as pg1's real last position.
+- **Async failover loses commits:** replication is asynchronous unless configured otherwise, so pg1 acknowledges a commit once its own WAL is flushed. Whatever pg2 had not received when pg1 died is not on the new primary: 0.5 MB here, 128 commits. Patroni's documentation bounds the loss by `maximum_lag_on_failover` plus what was written in the last ttl seconds.
+- **Synchronous mode promotes only a full copy:** with `synchronous_mode: on` Patroni sets `synchronous_standby_names` to pg2 and records it in the `/sync` key; each commit then waits until pg2 has flushed it, and only pg1 or pg2 may be promoted automatically. No acknowledged commit is lost, whatever pg3's lag. The costs are slower commits and, if pg1 and pg2 are lost together, no automatic failover at all.
+- **The old primary must stop:** two primaries would fork the data. Patroni stops PostgreSQL when it cannot renew the key, a watchdog can reset a node whose Patroni is stuck, and a returning pg1 is rewound with pg_rewind to follow pg2, which discards the commits only it had. The watchdog and the rejoin are described here, not modelled.
 
 ## Try it
 
-1. Press play at the defaults. With DCS majority is available = On, Old primary remains alive = Off, Old primary obeys lease fencing = On, the Writable primaries reading is 1.
-2. Lose DCS majority after the old primary is gone. With DCS majority is available = Off, Old primary remains alive = Off, Old primary obeys lease fencing = On, the Writable primaries reading is 0.
-3. Restore authority but inject an unfenced old primary. With DCS majority is available = On, Old primary remains alive = On, Old primary obeys lease fencing = Off, the Writable primaries reading is 2.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. An old primary deliberately ignoring fencing can remain writable alongside that replacement, showing a split-brain fault rather than normal Patroni operation. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: asynchronous replication, pg2 0.5 MB behind and a ttl of 30 s. **Commits lost** reads 128 and **Writes down, worst case** 33 s.
+2. Set **Standby lag at the crash** to 1.5 MB. Both replicas are too far behind to join the race. **Failover** reads none: lag over 1 MB and **Commits lost** 0, because nothing was promoted.
+3. Switch on **Synchronous mode**. pg2, the synchronous standby, holds every acknowledged commit. **Commits lost** reads 0 and **Writes down, worst case** 33 s.
+4. Set **ttl of the leader key** to 20 s. Patroni lowers loop_wait to 1 s and retry_timeout to 9 s to keep its rule. **Writes down, worst case** reads 23 s.
 
 ## Sources
 
-- [Patroni docs: Replication modes](https://patroni.readthedocs.io/en/latest/replication_modes.html)
+- [Dynamic Configuration Settings (Patroni 4.1 docs)](https://patroni.readthedocs.io/en/latest/dynamic_configuration.html): loop_wait default 10 s, minimum 1; ttl default 30 s, minimum 20, the time before automatic failover starts; retry_timeout default 10 s, minimum 3, DCS or network issues shorter than it do not demote the leader; the rule loop_wait + 2 * retry_timeout <= ttl; maximum_lag_on_failover; synchronous_mode off, on or quorum
+- [Replication modes (Patroni 4.1 docs)](https://patroni.readthedocs.io/en/latest/replication_modes.html): asynchronous by default; unreplicated transactions stay in a forked timeline and are effectively unrecoverable; the loss bound of maximum_lag_on_failover plus the last ttl seconds; synchronous_mode promotes only a standby that has every acknowledged commit; synchronous_mode_strict; the /sync key
+- [FAQ and Watchdog support (Patroni 4.1 docs)](https://patroni.readthedocs.io/en/latest/faq.html): the leader race after the leader lock expires; only Patroni may start, stop and promote PostgreSQL, or split brain may follow; the watchdog expires 5 s before the ttl by default
+- [patroni/config.py, global_config.py and ha.py (Patroni on GitHub)](https://github.com/patroni/patroni/blob/master/patroni/ha.py): _validate_and_adjust_timeouts lowers loop_wait first, then retry_timeout; maximum_lag_on_failover defaults to 1048576; is_lagging compares a replica with the leader's last published WAL position; the log lines My wal position exceeds maximum replication lag and promoted self to leader by acquiring session lock
+- [26.2. Log-Shipping Standby Servers (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/warm-standby.html): streaming replication is asynchronous by default and committed transactions may not have reached the standby; with synchronous_standby_names set and synchronous_commit on, a commit waits for the standby to flush its commit record
+- [GitLab runbooks: Primary unresponsive or no Leader](https://gitlab.com/gitlab-com/runbooks/-/blob/master/docs/patroni/primary-unresponsive-assess-before-failover.md): how GitLab.com's Patroni clusters fail over with Consul, and why a half-dead primary is recovered in place

@@ -1,32 +1,32 @@
 ## Overview
 
-A managed database API turns one customer request into several dependent resources. Hosts, disks, network policy, credentials and endpoint publication can fail independently. Provisioning succeeds when reconciliation can safely resume after any partial failure.
+A customer asks for a database and expects an address and a password back. Behind that request, a provider running PostgreSQL on Kubernetes with the CloudNativePG operator writes one Cluster resource, and the operator then creates volumes, runs initdb, starts a primary and clones standbys from it, which takes minutes rather than milliseconds. Here a provisioning script sends the Cluster, waits for it to be Ready, and sends the create again when a wait times out, up to three times. You choose how the Cluster is named, how many instances it has and how long each wait lasts, and count the clusters that end up running. The timings are this example's: 60 s to a ready primary and 30 s for each further instance.
 
 ## How it works
 
-- **Mechanism:** Store desired state with a stable operation identity, then reconcile actual resources toward it. Resource creation must be repeatable or discoverable through stable identities. When a later phase fails, an operator can resume the same operation or compensate earlier allocations according to a deliberate lifecycle policy.
-- **Worked example:** The first create attempt allocates a host and disk but fails before user setup. A second attempt succeeds. Reusing resource identities by request key or compensating the failed allocation avoids leaving the first extra server behind.
-- **Operational decisions:** Expose an operation status instead of pretending a long create is one atomic HTTP request. Separate readiness from resource existence, protect secrets, and test interruption after each allocation. The simulation retries after user setup fails and counts extra hosts; it does not call a cloud API or allocate infrastructure.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Reusing resource identities by request key or compensating the failed allocation avoids leaving the first extra server behind. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```text
-{ "requestId": "create-42", "desired": "database-ready", "phase": "user-setup", "retryPolicy": "reconcile-same-resources" }
-```
+- **A Cluster is desired state:** the Cluster resource says what should exist, for example `instances: 3` and `storage: size: 1Gi`. The CloudNativePG operator is a Kubernetes controller: it keeps comparing that desired state with the pods and volumes that exist and creates what is missing. It creates one PVC for each instance, a `-rw` service that points to the primary, and an `-app` secret with the application user's credentials.
+- **One instance at a time:** the first instance is bootstrapped with initdb, which creates the data directory and the postgres, template1 and template0 databases. The operator waits until that primary is ready, then creates each missing instance in turn, cloning it from the primary with pg_basebackup in a join step, and waits again before the next. Here that is 60 s for the primary and 30 s for each standby, so 3 instances take 120 s.
+- **Ready means every instance:** the Cluster's Ready condition is True when the cluster has the number of instances asked for and the primary is ready, and the documentation suggests `kubectl wait --for=condition=Ready` to wait for a cluster to be created. A 60 s wait on a 3-instance cluster times out while the second standby is still joining, although the primary has been running since 60 s.
+- **A generated name makes every retry new:** with `metadata.generateName: db-`, the API server makes up a new name, such as db-x7k2p, for every create. A retry after a timeout is therefore a second Cluster, built from scratch, while the first carries on to Ready. Nothing in the script knows the earlier names, so here three creates leave three clusters, nine pods and nine volumes that nobody was given.
+- **A fixed name makes the retry safe:** with `metadata.name` taken from the request ID, such as db-req-7f3a, a second create cannot make a second object: Kubernetes answers a POST for an existing name with 409 AlreadyExists, and `kubectl apply` reports the Cluster unchanged. The retry waits on the same Cluster, which kept reconciling during the first wait, so the waits add up and two 60 s waits reach Ready at 120 s.
+- **A timeout is not a failure:** when the script gives up, the cluster does not stop: the operator keeps reconciling it to Ready. With a request-ID name, a rerun of the script, or the next poll, finds it and hands it over. Treat a timeout as still provisioning, not as failed, and size the wait for the slowest step, here the last standby. The model does not let clusters slow each other down and never deletes one.
 
 ## Try it
 
-1. Press play at the defaults. With Reuse a stable request key = Off, Remove the failed attempt resources = Off, the Extra servers reading is 1.
-2. Reuse the create request key on retry. With Reuse a stable request key = On, Remove the failed attempt resources = Off, the Extra servers reading is 0.
-3. Compensate failed resources before retry. With Reuse a stable request key = Off, Remove the failed attempt resources = On, the Extra servers reading is 0.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Reusing resource identities by request key or compensating the failed allocation avoids leaving the first extra server behind. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: a generated name, 3 instances and a 60 s wait. Every wait times out, so the script sends three creates and gives up. **Orphaned clusters** reads 3 and **Clusters created** 3.
+2. Set **Cluster name** to name from request ID. The second apply finds the same Cluster, which is Ready at 120 s. **Clusters created** reads 1 and **Orphaned clusters** 0.
+3. Set **Cluster name** back to generateName and **Instances** to 1. A single instance is Ready at 60 s, inside the first wait. **Time to Ready** reads 60 s and **Orphaned clusters** 0.
+4. Set **Cluster name** to name from request ID, **Instances** to 3 and **Wait timeout** to 30 s. The script gives up after 90 s, but only one cluster exists and it is Ready at 120 s. **Script ran for** reads 90 s.
 
 ## Sources
 
-- [Kubernetes docs: Controllers](https://kubernetes.io/docs/concepts/architecture/controller/)
+- [Bootstrap (CloudNativePG 1.30)](https://cloudnative-pg.io/docs/1.30/bootstrap/): initdb is the default bootstrap method and creates a new PGDATA folder with PostgreSQL's initdb, an app database and an app user; only one bootstrap method per manifest
+- [Troubleshooting: Conditions (CloudNativePG 1.30)](https://cloudnative-pg.io/docs/1.30/troubleshooting/): the Ready condition is True when the cluster has the number of instances specified and the primary is ready, and can be used in scripts with kubectl wait --for=condition=Ready; kubectl get cluster shows INSTANCES, READY and STATUS
+- [Storage, Service management and Connecting from an application (CloudNativePG 1.30)](https://cloudnative-pg.io/docs/1.30/storage/): the operator creates a PVC for each PostgreSQL instance; rw, ro and r services named after the cluster; the -app secret with username, password and URIs
+- [Operator capability levels (CloudNativePG 1.30)](https://cloudnative-pg.io/docs/1.30/operator_capability_levels/): cluster statuses such as Setting up primary, Creating a new replica and Cluster in healthy state; standby instances cloned from the primary
+- [internal/controller/cluster_controller.go and pkg/management/postgres/join.go (cloudnative-pg)](https://github.com/cloudnative-pg/cloudnative-pg/blob/main/internal/controller/cluster_controller.go): create the first instance when there is none, stop while any pod is not ready, then create one missing instance; the join step runs pg_basebackup
+- [ObjectMeta and Object Names and IDs (Kubernetes docs)](https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/object-meta/): generateName is used only if name is not set, the returned name differs from the one passed, and a name is unique for its resource type in a namespace
+- [API Conventions: Idempotency (Kubernetes)](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#idempotency): Kubernetes APIs respond with 409 to a POST of an object with the same name as an existing one; generated names may be requested with metadata.generateName
+- [kubectl wait (Kubernetes docs)](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_wait/): --for=condition waits for a status condition; --timeout defaults to 30s
+- [initdb (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/app-initdb.html): initdb creates a new database cluster: its directories, the shared catalogs and the postgres, template1 and template0 databases
+- [Provisioning Heroku Postgres (Heroku Dev Center)](https://devcenter.heroku.com/articles/provisioning-heroku-postgres): addons:create starts the database in the background; it can take up to 5 minutes; heroku pg:wait blocks until it is ready

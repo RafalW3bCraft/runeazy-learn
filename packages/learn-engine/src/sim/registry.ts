@@ -162,6 +162,18 @@ import { azmonCycle, azmonStats, azmonConfig } from './scenarios/azureMonitor'
 import { bicepCycle, bicepStats, bicepConfig } from './scenarios/azureBicep'
 import { azdiskCycle, azdiskStats, azdiskConfig } from './scenarios/azureDisk'
 import { azrbacCycle, azrbacStats, azrbacConfig } from './scenarios/azureRbac'
+import { pgprovCycle, pgprovStats, pgprovConfig } from './scenarios/pgcProvision'
+import { pgpoolCycle, pgpoolStats, pgpoolConfig } from './scenarios/pgcPooling'
+import { pghaCycle, pghaStats, pghaConfig } from './scenarios/pgcPatroni'
+import { pgbackupCycle, pgbackupStats, pgbackupConfig } from './scenarios/pgcBackup'
+import { pgupgradeCycle, pgupgradeStats, pgupgradeConfig } from './scenarios/pgcUpgrade'
+import { pgnoisyCycle, pgnoisyStats, pgnoisyConfig } from './scenarios/pgcNoisy'
+import { pgstorageCycle, pgstorageStats, pgstorageConfig } from './scenarios/pgcStorage'
+import { pgsecCycle, pgsecStats, pgsecConfig } from './scenarios/pgcSecurity'
+import { pgmonCycle, pgmonStats, pgmonConfig } from './scenarios/pgcMonitor'
+import { pgmeterCycle, pgmeterStats, pgmeterConfig } from './scenarios/pgcMetering'
+import { pglabCycle, pglabStats, pglabConfig } from './scenarios/pgcLabs'
+import { pgtenantCycle, pgtenantStats, pgtenantConfig } from './scenarios/pgcTenancy'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -176,6 +188,18 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   // Rebuilt from PostgreSQL's docs and source: these two override the shared PostgreSQL examples.
   'pg-use-backups-and-point-in-time-recovery': cycledScenario({ cycle: pitrCycle, stats: pitrStats, config: pitrConfig }),
   'pg-inside-mvcc-and-snapshots': cycledScenario({ cycle: mvccCycle, stats: mvccStats, config: mvccConfig }),
+  'pg-cloud-multi-tenancy': cycledScenario({ cycle: pgtenantCycle, stats: pgtenantStats, config: pgtenantConfig }),
+  'pg-cloud-labs-on-demand': cycledScenario({ cycle: pglabCycle, stats: pglabStats, config: pglabConfig }),
+  'pg-cloud-metering-and-billing': cycledScenario({ cycle: pgmeterCycle, stats: pgmeterStats, config: pgmeterConfig }),
+  'pg-cloud-monitoring-every-database': cycledScenario({ cycle: pgmonCycle, stats: pgmonStats, config: pgmonConfig }),
+  'pg-cloud-encryption-and-network-isolation': cycledScenario({ cycle: pgsecCycle, stats: pgsecStats, config: pgsecConfig }),
+  'pg-cloud-storage-that-grows': cycledScenario({ cycle: pgstorageCycle, stats: pgstorageStats, config: pgstorageConfig }),
+  'pg-cloud-noisy-neighbours': cycledScenario({ cycle: pgnoisyCycle, stats: pgnoisyStats, config: pgnoisyConfig }),
+  'pg-cloud-upgrades-without-downtime': cycledScenario({ cycle: pgupgradeCycle, stats: pgupgradeStats, config: pgupgradeConfig }),
+  'pg-cloud-backups-and-point-in-time-restore': cycledScenario({ cycle: pgbackupCycle, stats: pgbackupStats, config: pgbackupConfig }),
+  'pg-cloud-high-availability-with-patroni': cycledScenario({ cycle: pghaCycle, stats: pghaStats, config: pghaConfig }),
+  'pg-cloud-connection-pooling-at-the-edge': cycledScenario({ cycle: pgpoolCycle, stats: pgpoolStats, config: pgpoolConfig }),
+  'pg-cloud-provisioning-on-demand': cycledScenario({ cycle: pgprovCycle, stats: pgprovStats, config: pgprovConfig }),
   'client-server': clientServer,
   // Overrides the story model: the crash points between PostgreSQL and Valkey need their own state.
   'design-leaderboard': leaderboard,
