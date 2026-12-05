@@ -31,4 +31,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://valkey.io/topics/acl/)
+- [Valkey docs: ACL](https://valkey.io/topics/acl/)

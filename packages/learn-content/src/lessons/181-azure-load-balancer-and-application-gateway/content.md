@@ -29,5 +29,5 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://learn.microsoft.com/en-us/azure/application-gateway/overview)
+- [What is Azure Application Gateway? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/application-gateway/overview)
 - [Azure Load Balancer overview](https://learn.microsoft.com/en-us/azure/load-balancer/load-balancer-overview)

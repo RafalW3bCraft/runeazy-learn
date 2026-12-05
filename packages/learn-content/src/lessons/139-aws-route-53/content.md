@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/Welcome.html)
+- [What is Amazon Route 53? (AWS docs)](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/Welcome.html)

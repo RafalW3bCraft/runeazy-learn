@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/)
+- [Kubernetes docs: Automatic Cleanup for Finished Jobs](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/)

@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://cloud.google.com/run/docs/overview/what-is-cloud-run)
+- [What is Cloud Run (Google Cloud docs)](https://cloud.google.com/run/docs/overview/what-is-cloud-run)

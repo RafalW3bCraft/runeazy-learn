@@ -31,4 +31,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/ddl-rowsecurity.html)
+- [PostgreSQL 17 docs: 5.9. Row Security Policies](https://www.postgresql.org/docs/17/ddl-rowsecurity.html)

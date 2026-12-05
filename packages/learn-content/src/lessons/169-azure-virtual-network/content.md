@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://learn.microsoft.com/en-us/azure/virtual-network/virtual-networks-overview)
+- [What is Azure Virtual Network? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/virtual-network/virtual-networks-overview)

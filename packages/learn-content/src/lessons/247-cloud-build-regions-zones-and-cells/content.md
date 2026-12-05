@@ -32,4 +32,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/what-is-a-cell-based-architecture.html)
+- [What is a cell-based architecture? (AWS docs)](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/what-is-a-cell-based-architecture.html)

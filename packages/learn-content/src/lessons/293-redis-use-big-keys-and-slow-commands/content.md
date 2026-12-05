@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://valkey.io/topics/latency/)
+- [Valkey docs: Diagnosing latency issues](https://valkey.io/topics/latency/)

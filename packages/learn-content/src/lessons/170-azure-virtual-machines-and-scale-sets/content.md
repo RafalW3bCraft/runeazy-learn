@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://learn.microsoft.com/en-us/azure/virtual-machine-scale-sets/overview)
+- [What are Virtual Machine Scale Sets? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/virtual-machine-scale-sets/overview)

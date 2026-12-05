@@ -32,4 +32,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.openstack.org/nova/latest/admin/evacuate.html)
+- [OpenStack Nova docs: Evacuate instances](https://docs.openstack.org/nova/latest/admin/evacuate.html)

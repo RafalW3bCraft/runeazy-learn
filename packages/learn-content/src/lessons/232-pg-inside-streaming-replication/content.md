@@ -33,6 +33,6 @@ The exercises use a single primary, one WAL timeline per report pair and synthet
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/warm-standby.html)
+- [PostgreSQL 17 docs: 26.2. Log-Shipping Standby Servers](https://www.postgresql.org/docs/17/warm-standby.html)
 - [PostgreSQL 17 · WAL sender statistics](https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW)
 - [PostgreSQL 17 · WAL position arithmetic](https://www.postgresql.org/docs/17/functions-admin.html#FUNCTIONS-ADMIN-BACKUP)

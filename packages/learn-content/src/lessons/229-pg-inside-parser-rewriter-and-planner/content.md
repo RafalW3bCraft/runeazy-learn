@@ -29,4 +29,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/query-path.html)
+- [PostgreSQL 17 docs: 50.1. The Path of a Query](https://www.postgresql.org/docs/17/query-path.html)

@@ -31,4 +31,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://patroni.readthedocs.io/en/latest/replication_modes.html)
+- [Patroni docs: Replication modes](https://patroni.readthedocs.io/en/latest/replication_modes.html)

@@ -31,4 +31,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/upgrading.html)
+- [PostgreSQL 17 docs: 18.6. Upgrading a PostgreSQL Cluster](https://www.postgresql.org/docs/17/upgrading.html)

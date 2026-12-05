@@ -32,4 +32,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.openstack.org/glance/latest/user/index.html)
+- [OpenStack Glance docs: Glance User Guide](https://docs.openstack.org/glance/latest/user/index.html)

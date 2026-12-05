@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/Welcome.html)
+- [What is Amazon Elastic Container Service? (AWS docs)](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/Welcome.html)

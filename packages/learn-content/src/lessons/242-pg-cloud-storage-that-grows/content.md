@@ -30,4 +30,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/disk-full.html)
+- [PostgreSQL 17 docs: 27.6. Monitoring Disk Usage (27.6.2 Disk Full Failure)](https://www.postgresql.org/docs/17/diskusage.html)

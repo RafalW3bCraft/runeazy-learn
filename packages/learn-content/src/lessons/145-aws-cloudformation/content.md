@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/Welcome.html)
+- [What is CloudFormation? (AWS docs)](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/Welcome.html)

@@ -29,5 +29,5 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://learn.microsoft.com/en-us/azure/azure-cache-for-redis/cache-overview)
+- [What is Azure Cache for Redis? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-cache-for-redis/cache-overview)
 - [Retirement and migration guidance](https://learn.microsoft.com/en-us/azure/azure-cache-for-redis/retirement-faq)

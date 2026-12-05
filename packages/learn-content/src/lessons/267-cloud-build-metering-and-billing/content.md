@@ -34,4 +34,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.openstack.org/ceilometer/latest/admin/telemetry-measurements.html)
+- [OpenStack Ceilometer docs: Measurements](https://docs.openstack.org/ceilometer/latest/admin/telemetry-measurements.html)

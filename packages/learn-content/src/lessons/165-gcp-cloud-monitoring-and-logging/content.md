@@ -29,5 +29,5 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://cloud.google.com/monitoring/docs/monitoring-overview)
+- [Cloud Monitoring overview (Google Cloud docs)](https://cloud.google.com/monitoring/docs/monitoring-overview)
 - [Cloud Logging overview](https://cloud.google.com/logging/docs/overview)

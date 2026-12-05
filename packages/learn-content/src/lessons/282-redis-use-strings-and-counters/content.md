@@ -32,4 +32,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://valkey.io/commands/incr/)
+- [Valkey command: INCR](https://valkey.io/commands/incr/)

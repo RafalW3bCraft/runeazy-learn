@@ -29,4 +29,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/pgstatstatements.html)
+- [PostgreSQL 17 docs: F.30. pg_stat_statements — track statistics of SQL planning and execution](https://www.postgresql.org/docs/17/pgstatstatements.html)

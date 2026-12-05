@@ -30,4 +30,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/routine-vacuuming.html)
+- [PostgreSQL 17 docs: 24.1. Routine Vacuuming](https://www.postgresql.org/docs/17/routine-vacuuming.html)

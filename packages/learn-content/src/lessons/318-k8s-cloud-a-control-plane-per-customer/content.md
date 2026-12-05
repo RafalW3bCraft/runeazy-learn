@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/)
+- [Kubernetes docs: Options for Highly Available Topology](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/)

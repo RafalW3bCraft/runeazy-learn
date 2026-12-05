@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/apigateway/latest/developerguide/welcome.html)
+- [What is Amazon API Gateway? (AWS docs)](https://docs.aws.amazon.com/apigateway/latest/developerguide/welcome.html)

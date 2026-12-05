@@ -36,4 +36,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/sds.h)
+- [Valkey 8.0.0 source: src/sds.h](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/sds.h)

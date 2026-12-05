@@ -29,5 +29,5 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-what-is.html)
+- [What Is Amazon EventBridge? (AWS docs)](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-what-is.html)
 - [Kinesis Data Streams overview](https://docs.aws.amazon.com/streams/latest/dev/introduction.html)

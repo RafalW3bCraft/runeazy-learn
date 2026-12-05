@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://cloud.google.com/cdn/docs/overview)
+- [Cloud CDN overview (Google Cloud docs)](https://cloud.google.com/cdn/docs/overview)

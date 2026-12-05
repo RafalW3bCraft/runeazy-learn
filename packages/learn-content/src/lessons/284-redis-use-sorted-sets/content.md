@@ -32,4 +32,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://valkey.io/topics/sorted-sets/)
+- [Valkey docs: Sorted Sets](https://valkey.io/topics/sorted-sets/)

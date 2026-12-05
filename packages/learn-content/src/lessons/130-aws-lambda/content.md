@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/lambda/latest/dg/welcome.html)
+- [What is AWS Lambda? (AWS docs)](https://docs.aws.amazon.com/lambda/latest/dg/welcome.html)

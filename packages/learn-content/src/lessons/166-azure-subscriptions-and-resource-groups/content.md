@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/overview)
+- [What is Azure Resource Manager? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/overview)

@@ -29,4 +29,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://kubernetes.io/docs/concepts/architecture/controller/)
+- [Kubernetes docs: Controllers](https://kubernetes.io/docs/concepts/architecture/controller/)

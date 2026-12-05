@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/WhatIs.html)
+- [What is Amazon ElastiCache? (AWS docs)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/WhatIs.html)

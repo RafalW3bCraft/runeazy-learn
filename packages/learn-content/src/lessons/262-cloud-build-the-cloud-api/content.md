@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.openstack.org/api-guide/compute/)
+- [OpenStack Compute API Guide](https://docs.openstack.org/api-guide/compute/)

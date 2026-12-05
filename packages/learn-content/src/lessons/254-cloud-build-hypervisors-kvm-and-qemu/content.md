@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://www.qemu.org/docs/master/system/introduction.html)
+- [QEMU docs: Introduction](https://www.qemu.org/docs/master/system/introduction.html)

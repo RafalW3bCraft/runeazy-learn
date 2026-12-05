@@ -32,4 +32,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://www.ovn.org/support/dist-docs/ovn-architecture.7.html)
+- [ovn-architecture(7): OVN architecture manual page](https://www.ovn.org/support/dist-docs/ovn-architecture.7.html)

@@ -29,5 +29,5 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://cloud.google.com/firestore/native/docs/overview)
+- [Firestore overview (Google Cloud docs)](https://cloud.google.com/firestore/native/docs/overview)
 - [Bigtable overview](https://cloud.google.com/bigtable/docs/overview)

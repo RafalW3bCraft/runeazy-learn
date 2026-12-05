@@ -32,4 +32,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://valkey.io/topics/admin/)
+- [Valkey docs: Administration](https://valkey.io/topics/admin/)

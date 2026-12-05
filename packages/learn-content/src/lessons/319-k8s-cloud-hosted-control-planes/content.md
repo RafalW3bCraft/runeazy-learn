@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://hypershift.pages.dev/reference/architecture/)
+- [HyperShift docs: architecture diagrams](https://hypershift.pages.dev/reference/architecture/)

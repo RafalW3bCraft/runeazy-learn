@@ -37,4 +37,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://valkey.io/topics/sentinel/)
+- [Valkey docs: High availability with Valkey Sentinel](https://valkey.io/topics/sentinel/)

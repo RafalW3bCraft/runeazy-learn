@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions-availability-zones.html)
+- [AWS Regions and Availability Zones (AWS docs)](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions-availability-zones.html)

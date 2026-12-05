@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://cloud.google.com/compute/docs/regions-zones)
+- [Regions and zones (Google Cloud docs)](https://cloud.google.com/compute/docs/regions-zones)

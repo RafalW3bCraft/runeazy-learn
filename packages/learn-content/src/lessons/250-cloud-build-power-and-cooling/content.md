@@ -32,4 +32,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://www.energy.gov/femp/energy-efficiency-data-centers)
+- [US Department of Energy: Energy Efficiency in Data Centers](https://www.energy.gov/cmei/femp/energy-efficiency-data-centers)

@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html)
+- [What is Amazon EKS? (AWS docs)](https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html)

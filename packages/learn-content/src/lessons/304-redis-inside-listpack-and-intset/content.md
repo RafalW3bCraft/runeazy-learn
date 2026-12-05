@@ -37,4 +37,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/listpack.c)
+- [Valkey 8.0.0 source: src/listpack.c](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/listpack.c)

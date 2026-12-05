@@ -33,4 +33,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.pgbouncer.org/features.html)
+- [PgBouncer docs: features](https://www.pgbouncer.org/features.html)

@@ -29,4 +29,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/storage-page-layout.html)
+- [PostgreSQL 17 docs: 65.6. Database Page Layout](https://www.postgresql.org/docs/17/storage-page-layout.html)

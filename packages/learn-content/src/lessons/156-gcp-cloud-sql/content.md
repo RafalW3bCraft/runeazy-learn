@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://cloud.google.com/sql/docs/introduction)
+- [Cloud SQL overview (Google Cloud docs)](https://cloud.google.com/sql/docs/introduction)

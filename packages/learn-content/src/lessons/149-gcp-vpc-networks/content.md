@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://cloud.google.com/vpc/docs/overview)
+- [Virtual Private Cloud (VPC) overview (Google Cloud docs)](https://cloud.google.com/vpc/docs/overview)

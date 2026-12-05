@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/concepts.html)
+- [What is Amazon EC2? (AWS docs)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/concepts.html)

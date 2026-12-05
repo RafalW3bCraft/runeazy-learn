@@ -29,4 +29,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/explicit-locking.html)
+- [PostgreSQL 17 docs: 13.3. Explicit Locking](https://www.postgresql.org/docs/17/explicit-locking.html)

@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview)
+- [What is Azure Functions? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview)

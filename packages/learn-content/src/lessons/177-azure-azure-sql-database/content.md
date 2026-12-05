@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://learn.microsoft.com/en-us/azure/azure-sql/database/sql-database-paas-overview)
+- [What is Azure SQL Database? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/azure-sql/database/sql-database-paas-overview)

@@ -30,4 +30,4 @@ The interactive stage is a bounded teaching example and does not run a PostgreSQ
 
 ## Sources
 
-- [Primary reference](https://www.postgresql.org/docs/17/ddl-constraints.html)
+- [PostgreSQL 17 docs: 5.5. Constraints](https://www.postgresql.org/docs/17/ddl-constraints.html)

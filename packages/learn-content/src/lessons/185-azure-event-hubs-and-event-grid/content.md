@@ -29,5 +29,5 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://learn.microsoft.com/en-us/azure/event-hubs/event-hubs-about)
+- [What is Azure Event Hubs? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/event-hubs/event-hubs-about)
 - [Event Grid overview](https://learn.microsoft.com/en-us/azure/event-grid/overview)

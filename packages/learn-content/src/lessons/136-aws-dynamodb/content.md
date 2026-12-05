@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Introduction.html)
+- [What is Amazon DynamoDB? (AWS docs)](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Introduction.html)

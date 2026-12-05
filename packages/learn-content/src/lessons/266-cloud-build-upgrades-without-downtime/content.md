@@ -31,4 +31,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.openstack.org/nova/latest/admin/upgrades.html)
+- [OpenStack Nova docs: Upgrades](https://docs.openstack.org/nova/latest/admin/upgrades.html)

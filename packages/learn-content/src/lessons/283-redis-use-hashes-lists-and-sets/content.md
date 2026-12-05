@@ -34,4 +34,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://valkey.io/topics/data-types/)
+- [Valkey docs: Data types](https://valkey.io/topics/data-types/)

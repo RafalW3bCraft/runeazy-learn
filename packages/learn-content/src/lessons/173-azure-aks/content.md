@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://learn.microsoft.com/en-us/azure/aks/what-is-aks)
+- [What is Azure Kubernetes Service (AKS)? (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/aks/what-is-aks)

@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/vpc/latest/userguide/what-is-amazon-vpc.html)
+- [What is Amazon VPC? (AWS docs)](https://docs.aws.amazon.com/vpc/latest/userguide/what-is-amazon-vpc.html)

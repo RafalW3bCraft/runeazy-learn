@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://valkey.io/topics/persistence/)
+- [Valkey docs: Persistence](https://valkey.io/topics/persistence/)

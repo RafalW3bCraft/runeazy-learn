@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://cloud.google.com/resource-manager/docs/cloud-platform-resource-hierarchy)
+- [About resource hierarchy (Google Cloud docs)](https://cloud.google.com/resource-manager/docs/cloud-platform-resource-hierarchy)

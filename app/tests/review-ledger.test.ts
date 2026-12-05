@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { getLesson } from '@runeazy/learn-content/lessons'
+import { getLesson, lessons as catalogue } from '@runeazy/learn-content/lessons'
 import { SUBJECTS } from '../src/lib/explore'
 import ledger from '../../packages/learn-content/review/ledger.json'
 
@@ -10,6 +10,8 @@ const VERDICTS = /^(supported|partly|unsupported|corrected|unverified)/
 
 type Entry = (typeof ledger.lessons)[keyof typeof ledger.lessons] & { status: string; activities: Record<string, string>; claims: { source: { url: string }; verdict: string; verifiedOn: string }[] }
 const lessons = ledger.lessons as unknown as Record<string, Entry>
+/** Tools and Build-a-cloud lessons, tracked with the same statuses outside the eight subjects. */
+const products = (ledger as unknown as { products: Record<string, Entry & { folder: string; catalogue: string }> }).products
 
 function inventory() {
   const ready = new Map<string, string[]>()
@@ -35,8 +37,18 @@ describe('content review ledger', () => {
     expect((ledger.coming as { title: string }[]).map((c) => c.title).sort()).toEqual(inventory().coming.sort())
   })
 
+  it('tracks every other lesson in products, so no lesson is outside the review', () => {
+    const { ready } = inventory()
+    const others = catalogue.map((l) => l.meta.id).filter((id) => !ready.has(id))
+    expect(Object.keys(products).sort()).toEqual(others.sort())
+    for (const [id, entry] of Object.entries(products)) {
+      expect(entry.folder.endsWith(`-${id}`), id).toBe(true)
+      expect(entry.catalogue.length, id).toBeGreaterThan(3)
+    }
+  })
+
   it('uses known statuses, and calls a lesson verified only when every activity is verified against a source', () => {
-    for (const [id, entry] of Object.entries(lessons)) {
+    for (const [id, entry] of [...Object.entries(lessons), ...Object.entries(products)]) {
       expect(STATUSES, id).toContain(entry.status)
       for (const state of Object.values(entry.activities)) expect(STATUSES, id).toContain(state)
       for (const c of entry.claims) {

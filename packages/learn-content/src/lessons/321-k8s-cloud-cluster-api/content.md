@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://cluster-api.sigs.k8s.io/user/concepts)
+- [The Cluster API Book: Concepts](https://cluster-api.sigs.k8s.io/user/concepts)

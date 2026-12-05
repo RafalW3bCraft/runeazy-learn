@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://docs.aws.amazon.com/ebs/latest/userguide/what-is-ebs.html)
+- [What is Amazon Elastic Block Store? (AWS docs)](https://docs.aws.amazon.com/ebs/latest/userguide/what-is-ebs.html)

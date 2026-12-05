@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://www.keycloak.org/securing-apps/overview)
+- [Keycloak docs: Planning for securing applications and services](https://www.keycloak.org/securing-apps/overview)

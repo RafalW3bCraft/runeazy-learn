@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.openstack.org/ironic/latest/user/index.html)
+- [OpenStack Ironic docs: Bare Metal Service User Guide](https://docs.openstack.org/ironic/latest/user/index.html)

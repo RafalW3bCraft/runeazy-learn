@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.ceph.com/en/latest/rbd/)
+- [Ceph docs: Ceph Block Device](https://docs.ceph.com/en/latest/rbd/)

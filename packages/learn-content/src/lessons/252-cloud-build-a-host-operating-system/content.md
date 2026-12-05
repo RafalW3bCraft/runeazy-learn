@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.fedoraproject.org/en-US/fedora-coreos/)
+- [Fedora CoreOS documentation](https://docs.fedoraproject.org/en-US/fedora-coreos/)

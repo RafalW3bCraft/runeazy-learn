@@ -33,4 +33,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://www.opencompute.org/projects/data-center-facility)
+- [Open Compute Project: Data Center Facility](https://www.opencompute.org/projects/data-center-facility)

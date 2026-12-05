@@ -32,4 +32,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://docs.ceph.com/en/latest/rbd/rbd-snapshot/)
+- [Ceph docs: Snapshots](https://docs.ceph.com/en/latest/rbd/rbd-snapshot/)

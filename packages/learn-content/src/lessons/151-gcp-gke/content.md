@@ -29,4 +29,4 @@ The live calculation isolates two quantities. Timing, billing, policy evaluation
 
 ## Sources
 
-- [Service documentation](https://cloud.google.com/kubernetes-engine/docs/concepts/kubernetes-engine-overview)
+- [GKE overview (Google Cloud docs)](https://cloud.google.com/kubernetes-engine/docs/concepts/kubernetes-engine-overview)

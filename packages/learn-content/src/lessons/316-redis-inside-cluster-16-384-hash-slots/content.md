@@ -38,4 +38,4 @@ The stage runs a bounded teaching example without allocating infrastructure. Its
 
 ## Sources
 
-- [Primary reference](https://valkey.io/topics/cluster-spec/)
+- [Valkey docs: Cluster specification](https://valkey.io/topics/cluster-spec/)
