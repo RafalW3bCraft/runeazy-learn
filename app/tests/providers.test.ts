@@ -8,6 +8,9 @@ import { vpcOutcome } from '@runeazy/learn-engine/sim/scenarios/awsVpc'
 import { ec2Outcome } from '@runeazy/learn-engine/sim/scenarios/awsEc2'
 import { asgOutcome } from '@runeazy/learn-engine/sim/scenarios/awsAsg'
 import { lambdaOutcome } from '@runeazy/learn-engine/sim/scenarios/awsLambda'
+import { ecsOutcome } from '@runeazy/learn-engine/sim/scenarios/awsEcs'
+import { eksOutcome, eksReservedCpu } from '@runeazy/learn-engine/sim/scenarios/awsEks'
+import { s3Outcome } from '@runeazy/learn-engine/sim/scenarios/awsS3'
 import { controlDefaults } from '@runeazy/learn-engine/sceneData'
 import { getScenario } from '@runeazy/learn-engine/sim/registry'
 import { presentScene } from '@runeazy/learn-engine/sceneData'
@@ -143,6 +146,34 @@ describe('cloud provider topics', () => {
     expect(lambdaOutcome({ image: 900, reserve: 0, cap: true })).toMatchObject({ checkoutThrottled: 0, imageThrottled: 700, pool: 600 })
     expect(lambdaOutcome({ image: 0, reserve: 100, cap: false }).checkoutThrottled).toBe(200)
     expect(lambdaOutcome({ image: 700, reserve: 0, cap: false }).checkoutThrottled).toBe(150)
+  })
+
+  it('rounds the minimum up and the maximum down, and trips the circuit breaker at 3 (ECS deployment docs)', () => {
+    expect(ecsOutcome({ min: 100, max: 200, broken: false })).toMatchObject({ stopFirst: 0, startFirst: 4, rounds: 1, peak: 8, dropped: 0, state: 'completed' })
+    expect(ecsOutcome({ min: 50, max: 100, broken: false })).toMatchObject({ minHealthy: 2, rounds: 2, lowest: 2, peak: 4, dropped: 150 })
+    expect(ecsOutcome({ min: 75, max: 100, broken: false })).toMatchObject({ minHealthy: 3, rounds: 4, dropped: 50 })
+    expect(ecsOutcome({ min: 100, max: 125, broken: false })).toMatchObject({ maxRunning: 5, rounds: 4, peak: 5, dropped: 0 })
+    expect(ecsOutcome({ min: 100, max: 100, broken: false })).toMatchObject({ stuck: true, state: 'stuck' })
+    expect(ecsOutcome({ min: 100, max: 200, broken: true })).toMatchObject({ threshold: 3, failed: 3, dropped: 0, state: 'rolled back' })
+  })
+
+  it('caps Pods by network interfaces, then by the 110 cap and CPU (EKS maxPods docs, EKS AMI)', () => {
+    expect(eksReservedCpu(2)).toBe(70)
+    expect(eksReservedCpu(4)).toBe(80)
+    expect(eksOutcome({ type: 'm5.large', prefix: false, replicas: 150 })).toMatchObject({ maxPods: 29, running: 116, pending: 34, cpuUsed: 75, limit: 'IP addresses' })
+    expect(eksOutcome({ type: 't3.medium', prefix: false, replicas: 150 })).toMatchObject({ maxPods: 17, pending: 82 })
+    expect(eksOutcome({ type: 'm5.xlarge', prefix: false, replicas: 150 })).toMatchObject({ maxPods: 58, pending: 0 })
+    expect(eksOutcome({ type: 'm5.large', prefix: true, replicas: 150 })).toMatchObject({ maxPods: 110, byCpu: 38, pending: 0, limit: 'CPU requests' })
+    expect(eksOutcome({ type: 'm5.large', prefix: true, replicas: 240 }).pending).toBe(88)
+    expect(eksOutcome({ type: 'm5.large', prefix: false, replicas: 120 }).pending).toBe(4)
+  })
+
+  it('serves 3,500 writes or 11,000 reads per partitioned prefix (S3 performance docs)', () => {
+    expect(s3Outcome({ scheme: 'date', rate: 8000, op: 'PUT' })).toMatchObject({ prefixes: 1, slow: 4500, errorRate: 56 })
+    expect(s3Outcome({ scheme: 'date', rate: 8000, op: 'GET' }).slow).toBe(0)
+    expect(s3Outcome({ scheme: 'hash', rate: 8000, op: 'PUT' })).toMatchObject({ prefixes: 16, perPrefix: 500, slow: 0 })
+    expect(s3Outcome({ scheme: 'hash', rate: 20000, op: 'PUT' })).toMatchObject({ perPrefix: 1250, slow: 0 })
+    expect(s3Outcome({ scheme: 'date', rate: 14000, op: 'GET' }).slow).toBe(3000)
   })
 
   it('routes by longest prefix and needs reply rules in a stateless ACL (Amazon VPC docs)', () => {

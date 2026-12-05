@@ -106,6 +106,9 @@ import { vpcCycle, vpcStats, vpcConfig } from './scenarios/awsVpc'
 import { ec2Cycle, ec2Stats, ec2Config } from './scenarios/awsEc2'
 import { asgCycle, asgStats, asgConfig } from './scenarios/awsAsg'
 import { lambdaCycle as awsLambdaCycle, lambdaStats as awsLambdaStats, lambdaConfig as awsLambdaConfig } from './scenarios/awsLambda'
+import { ecsCycle, ecsStats, ecsConfig } from './scenarios/awsEcs'
+import { eksCycle, eksStats, eksConfig } from './scenarios/awsEks'
+import { s3Cycle, s3Stats, s3Config } from './scenarios/awsS3'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -236,9 +239,9 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   "aws-ec2": cycledScenario({ cycle: ec2Cycle, stats: ec2Stats, config: ec2Config }),
   "aws-auto-scaling": cycledScenario({ cycle: asgCycle, stats: asgStats, config: asgConfig }),
   "aws-lambda": cycledScenario({ cycle: awsLambdaCycle, stats: awsLambdaStats, config: awsLambdaConfig }),
-  "aws-ecs-and-fargate": providerScenario("aws-ecs-and-fargate"),
-  "aws-eks": providerScenario("aws-eks"),
-  "aws-s3": providerScenario("aws-s3"),
+  "aws-ecs-and-fargate": cycledScenario({ cycle: ecsCycle, stats: ecsStats, config: ecsConfig }),
+  "aws-eks": cycledScenario({ cycle: eksCycle, stats: eksStats, config: eksConfig }),
+  "aws-s3": cycledScenario({ cycle: s3Cycle, stats: s3Stats, config: s3Config }),
   "aws-ebs": providerScenario("aws-ebs"),
   "aws-rds-and-aurora": providerScenario("aws-rds-and-aurora"),
   "aws-dynamodb": providerScenario("aws-dynamodb"),

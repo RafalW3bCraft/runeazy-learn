@@ -20,10 +20,13 @@ describe('part labels in ordinary case', () => {
     expect(plain('SAGA ORCHESTRATOR')).toBe('Saga Orchestrator')
     expect(plain('ETCD CLUSTER')).toBe('etcd Cluster')
     expect(plain('SOUNDCLOUD STREAM')).toBe('SoundCloud Stream')
+    expect(plain('ECS SCHEDULER')).toBe('ECS Scheduler')
+    expect(plain('VPC CNI')).toBe('VPC CNI')
+    expect(plain('EKS CONTROL PLANE')).toBe('EKS Control Plane')
   })
 
   it('never leaves a known product name in the wrong case on any stage', () => {
-    const wrong = /\b(Postgresql|Mongodb|Mysql|Haproxy|Github|Wi-fi|Sql|Api|Dns|Cdn|Http)\b/
+    const wrong = /\b(Postgresql|Mongodb|Mysql|Haproxy|Github|Wi-fi|Sql|Api|Dns|Cdn|Http|Ecs|Eks|Vpc|Cni)\b/
     for (const lesson of lessons) {
       for (const node of [...lesson.scene.nodes, ...(lesson.real?.scene?.nodes ?? [])]) {
         expect(plain(node.label ?? ''), `${lesson.meta.id}: ${node.label}`).not.toMatch(wrong)
