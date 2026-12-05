@@ -121,6 +121,26 @@ import { ebsCycle, ebsStats, ebsConfig } from './scenarios/awsEbs'
 import { dynamoCycle, dynamoStats, dynamoConfig } from './scenarios/awsDynamo'
 import { cfnCycle, cfnStats, cfnConfig } from './scenarios/awsCloudformation'
 import { elbCycle, elbStats, elbConfig } from './scenarios/awsElb'
+import { gorgCycle, gorgStats, gorgConfig } from './scenarios/gcpOrg'
+import { gzoneCycle, gzoneStats, gzoneConfig } from './scenarios/gcpZones'
+import { giamCycle, giamStats, giamConfig } from './scenarios/gcpIam'
+import { gvpcCycle, gvpcStats, gvpcConfig } from './scenarios/gcpVpc'
+import { gceCycle, gceStats, gceConfig } from './scenarios/gcpCompute'
+import { gkeCycle, gkeStats, gkeConfig } from './scenarios/gcpGke'
+import { grunCycle, grunStats, grunConfig } from './scenarios/gcpCloudRun'
+import { gfnCycle, gfnStats, gfnConfig } from './scenarios/gcpFunctions'
+import { gcsCycle, gcsStats, gcsConfig } from './scenarios/gcpStorage'
+import { gpdCycle, gpdStats, gpdConfig } from './scenarios/gcpDisk'
+import { gsqlCycle, gsqlStats, gsqlConfig } from './scenarios/gcpSqlPool'
+import { gspanCycle, gspanStats, gspanConfig } from './scenarios/gcpSpanner'
+import { gfireCycle, gfireStats, gfireConfig } from './scenarios/gcpFirestore'
+import { gmemCycle, gmemStats, gmemConfig } from './scenarios/gcpMemorystore'
+import { glbCycle, glbStats, glbConfig } from './scenarios/gcpLoadBalancing'
+import { gdnsCycle, gdnsStats, gdnsConfig } from './scenarios/gcpDns'
+import { gcdnCycle, gcdnStats, gcdnConfig } from './scenarios/gcpCdn'
+import { gtopicCycle, gtopicStats, gtopicConfig } from './scenarios/gcpTopics'
+import { gbqCycle, gbqStats, gbqConfig } from './scenarios/gcpBigQuery'
+import { gmonCycle, gmonStats, gmonConfig } from './scenarios/gcpMonitoring'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -266,26 +286,26 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   "aws-eventbridge-and-kinesis": cycledScenario({ cycle: kinesisCycle, stats: kinesisStats, config: kinesisConfig }),
   "aws-cloudwatch": cycledScenario({ cycle: cwalarmCycle, stats: cwalarmStats, config: cwalarmConfig }),
   "aws-cloudformation": cycledScenario({ cycle: cfnCycle, stats: cfnStats, config: cfnConfig }),
-  "gcp-projects-folders-and-organisations": providerScenario("gcp-projects-folders-and-organisations"),
-  "gcp-regions-and-zones": providerScenario("gcp-regions-and-zones"),
-  "gcp-cloud-iam": providerScenario("gcp-cloud-iam"),
-  "gcp-vpc-networks": providerScenario("gcp-vpc-networks"),
-  "gcp-compute-engine": providerScenario("gcp-compute-engine"),
-  "gcp-gke": providerScenario("gcp-gke"),
-  "gcp-cloud-run": providerScenario("gcp-cloud-run"),
-  "gcp-cloud-run-functions": providerScenario("gcp-cloud-run-functions"),
-  "gcp-cloud-storage": providerScenario("gcp-cloud-storage"),
-  "gcp-persistent-disk": providerScenario("gcp-persistent-disk"),
-  "gcp-cloud-sql": providerScenario("gcp-cloud-sql"),
-  "gcp-spanner": providerScenario("gcp-spanner"),
-  "gcp-firestore-and-bigtable": providerScenario("gcp-firestore-and-bigtable"),
-  "gcp-memorystore": providerScenario("gcp-memorystore"),
-  "gcp-cloud-load-balancing": providerScenario("gcp-cloud-load-balancing"),
-  "gcp-cloud-dns": providerScenario("gcp-cloud-dns"),
-  "gcp-cloud-cdn": providerScenario("gcp-cloud-cdn"),
-  "gcp-pub-sub": providerScenario("gcp-pub-sub"),
-  "gcp-bigquery": providerScenario("gcp-bigquery"),
-  "gcp-cloud-monitoring-and-logging": providerScenario("gcp-cloud-monitoring-and-logging"),
+  "gcp-projects-folders-and-organisations": cycledScenario({ cycle: gorgCycle, stats: gorgStats, config: gorgConfig }),
+  "gcp-regions-and-zones": cycledScenario({ cycle: gzoneCycle, stats: gzoneStats, config: gzoneConfig }),
+  "gcp-cloud-iam": cycledScenario({ cycle: giamCycle, stats: giamStats, config: giamConfig }),
+  "gcp-vpc-networks": cycledScenario({ cycle: gvpcCycle, stats: gvpcStats, config: gvpcConfig }),
+  "gcp-compute-engine": cycledScenario({ cycle: gceCycle, stats: gceStats, config: gceConfig }),
+  "gcp-gke": cycledScenario({ cycle: gkeCycle, stats: gkeStats, config: gkeConfig }),
+  "gcp-cloud-run": cycledScenario({ cycle: grunCycle, stats: grunStats, config: grunConfig }),
+  "gcp-cloud-run-functions": cycledScenario({ cycle: gfnCycle, stats: gfnStats, config: gfnConfig }),
+  "gcp-cloud-storage": cycledScenario({ cycle: gcsCycle, stats: gcsStats, config: gcsConfig }),
+  "gcp-persistent-disk": cycledScenario({ cycle: gpdCycle, stats: gpdStats, config: gpdConfig }),
+  "gcp-cloud-sql": cycledScenario({ cycle: gsqlCycle, stats: gsqlStats, config: gsqlConfig }),
+  "gcp-spanner": cycledScenario({ cycle: gspanCycle, stats: gspanStats, config: gspanConfig }),
+  "gcp-firestore-and-bigtable": cycledScenario({ cycle: gfireCycle, stats: gfireStats, config: gfireConfig }),
+  "gcp-memorystore": cycledScenario({ cycle: gmemCycle, stats: gmemStats, config: gmemConfig }),
+  "gcp-cloud-load-balancing": cycledScenario({ cycle: glbCycle, stats: glbStats, config: glbConfig }),
+  "gcp-cloud-dns": cycledScenario({ cycle: gdnsCycle, stats: gdnsStats, config: gdnsConfig }),
+  "gcp-cloud-cdn": cycledScenario({ cycle: gcdnCycle, stats: gcdnStats, config: gcdnConfig }),
+  "gcp-pub-sub": cycledScenario({ cycle: gtopicCycle, stats: gtopicStats, config: gtopicConfig }),
+  "gcp-bigquery": cycledScenario({ cycle: gbqCycle, stats: gbqStats, config: gbqConfig }),
+  "gcp-cloud-monitoring-and-logging": cycledScenario({ cycle: gmonCycle, stats: gmonStats, config: gmonConfig }),
   "azure-subscriptions-and-resource-groups": providerScenario("azure-subscriptions-and-resource-groups"),
   "azure-regions-and-availability-zones": providerScenario("azure-regions-and-availability-zones"),
   "azure-microsoft-entra-id-and-azure-rbac": providerScenario("azure-microsoft-entra-id-and-azure-rbac"),

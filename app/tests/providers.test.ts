@@ -23,6 +23,26 @@ import { ebsOutcome } from '@runeazy/learn-engine/sim/scenarios/awsEbs'
 import { dynamoOutcome } from '@runeazy/learn-engine/sim/scenarios/awsDynamo'
 import { cfnOutcome } from '@runeazy/learn-engine/sim/scenarios/awsCloudformation'
 import { elbOutcome } from '@runeazy/learn-engine/sim/scenarios/awsElb'
+import { gorgOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpOrg'
+import { gzoneOutcome, gzoneEven } from '@runeazy/learn-engine/sim/scenarios/gcpZones'
+import { giamOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpIam'
+import { gvpcOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpVpc'
+import { gceOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpCompute'
+import { gkeAutopilotRequest, gkeOutcome, gkeReservedCpu } from '@runeazy/learn-engine/sim/scenarios/gcpGke'
+import { grunOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpCloudRun'
+import { gfnOutcome, gfnSchedule } from '@runeazy/learn-engine/sim/scenarios/gcpFunctions'
+import { gcsOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpStorage'
+import { gpdOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpDisk'
+import { gsqlOutcome, gsqlDefaultMaxConnections, gsqlPoolers } from '@runeazy/learn-engine/sim/scenarios/gcpSqlPool'
+import { gspanOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpSpanner'
+import { gfireOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpFirestore'
+import { gmemOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpMemorystore'
+import { glbOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpLoadBalancing'
+import { gdnsOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpDns'
+import { gcdnOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpCdn'
+import { gtopicOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpTopics'
+import { gbqOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpBigQuery'
+import { gmonOutcome } from '@runeazy/learn-engine/sim/scenarios/gcpMonitoring'
 import { controlDefaults } from '@runeazy/learn-engine/sceneData'
 import { getScenario } from '@runeazy/learn-engine/sim/registry'
 import { presentScene } from '@runeazy/learn-engine/sceneData'
@@ -84,7 +104,6 @@ describe('cloud provider topics', () => {
   })
 
   it.each([
-    'gcp-regions-and-zones',
     'azure-regions-and-availability-zones',
   ])('%s draws distinct zone replicas and routes only to survivors', (topic) => {
     const scene = getLesson(topic)!.scene
@@ -321,6 +340,219 @@ describe('cloud provider topics', () => {
     expect(elbOutcome({ cross: false, zoneA: 3, fail: '30' })).toMatchObject({ healthyA: 2, perA: 200, over: 200 })
     expect(elbOutcome({ cross: false, zoneA: 1, fail: '30' })).toMatchObject({ zoneOut: true, nodeA: 0, nodeB: 100, perB: 89, over: 0 })
     expect(elbOutcome({ cross: false, zoneA: 5, fail: 'none' })).toMatchObject({ perA: 80, perB: 80, over: 0 })
+  })
+
+  it('inherits, merges with DENY winning, replaces and resets a list policy down the hierarchy (Organization Policy docs)', () => {
+    expect(gorgOutcome({ org: 'allow-eu', folder: 'none', moved: false })).toMatchObject({ folderAllows: 'Europe', shop: 1, analytics: 1, denied: 4, usVm: false })
+    expect(gorgOutcome({ org: 'allow-eu', folder: 'merge', moved: false })).toMatchObject({ folderAllows: 'Europe, US', shop: 2, analytics: 1, denied: 3, usVm: true })
+    expect(gorgOutcome({ org: 'deny-us', folder: 'merge', moved: false })).toMatchObject({ folderAllows: 'Nothing', shop: 0, analytics: 2, denied: 4 })
+    expect(gorgOutcome({ org: 'deny-us', folder: 'replace', moved: true })).toMatchObject({ folderAllows: 'US', shop: 1, analytics: 1, denied: 4 })
+    expect(gorgOutcome({ org: 'deny-us', folder: 'merge', moved: true }).denied).toBe(6)
+    expect(gorgOutcome({ org: 'allow-eu', folder: 'reset', moved: false })).toMatchObject({ folderAllows: 'All locations', shop: 3, asia: 1 })
+    expect(gorgOutcome({ org: 'none', folder: 'merge', moved: false })).toMatchObject({ folderAllows: 'US', analytics: 3 })
+  })
+
+  it('loses what is scoped inside the failed zone or region (Compute Engine resource scopes, regional MIG and regional disk docs)', () => {
+    expect(gzoneEven(6, 3)).toEqual([2, 2, 2])
+    expect(gzoneEven(7, 3)).toEqual([3, 2, 2])
+    expect(gzoneOutcome({ vms: 'regional', data: 'zonal', outage: 'zone' })).toMatchObject({ running: 4, total: 6, reachable: 0, state: 'no data', answered: 0 })
+    expect(gzoneOutcome({ vms: 'regional', data: 'regional', outage: 'zone' })).toMatchObject({ running: 4, reachable: 1, copies: 2, failover: true, answered: 100 })
+    expect(gzoneOutcome({ vms: 'zonal', data: 'regional', outage: 'zone' })).toMatchObject({ running: 0, reachable: 1, state: 'down', answered: 0 })
+    expect(gzoneOutcome({ vms: 'regional', data: 'regional', outage: 'region' })).toMatchObject({ running: 0, reachable: 0, state: 'down' })
+    expect(gzoneOutcome({ vms: 'multi', data: 'regional', outage: 'region' })).toMatchObject({ running: 6, total: 12, reachable: 0, state: 'no data' })
+    expect(gzoneOutcome({ vms: 'multi', data: 'multi', outage: 'region' })).toMatchObject({ running: 6, reachable: 1, unit: 'regions', answered: 100, lagging: true })
+    expect(gzoneOutcome({ vms: 'multi', data: 'regional', outage: 'zone' }).running).toBe(10)
+    expect(gzoneOutcome({ vms: 'regional', data: 'zonal', outage: 'none' })).toMatchObject({ running: 6, reachable: 1, state: 'serving' })
+  })
+
+  it('decides Cloud IAM requests in the documented stages: deny policies, then the union of allow policies (IAM policy types docs)', () => {
+    expect(giamOutcome({ role: 'viewer', level: 'bucket', guard: 'none' })).toMatchObject({ allowed: 1, denied: 0, notGranted: 4, listed: 8, salaries: false })
+    expect(giamOutcome({ role: 'viewer', level: 'project', guard: 'none' }).allowed).toBe(2)
+    expect(giamOutcome({ role: 'viewer', level: 'folder', guard: 'none' })).toMatchObject({ allowed: 3, salaries: true })
+    expect(giamOutcome({ role: 'viewer', level: 'folder', guard: 'deny' })).toMatchObject({ allowed: 2, denied: 1, salaries: false })
+    expect(giamOutcome({ role: 'admin', level: 'folder', guard: 'deny' })).toMatchObject({ allowed: 4, denied: 1, notGranted: 0, listed: 113, deletes: true, policy: true })
+    expect(giamOutcome({ role: 'admin', level: 'folder', guard: 'none' }).allowed).toBe(5)
+    expect(giamOutcome({ role: 'admin', level: 'bucket', guard: 'none' })).toMatchObject({ allowed: 2, policy: false })
+    expect(giamOutcome({ role: 'user', level: 'folder', guard: 'deny' })).toMatchObject({ allowed: 3, denied: 1, notGranted: 1, listed: 28 })
+    expect(giamOutcome({ role: 'admin', level: 'folder', guard: 'condition' }).decisions.map((x) => x.d)).toEqual(['allow', 'condition-false', 'condition-false', 'condition-false', 'condition-false'])
+  })
+
+  it('applies the lowest priority number, lets a deny win a tie and denies unmatched ingress (Google Cloud VPC firewall docs)', () => {
+    expect(gvpcOutcome({ tag: 'web', dbRule: true, denyPriority: 1500 })).toMatchObject({ allowed: 3, wanted: 2, sshOpen: true, webRules: 3 })
+    expect(gvpcOutcome({ tag: 'web', dbRule: true, denyPriority: 1000 }).flows.map((f) => f.rule)).toEqual(['allow-https', 'allow-db-from-web', 'deny-ssh'])
+    expect(gvpcOutcome({ tag: 'web', dbRule: true, denyPriority: 900 })).toMatchObject({ allowed: 2, sshOpen: false })
+    expect(gvpcOutcome({ tag: 'web', dbRule: false, denyPriority: 1000 }).flows[1]).toMatchObject({ ok: false, rule: 'implied deny ingress', priority: null })
+    expect(gvpcOutcome({ tag: 'frontend', dbRule: true, denyPriority: 1000 })).toMatchObject({ allowed: 0, wanted: 0, webRules: 2 })
+    expect(gvpcOutcome({ tag: 'frontend', dbRule: true, denyPriority: 1100 }).flows.map((f) => f.ok)).toEqual([false, false, true])
+  })
+
+  it('live migrates standard VMs and gives a preempted Spot VM 30 or 150 seconds to save (Compute Engine docs)', () => {
+    expect(gceOutcome({ vm: 'migrate', share: 40, notice: false })).toMatchObject({ migrated: 4, stopped: 0, lost: 0, working: 10, cost: 100, onHostMaintenance: 'MIGRATE' })
+    expect(gceOutcome({ vm: 'terminate', share: 40, notice: false })).toMatchObject({ stopped: 4, window: 60, saved: 4, lost: 0, working: 6, automaticRestart: true })
+    expect(gceOutcome({ vm: 'spot', share: 40, notice: false })).toMatchObject({ window: 30, saved: 0, lost: 48, working: 6, jobs: 18, cost: 40, automaticRestart: false })
+    expect(gceOutcome({ vm: 'spot', share: 40, notice: true })).toMatchObject({ notice: 120, window: 150, saved: 4, lost: 0, working: 6 })
+    expect(gceOutcome({ vm: 'spot', share: 70, notice: false }).lost).toBe(84)
+    expect(gceOutcome({ vm: 'spot', share: 100, notice: true })).toMatchObject({ working: 0, jobs: 0, recovery: 'when capacity returns' })
+    expect(gceOutcome({ vm: 'terminate', share: 40, notice: true }).window).toBe(60)
+  })
+
+  it('bills Standard nodes whole and Autopilot Pods by their raised requests (GKE pricing, Autopilot resource requests)', () => {
+    expect(gkeReservedCpu(4)).toBe(80)
+    expect(gkeAutopilotRequest(4000, 1024)).toEqual({ cpu: 4000, mem: 4096 })
+    expect(gkeAutopilotRequest(20, 32)).toEqual({ cpu: 50, mem: 52 })
+    expect(gkeAutopilotRequest(0, 0)).toEqual({ cpu: 500, mem: 2048 })
+    expect(gkeOutcome({ autopilot: false, pod: 'small', replicas: 20 })).toMatchObject({ billedCpu: 12, requestedCpu: 5, unrequested: 58, cost: 0.402, other: 0.272, pending: 0, perNode: 15, holds: 45 })
+    expect(gkeOutcome({ autopilot: true, pod: 'small', replicas: 20 })).toMatchObject({ billedCpu: 5, unrequested: 0, cost: 0.272, other: 0.402 })
+    expect(gkeOutcome({ autopilot: true, pod: 'tiny', replicas: 20 })).toMatchObject({ billedPerPod: '50m, 52 MiB', billedCpu: 1, requestedCpu: 0.4, unrequested: 60, cost: 0.049 })
+    expect(gkeOutcome({ autopilot: true, pod: 'tiny', replicas: 60 }).billedCpu).toBe(3)
+    expect(gkeOutcome({ autopilot: true, pod: 'none', replicas: 20 })).toMatchObject({ billedPerPod: '500m, 2 GiB', billedCpu: 10, cost: 0.642 })
+    expect(gkeOutcome({ autopilot: false, pod: 'small', replicas: 50 })).toMatchObject({ running: 45, pending: 5, cost: 0.402, other: 0.679 })
+    expect(gkeOutcome({ autopilot: true, pod: 'small', replicas: 50 })).toMatchObject({ pending: 0, cost: 0.679, otherPending: 5 })
+    expect(gkeOutcome({ autopilot: false, pod: 'none', replicas: 60 })).toMatchObject({ perNode: 110, pending: 0, requestedCpu: 0 })
+  })
+
+  it('sizes Cloud Run by concurrent requests per instance and refuses what the maximum cannot hold (Cloud Run autoscaling docs)', () => {
+    expect(grunOutcome({ concurrency: 80, max: 100, rate: 600 })).toMatchObject({ inFlight: 300, wanted: 7, running: 7, slots: 560, use: 54, refused: 0, idle: 0 })
+    expect(grunOutcome({ concurrency: 1, max: 100, rate: 600 })).toMatchObject({ wanted: 500, running: 100, served: 200, refused: 400 })
+    expect(grunOutcome({ concurrency: 10, max: 100, rate: 600 })).toMatchObject({ wanted: 50, running: 50, use: 60, refused: 0 })
+    expect(grunOutcome({ concurrency: 80, max: 3, rate: 600 })).toMatchObject({ wanted: 7, running: 3, use: 100, refused: 120 })
+    expect(grunOutcome({ concurrency: 80, max: 3, rate: 800 }).refused).toBe(320)
+    expect(grunOutcome({ concurrency: 80, max: 10, rate: 0 })).toMatchObject({ wanted: 0, running: 2, idle: 2, refused: 0 })
+    expect(grunOutcome({ concurrency: 80, max: 100, rate: 50 })).toMatchObject({ wanted: 1, running: 2, idle: 1 })
+  })
+
+  it('drops, retries or dead-letters failed events as the Eventarc trigger is set (Cloud Run functions retry docs)', () => {
+    expect(gfnSchedule(8)).toEqual([0, 10, 30, 70, 150, 310, 630, 1230])
+    expect(gfnOutcome({ retry: 'off', fault: 'outage', idem: false })).toMatchObject({ tries: 1, lost: 400, completed: 0, duplicates: 0 })
+    expect(gfnOutcome({ retry: 'on', fault: 'outage', idem: false })).toMatchObject({ tries: 4, lastAt: 70, deliveries: 1600, lost: 0, duplicates: 1200 })
+    expect(gfnOutcome({ retry: 'on', fault: 'outage', idem: true }).duplicates).toBe(0)
+    expect(gfnOutcome({ retry: 'on', fault: 'bug', idem: true })).toMatchObject({ tries: 149, failed: 2980, lost: 20, deadLettered: 0, state: 'discarded after 24 h' })
+    expect(gfnOutcome({ retry: 'dlq', fault: 'bug', idem: false })).toMatchObject({ tries: 5, lastAt: 150, deadLettered: 20, lost: 0, duplicates: 80 })
+    expect(gfnOutcome({ retry: 'off', fault: 'bug', idem: true }).lost).toBe(20)
+  })
+
+  it('bills cold classes for their minimum storage duration and for reads (Cloud Storage pricing, lifecycle docs)', () => {
+    expect(gcsOutcome({ cls: 'coldline', keep: 30, reads: 'never' })).toMatchObject({ storage: 4, early: 8, billedDays: 90, bill: 12, cheapest: 'Nearline' })
+    expect(gcsOutcome({ cls: 'nearline', keep: 30, reads: 'never' })).toMatchObject({ early: 0, bill: 10 })
+    expect(gcsOutcome({ cls: 'nearline', keep: 30, reads: 'month' })).toMatchObject({ retrieval: 10, bill: 20, cheapest: 'Standard' })
+    expect(gcsOutcome({ cls: 'archive', keep: 90, reads: 'never' })).toMatchObject({ early: 11, billedDays: 365 })
+    expect(gcsOutcome({ cls: 'coldline', keep: 60, reads: 'never' })).toMatchObject({ early: 4, bill: 12, cheapest: 'Coldline' })
+    expect(gcsOutcome({ cls: 'age', keep: 365, reads: 'new' })).toMatchObject({ early: 0, retrieval: 0, bill: 76.67, cheapest: 'By age' })
+    expect(gcsOutcome({ cls: 'archive', keep: 365, reads: 'new' })).toMatchObject({ retrieval: 200, bill: 214.6 })
+    expect(gcsOutcome({ cls: 'archive', keep: 365, reads: 'month' })).toMatchObject({ retrieval: 608.33, bill: 622.93, cheapest: 'Standard' })
+    expect(gcsOutcome({ cls: 'archive', keep: 365, reads: 'quarter' }).cheapest).toBe('Coldline')
+  })
+
+  it('gives a disk the lower of its own limit and the VM limit (Persistent Disk performance docs)', () => {
+    expect(gpdOutcome({ type: 'pd-balanced', size: 500, machine: 'n2-standard-4' })).toMatchObject({ diskIops: 6000, vmIops: 15000, iops: 6000, heldBy: 'disk size', short: 14000, diskThroughput: 280, throughput: 240, throughputHeldBy: 'VM limit' })
+    expect(gpdOutcome({ type: 'pd-ssd', size: 500, machine: 'n2-standard-4' })).toMatchObject({ diskIops: 21000, iops: 15000, heldBy: 'VM limit', outOfReach: 6000, short: 5000 })
+    expect(gpdOutcome({ type: 'pd-ssd', size: 500, machine: 'n2-standard-16' })).toMatchObject({ vmIops: 25000, iops: 21000, heldBy: 'disk size', short: 0, throughput: 480 })
+    expect(gpdOutcome({ type: 'pd-ssd', size: 2000, machine: 'n2-standard-16' })).toMatchObject({ diskIops: 66000, iops: 25000, outOfReach: 41000, diskThroughput: 1200 })
+    expect(gpdOutcome({ type: 'pd-balanced', size: 3000, machine: 'n2-standard-8' })).toMatchObject({ diskIops: 21000, iops: 15000, throughput: 800 })
+    expect(gpdOutcome({ type: 'pd-balanced', size: 1000, machine: 'n2-standard-8' }).iops).toBe(9000)
+    expect(gpdOutcome({ type: 'pd-standard', size: 1000, machine: 'n2-standard-64' })).toMatchObject({ diskIops: 750, vmIops: 7500, iops: 750, diskThroughput: 120 })
+    expect(gpdOutcome({ type: 'pd-ssd', size: 4000, machine: 'n2-standard-64' })).toMatchObject({ diskIops: 100000, iops: 100000, heldBy: 'type maximum' })
+  })
+
+  it('sets the connection limit from memory and shares server connections per pooler (database flags and Managed Connection Pooling docs)', () => {
+    expect([0.6, 1.7, 3.75, 6, 7.5, 16, 32, 64, 128].map(gsqlDefaultMaxConnections)).toEqual([25, 50, 100, 200, 400, 500, 600, 800, 1000])
+    expect([2, 4, 8, 16, 64].map(gsqlPoolers)).toEqual([1, 1, 2, 4, 16])
+    expect(gsqlOutcome({ machine: 'N-2', instances: 70, pooled: false })).toMatchObject({ limit: 500, clients: 700, server: 500, refused: 200, idle: 430, state: 'errors' })
+    expect(gsqlOutcome({ machine: 'N-8', instances: 70, pooled: false })).toMatchObject({ limit: 800, refused: 0, idle: 630, state: 'normal replies' })
+    expect(gsqlOutcome({ machine: 'N-2', instances: 70, pooled: true })).toMatchObject({ poolers: 1, server: 50, refused: 0, waiting: 20, state: 'slow replies' })
+    expect(gsqlOutcome({ machine: 'N-8', instances: 70, pooled: true })).toMatchObject({ poolers: 2, server: 70, waiting: 0 })
+    expect(gsqlOutcome({ machine: 'N-4', instances: 100, pooled: false }).refused).toBe(400)
+    expect(gsqlOutcome({ machine: 'N-8', instances: 100, pooled: true })).toMatchObject({ server: 100, waiting: 0 })
+  })
+
+  it('sends an increasing key to one split and spreads UUID keys over every node (Spanner schema design docs)', () => {
+    expect(gspanOutcome({ key: 'ts', rate: 10000, pu: 4000 })).toMatchObject({ nodes: 4, busy: 1, capacity: 3500, delayed: 6500, share: 100, idle: 3, cpu: 25, reason: 'MOVING_HOT_SPOT' })
+    expect(gspanOutcome({ key: 'ts', rate: 10000, pu: 8000 })).toMatchObject({ delayed: 6500, idle: 7, cpu: 13, moreNodesHelp: false })
+    expect(gspanOutcome({ key: 'uuid', rate: 10000, pu: 8000 })).toMatchObject({ busy: 8, perBusy: 1250, share: 12.5, delayed: 0, cpu: 36, reason: 'none' })
+    expect(gspanOutcome({ key: 'shard', rate: 10000, pu: 8000 })).toMatchObject({ busy: 4, idle: 4, perBusy: 2500, delayed: 0 })
+    expect(gspanOutcome({ key: 'shard', rate: 18000, pu: 8000 })).toMatchObject({ capacity: 14000, delayed: 4000, limit: '4 shards' })
+    expect(gspanOutcome({ key: 'uuid', rate: 18000, pu: 4000 })).toMatchObject({ delayed: 4000, limit: 'compute capacity', moreNodesHelp: true })
+    expect(gspanOutcome({ key: 'ts', rate: 2000, pu: 4000 }).delayed).toBe(0)
+  })
+
+  it('doubles accepted writes every 5 minutes and holds sequential patterns at 500 a second (Firestore best practices)', () => {
+    expect(gfireOutcome({ ramp: 'once', key: 'spread', target: 4000 })).toMatchObject({ failStart: 3500, failLater: 0, minutes: 15, failedWrites: 2550000, entries: 10, bigtableNodes: 1 })
+    expect(gfireOutcome({ ramp: 'double', key: 'spread', target: 4000 })).toMatchObject({ sentStart: 500, failStart: 0, minutes: 15, failedWrites: 0 })
+    expect(gfireOutcome({ ramp: 'half', key: 'spread', target: 4000 })).toMatchObject({ failStart: 0, minutes: 30 })
+    expect(gfireOutcome({ ramp: 'double', key: 'time', target: 4000 })).toMatchObject({ failStart: 0, failLater: 3500, minutes: null, entries: 12 })
+    expect(gfireOutcome({ ramp: 'once', key: 'seq', target: 4000 })).toMatchObject({ failStart: 3500, failLater: 3500, minutes: null, bigtableHot: true })
+    expect(gfireOutcome({ ramp: 'double', key: 'spread', target: 16000 })).toMatchObject({ minutes: 25, bigtableNodes: 2 })
+    expect(gfireOutcome({ ramp: 'once', key: 'spread', target: 9000 }).failStart).toBe(8500)
+  })
+
+  it('keeps the keys on the Standard Tier and restores a Basic Tier instance from its last RDB snapshot (Memorystore for Redis docs)', () => {
+    expect(gmemOutcome({ tier: 'basic', event: 'failure', rdb: 0 })).toMatchObject({ unavailable: 300, source: 'nothing', keysLost: 20000, hitAfter: 0, dbAfter: 4000, overAfter: 3000 })
+    expect(gmemOutcome({ tier: 'basic', event: 'window', rdb: 0 })).toMatchObject({ reads: 800, keysLost: 20000, dbAfter: 800, overAfter: 0 })
+    expect(gmemOutcome({ tier: 'basic', event: 'failure', rdb: 1 })).toMatchObject({ source: 'snapshot', keysLost: 500, hitAfter: 88, dbAfter: 490, overAfter: 0 })
+    expect(gmemOutcome({ tier: 'basic', event: 'failure', rdb: 12 })).toMatchObject({ keysLost: 6000, dbAfter: 1480, overAfter: 480 })
+    expect(gmemOutcome({ tier: 'standard', event: 'failure', rdb: 0 })).toMatchObject({ unavailable: 30, source: 'replica', keysLost: 0, nodes: 2, dbAfter: 400 })
+    expect(gmemOutcome({ tier: 'standard', event: 'maintenance', rdb: 0 }).unavailable).toBe(15)
+  })
+
+  it('fills the closest region to its target, overflows to the next and overfills proportionally (Cloud Load Balancing docs)', () => {
+    expect(glbOutcome({ users: 'even', instances: 5, scaler: 1 })).toMatchObject({ localPct: 100, moved: 0, above: 0, load: { us: 400, eu: 400, asia: 400 } })
+    expect(glbOutcome({ users: 'europe', instances: 5, scaler: 1 })).toMatchObject({ localPct: 75, moved: 300, above: 0, load: { us: 500, eu: 500, asia: 200 } })
+    expect(glbOutcome({ users: 'europe', instances: 5, scaler: 0 })).toMatchObject({ total: 1000, moved: 800, above: 200, overfill: 120, load: { us: 600, eu: 0, asia: 600 } })
+    expect(glbOutcome({ users: 'europe', instances: 6, scaler: 0 })).toMatchObject({ above: 0, pct: { us: 100, eu: 0, asia: 100 } })
+    expect(glbOutcome({ users: 'europe', instances: 6, scaler: 0.5 })).toMatchObject({ moved: 500, moves: [{ from: 'eu', to: 'us', rate: 400 }, { from: 'eu', to: 'asia', rate: 100 }] })
+    expect(glbOutcome({ users: 'even', instances: 4, scaler: 0 }).overfill).toBe(150)
+    expect(glbOutcome({ users: 'europe', instances: 8, scaler: 1 }).localPct).toBe(100)
+  })
+
+  it('answers from the longest matching private zone before public DNS (Cloud DNS name resolution order)', () => {
+    expect(gdnsOutcome({ zone: 'wide', fwd: false, from: 'vpca' })).toMatchObject({ resolved: 1, nxdomain: 2, fromPrivate: 3, fromPublic: 0 })
+    expect(gdnsOutcome({ zone: 'wide', fwd: false, from: 'vpca' }).answers[1]).toMatchObject({ name: 'www.example.com', by: 'private', answer: null })
+    expect(gdnsOutcome({ zone: 'wide', fwd: true, from: 'vpca' }).answers[2]).toMatchObject({ by: 'forwarding', zone: 'corp.example.com', answer: '192.168.10.5' })
+    expect(gdnsOutcome({ zone: 'narrow', fwd: true, from: 'vpca' })).toMatchObject({ resolved: 3, nxdomain: 0, fromPrivate: 1, forwarded: 1, fromPublic: 1 })
+    expect(gdnsOutcome({ zone: 'narrow', fwd: false, from: 'vpca' }).resolved).toBe(2)
+    expect(gdnsOutcome({ zone: 'none', fwd: true, from: 'vpca' }).answers[0]).toMatchObject({ by: 'public', answer: '203.0.113.20' })
+    for (const from of ['vpcb', 'internet'] as const) expect(gdnsOutcome({ zone: 'narrow', fwd: true, from })).toMatchObject({ resolved: 2, zones: 0, fromPublic: 3 })
+  })
+
+  it('stores by cache mode and revalidates once per TTL (Cloud CDN caching docs)', () => {
+    expect(gcdnOutcome({ mode: 'CACHE_ALL_STATIC', ttl: 3600, headers: false })).toMatchObject({ imageTtl: 3600, apiTtl: 60, pageTtl: null, hitRatio: 95, revalidations: 6, origin: 106, leaked: 0 })
+    expect(gcdnOutcome({ mode: 'CACHE_ALL_STATIC', ttl: 600, headers: false })).toMatchObject({ revalidations: 31, origin: 131 })
+    expect(gcdnOutcome({ mode: 'CACHE_ALL_STATIC', ttl: 60, headers: true })).toMatchObject({ imageTtl: 3600, origin: 106 })
+    expect(gcdnOutcome({ mode: 'USE_ORIGIN_HEADERS', ttl: 3600, headers: false })).toMatchObject({ imageTtl: null, served: 400, hitRatio: 20, origin: 1601 })
+    expect(gcdnOutcome({ mode: 'USE_ORIGIN_HEADERS', ttl: 60, headers: true })).toMatchObject({ imageTtl: 3600, hitRatio: 95, origin: 106 })
+    expect(gcdnOutcome({ mode: 'FORCE_CACHE_ALL', ttl: 3600, headers: true })).toMatchObject({ apiTtl: 3600, pageTtl: 3600, hitRatio: 100, origin: 5, leaked: 100 })
+    expect(gcdnOutcome({ mode: 'FORCE_CACHE_ALL', ttl: 60, headers: false })).toMatchObject({ imageTtl: 60, origin: 301, leaked: 100 })
+  })
+
+  it('copies every message to each subscription, shares one subscription among its subscribers, and holds an ordered key behind a stuck message (Pub/Sub docs)', () => {
+    expect(gtopicOutcome({ subs: 1, workers: 1, mode: 'off' })).toMatchObject({ copies: 900, perSubscriber: 900, growth: 600, held: 0, oldest: 'growing' })
+    expect(gtopicOutcome({ subs: 2, workers: 1, mode: 'off' })).toMatchObject({ copies: 1800, growth: 600 })
+    expect(gtopicOutcome({ subs: 2, workers: 3, mode: 'off' })).toMatchObject({ copies: 1800, perSubscriber: 300, growth: 0, oldest: 'steady' })
+    expect(gtopicOutcome({ subs: 3, workers: 2, mode: 'offstuck' })).toMatchObject({ growth: 300, held: 0, ordered: false })
+    expect(gtopicOutcome({ subs: 1, workers: 3, mode: 'offstuck' })).toMatchObject({ growth: 0, held: 0, oldest: 'growing' })
+    expect(gtopicOutcome({ subs: 1, workers: 3, mode: 'on' })).toMatchObject({ ordered: true, growth: 0, held: 0, oldest: 'steady' })
+    expect(gtopicOutcome({ subs: 2, workers: 3, mode: 'onstuck' })).toMatchObject({ perKey: 15, held: 15, flowing: 885, perSubscriber: 295, growth: 15, oldest: 'growing' })
+    expect(gtopicOutcome({ subs: 1, workers: 1, mode: 'onstuck' })).toMatchObject({ held: 15, processed: 300, growth: 600 })
+  })
+
+  it('bills the selected columns in the scanned partitions, whatever the LIMIT (BigQuery cost docs)', () => {
+    expect(gbqOutcome({ cols: 'all', filter: 'none', limit: true })).toMatchObject({ columns: 8, partitions: 90, gib: 2880, tib: 2.8125, cost: 17.58, freeRuns: 0 })
+    expect(gbqOutcome({ cols: 'all', filter: 'none', limit: false }).gib).toBe(2880)
+    expect(gbqOutcome({ cols: 'three', filter: 'none', limit: true })).toMatchObject({ columns: 3, gibPerDay: 4, gib: 360, cost: 2.2 })
+    expect(gbqOutcome({ cols: 'three', filter: 'arith', limit: true })).toMatchObject({ partitions: 90, pruned: 0, gib: 360, wasted: true })
+    expect(gbqOutcome({ cols: 'three', filter: 'week', limit: true })).toMatchObject({ partitions: 7, pruned: 83, gib: 28, bytes: 30064771072, cost: 0.17, freeRuns: 36 })
+    expect(gbqOutcome({ cols: 'nopayload', filter: 'week', limit: true }).gib).toBe(140)
+    expect(gbqOutcome({ cols: 'all', filter: 'day', limit: false })).toMatchObject({ gib: 32, cost: 0.2, rows: 'all matching' })
+  })
+
+  it('lets each sink decide alone and hides excluded errors from log-based alerts (Cloud Logging docs)', () => {
+    expect(gmonOutcome({ exclude: 'none', retention: 30, archive: false })).toMatchObject({ stored: 20, excluded: 0, charge: 275, errorDays: 30, logAlert: true })
+    expect(gmonOutcome({ exclude: 'debug', retention: 30, archive: false })).toMatchObject({ stored: 5, excluded: 15, charge: 50, logAlert: true })
+    expect(gmonOutcome({ exclude: 'app', retention: 30, archive: false })).toMatchObject({ stored: 0, charge: 0, errorDays: 0, metricAlert: true, logAlert: false })
+    expect(gmonOutcome({ exclude: 'debug', retention: 90, archive: true })).toMatchObject({ archived: 20, errorDays: 90, retentionCharge: 3, charge: 53 })
+    expect(gmonOutcome({ exclude: 'debug', retention: 130, archive: true }).charge).toBe(55)
+    expect(gmonOutcome({ exclude: 'none', retention: 10, archive: false })).toMatchObject({ charge: 275, errorDays: 10 })
+    expect(gmonOutcome({ exclude: 'app', retention: 90, archive: true })).toMatchObject({ archived: 20, logAlert: false })
   })
 
   it('routes by longest prefix and needs reply rules in a stateless ACL (Amazon VPC docs)', () => {

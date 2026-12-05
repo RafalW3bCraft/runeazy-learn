@@ -40,7 +40,8 @@ describe('Guided activity context and outcomes', () => {
   })
 
   it('uses a documented control and reading in provider worked examples', () => {
-    const lesson = getLesson('gcp-cloud-run')!
+    // A provider lesson that still uses the two-number template; rebuilt lessons take their brief from their own examples.
+    const lesson = getLesson('azure-container-apps')!
     const example = lessonBrief(lesson, 'watch')
     expect(example.context).toContain('Concurrent request slots')
     expect(example.context).toContain('requests per second')
