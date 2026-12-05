@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { getLesson } from '@runeazy/learn-content/lessons'
 import { SUBJECTS, subjectCounts } from '../src/lib/explore'
-import { PROVIDER_MODELS, PROVIDER_REBUILT, providerReading, type ProviderTopic } from '@runeazy/learn-engine/sim/scenarios/providers'
 import { zonesOutcome } from '@runeazy/learn-engine/sim/scenarios/awsZones'
 import { iamOutcome } from '@runeazy/learn-engine/sim/scenarios/awsIam'
 import { vpcOutcome } from '@runeazy/learn-engine/sim/scenarios/awsVpc'
@@ -83,49 +82,17 @@ describe('cloud provider topics', () => {
         expect(getLesson(topic)?.real?.sources[0].url).toMatch(/^https:\/\//)
       }
     }
-    expect(Object.keys(PROVIDER_MODELS)).toHaveLength(63)
   })
-  const TEMPLATED = (Object.keys(PROVIDER_MODELS) as ProviderTopic[]).filter((topic) => !PROVIDER_REBUILT.has(topic))
-  it('uses each live preset in its worked text and displayed result', () => {
-    for (const topic of TEMPLATED) {
-      const lesson = getLesson(topic)!
-      const values = lesson.tries!.map((moves) => {
-        const first = moves![0]
-        return providerReading(topic, 'set' in first ? first.set : {}).value.toFixed(2)
-      })
-      for (const view of lesson.inside!) {
-        expect(view.steps.map((s) => Array.isArray(s.set?.state) && s.set.state.find((cell) => cell.id === 'value')?.text), topic)
-          .toEqual([values[0], values[1], values[0], values[2], values[2]])
-        expect(view.steps[2].text, topic).toContain(`gives ${values[0]} for`)
-      }
-      lesson.walkthroughs.forEach((walk, i) => expect(walk.steps[2].text, topic).toContain(`gives ${values[i]} for`))
-      expect(lesson.experiments![1].why, topic).toContain(`gives ${values[1]} for`)
-    }
+  const PROVIDER_TOPICS = SUBJECTS.filter((s) => ['aws', 'gcp', 'azure'].includes(s.id))
+    .flatMap((s) => s.levels.flatMap((l) => l.items))
+    .filter((item): item is string => typeof item === 'string' && /^(aws|gcp|azure)-/.test(item))
+  it('has all 63 provider topics, each with its own registered model', () => {
+    expect(PROVIDER_TOPICS).toHaveLength(63)
+    for (const topic of PROVIDER_TOPICS) expect(getScenario(topic), topic).toBeTruthy()
   })
 
-  it('matches every experiment target to the registered live simulation', () => {
-    for (const topic of TEMPLATED) {
-      const lesson = getLesson(topic)!
-      const scenario = getScenario(topic)
-      expect(scenario).toBeTruthy()
-      expect(lesson.quiz.length).toBeGreaterThanOrEqual(3)
-      for (const [i, experiment] of lesson.experiments!.entries()) {
-        const first = lesson.tries![i]![0]
-        const setup = 'set' in first ? first.set : {}
-        const reading = providerReading(topic, setup)
-        expect(Number.isFinite(reading.value), topic).toBe(true)
-        for (const target of experiment.expect ?? []) {
-          expect(target.stat, topic).toBe(reading.label)
-          if (target.goes === 'zero') expect(reading.value, topic).toBe(0)
-          if (target.goes === 'above') expect(reading.value, topic).toBeGreaterThan(target.value!)
-          if (target.goes === 'below') expect(reading.value, topic).toBeLessThan(target.value!)
-        }
-      }
-    }
-  })
-
-  it('runs every rebuilt AWS lesson\'s experiments through its own model', () => {
-    for (const topic of PROVIDER_REBUILT) {
+  it('runs every provider lesson\'s experiments through its own model', () => {
+    for (const topic of PROVIDER_TOPICS) {
       const lesson = getLesson(topic)!
       for (const [i, experiment] of lesson.experiments!.entries()) {
         const first = lesson.tries![i]![0]

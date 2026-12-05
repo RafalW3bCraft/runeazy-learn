@@ -2,22 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Plugin } from 'vite'
-import { PROVIDER_MODELS, PROVIDER_REBUILT, providerReading, type ProviderTopic } from '../../learn-engine/src/sim/scenarios/providerModels.ts'
-import type { ApplicationCheck, OperatingCase, Params } from '../../learn-engine/src/types'
-
-// Resolve authored cloud examples while building lesson assets, using the same presets and math as Try it.
-function providerValues(id: string, tries: { set: Params }[][] | undefined): Record<string, string> {
-  if (!Object.hasOwn(PROVIDER_MODELS, id) || PROVIDER_REBUILT.has(id as ProviderTopic)) return {}
-  const values: Record<string, string> = {}
-  for (const [index, name] of ['baseline', 'doubleX', 'doubleY'].entries()) {
-    const params = tries?.[index]?.[0]?.set
-    if (!params || typeof params.x !== 'number' || typeof params.y !== 'number') throw new Error(`Missing cloud preset ${name} in ${id}`)
-    values[name + '.x'] = String(params.x)
-    values[name + '.y'] = String(params.y)
-    values[name + '.result'] = providerReading(id as ProviderTopic, params).value.toFixed(2)
-  }
-  return values
-}
+import type { ApplicationCheck, OperatingCase } from '../../learn-engine/src/types'
 
 /** This package's lessons and content, wherever the app or tool that builds them has its root. */
 const LESSONS = fileURLToPath(new URL('../src/lessons', import.meta.url))
@@ -40,20 +25,10 @@ export function readLessonData() {
     const meta = json('meta')
     if (!meta) return []
     const tries = json('tries')
-    const values = providerValues(meta.id, tries)
-    function exampleJson(file: string) {
-      const raw = read(file + '.json')
-      if (raw === undefined) return undefined
-      return JSON.parse(raw.replace(/\{\{(baseline|doubleX|doubleY)\.(\w+)\}\}/g, (_, run, field) => {
-        const value = values[run + '.' + field]
-        if (value === undefined) throw new Error(`Unknown example value ${run}.${field} in ${dir}/${file}.json`)
-        return value
-      }))
-    }
     const lesson = {
       operatingCase: cases[meta.id], applicationCheck: checks[meta.id], meta, scene: json('scene') ?? { nodes: [], edges: [] }, quiz: json('quiz') ?? [], missions: json('missions') ?? [],
-      walkthroughs: exampleJson('walkthroughs') ?? [], tries, guesses: json('guesses'), experiments: exampleJson('experiments'),
-      learn: json('learn'), inside: exampleJson('inside'), real: json('realworld'), content: read('content.md') ?? '',
+      walkthroughs: json('walkthroughs') ?? [], tries, guesses: json('guesses'), experiments: json('experiments'),
+      learn: json('learn'), inside: json('inside'), real: json('realworld'), content: read('content.md') ?? '',
     }
     return [{ lesson, hook: json('hook'), explain: json('explain') ?? [] }]
   }).sort((a, b) => a.lesson.meta.order - b.lesson.meta.order)
