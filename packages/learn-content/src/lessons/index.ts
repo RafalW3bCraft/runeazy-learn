@@ -1,6 +1,7 @@
 import type { Lesson } from '@runeazy/learn-engine/types'
 import { createLessonLoader, type LessonPayload } from './loader'
-import { catalogue, hooks, urls, readData, searchUrl } from 'virtual:lesson-catalogue'
+import { catalogue, hookQuestions, urls, readData, searchUrl, hooksUrl } from 'virtual:lesson-catalogue'
+import type { HookSpec } from './explain/hook'
 import { invalidateIdeas } from './ideas'
 import { ROADMAP } from './roadmap'
 
@@ -10,7 +11,17 @@ import { ROADMAP } from './roadmap'
  */
 export const lessons: Lesson[] = catalogue
 const loader = createLessonLoader(lessons, async (id) => await readData(urls[id]) as LessonPayload, invalidateIdeas)
-export const lessonHooks = hooks
+/** Each topic's hook question, from the catalogue. */
+export const lessonHookQuestions = hookQuestions
+let hooksRequest: Promise<Record<string, HookSpec>> | undefined
+/** Every topic's hook picture, one download shared by all callers; a failed download can be tried again. */
+export function loadLessonHooks(): Promise<Record<string, HookSpec>> {
+  hooksRequest ??= (readData(hooksUrl) as Promise<Record<string, HookSpec>>).catch((error: unknown) => {
+    hooksRequest = undefined
+    throw error
+  })
+  return hooksRequest
+}
 export const lessonExplainSpecs = loader.specs
 export const getLesson = loader.get
 export const isLessonLoaded = loader.isLoaded

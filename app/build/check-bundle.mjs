@@ -24,20 +24,25 @@ const largest = chunks.map((file) => ({ file, bytes: statSync(path.join(root, 'a
 const catalogueFile = assets.find((file) => file.startsWith('lesson-catalogue-') && file.endsWith('.json'))
 if (!catalogueFile) throw new Error('The separately emitted lesson catalogue is missing.')
 const catalogue = readFileSync(path.join(root, 'assets', catalogueFile))
+const hooksFile = assets.find((file) => file.startsWith('lesson-hooks-') && file.endsWith('.json'))
+if (!hooksFile) throw new Error('The separately emitted hook pictures are missing.')
+const hooks = readFileSync(path.join(root, 'assets', hooksFile))
 const unexpected = initial.filter((file) => /\/(?:three[~-]|editor~CodeEditor|SearchSheet-|TopicFrame-|Scene-|LiveSystem-)/.test(file))
 if (unexpected.length) throw new Error(`Deferred screen dependencies reached startup: ${unexpected.join(', ')}`)
 if (initialBytes > 1_500_000) throw new Error(`Startup JavaScript exceeds 1.5 MB: ${initialBytes} bytes`)
 if (largest.bytes > 500_000) throw new Error(`JavaScript chunk exceeds 500 kB: ${largest.file} (${largest.bytes} bytes)`)
-// 3.2 MB since 2026-11-28: rebuilding the arithmetic-template lessons into full lessons adds about 2.5 kB each to
-// the catalogue (outlines of their examples, views and experiments). Moving the hooks (about 270 kB) out of the
-// catalogue would win the room back if this grows again.
+// 3.2 MB since 2026-11-28: rebuilding the arithmetic-template lessons into full lessons adds about 2 kB each to
+// the catalogue (outlines of their examples, views and experiments). Since 2026-12-05 the hook pictures are their
+// own asset, loaded when a page first draws one, and the catalogue keeps only each hook's question.
 if (catalogue.length > 3_200_000) throw new Error(`The catalogue exceeds 3.2 MB: ${catalogue.length} bytes`)
+if (hooks.length > 400_000) throw new Error(`The hook pictures exceed 400 kB: ${hooks.length} bytes`)
 const report = {
   initialJavaScript: initialBytes,
   initialJavaScriptGzip: initialGzipBytes,
   catalogue: catalogue.length,
   catalogueGzip: gzipSync(catalogue).length,
+  hooks: hooks.length,
   largestMainThreadChunk: largest,
-  deferredLessonAssets: assets.filter((file) => file.endsWith('.json') && !/^lesson-(catalogue|search)-/.test(file)).length,
+  deferredLessonAssets: assets.filter((file) => file.endsWith('.json') && !/^lesson-(catalogue|search|hooks)-/.test(file)).length,
 }
 console.log('Bundle budgets passed:', JSON.stringify(report, null, 2))

@@ -1,5 +1,5 @@
 import { getLesson } from '@runeazy/learn-content/lessons'
-import { HOOKS } from '@runeazy/learn-content/lessons/explain/hook'
+import { HOOK_QUESTIONS } from '@runeazy/learn-content/lessons/explain/hook'
 import { CASE_TOPICS } from './casebook'
 import { DISTRICTS } from './course'
 import { PLAN150, systemDesignLessonId } from './plan150'
@@ -29,7 +29,7 @@ export interface Layer {
   spots: Spot[]
 }
 
-const built = (id: string): Spot => ({ id, question: HOOKS[id]?.question ?? getLesson(id)?.meta.title ?? id, name: SHORT[id] ?? getLesson(id)?.meta.title ?? id, ready: !!getLesson(id) })
+const built = (id: string): Spot => ({ id, question: HOOK_QUESTIONS[id] ?? getLesson(id)?.meta.title ?? id, name: SHORT[id] ?? getLesson(id)?.meta.title ?? id, ready: !!getLesson(id) })
 const coming = (id: string, name: string, question: string): Spot => ({ id, name, question, ready: false })
 const district = (id: string) => DISTRICTS.find((d) => d.id === id)!.topics.map(built)
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { getLesson, lessons } from '@runeazy/learn-content/lessons'
-import { HOOKS, HOOK_LIMITS } from '@runeazy/learn-content/lessons/explain/hook'
+import { HOOK_LIMITS, HOOK_QUESTIONS, hooksSnapshot, loadHooks } from '@runeazy/learn-content/lessons/explain/hook'
 import { problems } from '../src/ui/explain/validate'
 
 /*
@@ -8,10 +8,19 @@ import { problems } from '../src/ui/explain/validate'
  * few words each), and the same checks as any explainer: kinds, tones, ids and the limits the pictures are laid out
  * for.
  */
+// The pictures are their own asset, outside the catalogue: load them as a page that draws one would.
+const HOOKS = await loadHooks()
+
 describe('hook.json', () => {
   it('every topic has a hook', () => {
     const missing = lessons.map((l) => l.meta.id).filter((id) => !HOOKS[id])
     expect(missing).toEqual([])
+  })
+
+  it('keeps only the question in the catalogue, the same question the picture asks', () => {
+    expect(Object.keys(HOOK_QUESTIONS).sort()).toEqual(Object.keys(HOOKS).sort())
+    for (const [topic, hook] of Object.entries(HOOKS)) expect(HOOK_QUESTIONS[topic], topic).toBe(hook.question)
+    expect(hooksSnapshot()).toBe(HOOKS)
   })
 
   for (const [topic, hook] of Object.entries(HOOKS)) {

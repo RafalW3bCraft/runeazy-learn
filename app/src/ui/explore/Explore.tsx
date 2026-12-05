@@ -16,7 +16,8 @@ import { goContinue } from '../home/resume'
 import { useHome } from '../home/useHome'
 import { RealHome } from './RealHome'
 import { PRODUCT_IDS, useHomeView, type HomeView, type Place } from './homeView'
-import { HOOKS } from '@runeazy/learn-content/lessons/explain/hook'
+import { HOOK_QUESTIONS } from '@runeazy/learn-content/lessons/explain/hook'
+import { useHooks } from '../explain/useHooks'
 import { HookPlayer } from '../explain/HookPlayer'
 import { Bar } from '../bar/Bar'
 import { hasLogo, Logo } from './Logo'
@@ -57,9 +58,15 @@ const ideasHref = (lessonId: string) => formatRoute({ lessonId, path: 'learn', l
 /** Somewhere the person has been: any idea, example, look inside, experiment or quiz. */
 const visited = (p?: LessonProgress) => !!p && (p.ideas.length > 0 || p.examples.length > 0 || p.views.length > 0 || p.experiments.length > 0 || p.real || !!p.quiz)
 
+/** The first puzzle's picture on the home page, once the hook pictures have arrived. */
+function StartHook() {
+  const hook = useHooks()?.[START]
+  return hook ? <HookPlayer hook={hook} /> : null
+}
+
 /** A puzzle's picture: still until pointed at, then it plays its steps. */
 function MiniHook({ id, playing }: { id: string; playing: boolean }) {
-  const hook = HOOKS[id]
+  const hook = useHooks()?.[id]
   const last = (hook?.steps.length ?? 1) - 1
   const [step, setStep] = useState(last)
   useEffect(() => {
@@ -133,7 +140,7 @@ function SubjectItemCard({ item, been, start, onProduct }: { item: SubjectItem; 
       <span className="bts-item-head">
         <b>{lesson.meta.title}</b>
       </span>
-      <span>{HOOKS[item]?.question ?? lesson.meta.summary}</span>
+      <span>{HOOK_QUESTIONS[item] ?? lesson.meta.summary}</span>
       {been && <em className="bts-been">been here</em>}
     </a>
   )
@@ -530,7 +537,7 @@ export default function Explore() {
                 <Sparkles size={18} /> Start with this puzzle
               </a>
             </div>
-            <div className="bts-hero-pic">{HOOKS[START] && <HookPlayer hook={HOOKS[START]} />}</div>
+            <div className="bts-hero-pic"><StartHook /></div>
           </section>
 
           <div className="bts-body">

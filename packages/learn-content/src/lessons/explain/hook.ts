@@ -1,4 +1,4 @@
-import { lessonHooks } from '..'
+import { lessonHookQuestions, loadLessonHooks } from '..'
 import type { DiagramSpec } from './spec'
 
 /*
@@ -20,5 +20,28 @@ export type HookSpec = DiagramSpec & { question: string }
 
 export const HOOK_LIMITS = { question: 72, say: 140, minSteps: 3, maxSteps: 5 } as const
 
-/** Hooks are small catalogue previews; the full lesson is loaded separately. */
-export const HOOKS: Record<string, HookSpec> = lessonHooks
+/** Each topic's hook question, in the catalogue: lists and maps show it before any picture has loaded. */
+export const HOOK_QUESTIONS: Record<string, string> = lessonHookQuestions
+
+/*
+ * The pictures are their own asset, downloaded the first time a page draws one: a topic opened from a link never
+ * needs them. A tiny store lets the app's components re-render when they arrive (useSyncExternalStore).
+ */
+let pictures: Record<string, HookSpec> | null = null
+const listeners = new Set<() => void>()
+
+/** Every topic's hook, downloading them once; later calls share the download. */
+export async function loadHooks(): Promise<Record<string, HookSpec>> {
+  const hooks = await loadLessonHooks()
+  if (!pictures) {
+    pictures = hooks
+    for (const listener of listeners) listener()
+  }
+  return hooks
+}
+/** The hooks, if they have arrived. */
+export const hooksSnapshot = (): Record<string, HookSpec> | null => pictures
+export function subscribeHooks(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}

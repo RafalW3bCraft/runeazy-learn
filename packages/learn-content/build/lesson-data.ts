@@ -91,6 +91,16 @@ export function searchLesson({ lesson }: Data) {
   }
 }
 
+/** Every topic's hook picture, keyed by topic: its own asset, loaded when a page first draws one. */
+export function hooksOf(records: Data[]) {
+  return Object.fromEntries(records.filter((record) => record.hook).map((record) => [record.lesson.meta.id, record.hook]))
+}
+
+/** Every topic's hook question, a line each: small enough for the catalogue, which lists and maps show at once. */
+export function questionsOf(records: Data[]): Record<string, string> {
+  return Object.fromEntries(records.filter((record) => record.hook?.question).map((record) => [record.lesson.meta.id, record.hook.question]))
+}
+
 export function lessonDataPlugin(): Plugin {
   let testing = false
   let serving = false
@@ -105,16 +115,18 @@ export function lessonDataPlugin(): Plugin {
       if (id === '\0virtual:lesson-catalogue') {
         const records = data()
         const catalogue = records.map(previewLesson)
-        const hooks = Object.fromEntries(records.filter((record) => record.hook).map((record) => [record.lesson.meta.id, record.hook]))
+        const hooks = hooksOf(records)
+        const questions = questionsOf(records)
         if (testing) {
           const loaders = Object.fromEntries(records.map((record) => [record.lesson.meta.id, `virtual:lesson-payload/${record.lesson.meta.id}`]))
-          return `export const catalogue=${JSON.stringify(catalogue)}; export const hooks=${JSON.stringify(hooks)}; export const urls=${JSON.stringify(Object.fromEntries(records.map((r) => [r.lesson.meta.id, r.lesson.meta.id])))}; export const searchUrl='search'; const loaders={${Object.entries(loaders).map(([key, module]) => `${JSON.stringify(key)}:()=>import(${JSON.stringify(module)}).then(m=>m.default)`).join(',')}}; export const readData=async(url)=>url==='search'?${JSON.stringify(records.map(searchLesson))}:loaders[url]();`
+          return `export const catalogue=${JSON.stringify(catalogue)}; export const hookQuestions=${JSON.stringify(questions)}; export const urls=${JSON.stringify(Object.fromEntries(records.map((r) => [r.lesson.meta.id, r.lesson.meta.id])))}; export const searchUrl='search'; export const hooksUrl='hooks'; const loaders={${Object.entries(loaders).map(([key, module]) => `${JSON.stringify(key)}:()=>import(${JSON.stringify(module)}).then(m=>m.default)`).join(',')}}; export const readData=async(url)=>url==='search'?${JSON.stringify(records.map(searchLesson))}:url==='hooks'?${JSON.stringify(hooks)}:loaders[url]();`
         }
         const asset = (name: string, value: unknown) => serving ? JSON.stringify(prefix + name) : `import.meta.ROLLUP_FILE_URL_${this.emitFile({ type: 'asset', name, source: JSON.stringify(value) })}`
         const urls = records.map((record) => `${JSON.stringify(record.lesson.meta.id)}:${asset(record.lesson.meta.id + '.json', record)}`).join(',')
-        const index = asset('lesson-catalogue.json', { catalogue, hooks })
+        const index = asset('lesson-catalogue.json', { catalogue, questions })
         const search = asset('lesson-search.json', records.map(searchLesson))
-        return `export async function readData(url){const response=await fetch(url);if(!response.ok)throw new Error('Could not load lesson content ('+response.status+')');return response.json()}; const index=await readData(${index}); export const catalogue=index.catalogue; export const hooks=index.hooks; export const urls={${urls}}; export const searchUrl=${search};`
+        const hookPictures = asset('lesson-hooks.json', hooks)
+        return `export async function readData(url){const response=await fetch(url);if(!response.ok)throw new Error('Could not load lesson content ('+response.status+')');return response.json()}; const index=await readData(${index}); export const catalogue=index.catalogue; export const hookQuestions=index.questions; export const urls={${urls}}; export const searchUrl=${search}; export const hooksUrl=${hookPictures};`
       }
       if (testing && id.startsWith('\0virtual:lesson-payload/')) {
         const record = data().find((record) => record.lesson.meta.id === id.split('/').at(-1))
@@ -126,8 +138,9 @@ export function lessonDataPlugin(): Plugin {
       server.middlewares.use(prefix, (req, res, next) => {
         const file = (req.url ?? '').split('?')[0].replace(/^\//, '')
         const records = data()
-        const value = file === 'lesson-catalogue.json' ? { catalogue: records.map(previewLesson), hooks: Object.fromEntries(records.filter((r) => r.hook).map((r) => [r.lesson.meta.id, r.hook])) }
-          : file === 'lesson-search.json' ? records.map(searchLesson) : records.find((r) => r.lesson.meta.id + '.json' === file)
+        const value = file === 'lesson-catalogue.json' ? { catalogue: records.map(previewLesson), questions: questionsOf(records) }
+          : file === 'lesson-search.json' ? records.map(searchLesson) : file === 'lesson-hooks.json' ? hooksOf(records)
+          : records.find((r) => r.lesson.meta.id + '.json' === file)
         if (!value) return next()
         res.setHeader('Content-Type', 'application/json')
         res.setHeader('Cache-Control', 'no-cache')
