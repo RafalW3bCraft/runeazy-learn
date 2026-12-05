@@ -103,6 +103,9 @@ import { mvccCycle, mvccStats, mvccConfig } from './scenarios/mvcc'
 import { zonesCycle, zonesStats, zonesConfig } from './scenarios/awsZones'
 import { iamCycle, iamStats, iamConfig } from './scenarios/awsIam'
 import { vpcCycle, vpcStats, vpcConfig } from './scenarios/awsVpc'
+import { ec2Cycle, ec2Stats, ec2Config } from './scenarios/awsEc2'
+import { asgCycle, asgStats, asgConfig } from './scenarios/awsAsg'
+import { lambdaCycle as awsLambdaCycle, lambdaStats as awsLambdaStats, lambdaConfig as awsLambdaConfig } from './scenarios/awsLambda'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -230,9 +233,9 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   "aws-regions-and-availability-zones": cycledScenario({ cycle: zonesCycle, stats: zonesStats, config: zonesConfig }),
   "aws-iam": cycledScenario({ cycle: iamCycle, stats: iamStats, config: iamConfig }),
   "aws-vpc": cycledScenario({ cycle: vpcCycle, stats: vpcStats, config: vpcConfig }),
-  "aws-ec2": providerScenario("aws-ec2"),
-  "aws-auto-scaling": providerScenario("aws-auto-scaling"),
-  "aws-lambda": providerScenario("aws-lambda"),
+  "aws-ec2": cycledScenario({ cycle: ec2Cycle, stats: ec2Stats, config: ec2Config }),
+  "aws-auto-scaling": cycledScenario({ cycle: asgCycle, stats: asgStats, config: asgConfig }),
+  "aws-lambda": cycledScenario({ cycle: awsLambdaCycle, stats: awsLambdaStats, config: awsLambdaConfig }),
   "aws-ecs-and-fargate": providerScenario("aws-ecs-and-fargate"),
   "aws-eks": providerScenario("aws-eks"),
   "aws-s3": providerScenario("aws-s3"),

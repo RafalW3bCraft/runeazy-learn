@@ -5,6 +5,9 @@ import { PROVIDER_MODELS, PROVIDER_REBUILT, providerReading, type ProviderTopic 
 import { zonesOutcome } from '@runeazy/learn-engine/sim/scenarios/awsZones'
 import { iamOutcome } from '@runeazy/learn-engine/sim/scenarios/awsIam'
 import { vpcOutcome } from '@runeazy/learn-engine/sim/scenarios/awsVpc'
+import { ec2Outcome } from '@runeazy/learn-engine/sim/scenarios/awsEc2'
+import { asgOutcome } from '@runeazy/learn-engine/sim/scenarios/awsAsg'
+import { lambdaOutcome } from '@runeazy/learn-engine/sim/scenarios/awsLambda'
 import { controlDefaults } from '@runeazy/learn-engine/sceneData'
 import { getScenario } from '@runeazy/learn-engine/sim/registry'
 import { presentScene } from '@runeazy/learn-engine/sceneData'
@@ -114,6 +117,32 @@ describe('cloud provider topics', () => {
     expect(iamOutcome({ identity: 'broad', boundary: true, deny: true })).toMatchObject({ allowed: 2, payroll: false })
     expect(iamOutcome({ identity: 'broad', boundary: true, deny: false })).toMatchObject({ allowed: 3, explicit: 0 })
     expect(iamOutcome({ identity: 'read', boundary: false, deny: false })).toMatchObject({ allowed: 1, implicit: 3 })
+  })
+
+  it('spends and earns CPU credits as the EC2 credit table says (burstable performance docs)', () => {
+    expect(ec2Outcome({ type: 't3.micro', demand: 40, unlimited: true })).toMatchObject({ spend: 48, net: -36, lasts: 8, delivered: 40, extra: 14.4 })
+    expect(ec2Outcome({ type: 't3.micro', demand: 40, unlimited: false })).toMatchObject({ lasts: 8, delivered: 10, extra: 0 })
+    expect(ec2Outcome({ type: 't3.large', demand: 40, unlimited: false })).toMatchObject({ net: -12, lasts: 72, delivered: 40 })
+    expect(ec2Outcome({ type: 'm5.large', demand: 40, unlimited: true })).toMatchObject({ lasts: null, delivered: 40, extra: 0 })
+    expect(ec2Outcome({ type: 't3.micro', demand: 60, unlimited: false }).lasts).toBe(4.8)
+    expect(ec2Outcome({ type: 't3.micro', demand: 10, unlimited: false }).lasts).toBeNull()
+  })
+
+  it('rounds desired capacity up and stays short for the metric period plus the boot (target tracking docs)', () => {
+    expect(asgOutcome({ target: 50, detailed: false, warm: false })).toMatchObject({ before: 12, after: 30, minutes: 9, dropped: 300, load: 125 })
+    expect(asgOutcome({ target: 50, detailed: true, warm: false }).minutes).toBe(5)
+    expect(asgOutcome({ target: 50, detailed: true, warm: true }).minutes).toBe(2)
+    expect(asgOutcome({ target: 70, detailed: true, warm: true })).toMatchObject({ before: 9, after: 22, dropped: 600 })
+    expect(asgOutcome({ target: 70, detailed: false, warm: true }).minutes).toBe(6)
+  })
+
+  it('shares one account pool and treats a reservation as floor and ceiling (Lambda concurrency docs)', () => {
+    expect(lambdaOutcome({ image: 300, reserve: 0, cap: false })).toMatchObject({ checkoutThrottled: 0, imageThrottled: 0, inUse: 800 })
+    expect(lambdaOutcome({ image: 900, reserve: 0, cap: false })).toMatchObject({ checkoutThrottled: 200, imageThrottled: 450, inUse: 1000 })
+    expect(lambdaOutcome({ image: 900, reserve: 200, cap: false })).toMatchObject({ checkoutThrottled: 0, imageThrottled: 500 })
+    expect(lambdaOutcome({ image: 900, reserve: 0, cap: true })).toMatchObject({ checkoutThrottled: 0, imageThrottled: 700, pool: 600 })
+    expect(lambdaOutcome({ image: 0, reserve: 100, cap: false }).checkoutThrottled).toBe(200)
+    expect(lambdaOutcome({ image: 700, reserve: 0, cap: false }).checkoutThrottled).toBe(150)
   })
 
   it('routes by longest prefix and needs reply rules in a stateless ACL (Amazon VPC docs)', () => {
