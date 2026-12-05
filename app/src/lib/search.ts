@@ -267,7 +267,7 @@ export function search(query: string, kind?: SearchKind, limit = 80, items: read
   }
   const tests = words.map(wordOf)
   const practiceIntent = words.length > 1 ? /^(try|play|practice|quiz|check|test) (.+)$/.exec(q) : null
-  return pool
+  const ranked = pool
     .filter((i) => tests.every((w) => has(i.text, w)))
     .map((item, order) => {
       const title = fold(item.title)
@@ -292,11 +292,16 @@ export function search(query: string, kind?: SearchKind, limit = 80, items: read
       const practiceByWord = practiceStep && !practiceMatch && practiceIntent[2].split(' ').map(wordOf).every((w) => opens(lessonTitle, w))
       const exactAlias = item.kind === 'topic' && ALSO_KNOWN_AS[item.lessonId]?.some((alias) => fold(alias) === q)
       const score = exactTopic ? -3 : practiceMatch ? -2 : practiceByWord ? -1.5 : exactAlias ? -1 : !starts && opened && item.kind === 'topic' ? 1 : !starts && !opened && byTerm ? 15 : rank * 10 + WEIGHT[item.kind]
-      return { item, rank: score, order }
+      // A page of another kind whose own title starts with the query: the product "PostgreSQL" for "postgresql".
+      return { item, rank: score, order, own: rank === 0 && item.kind !== 'topic' }
     })
     .sort((a, b) => a.rank - b.rank || a.order - b.order)
-    .slice(0, limit)
-    .map((r) => r.item)
+  if (ranked.length <= limit) return ranked.map((r) => r.item)
+  // Many topics show a product on their stage and rank first. They must not push the product's own pages off the
+  // end of the list, so those pages take the last places when the list is cut.
+  const kept = ranked.slice(0, limit)
+  const cut = ranked.slice(limit).filter((r) => r.own).slice(0, limit)
+  return [...kept.slice(0, limit - cut.length), ...cut].map((r) => r.item)
 }
 
 /** Whether the query names a product on a topic's stage or a name it is also known by, whole or as it is being typed ("postgres", "kafk"). */

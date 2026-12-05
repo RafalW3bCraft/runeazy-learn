@@ -68,7 +68,7 @@ export const PROVIDER_MODELS = {
 }
 export type ProviderTopic = keyof typeof PROVIDER_MODELS
 /** Topics rebuilt from their provider's documentation: they no longer use this two-number template. */
-export const PROVIDER_REBUILT: ReadonlySet<ProviderTopic> = new Set<ProviderTopic>(['aws-regions-and-availability-zones', 'aws-iam', 'aws-vpc', 'aws-ec2', 'aws-auto-scaling', 'aws-lambda', 'aws-ecs-and-fargate', 'aws-eks', 'aws-s3'])
+export const PROVIDER_REBUILT: ReadonlySet<ProviderTopic> = new Set<ProviderTopic>(['aws-regions-and-availability-zones', 'aws-iam', 'aws-vpc', 'aws-ec2', 'aws-auto-scaling', 'aws-lambda', 'aws-ecs-and-fargate', 'aws-eks', 'aws-s3', 'aws-cloudfront', 'aws-eventbridge-and-kinesis', 'aws-api-gateway', 'aws-cloudwatch', 'aws-sqs-and-sns', 'aws-rds-and-aurora', 'aws-route-53', 'aws-elasticache', 'aws-ebs', 'aws-dynamodb', 'aws-cloudformation', 'aws-elastic-load-balancing'])
 export function providerReading(topic: ProviderTopic, params: Params) {
   const model = PROVIDER_MODELS[topic]
   return { label: model.label, value: model.calculate(p(params, 'x', model.x), p(params, 'y', model.y)) }

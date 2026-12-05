@@ -1,33 +1,35 @@
 ## Overview
 
-Amazon RDS manages supported relational database engines and selected operational tasks. Aurora is an AWS relational database engine offered through RDS.
+Amazon RDS runs a relational database engine for you on a DB instance. Amazon Aurora is an engine in the RDS family, compatible with MySQL and PostgreSQL, whose storage is a cluster volume separate from its DB instances. What happens when the primary DB instance or its whole Availability Zone fails depends on the deployment you chose. Here an order service commits through one database endpoint, and then something fails. You choose the deployment, what fails and whether there is a replica in another Availability Zone; the readouts show how many copies of the data are left and how the database comes back.
 
 ## How it works
 
-- **Request and resource flow:** A health signal identifies an unavailable endpoint and a recovery action prepares another usable endpoint. The example adds detection and recovery delay to estimate the interruption. DNS examples treat the second term as a resolver cache interval, so clients can observe the update at different times.
-- **Worked calculation:** The example uses detection delay seconds = 60 and recovery delay seconds = 15. The displayed recovery seconds is 75.00. The arithmetic rule is x+y, where x is the first control and y is the second. Keep the workload fixed when comparing configurations.
-- **Operating the service:** Read replicas, standby capacity and backups solve different problems. Choose topology and recovery settings against measured application requirements. Check the documented configuration for the chosen region and deployment mode.
-- **Model assumptions:** The stage uses a small illustrative workload to isolate the relationship between the two controls. Provider quotas, pricing, latency and failure behavior depend on service configuration and need separate measurement. The linked documentation describes the actual service boundary.
-
-## Worked calculation
-
-The example uses detection delay seconds = 60 and recovery delay seconds = 15. The displayed recovery seconds is 75.00. The arithmetic rule is x+y, where x is the first control and y is the second. Keep the workload fixed when comparing configurations.
-
-## Operating the service
-
-Read replicas, standby capacity and backups solve different problems. Choose topology and recovery settings against measured application requirements.
+- **A Single-AZ instance has no standby:** one DB instance, holding the only copy of the data, in one Availability Zone. If the instance or its zone fails there is nothing to fail over to: AWS says a point-in-time restore that you start is required, that it can take several hours, and that updates after the latest restorable time, typically within the last 5 minutes, are not available.
+- **Multi-AZ keeps a synchronous standby:** a Multi-AZ DB instance deployment keeps a standby replica in a different Availability Zone and replicates to it synchronously, so every committed write is on two volumes. The standby cannot serve reads. When the primary or its zone fails, RDS switches to the standby by itself, typically in 60 to 120 seconds.
+- **Failover moves the endpoint:** the application connects to a DNS name. An automatic failover changes the DNS record of the DB instance to point at the standby, so the name stays the same, but open connections must be re-established and cached lookups must expire. A restored or promoted database is a different DB instance, and you direct the application to it yourself.
+- **A read replica is asynchronous:** RDS copies changes to a read replica asynchronously, so it can serve reads but may be behind. RDS does not fail over to it: you promote it yourself, which can take several minutes or longer, and writes that had not reached it are missing.
+- **Aurora writes need four of six copies:** an Aurora cluster volume keeps six copies of the data, two in each of three Availability Zones. A write is acknowledged when four of the six have it, and three are enough to read and to rebuild the rest. Losing a zone leaves 4, so writes continue; a zone plus one more copy leaves 3, so no data is lost, and in this model writes wait until Aurora repairs a copy.
+- **Aurora data outlives its instances:** the six copies exist whatever the number of DB instances, so the data survives even when every instance is gone. With an Aurora Replica in another zone, service is typically restored in less than 60 seconds. Without one, Aurora recreates the primary in the same zone, typically in under 10 minutes, and after a zone outage you must create an instance in another zone yourself.
 
 ## Try it
 
-1. Press play at the defaults and inspect the displayed result. With Detection delay seconds = 60, Recovery delay seconds = 15, the recovery seconds reading is 75.
-2. Double detection delay seconds. The model reports 135.00 for recovery seconds.
-3. Restore detection delay seconds and double recovery delay seconds. The model reports 90.00 for recovery seconds.
-
-## Model assumptions
-
-The live calculation isolates two quantities. Timing, billing, policy evaluation and full provider service behavior require the documented configuration and workload measurements.
+1. Press play at the defaults: RDS Single-AZ, and its Availability Zone fails. **Copies left** reads 0 of 1 and **Recovery** point-in-time restore.
+2. Turn on **Replica in another AZ**. **Instances left** reads 1, but **Recovery** reads promote the replica and **Recent writes lost** replica lag.
+3. Turn the replica off and set **Deployment** to RDS Multi-AZ. **Copies left** reads 1 of 2 and **Writes back in** 60 to 120 s.
+4. Set **Deployment** to Aurora and turn **Replica in another AZ** on. **Copies left** reads 4 of 6, exactly what writes need, and **Writes back in** under 60 s.
 
 ## Sources
 
-- [What is Amazon Relational Database Service (Amazon RDS)? (AWS docs)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Welcome.html)
-- [Aurora overview](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/CHAP_AuroraOverview.html)
+- [Multi-AZ DB instance deployments for Amazon RDS (Amazon RDS docs)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html): a synchronous standby replica in a different Availability Zone; the standby cannot serve read traffic; possible higher write and commit latency
+- [Failing over a Multi-AZ DB instance for Amazon RDS (Amazon RDS docs)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html): failover is automatic and typically takes 60 to 120 seconds; the DNS record of the DB instance changes to point to the standby; connections must be re-established; JVM DNS TTL of no more than 60 seconds
+- [Amazon RDS Multi-AZ Deployments (AWS)](https://aws.amazon.com/rds/features/multi-az/): comparison of Single-AZ, Multi-AZ with one standby and Multi-AZ with two readable standbys; Single-AZ needs a user-initiated point-in-time restore that can take several hours and loses updates after the latest restorable time, typically within the last 5 minutes
+- [Working with DB instance read replicas (Amazon RDS docs)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.html): read replicas are updated asynchronously and can be promoted for disaster recovery
+- [Promoting a read replica to be a standalone DB instance (Amazon RDS docs)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.Promote.html): promotion reboots the replica and can take several minutes or longer; then direct traffic to the promoted instance
+- [Restoring a DB instance to a specified time for Amazon RDS (Amazon RDS docs)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PIT.html): a restore creates a new DB instance; transaction logs are uploaded to Amazon S3 every five minutes
+- [High availability for Amazon Aurora (Amazon Aurora docs)](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Concepts.AuroraHighAvailability.html): data is replicated synchronously to six storage nodes across Availability Zones, whatever the instances; with an Aurora Replica service is typically restored in less than 60 seconds; without one the primary is recreated in the same AZ, typically in under 10 minutes; after an AZ outage with no instance elsewhere you create one manually
+- [Amazon Aurora storage (Amazon Aurora docs)](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Overview.StorageReliability.html): the cluster volume consists of copies of the data across three Availability Zones, independent of the number of DB instances
+- [Amazon Aurora under the hood: quorums and correlated failure (AWS Database Blog)](https://aws.amazon.com/blogs/database/amazon-aurora-under-the-hood-quorum-and-correlated-failure/): six copies across three AZs, a write quorum of four and a read quorum of three; an AZ can be lost without losing write availability, and an AZ plus one more fault without losing data
+- [Amazon Aurora FAQs (AWS)](https://aws.amazon.com/rds/aurora/faqs/): the loss of up to two copies does not affect write availability, and up to three does not affect read availability
+- [Amazon Aurora reliability (Amazon Aurora docs)](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Overview.Reliability.html): storage auto-repair rebuilds a failed segment from the other copies
+- [Multi-AZ DB cluster deployments for Amazon RDS (Amazon RDS docs)](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/multi-az-db-clusters-concepts.html): a writer and two readable DB instances in three Availability Zones with semisynchronous replication
+- [Amazon RDS FAQs (AWS)](https://aws.amazon.com/rds/faqs/): automated backups are a daily snapshot plus transaction logs; a Single-AZ deployment needs a user-initiated restore after a DB instance or Availability Zone failure

@@ -11,6 +11,18 @@ import { lambdaOutcome } from '@runeazy/learn-engine/sim/scenarios/awsLambda'
 import { ecsOutcome } from '@runeazy/learn-engine/sim/scenarios/awsEcs'
 import { eksOutcome, eksReservedCpu } from '@runeazy/learn-engine/sim/scenarios/awsEks'
 import { s3Outcome } from '@runeazy/learn-engine/sim/scenarios/awsS3'
+import { cfrontOutcome } from '@runeazy/learn-engine/sim/scenarios/awsCloudfront'
+import { kinesisOutcome } from '@runeazy/learn-engine/sim/scenarios/awsKinesis'
+import { apigwOutcome, apigwBurstSeconds } from '@runeazy/learn-engine/sim/scenarios/awsApiGateway'
+import { cwalarmOutcome, cwalarmState, type CwPoint } from '@runeazy/learn-engine/sim/scenarios/awsCloudwatch'
+import { sqsOutcome } from '@runeazy/learn-engine/sim/scenarios/awsSqs'
+import { rdsOutcome } from '@runeazy/learn-engine/sim/scenarios/awsRds'
+import { r53Outcome } from '@runeazy/learn-engine/sim/scenarios/awsRoute53'
+import { ecacheOutcome } from '@runeazy/learn-engine/sim/scenarios/awsElasticache'
+import { ebsOutcome } from '@runeazy/learn-engine/sim/scenarios/awsEbs'
+import { dynamoOutcome } from '@runeazy/learn-engine/sim/scenarios/awsDynamo'
+import { cfnOutcome } from '@runeazy/learn-engine/sim/scenarios/awsCloudformation'
+import { elbOutcome } from '@runeazy/learn-engine/sim/scenarios/awsElb'
 import { controlDefaults } from '@runeazy/learn-engine/sceneData'
 import { getScenario } from '@runeazy/learn-engine/sim/registry'
 import { presentScene } from '@runeazy/learn-engine/sceneData'
@@ -174,6 +186,141 @@ describe('cloud provider topics', () => {
     expect(s3Outcome({ scheme: 'hash', rate: 8000, op: 'PUT' })).toMatchObject({ prefixes: 16, perPrefix: 500, slow: 0 })
     expect(s3Outcome({ scheme: 'hash', rate: 20000, op: 'PUT' })).toMatchObject({ perPrefix: 1250, slow: 0 })
     expect(s3Outcome({ scheme: 'date', rate: 14000, op: 'GET' }).slow).toBe(3000)
+  })
+
+  it('splits the cache by what the key adds and holds max-age within the policy TTLs (CloudFront cache policy docs)', () => {
+    expect(cfrontOutcome({ key: 'query', origin: '60', minttl: 0 })).toMatchObject({ variants: 30, ttl: 60, originRequests: 1800, hitRatio: 50 })
+    expect(cfrontOutcome({ key: 'none', origin: '60', minttl: 0 })).toMatchObject({ entries: 1, originRequests: 60, hitRatio: 98.3 })
+    expect(cfrontOutcome({ key: 'cookies', origin: '600', minttl: 0 })).toMatchObject({ entries: 3600, originRequests: 3600, hitRatio: 0 })
+    expect(cfrontOutcome({ key: 'none', origin: '60', minttl: 600 })).toMatchObject({ ttl: 600, originRequests: 6 })
+    expect(cfrontOutcome({ key: 'none', origin: 'none', minttl: 0 })).toMatchObject({ ttl: 86400, originRequests: 1 })
+    expect(cfrontOutcome({ key: 'none', origin: 'nostore', minttl: 0 })).toMatchObject({ ttl: 0, entries: 0, originRequests: 3600 })
+    expect(cfrontOutcome({ key: 'query', origin: 'nostore', minttl: 300 })).toMatchObject({ ttl: 300, originRequests: 360, hitRatio: 90 })
+  })
+
+  it('throttles the shard of a hot partition key and shares 2 MB a second among polling consumers (Kinesis Data Streams docs)', () => {
+    expect(kinesisOutcome({ shards: 4, key: 'shop', fanout: false })).toMatchObject({ hotIn: 1500, otherIn: 300, throttled: 500, share: 500, behind: 500, orders: 14, needed: 5 })
+    expect(kinesisOutcome({ shards: 8, key: 'shop', fanout: false })).toMatchObject({ hotIn: 1350, otherIn: 150, throttled: 350 })
+    expect(kinesisOutcome({ shards: 6, key: 'shop', fanout: false }).throttled).toBe(400)
+    expect(kinesisOutcome({ shards: 4, key: 'session', fanout: false })).toMatchObject({ hotIn: 600, throttled: 0, behind: 400, orders: 20 })
+    expect(kinesisOutcome({ shards: 5, key: 'session', fanout: false })).toMatchObject({ hotIn: 480, throttled: 0, behind: 0 })
+    expect(kinesisOutcome({ shards: 4, key: 'session', fanout: true })).toMatchObject({ share: 2000, behind: 0, orders: 24, needed: 3 })
+    expect(kinesisOutcome({ shards: 2, key: 'session', fanout: true })).toMatchObject({ throttled: 400, accepted: 2000, behind: 0 })
+  })
+
+  it('applies usage plan, method and account token buckets in the documented order (API Gateway throttling docs)', () => {
+    expect(apigwOutcome({ partner: 3000, plan: 0, method: false })).toMatchObject({ appThrottled: 0, partnerThrottled: 0, backend: 6000, burstSeconds: null, by: 'nothing' })
+    expect(apigwOutcome({ partner: 12000, plan: 0, method: false })).toMatchObject({ appThrottled: 1000, partnerThrottled: 4000, backend: 10000, errorRate: 33, burstSeconds: 1, by: 'account limit' })
+    expect(apigwOutcome({ partner: 12000, plan: 0, method: true })).toMatchObject({ appThrottled: 1800, partnerThrottled: 7200, backend: 6000, headroom: 4000, burstSeconds: 0.33 })
+    expect(apigwOutcome({ partner: 12000, plan: 2000, method: true })).toMatchObject({ appThrottled: 0, partnerThrottled: 10000, backend: 5000, burstSeconds: 0.1, by: 'usage plan' })
+    expect(apigwOutcome({ partner: 12000, plan: 5000, method: true })).toMatchObject({ appThrottled: 750, byPlan: 7000, byMethod: 2000, byAccount: 0 })
+    expect(apigwOutcome({ partner: 21000, plan: 0, method: false })).toMatchObject({ appThrottled: 1750, partnerThrottled: 12250 })
+    expect(apigwBurstSeconds(5000, 10000, 14000)).toBe(1.25)
+  })
+
+  it('needs M breaching data points of the last 3 and fills gaps only after looking back (CloudWatch alarm docs)', () => {
+    expect(cwalarmOutcome({ period: 60, m: 1, missing: 'missing' })).toMatchObject({ falseAlarms: 1, spikeAlarmMinutes: 3, faultMinutes: 1, silentState: 'INSUFFICIENT_DATA', silentMinutes: 5, notified: 1 })
+    expect(cwalarmOutcome({ period: 60, m: 2, missing: 'missing' })).toMatchObject({ falseAlarms: 0, faultMinutes: 2, pages: 1 })
+    expect(cwalarmOutcome({ period: 60, m: 2, missing: 'breaching' })).toMatchObject({ silentState: 'ALARM', silentMinutes: 4, notified: 2 })
+    expect(cwalarmOutcome({ period: 300, m: 2, missing: 'breaching' })).toMatchObject({ spikeValue: 51, falseAlarms: 0, faultMinutes: 10, silentMinutes: 20, interval: 15 })
+    expect(cwalarmOutcome({ period: 300, m: 3, missing: 'notBreaching' })).toMatchObject({ faultMinutes: 15, silentState: 'OK' })
+    expect(cwalarmOutcome({ period: 60, m: 3, missing: 'ignore' }).silentState).toBe('OK')
+    // The user guide's example tables: 0 not breaching, X breaching, - missing; states for missing, ignore, breaching, notBreaching.
+    const points = (text: string): CwPoint[] => text.split(' ').map((c) => (c === '0' ? 'ok' : c === 'X' ? 'breach' : 'none'))
+    const states = (text: string, m: number) => ['missing', 'ignore', 'breaching', 'notBreaching'].map((treat) => cwalarmState(points(text), m, treat, 'OK'))
+    expect(states('0 - X - X', 3)).toEqual(['OK', 'OK', 'OK', 'OK'])
+    expect(states('0 - - - -', 3)).toEqual(['OK', 'OK', 'OK', 'OK'])
+    expect(states('- - - - -', 3)).toEqual(['INSUFFICIENT_DATA', 'OK', 'ALARM', 'OK'])
+    expect(cwalarmState(points('- - - - -'), 3, 'ignore', 'ALARM')).toBe('ALARM')
+    expect(states('0 X X - X', 3)).toEqual(['ALARM', 'ALARM', 'ALARM', 'ALARM'])
+    expect(states('0 - X - X', 2)).toEqual(['ALARM', 'ALARM', 'ALARM', 'ALARM'])
+    expect(states('0 0 X 0 X', 2)).toEqual(['ALARM', 'ALARM', 'ALARM', 'ALARM'])
+    expect(states('0 - X - -', 2)).toEqual(['OK', 'OK', 'ALARM', 'OK'])
+    expect(states('- - - - 0', 2)).toEqual(['OK', 'OK', 'ALARM', 'OK'])
+    expect(states('- - X - -', 3).slice(2)).toEqual(['ALARM', 'OK'])
+    expect(states('- - - X -', 2).slice(2)).toEqual(['ALARM', 'OK'])
+  })
+
+  it('redelivers when work outlasts the visibility timeout and dead-letters past maxReceiveCount (SQS docs)', () => {
+    expect(sqsOutcome({ visibility: 30, work: 45, crash: false })).toMatchObject({ receives: 2, invoices: 2, duplicates: 1, dead: false })
+    expect(sqsOutcome({ visibility: 60, work: 45, crash: false })).toMatchObject({ receives: 1, invoices: 1, duplicates: 0, dead: false })
+    expect(sqsOutcome({ visibility: 60, work: 45, crash: true })).toMatchObject({ receives: 5, invoices: 0, dead: true, deadAfter: 300 })
+    expect(sqsOutcome({ visibility: 120, work: 45, crash: true }).deadAfter).toBe(600)
+    expect(sqsOutcome({ visibility: 10, work: 60, crash: false })).toMatchObject({ receives: 5, invoices: 5, dead: true, deadAfter: 50 })
+    expect(sqsOutcome({ visibility: 20, work: 75, crash: false })).toMatchObject({ receives: 4, dead: false, copies: 2 })
+  })
+
+  it('counts the copies left and picks the documented recovery (RDS Multi-AZ and Aurora docs)', () => {
+    expect(rdsOutcome({ deploy: 'single', fails: 'az', replica: false })).toMatchObject({ left: 0, instances: 0, path: 'restore', writesLost: 'up to 5 min' })
+    expect(rdsOutcome({ deploy: 'single', fails: 'az', replica: true })).toMatchObject({ left: 0, instances: 1, path: 'promote', automatic: false })
+    expect(rdsOutcome({ deploy: 'multiaz', fails: 'az', replica: false })).toMatchObject({ left: 1, path: 'failover', seconds: 120, writesLost: 'none' })
+    expect(rdsOutcome({ deploy: 'multiaz', fails: 'az1', replica: false })).toMatchObject({ left: 0, path: 'restore' })
+    expect(rdsOutcome({ deploy: 'aurora', fails: 'az', replica: true })).toMatchObject({ left: 4, writable: true, path: 'failover', seconds: 60 })
+    expect(rdsOutcome({ deploy: 'aurora', fails: 'az1', replica: true })).toMatchObject({ left: 3, writable: false, readable: true, waitsForRepair: true, writesLost: 'none' })
+    expect(rdsOutcome({ deploy: 'aurora', fails: 'instance', replica: false })).toMatchObject({ left: 6, path: 'recreate', seconds: 600 })
+    expect(rdsOutcome({ deploy: 'aurora', fails: 'az', replica: false })).toMatchObject({ left: 4, instances: 0, path: 'create', automatic: false })
+  })
+
+  it('adds detection (interval x threshold) to one TTL of cached answers (Route 53 health check docs)', () => {
+    expect(r53Outcome({ interval: 30, threshold: 3, ttl: 3600 })).toMatchObject({ detect: 90, moved: 3690, minutes: 61.5, queries: 2000, met: false })
+    expect(r53Outcome({ interval: 30, threshold: 3, ttl: 60 })).toMatchObject({ detect: 90, moved: 150, queries: 120000, met: true })
+    expect(r53Outcome({ interval: 10, threshold: 3, ttl: 60 })).toMatchObject({ detect: 30, moved: 90, perMinute: 6 })
+    expect(r53Outcome({ interval: 10, threshold: 1, ttl: 60 })).toMatchObject({ detect: 10, moved: 70 })
+    expect(r53Outcome({ interval: 10, threshold: 5, ttl: 300 })).toMatchObject({ detect: 50, moved: 350, queries: 24000, met: false })
+    expect(r53Outcome({ interval: 30, threshold: 10, ttl: 60 })).toMatchObject({ detect: 300, moved: 360, met: false })
+  })
+
+  it('keeps 25% of a node away from data and forks a save only when the copies fit (ElastiCache reserved memory docs)', () => {
+    expect(ecacheOutcome({ node: 'cache.m7g.large', reserve: 25, rewrite: 20 })).toMatchObject({ maxmemory: 4.79, evicted: 1.21, free: 1.59, cow: 0.96, forked: true, usage: 100 })
+    expect(ecacheOutcome({ node: 'cache.m7g.large', reserve: 0, rewrite: 20 })).toMatchObject({ maxmemory: 6.38, evicted: 0, free: 0.38, cow: 1.2, forked: false, lowReserve: true })
+    expect(ecacheOutcome({ node: 'cache.r7g.large', reserve: 25, rewrite: 20 })).toMatchObject({ maxmemory: 9.8, evicted: 0, free: 7.07, forked: true, usage: 61 })
+    expect(ecacheOutcome({ node: 'cache.r7g.large', reserve: 25, rewrite: 100 })).toMatchObject({ cow: 6, save: 'forked' })
+    expect(ecacheOutcome({ node: 'cache.m7g.large', reserve: 25, rewrite: 40 }).save).toBe('forkless')
+    expect(ecacheOutcome({ node: 'cache.m7g.large', reserve: 30, rewrite: 40 })).toMatchObject({ maxmemory: 4.47, evicted: 1.53, save: 'forked' })
+    expect(ecacheOutcome({ node: 'cache.m7g.large', reserve: 35, rewrite: 20 }).evicted).toBe(1.85)
+    expect(ecacheOutcome({ node: 'cache.r7g.xlarge', reserve: 25, rewrite: 20 }).maxmemory).toBe(19.74)
+  })
+
+  it('drains 5.4 million I/O credits at the rate above a gp2 baseline of 3 IOPS per GiB (EBS General Purpose SSD docs)', () => {
+    expect(ebsOutcome({ type: 'gp2', size: 100, iops: 1500 })).toMatchObject({ baseline: 300, drain: 1200, seconds: 4500, lasts: 75, sustained: 300, short: 1200, refill: 5, lowest: 0 })
+    expect(ebsOutcome({ type: 'gp2', size: 100, iops: 3000 })).toMatchObject({ seconds: 2000, lasts: 33.3, short: 2700 })
+    expect(ebsOutcome({ type: 'gp2', size: 750, iops: 3000 })).toMatchObject({ baseline: 2250, seconds: 7200 })
+    expect(ebsOutcome({ type: 'gp2', size: 200, iops: 2400 }).lasts).toBe(50)
+    expect(ebsOutcome({ type: 'gp2', size: 500, iops: 1500 })).toMatchObject({ lasts: null, short: 0, lowest: 100 })
+    expect(ebsOutcome({ type: 'gp2', size: 1000, iops: 3000 })).toMatchObject({ baseline: 3000, bucket: false, lasts: null, refill: null, short: 0 })
+    expect(ebsOutcome({ type: 'gp2', size: 20, iops: 600 }).baseline).toBe(100)
+    expect(ebsOutcome({ type: 'gp3', size: 100, iops: 3000 })).toMatchObject({ baseline: 3000, lasts: null, sustained: 3000, short: 0, lowest: null })
+  })
+
+  it('charges reads per 4 KB and writes per 1 KB against one partition\'s 3,000 and 1,000 units (DynamoDB docs)', () => {
+    expect(dynamoOutcome({ key: 'date', size: 10, strong: true })).toMatchObject({ readUnits: 3, writeUnits: 10, read: { load: 3600, throttled: 200, used: 50 }, write: { load: 3000, throttled: 200, used: 25 } })
+    expect(dynamoOutcome({ key: 'date', size: 10, strong: false })).toMatchObject({ readUnits: 1.5, read: { throttled: 0 }, write: { throttled: 200 } })
+    expect(dynamoOutcome({ key: 'date', size: 3, strong: false }).write).toMatchObject({ perPartition: 900, throttled: 0 })
+    expect(dynamoOutcome({ key: 'date', size: 8, strong: true }).read).toMatchObject({ perPartition: 2400, evenShare: 1500, throttled: 0 })
+    expect(dynamoOutcome({ key: 'date', size: 20, strong: true }).readUnits).toBe(5)
+    expect(dynamoOutcome({ key: 'customer', size: 10, strong: true })).toMatchObject({ spread: 4, otherReads: 900, otherWrites: 750, throttled: 0 })
+    expect(dynamoOutcome({ key: 'date', size: 5, strong: false }).write.throttled).toBe(100)
+  })
+
+  it('updates a DB instance in place or replaces it by property, and rolls back a failed update (CloudFormation docs)', () => {
+    expect(cfnOutcome({ change: 'name', policy: 'Delete', fail: false })).toMatchObject({ requires: 'Replacement', replacement: true, policyAction: 'ReplaceAndDelete', replaced: 1, lost: 40, appData: 0, status: 'UPDATE_COMPLETE' })
+    expect(cfnOutcome({ change: 'class', policy: 'Delete', fail: false })).toMatchObject({ requires: 'Some interruptions', replacement: false, replaced: 0, interruptions: 1, lost: 0 })
+    expect(cfnOutcome({ change: 'tags', policy: 'Delete', fail: false })).toMatchObject({ requires: 'No interruption', interruptions: 0, replaced: 0, appData: 40 })
+    expect(cfnOutcome({ change: 'name', policy: 'Snapshot', fail: false })).toMatchObject({ policyAction: 'ReplaceAndSnapshot', lost: 0, snapshots: 1, instances: 1, appData: 0 })
+    expect(cfnOutcome({ change: 'name', policy: 'Retain', fail: false })).toMatchObject({ lost: 0, retained: 1, instances: 2 })
+    expect(cfnOutcome({ change: 'name', policy: 'Delete', fail: true })).toMatchObject({ status: 'UPDATE_ROLLBACK_COMPLETE', created: 1, rolledBack: 1, replaced: 0, lost: 0, appData: 40 })
+    expect(cfnOutcome({ change: 'class', policy: 'Delete', fail: true }).interruptions).toBe(2)
+  })
+
+  it('keeps each node inside its zone unless cross-zone is on, and removes a target after two failed checks (ELB docs)', () => {
+    expect(elbOutcome({ cross: false, zoneA: 2, fail: 'none' })).toMatchObject({ shareA: 25, shareB: 6.25, perA: 200, perB: 50, over: 200, sentToFailed: 0 })
+    expect(elbOutcome({ cross: true, zoneA: 2, fail: 'none' })).toMatchObject({ shareA: 10, shareB: 10, perA: 80, perB: 80, over: 0 })
+    expect(elbOutcome({ cross: false, zoneA: 2, fail: '30' })).toMatchObject({ detect: 60, recover: 150, sentToFailed: 12000, perA: 400, over: 300 })
+    expect(elbOutcome({ cross: true, zoneA: 2, fail: '30' })).toMatchObject({ sentToFailed: 4800, perA: 89, perB: 89, over: 0 })
+    expect(elbOutcome({ cross: false, zoneA: 2, fail: '10' })).toMatchObject({ detect: 20, recover: 50, sentToFailed: 4000, over: 300 })
+    expect(elbOutcome({ cross: false, zoneA: 3, fail: '30' })).toMatchObject({ healthyA: 2, perA: 200, over: 200 })
+    expect(elbOutcome({ cross: false, zoneA: 1, fail: '30' })).toMatchObject({ zoneOut: true, nodeA: 0, nodeB: 100, perB: 89, over: 0 })
+    expect(elbOutcome({ cross: false, zoneA: 5, fail: 'none' })).toMatchObject({ perA: 80, perB: 80, over: 0 })
   })
 
   it('routes by longest prefix and needs reply rules in a stateless ACL (Amazon VPC docs)', () => {

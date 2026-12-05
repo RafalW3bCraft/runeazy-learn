@@ -109,6 +109,18 @@ import { lambdaCycle as awsLambdaCycle, lambdaStats as awsLambdaStats, lambdaCon
 import { ecsCycle, ecsStats, ecsConfig } from './scenarios/awsEcs'
 import { eksCycle, eksStats, eksConfig } from './scenarios/awsEks'
 import { s3Cycle, s3Stats, s3Config } from './scenarios/awsS3'
+import { cfrontCycle, cfrontStats, cfrontConfig } from './scenarios/awsCloudfront'
+import { kinesisCycle, kinesisStats, kinesisConfig } from './scenarios/awsKinesis'
+import { apigwCycle, apigwStats, apigwConfig } from './scenarios/awsApiGateway'
+import { cwalarmCycle, cwalarmStats, cwalarmConfig } from './scenarios/awsCloudwatch'
+import { sqsCycle, sqsStats, sqsConfig } from './scenarios/awsSqs'
+import { rdsCycle, rdsStats, rdsConfig } from './scenarios/awsRds'
+import { r53Cycle, r53Stats, r53Config } from './scenarios/awsRoute53'
+import { ecacheCycle, ecacheStats, ecacheConfig } from './scenarios/awsElasticache'
+import { ebsCycle, ebsStats, ebsConfig } from './scenarios/awsEbs'
+import { dynamoCycle, dynamoStats, dynamoConfig } from './scenarios/awsDynamo'
+import { cfnCycle, cfnStats, cfnConfig } from './scenarios/awsCloudformation'
+import { elbCycle, elbStats, elbConfig } from './scenarios/awsElb'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -242,18 +254,18 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   "aws-ecs-and-fargate": cycledScenario({ cycle: ecsCycle, stats: ecsStats, config: ecsConfig }),
   "aws-eks": cycledScenario({ cycle: eksCycle, stats: eksStats, config: eksConfig }),
   "aws-s3": cycledScenario({ cycle: s3Cycle, stats: s3Stats, config: s3Config }),
-  "aws-ebs": providerScenario("aws-ebs"),
-  "aws-rds-and-aurora": providerScenario("aws-rds-and-aurora"),
-  "aws-dynamodb": providerScenario("aws-dynamodb"),
-  "aws-elasticache": providerScenario("aws-elasticache"),
-  "aws-elastic-load-balancing": providerScenario("aws-elastic-load-balancing"),
-  "aws-route-53": providerScenario("aws-route-53"),
-  "aws-cloudfront": providerScenario("aws-cloudfront"),
-  "aws-api-gateway": providerScenario("aws-api-gateway"),
-  "aws-sqs-and-sns": providerScenario("aws-sqs-and-sns"),
-  "aws-eventbridge-and-kinesis": providerScenario("aws-eventbridge-and-kinesis"),
-  "aws-cloudwatch": providerScenario("aws-cloudwatch"),
-  "aws-cloudformation": providerScenario("aws-cloudformation"),
+  "aws-ebs": cycledScenario({ cycle: ebsCycle, stats: ebsStats, config: ebsConfig }),
+  "aws-rds-and-aurora": cycledScenario({ cycle: rdsCycle, stats: rdsStats, config: rdsConfig }),
+  "aws-dynamodb": cycledScenario({ cycle: dynamoCycle, stats: dynamoStats, config: dynamoConfig }),
+  "aws-elasticache": cycledScenario({ cycle: ecacheCycle, stats: ecacheStats, config: ecacheConfig }),
+  "aws-elastic-load-balancing": cycledScenario({ cycle: elbCycle, stats: elbStats, config: elbConfig }),
+  "aws-route-53": cycledScenario({ cycle: r53Cycle, stats: r53Stats, config: r53Config }),
+  "aws-cloudfront": cycledScenario({ cycle: cfrontCycle, stats: cfrontStats, config: cfrontConfig }),
+  "aws-api-gateway": cycledScenario({ cycle: apigwCycle, stats: apigwStats, config: apigwConfig }),
+  "aws-sqs-and-sns": cycledScenario({ cycle: sqsCycle, stats: sqsStats, config: sqsConfig }),
+  "aws-eventbridge-and-kinesis": cycledScenario({ cycle: kinesisCycle, stats: kinesisStats, config: kinesisConfig }),
+  "aws-cloudwatch": cycledScenario({ cycle: cwalarmCycle, stats: cwalarmStats, config: cwalarmConfig }),
+  "aws-cloudformation": cycledScenario({ cycle: cfnCycle, stats: cfnStats, config: cfnConfig }),
   "gcp-projects-folders-and-organisations": providerScenario("gcp-projects-folders-and-organisations"),
   "gcp-regions-and-zones": providerScenario("gcp-regions-and-zones"),
   "gcp-cloud-iam": providerScenario("gcp-cloud-iam"),

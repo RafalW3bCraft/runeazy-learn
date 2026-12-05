@@ -226,6 +226,13 @@ describe('did you mean, and the words marked', () => {
     const first = (q: string) => search(q)[0]
     expect(search('postgresql').some((i) => i.kind === 'tool' && i.to?.place === 'tools' && i.to.item === 'postgresql')).toBe(true)
     expect(search('inside postgresql').some((i) => i.kind === 'internals' && i.to?.item === 'postgresql')).toBe(true)
+    // However many topics show PostgreSQL on their stage, the product's own page stays on the list, after them.
+    const crowd = Array.from({ length: 200 }, (_, n) => ({ ...search('postgresql', 'topic')[0]!, title: `Topic ${n}` }))
+    const tool = SEARCH_ITEMS.find((i) => i.kind === 'tool' && i.to?.item === 'postgresql')!
+    const cut = search('postgresql', undefined, 80, [...crowd, tool])
+    expect(cut.length).toBe(80)
+    expect(cut[0]?.kind).toBe('topic')
+    expect(cut.at(-1)).toBe(tool)
     expect(search('postgresql as a service').some((i) => i.kind === 'service' && i.to?.place === 'cloud')).toBe(true)
     expect(search('build a cloud').some((i) => i.kind === 'service' && i.to?.place === 'cloud' && !i.to.item)).toBe(true)
     expect(search('distributed computing').some((i) => i.kind === 'subject' && i.to?.subject === 'distributed')).toBe(true)

@@ -1,32 +1,32 @@
 ## Overview
 
-CloudFront caches and delivers content from edge locations using configured origins and cache behavior. Cache keys decide which requests can reuse an existing response.
+Amazon CloudFront answers viewers from edge locations and asks your origin only when an edge location has no valid copy. Two parts of a cache policy decide how often that happens: what goes into the cache key, and how long a copy stays valid. Here one edge location starts with an empty cache and serves one sale page for an hour, one request a second. In this example every request carries one of 30 ?ref= values and its own session cookie, and the page is the same for all of them. You choose what the cache key adds, the origin's Cache-Control header and the policy's minimum TTL. The model spaces requests evenly, counts a first fetch and a later check of an expired copy as one origin request each, and leaves out regional edge caches, Origin Shield and eviction.
 
 ## How it works
 
-- **Request and resource flow:** Requests first check whether a reusable response is present at the edge. A cache hit completes using that copy, while a miss reaches the origin. Subtract requests served from cache from total requests to estimate origin work, assuming one origin request per miss in this small workload.
-- **Worked calculation:** The example uses total requests = 40 and cache-served requests = 8. The displayed origin requests is 32.00. The arithmetic rule is max(0,x-y), where x is the first control and y is the second. Keep the workload fixed when comparing configurations.
-- **Operating the service:** In this exercise the budget represents origin requests and consumed tokens represent requests served from cache. Include only necessary request attributes in cache keys and control private content access. Check the documented configuration for the chosen region and deployment mode.
-- **Model assumptions:** The stage uses a small illustrative workload to isolate the relationship between the two controls. Provider quotas, pricing, latency and failure behavior depend on service configuration and need separate measurement. The linked documentation describes the actual service boundary.
-
-## Worked calculation
-
-The example uses total requests = 40 and cache-served requests = 8. The displayed origin requests is 32.00. The arithmetic rule is max(0,x-y), where x is the first control and y is the second. Keep the workload fixed when comparing configurations.
-
-## Operating the service
-
-In this exercise the budget represents origin requests and consumed tokens represent requests served from cache. Include only necessary request attributes in cache keys and control private content access.
+- **The default cache key is small:** by default the cache key is the distribution's domain name and the URL path. Query strings, headers and cookies are left out, so two requests that differ only in those get the same cached copy.
+- **Each added value splits the cache:** a cache policy can add query strings, headers or cookies to the key. CloudFront then keeps a separate copy for every distinct value. Here 30 ref values make 30 copies and a session cookie makes one copy per visitor, so the cache hit ratio falls and origin requests rise.
+- **Send values without keying on them:** values in the cache key are also sent to the origin. When the origin wants a value only for analytics, an origin request policy forwards it without adding it to the key.
+- **The origin header sets the time:** Cache-Control: max-age tells CloudFront how many seconds a copy is valid. With no header CloudFront uses the policy's default TTL, 86,400 seconds unless you change it. After expiry the next request goes to the origin, which answers 304 Not Modified or 200 OK with the new version.
+- **The policy TTLs bound the header:** CloudFront holds max-age between the policy's minimum and maximum TTL. A minimum TTL above 0 also caches responses marked no-cache, no-store or private, headers that CloudFront respects when the minimum TTL is 0.
+- **Version file names to update:** a long TTL keeps serving the old file after you change it. AWS recommends putting a version in the file name, such as image_2.jpg, over invalidating: the new name is served at once, and only the first 1,000 invalidation paths a month are free.
 
 ## Try it
 
-1. Press play at the defaults and inspect the displayed result. With Total requests = 40, Cache-served requests = 8, the Origin requests reading is 32.
-2. Double total requests. The model reports 72.00 for origin requests.
-3. Restore total requests and double cache-served requests. The model reports 24.00 for origin requests.
-
-## Model assumptions
-
-The live calculation isolates two quantities. Timing, billing, policy evaluation and full provider service behavior require the documented configuration and workload measurements.
+1. Press play at the defaults: all query strings in the cache key, max-age=60. **Origin requests per hour** reads 1800 and **Cache hit ratio** 50%.
+2. Set **Cache key adds** to Nothing. **Origin requests per hour** reads 60 and **Cache hit ratio** 98.3%.
+3. Set **Cache key adds** to All cookies. **Cache hit ratio** reads 0% and **Cache entries** 3600.
+4. Set **Cache key adds** to Nothing and **Minimum TTL** to 600. **Cached for** reads 600 s and **Origin requests per hour** 6.
 
 ## Sources
 
-- [What is Amazon CloudFront? (AWS docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Introduction.html)
+- [Understand the cache key (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/understanding-the-cache-key.html): the default cache key is the distribution's domain name and the URL path; other request values are not included; each unique value added to the key results in another copy of the object; User-Agent and user-specific cookies are poor candidates
+- [Understand cache policies (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cache-key-understand-cache-policy.html): minimum, maximum and default TTL; query string, header and cookie settings of None, All or a list; a minimum TTL above 0 caches content even with no-cache, no-store or private; all three TTLs at 0 disable caching
+- [Manage how long content stays in the cache (expiration) (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Expiration.html): the table of how max-age, s-maxage, Expires and no-cache work with minimum, default and maximum TTL; 304 Not Modified or 200 OK after expiry; eviction of files that are rarely requested
+- [Increase the proportion of requests that are served directly from the CloudFront caches (cache hit ratio) (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cache-hit-ratio.html): specify the longest practical max-age; forward only the query strings, cookies and headers the origin varies on; case and order of parameters matter
+- [Use managed cache policies (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html): CachingOptimized has a minimum TTL of 1 second, default 86,400 and maximum 31,536,000, with no query strings or cookies in the key; CachingDisabled sets all three to 0
+- [Control origin requests with a policy (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/controlling-origin-requests.html): an origin request policy includes values in origin requests without adding them to the cache key; by default origin requests carry the URL path without query strings or cookies
+- [Invalidate files to remove content (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html) and [Use file versioning to update or remove content with a CloudFront distribution (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/UpdatingExistingObjects.html): AWS recommends versioned file names over invalidation for files that change often
+- [Pay for file invalidation (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/PayingForInvalidation.html): the first 1,000 invalidation paths a month are free; a wildcard path counts as one path
+- [How CloudFront delivers content (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/HowCloudFrontWorks.html): DNS routes a viewer to the edge location that can best serve the request; a miss goes to a regional edge cache and then the origin
+- [Standard logging reference (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logs-reference.html) and [View CloudFront cache statistics reports (Amazon CloudFront docs)](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cache-statistics.html): the result types Hit, RefreshHit and Miss; the cache statistics report shows hits, misses and errors as a percentage of viewer requests

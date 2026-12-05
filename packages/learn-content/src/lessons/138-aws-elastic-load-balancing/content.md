@@ -1,32 +1,29 @@
 ## Overview
 
-Elastic Load Balancing distributes traffic across registered targets. Different load balancer types support different protocols and routing capabilities.
+Elastic Load Balancing puts a load balancer node in every Availability Zone you enable and routes requests only to targets that pass health checks. Two settings decide how evenly the load then falls: cross-zone load balancing, and the health check that takes a failed target out of service. Here clients send 800 requests a second to a load balancer with a node in each of two zones and 10 registered targets, each able to serve 100 a second. You choose whether cross-zone load balancing is on, how many of the 10 targets are in zone A, and whether one zone A target fails. The traffic and the capacity are this example's numbers; the percentages are the ones in the AWS guide. The model spreads requests evenly among the targets a node may use, removes a failed target exactly two check intervals after it fails, and counts requests beyond a target's capacity without following them further.
 
 ## How it works
 
-- **Request and resource flow:** Requests enter the service and are distributed over replicas or capacity units. The example assumes every unit sustains the same measured request rate. Divide the incoming rate by that capacity and round up to find the smallest whole number of units that can carry the idealized steady load.
-- **Worked calculation:** The example uses requests per second = 40 and per-replica requests per second = 8. The displayed replicas required is 5.00. The arithmetic rule is ceil(x/y), where x is the first control and y is the second. Keep the workload fixed when comparing configurations.
-- **Operating the service:** Choose health checks that represent application readiness. Separate target capacity from the load balancer and account for uneven request costs. Check the documented configuration for the chosen region and deployment mode.
-- **Model assumptions:** The stage uses a small illustrative workload to isolate the relationship between the two controls. Provider quotas, pricing, latency and failure behavior depend on service configuration and need separate measurement. The linked documentation describes the actual service boundary.
-
-## Worked calculation
-
-The example uses requests per second = 40 and per-replica requests per second = 8. The displayed replicas required is 5.00. The arithmetic rule is ceil(x/y), where x is the first control and y is the second. Keep the workload fixed when comparing configurations.
-
-## Operating the service
-
-Choose health checks that represent application readiness. Separate target capacity from the load balancer and account for uneven request costs.
+- **A node in every enabled zone:** enabling an Availability Zone creates a load balancer node there, and DNS answers clients with the nodes' IP addresses. In the AWS guide's example with two zones, each node receives 50% of the client traffic, however many targets its zone holds.
+- **Cross-zone off keeps traffic in the zone:** with cross-zone load balancing off, a node distributes only across the registered targets in its own zone. With 2 targets in zone A and 8 in zone B, each zone A target receives 25% of the traffic and each zone B target 6.25%: here 200 and 50 requests a second.
+- **Cross-zone on shares every target:** with it on, each node distributes across the targets in all enabled zones, so each of the 10 targets receives 10%, 80 requests a second here, whatever the split.
+- **The default depends on the type:** on an Application Load Balancer, cross-zone load balancing is always on at the load balancer level and can be turned off only for a target group. On a Network Load Balancer it is off by default and can be turned on for the load balancer or a target group; data transfer charges then apply.
+- **Two failed checks remove a target:** by default the load balancer checks each target about every 30 seconds, takes it out of service after 2 failed checks in a row and puts it back after 5 passed checks in a row. In this model a failed target keeps receiving its share for 60 seconds: 12,000 requests at 200 a second.
+- **Survivors in the zone take the load:** with cross-zone off, a failed target's traffic goes only to the targets left in its zone: the one survivor of two takes 50%, 400 requests a second. With it on, the 9 healthy targets take 89 each. If a zone is left with no healthy target at all, a Network Load Balancer removes that zone's address from DNS; the model then sends all traffic to the other zone at once. AWS advises enough target capacity in every zone when cross-zone load balancing is off.
 
 ## Try it
 
-1. Press play at the defaults and inspect the displayed result. With Requests per second = 40, Per-replica requests per second = 8, the replicas required reading is 5.
-2. Double requests per second. The model reports 10.00 for replicas required.
-3. Restore requests per second and double per-replica requests per second. The model reports 3.00 for replicas required.
-
-## Model assumptions
-
-The live calculation isolates two quantities. Timing, billing, policy evaluation and full provider service behavior require the documented configuration and workload measurements.
+1. Press play at the defaults: cross-zone off, 2 targets in zone A and 8 in zone B. **Over capacity per second** reads 200, **Zone A target share** 25% and **Zone B target share** 6.25%.
+2. Switch on **Cross-zone load balancing**. **Zone A target share** reads 10% and **Over capacity per second** 0.
+3. Switch it off again and set **Zone A target fails** to Yes, 30 s checks. **Sent to failed target** reads 12000, **Zone A per target** 400/s and **Over capacity per second** 300.
+4. Switch **Cross-zone load balancing** on. **Sent to failed target** reads 4800, **Zone A per target** 89/s and **Over capacity per second** 0.
 
 ## Sources
 
-- [What is Elastic Load Balancing? (AWS docs)](https://docs.aws.amazon.com/elasticloadbalancing/latest/userguide/what-is-load-balancing.html)
+- [How Elastic Load Balancing works (Elastic Load Balancing User Guide)](https://docs.aws.amazon.com/elasticloadbalancing/latest/userguide/how-elastic-load-balancing-works.html): a node in each enabled Availability Zone; the example of 2 and 8 targets, 50% per node, 25% and 6.25% per target with cross-zone off and 10% with it on; always on for Application Load Balancers, off by default for Network Load Balancers; DNS record TTL of 60 seconds; round robin and flow hash
+- [Health checks for Application Load Balancer target groups (Elastic Load Balancing docs)](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html): interval 30 seconds by default (range 5 to 300), unhealthy threshold 2 and healthy threshold 5 consecutive checks; the load balancer fails open when every target is unhealthy
+- [Health checks for Network Load Balancer target groups (Elastic Load Balancing docs)](https://docs.aws.amazon.com/elasticloadbalancing/latest/network/target-group-health-checks.html): the same interval and thresholds; a zone with no healthy target has its IP address removed from DNS; TCP RST for connections to an unhealthy target
+- [Edit target group attributes for your Application Load Balancer (Elastic Load Balancing docs)](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html): cross-zone load balancing can be turned off for a target group; no sticky sessions or Lambda targets when it is off; plan capacity in every zone or keep it on; round robin by default
+- [Edit target group attributes for your Network Load Balancer (Elastic Load Balancing docs)](https://docs.aws.amazon.com/elasticloadbalancing/latest/network/edit-target-group-attributes.html): off by default at the load balancer level; data transfer charges apply when it is enabled; ensure enough target capacity in each zone when it is disabled
+- [Target groups for your Application Load Balancers (Elastic Load Balancing docs)](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html): a target group is healthy while it has at least one healthy target; minimum healthy thresholds for DNS failover and routing failover, applied per zone when cross-zone is off
+- [What is Elastic Load Balancing? (Elastic Load Balancing User Guide)](https://docs.aws.amazon.com/elasticloadbalancing/latest/userguide/what-is-load-balancing.html): Elastic Load Balancing distributes traffic across targets in one or more Availability Zones and routes only to healthy targets
