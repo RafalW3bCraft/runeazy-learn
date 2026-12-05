@@ -6,6 +6,8 @@ import { SOFTWARE } from '../src/lib/software'
 import { COURSE } from '../src/lib/course'
 import { POSTGRES_TOPICS, type PostgresTopic } from '@runeazy/learn-engine/sim/scenarios/postgresTopics'
 import { migrationRun, pageScans, postgresReading, treeLookup, waitCycle } from '@runeazy/learn-engine/sim/scenarios/postgres'
+import { pitrOutcome, walFile } from '@runeazy/learn-engine/sim/scenarios/pitr'
+import { mvccOutcome } from '@runeazy/learn-engine/sim/scenarios/mvcc'
 
 const topic = (family: string) => Object.entries(POSTGRES_TOPICS).find(([, value]) => value === family)![0] as PostgresTopic
 
@@ -71,6 +73,25 @@ describe('PostgreSQL execution examples', () => {
     expect(migrationRun('alter', 0, 0).stalled).toBe(0)
     expect(migrationRun('index', 30, 0)).toMatchObject({ stalled: 100, done: 25 })
     expect(migrationRun('concurrent', 30, 0)).toMatchObject({ stalled: 0, done: 45 })
+  })
+  it('replays a base backup to a recovery target, and stops at a WAL gap (xlogrecovery.c, PostgreSQL 19 docs 25.3)', () => {
+    const base = { source: 'basebackup', hours: 12, target: 'before', gap: false } as const
+    expect(pitrOutcome(base)).toMatchObject({ kind: 'paused', lost: 0, segments: 1201, minutes: 16 })
+    expect(pitrOutcome({ ...base, target: 'latest' })).toMatchObject({ kind: 'replayed', lost: 2_400_000 })
+    expect(pitrOutcome({ ...base, gap: true })).toMatchObject({ kind: 'fatal', lost: 2700, segments: 750 })
+    expect(pitrOutcome({ ...base, gap: true, target: 'latest' })).toMatchObject({ kind: 'gap', lost: 2700 })
+    // a gap before the base backup is never read
+    expect(pitrOutcome({ ...base, hours: 4, gap: true })).toMatchObject({ kind: 'paused', lost: 0, segments: 401 })
+    expect(pitrOutcome({ ...base, source: 'dump' })).toMatchObject({ kind: 'dump', lost: 7200, segments: 0, minutes: 120 })
+    expect([1, 24].map((hours) => pitrOutcome({ ...base, hours }).minutes)).toEqual([9, 24])
+    expect(walFile(0x4b12)).toBe('000000010000004B00000012')
+  })
+  it('picks row versions by snapshot and keeps dead ones behind an old xmin (heapam_visibility.c, snapmgr.c)', () => {
+    expect(mvccOutcome({ iso: 'rc', orders: 3, open: false })).toMatchObject({ second: 497, versions: 4, removed: 3, kept: 0, cutoff: 1003, snapshot: '1003:1003:' })
+    expect(mvccOutcome({ iso: 'rr', orders: 3, open: false })).toMatchObject({ second: 500, removed: 0, kept: 3, cutoff: 1000, remain: 4, age: 3, snapshot: '1000:1000:' })
+    expect(mvccOutcome({ iso: 'rc', orders: 3, open: true })).toMatchObject({ second: 497, versions: 5, removed: 3, remain: 1, age: 1 })
+    expect(mvccOutcome({ iso: 'rr', orders: 60, open: false })).toMatchObject({ second: 500, kept: 60, remain: 61 })
+    expect(mvccOutcome({ iso: 'rc', orders: 12, open: true }).second).toBe(488)
   })
   it('makes every PostgreSQL product track openable with full lessons', () => {
     const page = SOFTWARE.find((product) => product.id === 'postgresql')!.page

@@ -98,6 +98,8 @@ import { amdahlScenario } from './scenarios/amdahl'
 import { cycledScenario } from './scenarios/cycled'
 import { ecCycle, ecStats, ecConfig } from './scenarios/ecvault'
 import { bqCycle, bqStats, bqConfig } from './scenarios/borgquota'
+import { pitrCycle, pitrStats, pitrConfig } from './scenarios/pitr'
+import { mvccCycle, mvccStats, mvccConfig } from './scenarios/mvcc'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -109,6 +111,9 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   'cloud-build-erasure-coding': cycledScenario({ cycle: ecCycle, stats: ecStats, config: ecConfig }),
   'cloud-build-quotas-and-limits': cycledScenario({ cycle: bqCycle, stats: bqStats, config: bqConfig }),
   ...Object.fromEntries((Object.keys(POSTGRES_TOPICS) as (keyof typeof POSTGRES_TOPICS)[]).map((id) => [id, postgresScenario(id)])),
+  // Rebuilt from PostgreSQL's docs and source: these two override the shared PostgreSQL examples.
+  'pg-use-backups-and-point-in-time-recovery': cycledScenario({ cycle: pitrCycle, stats: pitrStats, config: pitrConfig }),
+  'pg-inside-mvcc-and-snapshots': cycledScenario({ cycle: mvccCycle, stats: mvccStats, config: mvccConfig }),
   'client-server': clientServer,
   // Overrides the story model: the crash points between PostgreSQL and Valkey need their own state.
   'design-leaderboard': leaderboard,

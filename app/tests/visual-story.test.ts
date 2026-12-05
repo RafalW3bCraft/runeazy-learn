@@ -130,9 +130,9 @@ describe('visual storyboards', () => {
     const recovery = SPECS['pg-use-backups-and-point-in-time-recovery'].find(idea => idea.idea === 'overview')
     if (recovery?.kind !== 'timeline') throw new Error('Recovery needs a record timeline')
     expect(timelineAt(recovery, 3).events).toEqual(expect.arrayContaining([
-      expect.objectContaining({ lane: 'target', at: 10, label: 'Target reached' }),
-      expect.objectContaining({ lane: 'gap', at: 8, label: 'Gap after 8' }),
-      expect.objectContaining({ lane: 'gap', at: 10, label: 'Blocked target' }),
+      expect.objectContaining({ lane: 'shop', at: 14, label: 'DROP orders' }),
+      expect.objectContaining({ lane: 'restore', at: 2, to: 14, label: 'replay 1,201' }),
+      expect.objectContaining({ lane: 'restore', at: 14, label: 'paused 14:00' }),
     ]))
   })
 

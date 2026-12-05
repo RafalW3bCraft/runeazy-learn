@@ -1,5 +1,5 @@
 /** Words that stay in capitals when a label is written in ordinary case. */
-const KEEP = new Set(['API', 'DNS', 'CDN', 'US', 'EU', 'DB', 'LB', 'TTL', 'IP', 'AWS', 'ISP', 'HTTP', 'REST', 'TV', 'ID', 'GLB', 'KV', 'OCA', 'SQL', 'ACME', 'CT', 'S3', 'SSE', 'TCP', 'TLS', 'VIP', 'ACK', 'UI', 'OK', 'SLO', 'SLI', 'CDC', 'JWT', 'OIDC', 'SSO', 'PSP', 'CPU', 'LSM', 'WAL', 'SST', 'RPC', 'P99', 'P50', 'HPA', 'CRDT', 'NTP', 'GPS', 'PID', 'CTO', 'EC2', 'FCM', 'XMPP', 'TAO', 'UDB', 'KVM', 'GPU', 'VMM', 'VM', 'AZ', 'NAT', 'RDS', 'VXLAN', 'MTU', 'ICMP', 'BGP', 'ECMP', 'ISRG', 'DST', 'CA', 'MSS', 'SNI', 'HBM', 'IT', 'PUE', 'DGX', 'TTM', 'EBS', 'OS', 'LTS', 'GKE', 'CRE', 'PB', 'TB', 'ML', 'FC', 'GTX', 'GPT-3', 'CBOW', 'MNLI', 'MB', 'GSM8K', 'DPR', 'MMLU', 'NLI', 'BERT'])
+const KEEP = new Set(['API', 'DNS', 'CDN', 'US', 'EU', 'DB', 'LB', 'TTL', 'IP', 'AWS', 'ISP', 'HTTP', 'REST', 'TV', 'ID', 'GLB', 'KV', 'OCA', 'SQL', 'ACME', 'CT', 'S3', 'SSE', 'TCP', 'TLS', 'VIP', 'ACK', 'UI', 'OK', 'SLO', 'SLI', 'CDC', 'JWT', 'OIDC', 'SSO', 'PSP', 'CPU', 'LSM', 'WAL', 'SST', 'RPC', 'P99', 'P50', 'HPA', 'CRDT', 'NTP', 'GPS', 'PID', 'CTO', 'EC2', 'FCM', 'XMPP', 'TAO', 'UDB', 'KVM', 'GPU', 'VMM', 'VM', 'AZ', 'NAT', 'RDS', 'VXLAN', 'MTU', 'ICMP', 'BGP', 'ECMP', 'ISRG', 'DST', 'CA', 'MSS', 'SNI', 'HBM', 'IT', 'PUE', 'DGX', 'TTM', 'EBS', 'OS', 'LTS', 'GKE', 'CRE', 'PB', 'TB', 'ML', 'FC', 'GTX', 'GPT-3', 'CBOW', 'MNLI', 'MB', 'GSM8K', 'DPR', 'MMLU', 'NLI', 'BERT', 'LVM'])
 /** Names that are not written like ordinary words. */
 const NAMES: Record<string, string> = {
   TIKTOKEN: 'tiktoken',
@@ -56,6 +56,7 @@ const NAMES: Record<string, string> = {
   YOUTUBE: 'YouTube',
   FOUNDATIONDB: 'FoundationDB',
   ZOOKEEPER: 'ZooKeeper',
+  PG_DUMP: 'pg_dump',
   KEYCLOAK: 'Keycloak',
   TRUETIME: 'TrueTime',
   OAUTH: 'OAuth',

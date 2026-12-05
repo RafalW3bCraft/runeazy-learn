@@ -1,36 +1,29 @@
 ## Overview
 
-A backup is useful only if it can restore the required data within an acceptable time. PostgreSQL offers logical exports and physical backup with WAL replay. These solve different recovery tasks and must not be treated as interchangeable files.
+A backup is only as good as the restore it allows. PostgreSQL has two kinds: a logical dump made by pg_dump, which holds the database as it was when the dump started, and a physical base backup made by pg_basebackup, which together with archived WAL can be replayed forward to any moment after the backup ended. Here a shop's primary archives every completed 16 MB WAL segment, and at 14:00:03 a cleanup script meant for staging runs DROP TABLE orders on production. You choose the backup, its age, the recovery target and whether one archived segment is missing. The segment rate, order rate, table size and restore speeds are this example's values.
 
 ## How it works
 
-- **Mechanism:** Physical recovery starts from a consistent base backup and replays the required continuous WAL history to the chosen stopping condition. A logical dump recreates SQL objects and data through logical restore, rather than serving as a physical replay base. Missing WAL within the required interval prevents reaching a later target.
-- **Worked example:** The physical base backup represents record four and the requested target is record ten. Recovery needs the complete intervening WAL prefix. A logical dump can restore its own contents but cannot be used as this physical WAL-replay base.
-- **Operational decisions:** Record backup identity, timeline, archive coverage and retention as one recovery chain. Restore into an isolated environment, verify data and permissions, and measure recovery time. Test a target before an accidental deletion, not merely a successful backup command. Encrypt and restrict the archive because it can contain sensitive database changes.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A logical dump can restore its own contents but cannot be used as this physical WAL-replay base. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
--- Inspect backup manifests and recovery targets in a disposable restore environment.
-SHOW archive_mode;
-SHOW archive_command;
-SELECT * FROM pg_stat_archiver;
-```
+- **Base backup plus WAL:** pg_basebackup copies the data directory while the server runs; recovery replays WAL from the start of the backup, first to a consistent state and then on towards the target. It needs an unbroken run of archived segments from the backup's start: at 100 an hour here, a 12-hour-old backup needs 1,201.
+- **A recovery target stops replay:** with `recovery_target_time = '14:00:00'` and the default `recovery_target_inclusive = on`, replay stops before the first commit later than 14:00:00, which is the DROP, and pauses so the data can be checked. `pg_wal_replay_resume()` then ends recovery and the server starts timeline 2.
+- **Replay to the end replays the mistake:** with no recovery target, recovery runs to the end of the archived WAL, and the DROP is part of that WAL. The restore succeeds and the orders table is gone again: 2,400,000 rows.
+- **A gap ends recovery early:** if a segment the replay needs is missing, recovery cannot go past it. With a target set, the server shuts down with `FATAL: recovery ended before configured recovery target was reached`; with none, it ends recovery at the gap without an error. A missing 09:30 segment costs 2,700 orders, unless the base backup is newer than the gap.
+- **A dump is one moment:** pg_dump writes a consistent snapshot of the moment it began, and the documentation says such dumps cannot be used for WAL replay. Restoring the 02:00 dump loses every order since: 7,200.
+- **Backup age sets replay time:** restore time is the copy of the base backup plus the replay of every segment since it, so an older backup means a longer recovery: 9 minutes from a 1-hour-old backup and 24 minutes from a 24-hour-old one, at this example's rates.
 
 ## Try it
 
-1. Press play at the defaults. With Contiguous WAL through record = 12, Requested recovery record = 10, Use a physical base backup = On, the Recovery target reached reading is 1.
-2. Lose the WAL suffix after record eight. With Contiguous WAL through record = 8, Requested recovery record = 10, Use a physical base backup = On, the Recovery target reached reading is 0.
-3. Use a logical dump instead of a physical base backup. With Contiguous WAL through record = 12, Requested recovery record = 10, Use a physical base backup = Off, the Recovery target reached reading is 0.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A logical dump can restore its own contents but cannot be used as this physical WAL-replay base. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: a base backup from 02:00, a recovery target of 14:00:00 and a complete archive. Replay stops before the DROP and pauses, and the count shows the table back. **Restore time** reads 16 min, **Orders lost** 0 and **WAL segments replayed** 1,201.
+2. Set **Recovery target** to None. Recovery replays the DROP too, then promotes. **Orders lost** reads 2,400,000.
+3. Set **Recovery target** to 14:00:00 and switch on **Segment at 09:30 missing**. Replay ends at 09:29:59 and the server stops with FATAL. **Orders lost** reads 2,700.
+4. Switch the gap off and set **Backup** to Nightly pg_dump. The restore holds the shop as it was at 02:00. **Orders lost** reads 7,200 and **Restore time** 120 min.
 
 ## Sources
 
-- [25.3. Continuous Archiving and Point-in-Time Recovery (PITR) (PostgreSQL 17 docs)](https://www.postgresql.org/docs/17/continuous-archiving.html): recovery needs a continuous sequence of archived WAL back to the start of the base backup; pg_dump and pg_dumpall dumps are logical and cannot be used for WAL replay
-- [25.3. Continuous Archiving and Point-in-Time Recovery (PITR) (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/continuous-archiving.html): the same rules in the current release; replay can stop at a recovery target (time, restore point or transaction); each archive recovery starts a new timeline; archive_mode, archive_command and pg_stat_archiver; archived WAL contains effectively everything in the database, so protect the archive
+- [25.3. Continuous Archiving and Point-in-Time Recovery (PITR) (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/continuous-archiving.html): WAL segments of normally 16MB; recovery needs a continuous sequence of archived WAL back to the start of the base backup; pg_dump dumps are logical and cannot be used for WAL replay; the stop point must be after the end of the base backup; restore_command must return nonzero for a missing file, which is not an error; the "right before the junior DBA dropped your main transaction table" example; a new timeline after each archive recovery; protect the archive, which holds effectively everything in the database
+- [19.5. Write Ahead Log: Archive Recovery and Recovery Target (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/runtime-config-wal.html): recovery_target_time; recovery_target_inclusive, default on; recovery_target_action, default pause, resumed with pg_wal_replay_resume(); if a target is configured and archive recovery ends before it, the server shuts down with a fatal error
+- [src/backend/access/transam/xlogrecovery.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/access/transam/xlogrecovery.c): with a time target and recovery_target_inclusive on, replay stops before the first commit or abort whose time is later than the target; the messages recovery stopping before commit of transaction, pausing at the end of recovery and recovery ended before configured recovery target was reached
+- [9.28. System Administration Functions (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/functions-admin.html): pg_switch_wal() closes the current WAL file so it can be archived; pg_wal_replay_resume() and pg_is_wal_replay_paused()
+- [25.1. SQL Dump (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/backup-dump.html): a pg_dump is internally consistent, a snapshot of the database when pg_dump began, and can generally be reloaded into newer versions; continuous archiving is extremely server-version-specific
+- [pg_basebackup and pg_verifybackup (PostgreSQL 19 docs)](https://www.postgresql.org/docs/current/app-pgbasebackup.html): -X stream is the default and puts the WAL the backup needs into the backup; a backup_manifest with checksums; incremental backups since PostgreSQL 17, combined by pg_combinebackup; pg_verifybackup checks only the WAL needed to recover the backup itself
+- [GitLab: Postmortem of database outage of January 31 (2017)](https://about.gitlab.com/blog/postmortem-of-database-outage-of-january-31/): the deleted data directory on the primary, the failing pg_dump backups, the six-hour-old LVM snapshot and the data lost
