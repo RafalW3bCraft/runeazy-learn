@@ -4,7 +4,7 @@ import { COLORS, every, p } from '../types'
 import { computingScenario } from './computing'
 
 import { providerReading, type ProviderTopic } from './providerModels'
-export { PROVIDER_MODELS, providerReading, type ProviderTopic } from './providerModels'
+export { PROVIDER_MODELS, PROVIDER_REBUILT, providerReading, type ProviderTopic } from './providerModels'
 
 const ZONE_TOPICS = new Set<ProviderTopic>([
   'aws-regions-and-availability-zones',

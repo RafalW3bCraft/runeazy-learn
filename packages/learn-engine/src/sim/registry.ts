@@ -100,6 +100,9 @@ import { ecCycle, ecStats, ecConfig } from './scenarios/ecvault'
 import { bqCycle, bqStats, bqConfig } from './scenarios/borgquota'
 import { pitrCycle, pitrStats, pitrConfig } from './scenarios/pitr'
 import { mvccCycle, mvccStats, mvccConfig } from './scenarios/mvcc'
+import { zonesCycle, zonesStats, zonesConfig } from './scenarios/awsZones'
+import { iamCycle, iamStats, iamConfig } from './scenarios/awsIam'
+import { vpcCycle, vpcStats, vpcConfig } from './scenarios/awsVpc'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -223,9 +226,10 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   "vector-databases": cloudAIScenario("vector-databases"),
   "embedding-pipelines": cloudAIScenario("embedding-pipelines"),
   "ai-cost-capacity": cloudAIScenario("ai-cost-capacity"),
-  "aws-regions-and-availability-zones": providerScenario("aws-regions-and-availability-zones"),
-  "aws-iam": providerScenario("aws-iam"),
-  "aws-vpc": providerScenario("aws-vpc"),
+  // Rebuilt from AWS documentation: these three left the shared provider template.
+  "aws-regions-and-availability-zones": cycledScenario({ cycle: zonesCycle, stats: zonesStats, config: zonesConfig }),
+  "aws-iam": cycledScenario({ cycle: iamCycle, stats: iamStats, config: iamConfig }),
+  "aws-vpc": cycledScenario({ cycle: vpcCycle, stats: vpcStats, config: vpcConfig }),
   "aws-ec2": providerScenario("aws-ec2"),
   "aws-auto-scaling": providerScenario("aws-auto-scaling"),
   "aws-lambda": providerScenario("aws-lambda"),

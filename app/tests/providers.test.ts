@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { getLesson } from '@runeazy/learn-content/lessons'
 import { SUBJECTS, subjectCounts } from '../src/lib/explore'
-import { PROVIDER_MODELS, providerReading, type ProviderTopic } from '@runeazy/learn-engine/sim/scenarios/providers'
+import { PROVIDER_MODELS, PROVIDER_REBUILT, providerReading, type ProviderTopic } from '@runeazy/learn-engine/sim/scenarios/providers'
+import { zonesOutcome } from '@runeazy/learn-engine/sim/scenarios/awsZones'
+import { iamOutcome } from '@runeazy/learn-engine/sim/scenarios/awsIam'
+import { vpcOutcome } from '@runeazy/learn-engine/sim/scenarios/awsVpc'
+import { controlDefaults } from '@runeazy/learn-engine/sceneData'
 import { getScenario } from '@runeazy/learn-engine/sim/registry'
 import { presentScene } from '@runeazy/learn-engine/sceneData'
 import { SimEngine } from '@runeazy/learn-engine/sim/engine'
@@ -22,8 +26,9 @@ describe('cloud provider topics', () => {
     }
     expect(Object.keys(PROVIDER_MODELS)).toHaveLength(63)
   })
+  const TEMPLATED = (Object.keys(PROVIDER_MODELS) as ProviderTopic[]).filter((topic) => !PROVIDER_REBUILT.has(topic))
   it('uses each live preset in its worked text and displayed result', () => {
-    for (const topic of Object.keys(PROVIDER_MODELS) as ProviderTopic[]) {
+    for (const topic of TEMPLATED) {
       const lesson = getLesson(topic)!
       const values = lesson.tries!.map((moves) => {
         const first = moves![0]
@@ -40,7 +45,7 @@ describe('cloud provider topics', () => {
   })
 
   it('matches every experiment target to the registered live simulation', () => {
-    for (const topic of Object.keys(PROVIDER_MODELS) as ProviderTopic[]) {
+    for (const topic of TEMPLATED) {
       const lesson = getLesson(topic)!
       const scenario = getScenario(topic)
       expect(scenario).toBeTruthy()
@@ -61,7 +66,6 @@ describe('cloud provider topics', () => {
   })
 
   it.each([
-    'aws-regions-and-availability-zones',
     'gcp-regions-and-zones',
     'azure-regions-and-availability-zones',
   ])('%s draws distinct zone replicas and routes only to survivors', (topic) => {
@@ -75,5 +79,48 @@ describe('cloud provider topics', () => {
     ])
     expect(engine.drain().cut).toEqual([['result', 'a'], ['result', 'b']])
     expect(new Set(engine.frame().tags.map(({ text }) => text))).toEqual(new Set(['Zone 3']))
+  })
+
+  it('runs every rebuilt AWS lesson\'s experiments through its own model', () => {
+    for (const topic of PROVIDER_REBUILT) {
+      const lesson = getLesson(topic)!
+      for (const [i, experiment] of lesson.experiments!.entries()) {
+        const first = lesson.tries![i]![0]
+        const params = { ...controlDefaults(lesson.scene.sim), ...('set' in first ? first.set : {}) }
+        const engine = new SimEngine(lesson.scene, 3)
+        for (let tick = 0; tick < 200; tick++) engine.step(.05, { params, failed: [], mission: null })
+        const stats = engine.drain().stats
+        for (const target of experiment.expect ?? []) {
+          const value = stats.find((stat) => stat.label === target.stat)?.num
+          expect(value, `${topic} experiment ${i}`).toBeDefined()
+          if (target.goes === 'above') expect(value).toBeGreaterThan(target.value!)
+          if (target.goes === 'below') expect(value).toBeLessThan(target.value!)
+        }
+      }
+    }
+  })
+
+  it('sizes zones for static stability as AWS describes it (Builders\' Library)', () => {
+    expect(zonesOutcome({ zones: 3, provision: 'static', failed: false })).toMatchObject({ total: 9, load: 67, over: 50, dropped: 0 })
+    expect(zonesOutcome({ zones: 3, provision: 'static', failed: true })).toMatchObject({ healthy: 6, load: 100, dropped: 0, toLaunch: 0 })
+    expect(zonesOutcome({ zones: 3, provision: 'peak', failed: true })).toMatchObject({ healthy: 4, dropped: 200, toLaunch: 2 })
+    expect(zonesOutcome({ zones: 2, provision: 'static', failed: true })).toMatchObject({ total: 12, over: 100, dropped: 0 })
+    expect(zonesOutcome({ zones: 2, provision: 'peak', failed: true }).dropped).toBe(300)
+  })
+
+  it('evaluates IAM requests in the documented order: explicit deny, then an Allow within the boundary', () => {
+    expect(iamOutcome({ identity: 'readwrite', boundary: false, deny: true })).toMatchObject({ allowed: 2, explicit: 1, implicit: 1, payroll: false })
+    expect(iamOutcome({ identity: 'broad', boundary: false, deny: true })).toMatchObject({ allowed: 3, explicit: 1, payroll: true })
+    expect(iamOutcome({ identity: 'broad', boundary: true, deny: true })).toMatchObject({ allowed: 2, payroll: false })
+    expect(iamOutcome({ identity: 'broad', boundary: true, deny: false })).toMatchObject({ allowed: 3, explicit: 0 })
+    expect(iamOutcome({ identity: 'read', boundary: false, deny: false })).toMatchObject({ allowed: 1, implicit: 3 })
+  })
+
+  it('routes by longest prefix and needs reply rules in a stateless ACL (Amazon VPC docs)', () => {
+    expect(vpcOutcome({ route: 'igw', publicIp: true, nacl: true }).completed).toBe(3)
+    expect(vpcOutcome({ route: 'igw', publicIp: false, nacl: true }).completed).toBe(1)
+    expect(vpcOutcome({ route: 'nat', publicIp: false, nacl: true }).flows.map((f) => f.ok)).toEqual([false, true, true])
+    expect(vpcOutcome({ route: 'igw', publicIp: true, nacl: false }).completed).toBe(0)
+    expect(vpcOutcome({ route: 'none', publicIp: true, nacl: true }).route).toBeNull()
   })
 })

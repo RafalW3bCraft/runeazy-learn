@@ -2,12 +2,12 @@ import { readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Plugin } from 'vite'
-import { PROVIDER_MODELS, providerReading, type ProviderTopic } from '../../learn-engine/src/sim/scenarios/providerModels.ts'
+import { PROVIDER_MODELS, PROVIDER_REBUILT, providerReading, type ProviderTopic } from '../../learn-engine/src/sim/scenarios/providerModels.ts'
 import type { ApplicationCheck, OperatingCase, Params } from '../../learn-engine/src/types'
 
 // Resolve authored cloud examples while building lesson assets, using the same presets and math as Try it.
 function providerValues(id: string, tries: { set: Params }[][] | undefined): Record<string, string> {
-  if (!Object.hasOwn(PROVIDER_MODELS, id)) return {}
+  if (!Object.hasOwn(PROVIDER_MODELS, id) || PROVIDER_REBUILT.has(id as ProviderTopic)) return {}
   const values: Record<string, string> = {}
   for (const [index, name] of ['baseline', 'doubleX', 'doubleY'].entries()) {
     const params = tries?.[index]?.[0]?.set

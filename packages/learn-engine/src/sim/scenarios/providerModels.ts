@@ -67,6 +67,8 @@ export const PROVIDER_MODELS = {
   "azure-bicep-and-arm-templates": { label: "Unverified checks", x: 10.0, y: 7.0, calculate: (x: number, y: number) => Math.max(0,x-y) },
 }
 export type ProviderTopic = keyof typeof PROVIDER_MODELS
+/** Topics rebuilt from their provider's documentation: they no longer use this two-number template. */
+export const PROVIDER_REBUILT: ReadonlySet<ProviderTopic> = new Set<ProviderTopic>(['aws-regions-and-availability-zones', 'aws-iam', 'aws-vpc'])
 export function providerReading(topic: ProviderTopic, params: Params) {
   const model = PROVIDER_MODELS[topic]
   return { label: model.label, value: model.calculate(p(params, 'x', model.x), p(params, 'y', model.y)) }
