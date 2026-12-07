@@ -1,35 +1,27 @@
 ## Overview
 
-A cloud can expose public addresses directly or translate traffic through a gateway. NAT maps private flows to externally reachable identities and keeps enough state to route replies. Translation state, ports and return paths become finite shared resources.
+A cloud gives its customers' VMs private addresses and keeps public IPv4 addresses scarce, so most VMs reach the internet through **source NAT (SNAT)**: a device rewrites each outgoing connection's private address and port to a shared public address and a free **SNAT port**. Azure offers several ways to do it, and they differ in one thing that matters a lot: whether the ports are handed out to each VM in advance or kept in one pool. Here 50 backend VMs call one payment API. One VM is busy and needs 1500 SNAT ports at once; each of the others needs 50. Those two demands are this example's; the port numbers are the ones Microsoft documents. You choose the outbound method, how many VMs share it and how many public IPs it has.
 
 ## How it works
 
-- **Mechanism:** Port address translation distinguishes several internal flows using public transport ports. A reverse mapping sends a reply to the original private endpoint. The example allocates unique public ports to three clients and leaves excess flows untranslated when its bounded port budget is exhausted.
-- **Worked example:** Three clients use the same private source port on different addresses. The gateway assigns distinct public ports and records reverse mappings. A two-port budget leaves one flow untranslated; one port leaves two. Real mappings also include protocol and destination-dependent state.
-- **Operational decisions:** Monitor port pressure, mapping lifetimes and gateway capacity alongside bandwidth. Ensure return traffic reaches the relevant state or a coordinated replacement. NAT is not a complete access-control policy, and inbound exposure requires explicit routing or mappings appropriate to the service.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-10.0.0.1:5000 -> public:10000
-10.0.0.2:5000 -> public:10001
-reply public:10000 -> 10.0.0.1:5000
-third client waits when only two translation ports are available
-```
+- **Each connection to one destination needs a port:** the internet tells flows apart by their five-tuple. Every TCP connection from a VM to the same destination IP and port needs its own SNAT port; a port can be reused for a different destination. A load balancer frontend IP gives 64,000 ports for SNAT. This example sends every connection to one API, so every connection takes a port.
+- **Ports are set aside for each VM:** an Azure load balancer gives each backend VM a fixed number of SNAT ports in advance. In Microsoft's words, SNAT exhaustion happens when a backend instance runs out of the ports it was given, and the load balancer can still have unused ports. Here the busy VM fails 476 of its 1500 connections while the 49 quiet VMs hold 47726 ports they never use.
+- **The default table shrinks as the pool grows:** without an outbound rule, the default allocation comes from a table by pool size: 1024 ports per VM for 1 to 50 VMs, 512 for 51 to 100, 256 for 101 to 200, down to 32. Each extra frontend IP adds that many again, but never past 1024 per VM. So scaling from 50 to 60 VMs halves every VM's ports, and a second IP does nothing for a pool of 50.
+- **An outbound rule divides the pool by hand:** an outbound rule lets you set the ports yourself, in multiples of 8: Microsoft's formula is frontend IPs x 64,000 / backend VMs. Two IPs for 50 VMs gives 2560 each. Asking for more than the IPs provide is rejected, and a rule that hands out the whole pool leaves nothing for VMs added later. This example applies the formula for whatever pool size you pick.
+- **A NAT gateway shares one pool on demand:** a NAT gateway attached to the subnet keeps one inventory, 64,512 ports per public IP and up to 16 IPs, and gives ports to any VM as it needs them, with nothing set aside. It allows up to 50,000 concurrent connections per public IP to the same destination. It also takes precedence over the load balancer and over instance public IPs for new connections.
+- **Idle ports are held until a timeout:** a port stays in use while its connection is open, and an idle one is released only after the idle timeout: 4 minutes by default, up to 120. After a connection closes, a NAT gateway holds the port before reusing it for the same destination: 65 s after a FIN, 16 s after a RST. Connection pooling and reuse keep the number of ports a VM needs down; this example's demands already include ports waiting to be released.
 
 ## Try it
 
-1. Press play at the defaults. With Available public translation ports = 2, the Untranslated flows reading is 1.
-2. Provide three public translation ports. With Available public translation ports = 3, the Untranslated flows reading is 0.
-3. Limit the gateway to one translation port. With Available public translation ports = 1, the Untranslated flows reading is 2.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: load balancer with default port allocation, 50 VMs, one public IP. **Failed connections** reads 476 and **Ports reserved, unused** 47726.
+2. Set **Public IPs** to 2. **SNAT ports in pool** doubles to 128000, but **SNAT ports per VM** stays at 1024 and **Failed connections** at 476.
+3. Set **Outbound method** to Load balancer, outbound rule. **SNAT ports per VM** reads 2560 and **Failed connections** 0.
+4. Set **Outbound method** to NAT gateway and **Public IPs** to 1. **Failed connections** reads 0 and **Ports reserved, unused** 0.
 
 ## Sources
 
-- [RFC 3022: Traditional IP Network Address Translator (Traditional NAT)](https://www.rfc-editor.org/rfc/rfc3022)
+- [Use Source Network Address Translation (SNAT) for outbound connections (Azure Load Balancer, Microsoft Learn)](https://learn.microsoft.com/en-us/azure/load-balancer/load-balancer-outbound-connections): outbound methods in order of priority; 64,000 SNAT ports per frontend IP; the default port allocation table and MIN(table ports x frontend IPs, 1024); ports per instance = frontend IPs x 64K / backend instances; one port per connection to the same destination IP and port; exhaustion per instance while the load balancer has unused ports; idle ports released after 4 to 120 minutes
+- [Outbound rules for Azure Load Balancer (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/load-balancer/outbound-rules): ports given in multiples of 8; more ports than the IPs provide is rejected; each extra IP adds 64,000 ports; idle timeout 4 to 120 minutes, 4 by default
+- [Azure NAT Gateway resource (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/nat-gateway/nat-gateway-resource) and [SNAT with Azure NAT Gateway (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/nat-gateway/nat-gateway-snat): 64,512 SNAT ports per public IP, up to 16 IPs; on-demand allocation with no preallocation; port reuse timers 65 s after FIN and 16 s after RST; 50,000 concurrent connections per public IP to the same destination endpoint
+- [Troubleshoot outbound connections in Azure Load Balancer (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/load-balancer/troubleshoot-outbound-connection): fixed per-VM allocation and uneven traffic; connections affected when the pool scales and ports are reallocated; 6,400 ports per VM for 10 VMs; connection reuse and pooling
+- [Troubleshoot intermittent outbound connection errors in Azure App Service (Microsoft Learn)](https://learn.microsoft.com/en-us/troubleshoot/azure/app-service/troubleshoot-intermittent-outbound-connection-errors): 128 preallocated SNAT ports per App Service instance, reclaimed 4 minutes after a connection closes

@@ -173,8 +173,9 @@ describe('visual storyboards', () => {
     expect(storyAt(queue, 5).result).toEqual(storyAt(queue, 4).result)
     const gpu = overview('gpu-memory-bandwidth')
     expect(storyAt(gpu, 2, true).result?.value).toBe('4.34 µs')
-    const host = overview('cloud-build-firmware-and-hardware-failures')
-    expect(storyAt(host, 3, true).result?.value).toBe('2 of 2')
+    const fleet = SPECS['cloud-build-firmware-and-hardware-failures'].find(idea => idea.idea === 'overview')
+    if (fleet?.kind !== 'timeline') throw new Error('The defective core and its detection need a time axis')
+    expect(fleet.steps[2].events?.[0]).toMatchObject({ at: 15, label: 'mismatch' })
   })
 
   it('catches bad part references in an alternate beat', () => {

@@ -1,36 +1,29 @@
 ## Overview
 
-A cloud operator can rent colocation capacity or build a facility. The decision includes power delivery, cooling, physical security, connectivity, expansion and operational staffing. Owning servers does not mean every supporting facility capability is already available.
+A cloud is only as big as the machines it owns, and machines take time to arrive. Most companies that run their own servers do not build the building: they rent cabinets, a cage or a room in a colocation facility, and put their own servers in it. 37signals runs Basecamp and HEY this way, in two data centres. This lesson is about when to order more. Demand grows every month; new capacity arrives only after a lead time, so you must order while there is still room. You choose where the next capacity comes from, how fast demand grows and at what use you order. The growth rates, and the 3 month and 24 month lead times for a new cage and a new building, are this example's figures.
 
 ## How it works
 
-- **Mechanism:** Separate IT load from the facility power needed to support it. A rack or suite allocation must cover the contracted measurement boundary and leave operating headroom. The experiment uses an illustrative PUE multiplier to show why server-nameplate totals and usable facility capacity are different quantities.
-- **Worked example:** A forty-kilowatt facility allocation supports twenty kilowatts of IT load at an illustrative PUE of 1.5, leaving ten kilowatts. Thirty kilowatts of IT load would demand forty-five facility kilowatts and exceed the original allocation.
-- **Operational decisions:** Compare delivery lead times, expansion rights, connectivity options, redundancy and service contracts as well as cost. Verify which party operates power and cooling equipment. The remaining-power counter checks one constraint only; it cannot choose a site or establish total cost without real local requirements and measurements.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-allocation: 40 kW facility power
-planned-IT: 20 kW
-illustrative-PUE: 1.5
-facility-demand: 30 kW
-remaining-headroom: 10 kW
-```
+- **Lead time is the gap to cover:** an order does not help until the capacity is in service. Between the order and that day, the room you already have must carry all the growth. If it is used up first, demand has nowhere to go: this example counts the gap as **Months out of capacity**.
+- **Order before you are full:** so you order at an order point below 100%, for example at 80% use. The 20% left is the headroom that must last through the lead time. The months it lasts are ln(100 / 80) / ln(1 + growth): 7.5 months at 3% a month. The highest order point that is still safe is 100 / (1 + growth) to the power of the lead time.
+- **Growth compounds over the lead time:** growth is a share of today's demand, so it compounds. At 3% a month, demand doubles in about two years: 1.03 to the power of 24 is 2.03. Over a short lead time that hardly matters; over a long one it is everything. Ordering at 80% for a delivery 24 months away means use would reach 163%.
+- **Servers arrive in weeks:** 37signals buys servers from Dell, has them shipped straight to the data centre, and pays Deft's staff to rack them; then the new IP addresses come online. It writes that when it needs more, "it still only takes a couple of weeks to show up". That is fast only because it rented more cabinet space and power than it needed, so new servers fit without more of either. This example uses 0.5 months.
+- **New space takes much longer:** when the rented racks are full, more servers need more space and power: a new cage in the facility, or a building of your own. 37signals' view is that nobody outside the hyperscalers and a few others builds their own data centres; almost everyone rents cabinets, a room or a floor from an operator such as Equinix. This example gives a new cage 3 months and a new building 24 months; real figures depend on the site and the provider.
+- **Headroom sits idle until it is needed:** the price of a long lead time is headroom that waits, paid for but unused. To be safe with a 24 month lead at 3% a month you must order by 49% use, and right after a delivery that doubles the site this example's racks are about half idle. Use here is measured against one site, because 37signals sizes each of its two data centres to carry the full load alone.
 
 ## Try it
 
-1. Press play at the defaults. With Allocated facility power = 40 kW, Planned IT load = 20 kW, Illustrative PUE = 1.5, the Remaining facility kW reading is 10.
-2. Plan thirty kilowatts of IT load. With Allocated facility power = 40 kW, Planned IT load = 30 kW, Illustrative PUE = 1.5, the Remaining facility kW reading is 0.
-3. Increase the facility allocation to sixty kilowatts. With Allocated facility power = 60 kW, Planned IT load = 30 kW, Illustrative PUE = 1.5, the Remaining facility kW reading is 15.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: servers into spare racks, 3% growth a month, order at 80% use. **Months out of capacity** reads 0 and **Months from order to full** 7.5.
+2. Set **Next capacity from** to a new building. The lead time is now 24 months: **Months out of capacity** reads 16.5 and **Use when delivered** 163%.
+3. Set **Order at use** to 45%. The 55% headroom lasts 27 months, longer than the lead time: **Months out of capacity** reads 0.
+4. Set **Demand growth** to 6% a month. The same headroom now lasts 13.7 months: **Months out of capacity** reads 10.3 and **Latest safe order point** 24%.
 
 ## Sources
 
-- [Open Compute Project: Data Center Facility](https://www.opencompute.org/projects/data-center-facility)
+- [The Big Cloud Exit FAQ (David Heinemeier Hansson, December 2023)](https://world.hey.com/dhh/the-big-cloud-exit-faq-20274010): nobody builds their own data centres outside the hyperscalers; rent cabinets, a room or a floor; Deft racks the servers; two data centres, each able to carry the full load; waiting a couple of weeks for servers is a tolerable trade-off; a whole fleet online in a week or so; buy machines a step ahead of the growth curve; five-year server life
+- [We have left the cloud (David Heinemeier Hansson, June 2023)](https://world.hey.com/dhh/we-have-left-the-cloud-251760fb): Dell ships to the two data centres, Deft racks the machines, the IP addresses come online; the lag between needing servers and seeing them online; "it still only takes a couple of weeks to show up"; KVM, Docker and Kamal
+- [We stand to save $7m over five years from our cloud exit (David Heinemeier Hansson, February 2023)](https://world.hey.com/dhh/we-stand-to-save-7m-over-five-years-from-our-cloud-exit-53996caa): eight dedicated racks in two data centres through Deft; space purposely over-provisioned so the new servers fit without more space or power; about 2,000 vCPU per data centre
+- [The hardware we need for our cloud exit has arrived (David Heinemeier Hansson, April 2023)](https://world.hey.com/dhh/the-hardware-we-need-for-our-cloud-exit-has-arrived-99d66966): four cabinets in Chicago and four in Ashburn; twenty Dell R7625 servers, almost 4,000 vCPUs, 7,680 GB of RAM and 384 TB of NVMe
+- [Our cloud-exit savings will now top ten million over five years (David Heinemeier Hansson, October 2024)](https://world.hey.com/dhh/our-cloud-exit-savings-will-now-top-ten-million-over-five-years-c7d9b5bd): all the new hardware fit into the existing racks and power limits; the storage arrays will fit too
+- [De-cloud and de-k8s: bringing our apps back home (37signals Dev, March 2023)](https://dev.37signals.com/bringing-our-apps-back-home/): KVM guests created with virt-install and cloud-init from a Chef cookbook, under a minute per guest instead of about 20
+- [Kamal: Servers (Kamal documentation)](https://kamal-deploy.org/docs/configuration/servers/): listing servers in config/deploy.yml, implicitly in the web role

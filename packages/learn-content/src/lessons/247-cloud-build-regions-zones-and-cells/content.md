@@ -1,35 +1,27 @@
 ## Overview
 
-Cloud infrastructure is divided into boundaries intended to limit correlated failures. Regions, availability zones and cells answer different questions about geography, independent infrastructure and service blast radius. A label is useful only when dependencies actually respect the intended boundary.
+A region is a set of Availability Zones (AZs): isolated datacenters whose power, networking and the cloud's own services are built so that they should not fail together. That only helps a service whose requests can stay out of a failing zone. Slack learned this on 30 June 2021, when a faulty network link in one AZ of us-east-1 caused errors for users everywhere. Its answer was to make each AZ a cell that can be drained. Here a request enters through an edge Envoy and passes through 1 to 4 services in zones A, B and C, and zone C has the fault. You choose whether services call across zones, how many are on the path, and whether to drain zone C. The service counts and equal zone weights are this example's.
 
 ## How it works
 
-- **Mechanism:** A region contains zones, while a service can divide its workload into bounded cells within its chosen deployment topology. Cells are a service architecture pattern rather than a universal subdivision enforced by every cloud. This example nests two cells per zone solely to make three fault scopes easy to compare.
-- **Worked example:** The region contains three zones, each with two cells of two VMs. A single-cell fault affects two VMs, a zone fault four, and a regional fault all twelve. This example assumes dependencies obey those boundaries.
-- **Operational decisions:** Map power, network, control-plane, identity and storage dependencies before claiming independence. Keep cell routing and shared dependencies from turning one local failure into a fleet outage. A multi-zone design can survive an illustrated zone loss while remaining vulnerable to a regional or shared-service failure.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-region-1
-  zone-a: cell-a1 [vm1, vm2], cell-a2 [vm3, vm4]
-  zone-b: cell-b1 [vm5, vm6], cell-b2 [vm7, vm8]
-  zone-c: cell-c1 [vm9, vm10], cell-c2 [vm11, vm12]
-```
+- **A gray failure looks different from each side:** in Slack's incident a network link between one AZ and several others had intermittent faults. Systems inside the impacted AZ saw their own backends as fine; systems in the other AZs saw that AZ as unavailable. Frontends exclude a failed backend only after they have recorded some failures, so they kept sending some requests to it. This example does not model how many of the requests that reach zone C fail; it counts the requests that reach it at all.
+- **Regional calls multiply the exposure:** one Slack API request can fan out into hundreds of RPCs. If every service calls the next one anywhere in the region, each call lands in zone C one time in 3. The Amazon Builders' Library puts it as (2/3)^N: the chance that a request through N regional services avoids an impaired zone. With 3 services that is 8/27, so 70% of requests touch zone C, not 33%.
+- **Siloing makes each zone a cell:** Slack's fix is siloing: a siloed service only receives traffic from within its AZ and only sends traffic to servers in its AZ. Each service becomes three copies, one per AZ, and each AZ becomes a cell. A request then touches zone C only if it entered there: 1 in 3, however many services are on its path.
+- **One weight at the edge drains a cell:** Slack's edge load balancers run Envoy with one weighted cluster per AZ. Rotor, Slack's xDS control plane, sends new weights through RTDS, Envoy's runtime discovery service. At weight 0, Envoy finishes the requests in flight and sends every new request to the other AZs, and siloed services in zone C go quiet with no new work. Weights move in 1% steps, so an operator can drain gradually or send 1% back to test.
+- **Without silos a drain needs every client:** with regional services, the edge can stop new requests entering zone C, but calls between services still land there: with 3 services, 56% of requests still touch it. To drain, every caller must also avoid the zone. At Slack that meant services in Hack, Go, Java and C++, service discovery through Envoy xDS, Consul and DNS, which has no notion of an AZ, and open-source systems such as Vitess. Draining also must not depend on anything inside the drained zone.
+- **The other zones must already have room:** after a drain, zones A and B each take half of the new requests instead of a third: 150% of their normal load. Zone C's capacity is not usable while it is drained. Amazon's guidance is the same for its zonal shift: prescale before you shift traffic away from a zone. Strongly consistent data stays a weak spot: a write needs the one shard primary, wherever it runs, until a secondary is promoted.
 
 ## Try it
 
-1. Press play at the defaults. With Failed boundary = One cell, the Affected instances reading is 2.
-2. Lose one full zone. With Failed boundary = One zone, the Affected instances reading is 4.
-3. Lose the whole region. With Failed boundary = Whole region, the Affected instances reading is 12.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: regional calls, 3 services on the path, no drain. **Requests touching zone C** reads 70%.
+2. Set **Routing between services** to Siloed. Each request stays in the zone it entered. **Requests touching zone C** reads 33%.
+3. Turn on **Drain zone C at the edge**. No new request enters zone C. **Requests touching zone C** reads 0% and **Zone A share at the edge** 50%.
+4. Set **Routing between services** back to Regional, with the drain still on. **Requests touching zone C** reads 56% and **Places a drain must reach** 3.
 
 ## Sources
 
-- [What is a cell-based architecture? (AWS docs)](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/what-is-a-cell-based-architecture.html)
+- [Slack's Migration to a Cellular Architecture (Slack Engineering, 22 August 2023)](https://slack.engineering/slacks-migration-to-a-cellular-architecture/): the 2021-06-30 network disruption in one AZ of us-east-1 and its gray failure; one API request fanning out into hundreds of RPCs; Vitess and a single shard primary for writes; the drain goals (within 5 minutes, no user-visible errors, 1% steps, not relying on the drained AZ); siloing; Envoy weighted clusters and RTDS driven by Rotor; weight zero finishes in-flight requests
+- [Static stability using Availability Zones (Amazon Builders' Library)](https://aws.amazon.com/builders-library/static-stability-using-availability-zones/): a request through two regional services avoids an impaired AZ with chance 2/3 * 2/3 = 4/9, (2/3)^N for N regional services and 2/3 for zonal ones; gray failures a load balancer cannot see; NAT gateway built as a zonal service; hard state still replicated across AZs; overprovisioning by 50 percent across three AZs
+- [Traffic splitting across multiple upstreams (Envoy documentation)](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_conn_man/traffic_splitting) and [route components, WeightedCluster (Envoy API v3)](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto): weighted_clusters, weights relative to their sum, which must be greater than 0; runtime_key_prefix + . + cluster name as the runtime key of each weight
+- [Runtime (Envoy documentation)](https://www.envoyproxy.io/docs/envoy/latest/configuration/operations/runtime): layered runtime, rtds_layer delivered from an xDS endpoint as a Runtime resource
+- [Zonal shift in ARC (Amazon Application Recovery Controller)](https://docs.aws.amazon.com/r53recovery/latest/dg/arc-zonal-shift.html): shifting traffic away from an impaired AZ; prescale first; shifts are temporary, from one minute to three days

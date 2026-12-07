@@ -187,6 +187,24 @@ import { vknoisyCycle, vknoisyStats, vknoisyConfig } from './scenarios/vkcNoisy'
 import { vkfailCycle, vkfailStats, vkfailConfig } from './scenarios/vkcFailover'
 import { vksettingsCycle, vksettingsStats, vksettingsConfig } from './scenarios/vkcSettings'
 import { vkreshardCycle, vkreshardStats, vkreshardConfig } from './scenarios/vkcReshard'
+import { cbregionCycle, cbregionStats, cbregionConfig } from './scenarios/cbdRegions'
+import { cbbuyCycle, cbbuyStats, cbbuyConfig } from './scenarios/cbdBuy'
+import { cbcoloCycle, cbcoloStats, cbcoloConfig } from './scenarios/cbdColo'
+import { cbpowerCycle, cbpowerStats, cbpowerConfig } from './scenarios/cbdPower'
+import { cbmetalCycle, cbmetalStats, cbmetalConfig } from './scenarios/cbdMetal'
+import { cbhostosCycle, cbhostosStats, cbhostosConfig } from './scenarios/cbdHostOs'
+import { cbfirmCycle, cbfirmStats, cbfirmConfig } from './scenarios/cbdFirmware'
+import { cbhyperCycle, cbhyperStats, cbhyperConfig } from './scenarios/cbdHyper'
+import { cbimageCycle, cbimageStats, cbimageConfig } from './scenarios/cbdImage'
+import { cboverlayCycle, cboverlayStats, cboverlayConfig } from './scenarios/cbdOverlay'
+import { cbnatCycle, cbnatStats, cbnatConfig } from './scenarios/cbdNat'
+import { cbcephCycle, cbcephStats, cbcephConfig } from './scenarios/cbdCeph'
+import { cbsnapCycle, cbsnapStats, cbsnapConfig } from './scenarios/cbdSnap'
+import { cbiamCycle, cbiamStats, cbiamConfig } from './scenarios/cbdIam'
+import { cbupgradeCycle, cbupgradeStats, cbupgradeConfig } from './scenarios/cbdUpgrade'
+import { cbmeterCycle, cbmeterStats, cbmeterConfig } from './scenarios/cbdMeter'
+import { cblabsCycle, cblabsStats, cblabsConfig } from './scenarios/cbdLabs'
+import { cbapiCycle, cbapiStats, cbapiConfig } from './scenarios/cbdApi'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -210,6 +228,24 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   // Rebuilt from their sources: these two override the shared cloud-building model.
   'cloud-build-erasure-coding': cycledScenario({ cycle: ecCycle, stats: ecStats, config: ecConfig }),
   'cloud-build-quotas-and-limits': cycledScenario({ cycle: bqCycle, stats: bqStats, config: bqConfig }),
+  'cloud-build-the-cloud-api': cycledScenario({ cycle: cbapiCycle, stats: cbapiStats, config: cbapiConfig }),
+  'cloud-build-labs-on-demand': cycledScenario({ cycle: cblabsCycle, stats: cblabsStats, config: cblabsConfig }),
+  'cloud-build-metering-and-billing': cycledScenario({ cycle: cbmeterCycle, stats: cbmeterStats, config: cbmeterConfig }),
+  'cloud-build-upgrades-without-downtime': cycledScenario({ cycle: cbupgradeCycle, stats: cbupgradeStats, config: cbupgradeConfig }),
+  'cloud-build-identity-and-access': cycledScenario({ cycle: cbiamCycle, stats: cbiamStats, config: cbiamConfig }),
+  'cloud-build-snapshots': cycledScenario({ cycle: cbsnapCycle, stats: cbsnapStats, config: cbsnapConfig }),
+  'cloud-build-block-storage-with-ceph-rbd': cycledScenario({ cycle: cbcephCycle, stats: cbcephStats, config: cbcephConfig }),
+  'cloud-build-public-ips-and-nat': cycledScenario({ cycle: cbnatCycle, stats: cbnatStats, config: cbnatConfig }),
+  'cloud-build-overlays-vxlan-open-vswitch-and-ovn': cycledScenario({ cycle: cboverlayCycle, stats: cboverlayStats, config: cboverlayConfig }),
+  'cloud-build-images-and-boot': cycledScenario({ cycle: cbimageCycle, stats: cbimageStats, config: cbimageConfig }),
+  'cloud-build-hypervisors-kvm-and-qemu': cycledScenario({ cycle: cbhyperCycle, stats: cbhyperStats, config: cbhyperConfig }),
+  'cloud-build-firmware-and-hardware-failures': cycledScenario({ cycle: cbfirmCycle, stats: cbfirmStats, config: cbfirmConfig }),
+  'cloud-build-a-host-operating-system': cycledScenario({ cycle: cbhostosCycle, stats: cbhostosStats, config: cbhostosConfig }),
+  'cloud-build-bare-metal-provisioning': cycledScenario({ cycle: cbmetalCycle, stats: cbmetalStats, config: cbmetalConfig }),
+  'cloud-build-power-and-cooling': cycledScenario({ cycle: cbpowerCycle, stats: cbpowerStats, config: cbpowerConfig }),
+  'cloud-build-colocation-or-your-own-data-centre': cycledScenario({ cycle: cbcoloCycle, stats: cbcoloStats, config: cbcoloConfig }),
+  'cloud-build-what-customers-buy': cycledScenario({ cycle: cbbuyCycle, stats: cbbuyStats, config: cbbuyConfig }),
+  'cloud-build-regions-zones-and-cells': cycledScenario({ cycle: cbregionCycle, stats: cbregionStats, config: cbregionConfig }),
   ...Object.fromEntries((Object.keys(POSTGRES_TOPICS) as (keyof typeof POSTGRES_TOPICS)[]).map((id) => [id, postgresScenario(id)])),
   // Rebuilt from PostgreSQL's docs and source: these two override the shared PostgreSQL examples.
   'pg-use-backups-and-point-in-time-recovery': cycledScenario({ cycle: pitrCycle, stats: pitrStats, config: pitrConfig }),

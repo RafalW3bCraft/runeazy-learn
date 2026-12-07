@@ -1,36 +1,30 @@
 ## Overview
 
-Bare-metal provisioning turns a discovered physical machine into a verified host ready for workloads. Discovery, firmware interaction, network boot, OS deployment and configuration are separate stages. Each stage needs an observable outcome and a safe recovery path.
+A provider runs its physical servers with OpenStack Ironic. When a tenant deletes a bare-metal instance, the server does not go straight back into the pool: Ironic's automated cleaning first boots it into a small agent over the network and erases its disks, so the next tenant cannot read the last one's data. You choose the clean step, the kind of disks and how many servers the tenant hands back at once. Each server here has four disks; the disk sizes, write speed and boot time are this example's values.
 
 ## How it works
 
-- **Mechanism:** Keep a stable machine identity and desired state while progressing through a provisioning state machine. PXE or another supported boot mechanism starts an installation environment; tools such as Ironic coordinate drivers and deployment steps. The example stops at an injected failed stage until its retry is enabled.
-- **Worked example:** The machine passes discovery, network boot, OS installation, configuration and verification. An injected install failure prevents readiness. A successful retry resumes the same machine identity and completes the remaining stages instead of allocating another server.
-- **Operational decisions:** Separate management credentials and networks from tenant traffic. Verify disk selection, image identity and final host health before advertising capacity. Reconcile interrupted operations instead of assuming an HTTP timeout means nothing happened. Production provisioning also needs cleaning and secure reuse between tenants.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-machine: host-42
-desired: ready
-phases: discover -> boot -> install -> configure -> verify
-retry-key: host-42
-ready-only-after: verify
-```
+- **Deleting an instance starts cleaning:** with `automated_clean=true`, the default, a node goes through cleaning on its way from active to available, after its instance is deleted, and from manageable to available, before its first workload. While it cleans, Ironic cannot deploy to it. If cleaning fails, the node lands in clean failed; a failure during a clean step also sets maintenance, and an operator moves it to manageable, fixes it and runs provide again.
+- **The server boots an agent over the network:** in the cleaning state the conductor writes the PXE configuration and the DHCP options, and asks the server's BMC, over IPMI or Redfish, to boot from the network and power on. The server loads ironic-python-agent, a ramdisk, and heartbeats to the conductor. If no heartbeat comes within `clean_callback_timeout`, 1800 s by default, the node goes to clean failed. Each heartbeat resets that timer, so a long erase does not trip it. This example counts 10 min from power on to the first heartbeat.
+- **Clean steps run by priority:** the agent offers clean steps with priorities, and higher runs first: `erase_devices_metadata` at 99 wipes the partition tables early, so the server cannot boot back into the old workload, then `erase_devices` at 10 erases the data. Priority 0 skips a step; `[deploy]erase_devices_priority` and `clean_step_priority_override` change them. `erase_devices_express` is off by default.
+- **A full erase of a hard disk takes hours:** a hard disk has no fast secure erase here, so `erase_devices` runs shred: one pass of random data, then one of zeros, the defaults. The docs warn it can take hours or even days. This example's disks are 18 TB written at 250 MB/s: 20 h a pass, 40 h for both. Up to 4 disks are erased at once (`disk_erasure_concurrency`), so four disks take as long as one. The server is out of the pool for 2411 min.
+- **Secure erase makes NVMe fast:** many NVMe drives erase themselves in hardware: the agent runs `nvme format` with crypto erase where supported. This example counts 1 min, so a full clean takes 12 min. `erase_devices_express` uses that on NVMe but on a hard disk only wipes the metadata: fast, yet the docs say the data may be recovered with expertise and tools. If a secure erase fails, cleaning fails too, unless `continue_if_disk_secure_erase_fails` lets it fall back to shred.
+- **Too many nodes at once are rejected:** `max_concurrent_clean`, 50 by default, caps the nodes that are deleting, cleaning or in clean wait at once. Over it, a request is rejected, not queued: HTTP 503, "The concurrent action limit for unprovisioning has been reached". Hand back 120 servers and 70 are refused. The option can be changed without a restart; this example sends the rest again as each wave of 50 finishes.
 
 ## Try it
 
-1. Press play at the defaults. With Injected failed stage = None, Retry the same machine successfully = Off, the Ready hosts reading is 1.
-2. Fail the install stage. With Injected failed stage = Install, Retry the same machine successfully = Off, the Ready hosts reading is 0.
-3. Retry the same machine after install failure. With Injected failed stage = Install, Retry the same machine successfully = On, the Ready hosts reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: erase_devices, hard disks, 40 servers handed back. **Time to available** reads 2411 min.
+2. Set **Clean step** to erase_devices_express. **Time to available** drops to 11 min, but **Old data readable** reads Yes.
+3. Set **Clean step** back to erase_devices and **Disks** to NVMe. **Time to available** reads 12 min and **Old data readable** No.
+4. Set **Servers handed back** to 120. **Requests rejected** reads 70 and **Whole batch back after** 36 min.
 
 ## Sources
 
-- [OpenStack Ironic docs: Bare Metal Service User Guide](https://docs.openstack.org/ironic/latest/user/index.html)
+- [Node cleaning (Ironic 2025.2 documentation)](https://docs.openstack.org/ironic/2025.2/admin/cleaning.html): automated cleaning from active and manageable to available; erase_devices, erase_devices_metadata and erase_devices_express; hours or even days against seconds to minutes; metadata erase first for reliability; shred defaults and disk_erasure_concurrency 4; clean failed, maintenance and the manage and provide commands; the advice to use NVMe or crypto ATA erase
+- [Bare Metal State Machine (Ironic 2025.2 documentation)](https://docs.openstack.org/ironic/2025.2/user/states.html): cleaning builds the PXE configuration and configures DHCP; clean wait waits for the ramdisk to boot or an in-band step to finish
+- [Configuration options (Ironic 2025.2 documentation)](https://docs.openstack.org/ironic/2025.2/configuration/config.html): automated_clean true; clean_callback_timeout 1800; max_concurrent_clean 50, requests rejected and not queued; erase_devices_priority and erase_devices_metadata_priority (10 and 99 in the agent); continue_if_disk_secure_erase_fails false
+- [Built-in hardware managers (ironic-python-agent documentation)](https://docs.openstack.org/ironic-python-agent/latest/admin/hardware_managers.html): erase_devices and erase_devices_metadata clean steps
+- [ironic/conductor/manager.py (stable/2025.2)](https://github.com/openstack/ironic/blob/stable/2025.2/ironic/conductor/manager.py): _concurrent_action_limit counts nodes in deleting, cleaning and clean wait against max_concurrent_clean
+- [ironic_python_agent/hardware.py (stable/2025.2)](https://github.com/openstack/ironic-python-agent/blob/stable/2025.2/ironic_python_agent/hardware.py): shred --force --zero --iterations 1; nvme format with crypto erase (-s 2) or user data erase (-s 1); erase_devices_express
+- [The Case of Ironic in CERN IT (CERN TechBlog)](https://techblog.web.cern.ch/techblog/post/why-ironic/): reallocating a server by deleting the instance, which triggers automated cleaning
+- [Scaling Ironic with Conductor Groups (CERN TechBlog)](https://techblog.web.cern.ch/techblog/post/conductor-groups/): Ironic in production at CERN since 2018, more than 5000 nodes, groups of about 500

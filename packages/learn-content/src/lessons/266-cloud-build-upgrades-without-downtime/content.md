@@ -1,34 +1,31 @@
 ## Overview
 
-A cloud fleet upgrade changes software while customer workloads continue to depend on it. Compatibility, workload placement, capacity and rollback shape the safe sequence. Host updates and control-plane updates need different procedures even when they share one release label.
+A cloud has to patch its hosts: a kernel fix, a new hypervisor build, new firmware. Most of these need a reboot, and a reboot would stop every customer VM on the host. So the provider first empties the host by live-migrating each VM to another host while it keeps running. Here host-1 runs one customer VM with 8 GiB of memory, and OpenStack Nova with KVM and QEMU moves it to host-2. You choose how fast the guest writes to its memory, how much bandwidth the migration gets, and how Nova may force the move to finish. The guest's write rates and the three bandwidths are this example's numbers.
 
 ## How it works
 
-- **Mechanism:** Prepare replacements, verify compatibility, drain or migrate eligible work and change authority through a guarded cutover. The example models one writer or serving endpoint with a ready replacement and an old-instance fencing condition. It exposes a gap when the old instance stops before the replacement is ready.
-- **Worked example:** The old writer starts available. Stopping it before a candidate is ready creates an interruption. The guarded replacement promotes only when the candidate is ready and the old writer is fenced, restoring one writable endpoint.
-- **Operational decisions:** Use canaries and bounded batches, preserve spare capacity and observe customer effects between stages. Live migration is possible only when the workload and infrastructure support it. A model ending with one healthy endpoint does not prove zero interruption for clients; measure the full maintenance sequence and retry behavior.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-prepare -> validate -> drain-or-migrate -> fence-old -> switch -> observe
-rollback-before-cutover: retain old version
-rollback-after-data-change: requires an explicit compatibility plan
-```
+- **Drain the host before the reboot:** the operator disables nova-compute on host-1 (`openstack compute service set --disable`). The scheduler's ComputeFilter passes only enabled hosts, so no new VM lands there. Each VM is then live-migrated, `openstack server migrate --live-migration`, and when host-1 is empty it reboots into the patched kernel. If a VM cannot be moved, the host cannot be patched without stopping it.
+- **Pre-copy sends memory while the VM runs:** live migration copies the instance's memory from the source to the destination host while the instance keeps running on the source. The first pass sends all of it: 8192 MiB at 1024 MiB/s is 8 s. This example sends every page on that pass; real QEMU can skip zero pages and compress.
+- **Written pages are sent again:** a page the guest writes after it was copied has to be copied again, so each pass sends what was written during the one before. At 256 MiB/s the passes shrink to a quarter: 8192, 2048, 512 MiB. Near the end the instance is paused so the last pages can be copied without new writes. Nova aims to keep that pause under `live_migration_downtime`, 500 ms by default; 512 MiB takes exactly that. Nova reaches 500 ms in 10 steps, 75 s per GiB apart; this example uses 500 ms from the start.
+- **A migration that cannot converge is aborted:** an instance that writes to memory faster than pages can be copied prevents the migration from completing. Nova waits `live_migration_completion_timeout`, 800 s per GiB of memory, 6400 s for this 8 GiB VM, then takes `live_migration_timeout_action`: abort by default. The VM keeps running on host-1, and the patch waits.
+- **Auto-converge slows the guest down:** with `live_migration_permit_auto_converge`, QEMU throttles the guest's vCPUs. In QEMU 10.1, when a period dirties more than 50% of the bytes sent, twice, it holds the guest back 20% of the time, then 10 points more each time, up to 99%. This example checks once per pass and assumes writes fall with the throttle. Nova warns that it slows the instance and does not guarantee success.
+- **Post-copy finishes but puts the VM at risk:** with `live_migration_permit_post_copy`, a force complete starts the VM on the destination before all its memory is there; a page it touches that is still missing faults and is fetched from the source. The traffic is bounded, so it always finishes, but the guest runs slower while pages fault in, and in Nova's words, if the network between the hosts is interrupted the instance is rebooted.
 
 ## Try it
 
-1. Press play at the defaults. With Old writer is stopped or fenced = Off, Replacement is ready = Off, Request replacement promotion = Off, the Writable endpoints reading is 1.
-2. Stop the old writer before preparing a replacement. With Old writer is stopped or fenced = On, Replacement is ready = Off, Request replacement promotion = Off, the Writable endpoints reading is 0.
-3. Prepare and promote a replacement with the old writer fenced. With Old writer is stopped or fenced = On, Replacement is ready = On, Request replacement promotion = On, the Writable endpoints reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: the guest writes 256 MiB/s, the migration gets 1024 MiB/s, pre-copy only. **Migration time** reads 10.5 s and **Downtime, last pages** 500 ms.
+2. Set **Guest write rate** to 1536 MiB/s. Every pass ends with all 8 GiB dirty again. **Migration time** reads 6400 s and **Host-1 patched** No.
+3. Set **Convergence** to auto-converge. QEMU throttles the guest until the copy catches up. **Guest CPU throttled** reads 70% and **Migration time** 82.5 s.
+4. Set **Convergence** to post-copy. The VM moves to host-2 after one pass and pulls the rest on demand. **Split across hosts** reads 8 s.
 
 ## Sources
 
-- [OpenStack Nova docs: Upgrades](https://docs.openstack.org/nova/latest/admin/upgrades.html)
+- [Configure live migrations (OpenStack Nova)](https://docs.openstack.org/nova/latest/admin/configuring-migrations.html): Advanced configuration for KVM and QEMU: pages written again, completion timeout 800 s per GiB (8 GiB times out after 6400 s), live_migration_downtime 500, steps 10, delay 75, auto-convergence, post-copy and its cautions
+- [Live-migrate instances (OpenStack Nova)](https://docs.openstack.org/nova/latest/admin/live-migration-usage.html): openstack server migrate --live-migration, migration progress, what to do when the migration times out (abort, force complete, auto-convergence, post-copy)
+- [Configuration Options (OpenStack Nova)](https://docs.openstack.org/nova/latest/configuration/config.html): [libvirt] live_migration_downtime, live_migration_downtime_delay (per GiB), live_migration_completion_timeout, live_migration_timeout_action, live_migration_permit_post_copy, live_migration_permit_auto_converge, live_migration_bandwidth
+- [Postcopy (QEMU documentation)](https://www.qemu.org/docs/master/devel/migration/postcopy.html): migrate_start_postcopy, the upper bound on traffic and time, a failure of either side during postcopy loses the guest, postcopy recovery after network errors
+- [QEMU QMP Reference Manual](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html): MigrationCapability auto-converge and postcopy-ram; MigrationParameters throttle-trigger-threshold 50, cpu-throttle-initial 20, cpu-throttle-increment 10, max-cpu-throttle 99, downtime-limit, max-bandwidth
+- [migration/ram.c (QEMU v10.1.0 on GitHub)](https://github.com/qemu/qemu/blob/v10.1.0/migration/ram.c): migration_trigger_throttle (dirtied bytes over 50% of sent bytes, twice) and mig_throttle_guest_down
+- [migration/options.c (QEMU v10.1.0 on GitHub)](https://github.com/qemu/qemu/blob/v10.1.0/migration/options.c): defaults downtime 300 ms, max-bandwidth 128 MiB/s (MAX_THROTTLE), throttle 20, increment 10, max 99
+- [Live migration process during maintenance events (Google Compute Engine)](https://cloud.google.com/compute/docs/instances/live-migration-process): source brownout, blackout, target brownout; disruption typically much less than 1 second
+- [Google Compute Engine uses Live Migration technology to service infrastructure without application downtime (Google Cloud Platform Blog, 2015)](https://cloudplatform.googleblog.com/2015/03/Google-Compute-Engine-uses-Live-Migration-technology-to-service-infrastructure-without-application-downtime.html): transparent maintenance since December 2013, Heartbleed, kernel upgrades across the fleet without losing a VM

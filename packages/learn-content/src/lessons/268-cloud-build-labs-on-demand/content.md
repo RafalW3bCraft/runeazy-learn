@@ -1,36 +1,28 @@
 ## Overview
 
-An on-demand cloud lab gives a learner isolated resources with a bounded lifetime. The lifecycle includes provisioning, credentials, seed state, reset, active use and cleanup. A successful create operation is only the beginning of operating a dependable sandbox service.
+A course platform starts a lab server for each learner the moment they click the lab link. Here the labs run as JupyterHub user servers on Kubernetes, set up with the Zero to JupyterHub Helm chart, as mybinder.org does. When a class starts, many learners click within minutes, and a server can only start on a node with room. You choose how many user placeholders keep room ready, how many learners arrive, and when the idle culler stops servers nobody uses. The class sizes, the 50 learners already working, the 40 servers left running by a morning class and the 5-minute arrival window are this example's values; the mechanisms come from the Zero to JupyterHub documentation, the idle culler and mybinder.org.
 
 ## How it works
 
-- **Mechanism:** Combine resource ownership, expiry policy and activity leases before deciding a lab is eligible for cleanup. The example retains a young lab or one protected by an active lease, and marks an old idle lab eligible. It evaluates a snapshot of policy without issuing destructive resource operations.
-- **Worked example:** The example has one provisioned lab and a sixty-minute TTL. A ninety-minute idle lab is eligible for cleanup, while a younger lab or an active learner lease retains it. Production cleanup must check ownership, activity, backups and resource dependencies atomically enough to avoid deleting live work.
-- **Operational decisions:** Set resource budgets and network boundaries for every learner, and reconcile failed setup or teardown. Recheck activity at deletion time and remove dependencies in a safe order. The Kubernetes TTL reference covers cleanup of finished Jobs; a learner lease and a full cloud-lab lifecycle are additional platform policies.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-lab-owner: learner-42
-idle-TTL: 60 minutes
-lab-age: 90 minutes
-active-lease: false
-policy-result: eligible, then recheck before teardown
-```
+- **A new node comes too late:** the Cluster Autoscaler adds a node only when a pod does not fit on any node, and, as the Zero to JupyterHub guide puts it, by then users are already waiting. mybinder.org measured a new node ready in a little over 2 minutes; this example takes 120 s. A large image that is not on the new node yet can add 5 to 10 minutes, which the continuous image puller avoids by pulling it as soon as a node joins; this example takes the image as already pulled.
+- **Placeholders give way to learners:** a user placeholder is a pod that requests the same CPU and memory as a learner's server, runs only a pause container, and has a lower priority, -10 by default. A learner whose server does not fit evicts one at once and starts in its place. The evicted placeholder goes Pending, and a Pending pod is what makes the autoscaler add a node, now before any learner has to wait.
+- **Size placeholders to the arrival rate:** the guide states the rule: with three placeholders, learners wait for a scale-up only if more than three arrive in less time than a node takes to be ready. mybinder.org saw about 100 launches in 10 minutes and a node ready in about 2, so 2 x 100 / 10 = 20 placeholders; it then tried 25. Here 120 learners in 5 minutes is 48 in 2 minutes: 25 placeholders are not enough, 50 are.
+- **Closed tabs keep their servers:** learners rarely stop their server; they close the tab. The server keeps its seat on the node, and while it does, the node cannot be removed either. This example's 40 servers from a morning class have been idle for 30 minutes when the next class starts; while they stay, they take 40 of the 100 seats on the one running node.
+- **The culler works on a timer:** jupyterhub-idle-culler asks the Hub API for each server's last_activity on a timer and stops the ones idle for longer than its timeout. The chart's defaults are a timeout of 3600 s checked every 600 s, so an idle server can last up to 70 minutes; mybinder.org uses 600 s, every 660 s. JupyterHub updates last_activity only every 5 minutes, so a timeout below about 5.5 minutes would stop learners who are working. max-age stops even active servers after a set age; mybinder.org uses 6 hours.
+- **Headroom is paid for:** placeholders hold seats nobody uses, all day, and an idle server holds one until it is culled; both are nodes you pay for. More placeholders mean fewer waits and more empty seats. mybinder.org notes that a full node of placeholders keeps a node always ready, at the price of always paying for a node that is not used.
 
 ## Try it
 
-1. Press play at the defaults. With Lab age minutes = 90, Idle lab TTL minutes = 60, An active learner lease exists = Off, the Live sandboxes reading is 0.
-2. Inspect the lab at thirty minutes. With Lab age minutes = 30, Idle lab TTL minutes = 60, An active learner lease exists = Off, the Live sandboxes reading is 1.
-3. Protect the ninety-minute lab with an active learner lease. With Lab age minutes = 90, Idle lab TTL minutes = 60, An active learner lease exists = On, the Live sandboxes reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: no placeholders, a 60-minute idle timeout, 60 learners. **Learners who waited** reads 24 and **Longest wait** 120 s.
+2. Set **Idle culler timeout** to 10 min. The 40 abandoned servers are culled before class. **Learners who waited** reads 10.
+3. Set **User placeholders** to 25. Learners evict them and the new node is asked for early. **Learners who waited** reads 0.
+4. Set **Learners in the class** to 120. 48 arrive while a node gets ready, more than 25 placeholders. **Learners who waited** reads 23.
 
 ## Sources
 
-- [Kubernetes docs: Automatic Cleanup for Finished Jobs](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/)
+- [Optimizations (Zero to JupyterHub with Kubernetes)](https://z2jh.jupyter.org/en/stable/administrator/optimization.html): pulling images before users arrive, a wait of 5 to 10 minutes for a large image, the continuous image puller; the Cluster Autoscaler fails to scale up before users arrive; user placeholders, pod priority and eviction; the rule for three placeholders; the culler and scaling down; the example config with cull timeout 3600 and every 300
+- [Configuration Reference (Zero to JupyterHub with Kubernetes)](https://z2jh.jupyter.org/en/stable/resources/reference.html): scheduling.userPlaceholder.replicas default 0, image registry.k8s.io/pause; scheduling.podPriority.userPlaceholderPriority default -10; cull.enabled true, cull.timeout 3600, cull.every 600, cull.maxAge 0; kubectl scale sts/user-placeholder
+- [Planning placeholders with jupyterhub helm chart 0.8 (tested on mybinder.org), Jupyter Community Forum, 2018](https://discourse.jupyter.org/t/planning-placeholders-with-jupyterhub-helm-chart-0-8-tested-on-mybinder-org/213): ~100 users per node, 75 to 150 launches in 10 minutes, a node ready in slightly over 2 minutes, 2 x 100 / 10 = 20 placeholders, then 25; a fully empty node of placeholders means always paying for an unused node
+- [jupyterhub-idle-culler (GitHub README and jupyterhub_idle_culler/__init__.py, main)](https://github.com/jupyterhub/jupyterhub-idle-culler): --timeout, --cull-every, --max-age; last_activity updated every 5 minutes plus the 30 s ping, so the timeout should be greater than their sum; the culling log line
+- [Usage guidelines (mybinder.org)](https://mybinder.readthedocs.io/en/latest/about/user-guidelines.html): sessions with more than 10 minutes of inactivity are shut down; up to six hours per session; 1 GB of RAM guaranteed, at most 2 GB; at most 100 simultaneous users per repository
+- [mybinder/values.yaml (jupyterhub/mybinder.org-deploy, main)](https://github.com/jupyterhub/mybinder.org-deploy/blob/main/mybinder/values.yaml): cull every 660, timeout 600, maxAge 21600

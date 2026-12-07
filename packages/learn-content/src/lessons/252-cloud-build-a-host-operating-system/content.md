@@ -1,36 +1,28 @@
 ## Overview
 
-A cloud host operating system supplies the kernel, networking, storage access and agent environment beneath tenant workloads. Standardized images reduce accidental differences, but a fleet still drifts through interrupted updates, manual changes and inconsistent configuration.
+The host operating system is the layer every tenant workload on a machine depends on, so a cloud has to update it often and safely across thousands of hosts. Image-based systems such as Flatcar Container Linux and Bottlerocket do not update package by package. They write the whole new OS image to a spare partition, reboot into it once, and keep the old image to fall back to. Here one Flatcar host gets a new release that is good, does not boot, or boots but breaks containerd. You choose what counts as a good boot and whether the release is paused after a rollback. The 2 hours counted, and the timings being exact, are this example's.
 
 ## How it works
 
-- **Mechanism:** Store a desired image revision and compare it with observed host state. Reconciliation eventually brings hosts to the intended revision through a controlled rollout. The experiment reports final drift across three hosts and deliberately does not represent live migration or reboot safety.
-- **Worked example:** Three hosts begin at revisions one, one and two. Revision-two intent reports two drifted hosts. The rollout-complete switch sets each host to the desired revision; it is a final-state model, not a simultaneous production reboot command.
-- **Operational decisions:** Use immutable images or reproducible configuration with verified artifacts and a staged rollout. Drain workloads when an update requires interruption, monitor canaries and keep a rollback plan. Check kernel, hypervisor and storage compatibility together rather than treating an OS revision string as a complete health signal.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-desired-image: revision-2
-host-a: revision-1
-host-b: revision-1
-host-c: revision-2
-rollout: canary -> observe -> expand
-```
+- **Two copies of the OS take turns:** a Flatcar disk has two partitions for the OS, USR-A and USR-B. One is mounted read-only at /usr and runs; the other is passive. update-engine writes a new release to the passive one while the host keeps running, and never edits the running one. Containers, images and other state live on a separate ROOT partition that updates do not touch. There is no half-updated state: before the reboot the host runs the old release, after it the new one, and every host on one release runs the same /usr.
+- **Three flags pick the next boot:** each USR partition carries three GPT attributes: priority, tries and successful. After writing USR-B, Flatcar sets it to priority=2 tries=1 successful=0, above USR-A's priority=1. At boot GRUB reads the three flags to choose a partition, and booting USR-B uses up its one try. With the default reboot strategy the host reboots 5 minutes after the update is written.
+- **A failed boot falls back by itself:** if the new release never gets marked successful, it has no tries left and is not successful, so on the next boot GRUB picks USR-A, the last release that did boot. Nobody has to log in. This example assumes a boot that fails ends in a reboot at once, as a kernel panic set to reboot or a watchdog would cause. Bottlerocket gives a new partition set one boot attempt the same way; the older Chromium OS design gave 6.
+- **Success means the updater ran:** the mark comes from update-engine itself: once the new release has kept running for around two minutes (one Flatcar page says about 1 minute; this example uses 2), it sets successful=1. From then on GRUB keeps booting the new release. Nothing in that check looks at containerd or your pods, so a release that boots but breaks containerd stays, with every container down, until someone rolls back by hand with cgpt prioritize, or signpost rollback-to-inactive on Bottlerocket.
+- **Make the workload part of success:** Flatcar's docs suggest making important systemd services a requirement of update-engine.service. With Requires= and After= on containerd, update-engine is not started when containerd fails, so nothing marks the boot. Something must still reboot the host, or it just sits on the broken release: FailureAction=reboot on containerd does that, and GRUB then falls back to USR-A.
+- **A rolled back host tries again:** after the rollback the old release is running update-engine again. It checks in about 10 minutes after boot, is offered the same release, writes it to USR-B and reboots 5 minutes later. Flatcar's docs warn of exactly this loop. In this example that is 2 reboots every 15 minutes, 16 in 2 hours. Stopping the offer breaks it: pause the release on the update server, or set SERVER=disabled in /etc/flatcar/update.conf on the host.
 
 ## Try it
 
-1. Press play at the defaults. With Desired image revision = 2, Model completed rollout = Off, the Hosts with drift reading is 2.
-2. Complete the rollout to revision two. With Desired image revision = 2, Model completed rollout = On, the Hosts with drift reading is 0.
-3. Inspect revision-one intent without a rollout. With Desired image revision = 1, Model completed rollout = Off, the Hosts with drift reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: a good release, the boot counted good when update-engine runs, no pause. **Reboots in 2 hours** reads 1 and **Containers running** Yes.
+2. Set **New release** to Breaks containerd. The boot is marked successful at 7 min anyway. **Containers running** reads No and **Rollbacks in 2 hours** 0.
+3. Set **Boot counted good when** to containerd runs too. Nothing marks the boot, so GRUB falls back. **Rollbacks in 2 hours** reads 8 and **Reboots in 2 hours** 16.
+4. Turn on **Pause release after rollback**. The host rolls back once and stays on the old release. **Reboots in 2 hours** reads 2.
 
 ## Sources
 
-- [Fedora CoreOS documentation](https://docs.fedoraproject.org/en-US/fedora-coreos/)
+- [Flatcar Container Linux disk layout](https://www.flatcar.org/docs/latest/devguide/sdk-disk-partitions/): USR-A and USR-B as active and passive partitions, one mounted read-only at /usr; the priority, tries and successful flags; the stateful ROOT partition is not changed by updates
+- [Performing manual Flatcar Container Linux rollbacks](https://www.flatcar.org/docs/latest/diagnostics/manual-rollbacks/): priority=2 tries=1 successful=0 after an update; GRUB's automatic rollback when update-engine had no chance to mark the version successful, after around two minutes of running; making important services a requirement of update-engine.service, and the update loop it can cause; cgpt prioritize and cgpt add -T 1
+- [Flatcar update and reboot strategies](https://www.flatcar.org/docs/latest/updates-releases/releases/update-strategies/): the default reboot strategy reboots with a delay of 5 minutes; a machine checks in about 10 minutes after boot and roughly every hour after; SERVER=disabled; the successful mark after about 1 minute
+- [systemd.unit, systemd 262](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html): Requires= with After= does not start a unit whose requirement fails to activate; FailureAction=reboot
+- [Flatcar learning series: Updates, roll-backs, immutability](https://www.flatcar.org/docs/latest/getting-started/learning-series/immutability-updates-rollbacks/): updates are staged in the background, atomic with no half-installed state, and reversible; update-engine checks hourly by default
+- [Chromium OS File System/Autoupdate design](https://www.chromium.org/chromium-os/chromiumos-design-docs/filesystem-autoupdate/): two root partitions, a successful boot, and a remaining_attempts value of 6 kept in spare GPT bits

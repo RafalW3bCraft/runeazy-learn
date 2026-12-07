@@ -1,37 +1,29 @@
 ## Overview
 
-Cloud billing starts with resource measurements whose units, ownership and intervals are clear. Compute time, allocated storage, transferred bytes and I/O counts represent different products. A customer invoice should be traceable from its rate policy back to deduplicated usage evidence.
+A cloud provider has to turn what its customers run into an invoice. Here one customer's month is metered in VM time: 900 short CI VMs of 40 s each and 100 build VMs of 1.5 h each, 160 VM-hours in all. Each VM sends one usage event when it stops; a meter adds the events up for the month, and an invoice is drawn from the total when the month closes. You choose how VM time is rounded, whether the meter drops repeated event ids, and how long the invoice waits for late usage. The workload, the 5% of events sent twice and the 10 events held back by a collector restart are this example's numbers.
 
 ## How it works
 
-- **Mechanism:** Integrate a resource quantity over time to build the corresponding usage unit. The example accumulates one constant storage allocation in GiB-hours. Real allocation changes require interval boundaries, and CPU usage, provisioned vCPU time and instance uptime are distinct meters rather than interchangeable names.
-- **Worked example:** Ten allocated GiB observed for four hours produces forty GiB-hours. CPU time, I/O and backup storage require separate meters and rate policies. The example accumulates one unit without inventing a currency price or combining incompatible units.
-- **Operational decisions:** Version meter definitions and price policies, handle retries without duplicate charges and reconcile missing or late events. Preserve ownership through resource deletion and support adjustments with an audit trail. A telemetry system supplies observations, while a billing ledger and commercial rules determine the invoice.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-resource: volume-42
-tenant: A
-allocation: 10 GiB
-interval: 4 hours
-usage: 40 GiB-hours
-price: separate versioned rate policy
-```
+- **A meter turns usage into events:** a meter does not watch VMs; it adds up events. Each event names the customer, a value (here the seconds a VM ran) and a timestamp, and carries an id. Stripe's meters work the same way: an event name, a payload with the customer and a value, and a sum, count or last value over the billing period. With raw ingestion every event is added, so whatever arrives twice is counted twice.
+- **Per second billing has a minimum:** Amazon EC2 bills instance time in one-second increments with a minimum of 60 seconds, and provisioned EBS volumes the same way. Before October 2017 Linux instances were billed per hour, so a 40 s VM paid for a full hour. In this month the 60 s minimum adds 5 VM-hours to the 160 used; billing every started hour adds 940.
+- **Senders retry so events repeat:** the collector sends an event and waits for a reply. If the reply is lost, it cannot tell whether the event arrived, so it sends it again. That is at-least-once delivery. CloudEvents expects this: an event re-sent after a network error may keep its id, and a consumer may treat the same source and id as a duplicate. Here 50 of the 1000 events are sent twice.
+- **The meter drops a repeated id:** the meter keeps the ids it has counted and ignores a second copy. Stripe enforces a meter event identifier as unique within a rolling period of at least 24 hours, aimed at accidental retries, and generates one if you send none; send your own, the same on every resend. Without the check this month gains 8.25 VM-hours that nobody used. This model keeps every id for the whole month.
+- **A period closes after a grace period:** a month ends at midnight, but its last events are still on the way. Stripe keeps a usage invoice as a draft for a finalisation grace period, 1 hour by default and at most 72 hours, and usage reported in that time for the past period is still added. A longer grace period catches more late usage but sends the invoice later; Stripe warns against one as long as the service period.
+- **Late usage misses the invoice:** Stripe accepts an event stamped up to 35 days in the past, but accepting is not billing. Usage that arrives after the invoice is final shows in meter summaries and is added neither to that invoice nor to the next one, and a cancelled event on a final invoice does not correct it. Here a collector restart delivers 10 build VM events 1.5 h late: with a 1 h grace period, 15 VM-hours go unbilled.
 
 ## Try it
 
-1. Press play at the defaults. With Allocated storage GiB = 10, Measured hours = 4, the Storage GiB-hours reading is 40.
-2. Measure only two hours. With Allocated storage GiB = 10, Measured hours = 2, the Storage GiB-hours reading is 20.
-3. Allocate twenty GiB for four hours. With Allocated storage GiB = 20, Measured hours = 4, the Storage GiB-hours reading is 80.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: per second with a 60 s minimum, duplicates dropped, a 3 h grace period. **VM-hours invoiced** reads 165.
+2. Set **Billing granularity** to per started hour. Every 40 s CI VM now pays for an hour. **VM-hours invoiced** reads 1100.
+3. Set granularity back and turn off **Drop repeated event ids**. The 50 resent events count twice. **VM-hours invoiced** reads 173.25.
+4. Turn the id check back on and set **Invoice grace period** to 1 h. **Late events left out** reads 10 and **VM-hours invoiced** 150.
 
 ## Sources
 
-- [OpenStack Ceilometer docs: Measurements](https://docs.openstack.org/ceilometer/latest/admin/telemetry-measurements.html)
+- [Amazon EC2 Pricing](https://aws.amazon.com/ec2/pricing/): per-second billing, one-second increments with a minimum of 60 seconds, also for provisioned EBS volumes
+- [Announcing Amazon EC2 per second billing (AWS What's New, October 2017)](https://aws.amazon.com/about-aws/whats-new/2017/10/announcing-amazon-ec2-per-second-billing/): Linux instances moved from per-hour to per-second billing with a 60 second minimum
+- [CloudEvents 1.0.2 specification](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md): the id attribute; source + id unique for each distinct event; a re-sent duplicate may keep its id
+- [Create a billing meter event (Stripe API reference)](https://docs.stripe.com/api/billing/meter-event/create): identifier unique within a rolling period of at least 24 hours; timestamp within the past 35 calendar days or up to 5 minutes ahead
+- [Record usage for billing with the API (Stripe)](https://docs.stripe.com/billing/subscriptions/usage-based/recording-usage-api): identifiers against duplicate reports; the 35-day window decides acceptance, not invoicing; 1000 meter event calls a second
+- [Configure an invoice finalisation grace period (Stripe)](https://docs.stripe.com/billing/subscriptions/usage-based/configure-grace-period): 1 hour by default, up to 72 hours; usage after it is added neither to the final nor to the next invoice
+- [Create and configure a meter (Stripe)](https://docs.stripe.com/billing/subscriptions/usage-based/meters/configure): raw and pre-aggregated ingestion; sum, count and last; meter event adjustments within 24 hours

@@ -1,36 +1,29 @@
 ## Overview
 
-A cloud API expresses desired resources and exposes the progress of operations that may outlive a request. Creating a server touches compute, storage, network and identity systems. A timeout cannot tell a client whether those side effects already happened.
+A cloud's API is how customers and their tools ask for machines. On Amazon EC2, `RunInstances` answers within a moment with an instance in the `pending` state; the launch itself goes on after the reply. Here one AWS account runs 20 deploy jobs, each launching one instance. A network fault makes every job's HTTP client give up on its first `RunInstances` call after EC2 has already launched the instance, so each job calls again. Then every job polls `DescribeInstances` until its instance is `running`. You choose whether the retry reuses the first call's `ClientToken`, how the job asks `DescribeInstances`, and how often it asks. The 20 jobs, the fault and the 32 s to `running` are this example's.
 
 ## How it works
 
-- **Mechanism:** Use stable operation identity and an explicit lifecycle so retries can discover or resume the same work. Persist the requested state before publishing progress and distinguish accepted, ready and failed outcomes. The example retries a partially failed create and counts leaked duplicate hosts when identity or compensation is absent.
-- **Worked example:** The first create attempt allocates a host and disk but fails before user setup. A second attempt succeeds. Reusing resource identities by request key or compensating the failed allocation avoids leaving the first extra server behind.
-- **Operational decisions:** Define authentication, authorization, quotas, validation and idempotency behavior as part of the API contract. Expose actionable errors and correlate every phase to the operation. Reconciliation and compensation require ownership checks so cleanup cannot remove resources belonging to another request.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-POST /servers
-request-id: create-42
-response: accepted operation-42
-GET /operations/operation-42
-state: allocating -> configuring -> ready or failed
-```
+- **A create returns before the work is done:** EC2's own guide says a mutating request typically returns a result before the operation's asynchronous workflows have completed. `RunInstances` replies with an instance ID and the state `pending`. The API is also eventually consistent: a `DescribeInstances` sent right after may answer `InvalidInstanceID.NotFound`, which does not mean the instance does not exist. A caller has to keep asking, and has to treat a lost reply as "maybe launched".
+- **A client token turns a retry into a lookup:** `RunInstances` takes a `ClientToken`, a unique, case-sensitive string of up to 64 ASCII characters. A retry with the same token and the same parameters succeeds without launching anything more: EC2 answers with the instance it already launched, in its current state. The same token with different parameters fails with `IdempotentParameterMismatch`. Here, with the token reused, 20 jobs end with 20 instances.
+- **The SDK token covers only its own retries:** if the caller gives no token, a random one is used. The AWS SDKs and CLI generate it and reuse it on their own automatic retries, so those are safe. But when a job's own code calls `run_instances` again after a timeout, the SDK makes a new token, and EC2 sees a new request. In this example every job does that, and 40 instances are launched for 20 jobs.
+- **Each account has a bucket per API:** EC2 throttles API requests per AWS account and per Region with the token bucket algorithm. Each API has its own bucket; every request takes a token, and the bucket refills at a set rate up to its maximum. An empty bucket answers `RequestLimitExceeded`, for every tool in the account calling that API. `RunInstances` has a request bucket of 5, refilled 2 a second, and a second bucket counting instances: 1000, refilled 2 a second, which the duplicates spend too.
+- **A narrow describe draws from a bigger bucket:** an unfiltered, unpaginated `DescribeInstances` uses a small bucket: 50, refilled 10 a second. 20 jobs polling every second ask 20 times a second, so the bucket is empty after 5 s and 10 calls a second are refused from then on. The same call with one `InstanceIds` value uses a separate bucket of 500, refilled 500 a second, and nothing is refused. This example counts the 20 jobs polling at the same time.
+- **Polling less often leaves headroom:** EC2's guide says to give a request time to complete before polling, then to poll with an increasing or variable sleep, or to use EventBridge state-change events. The boto3 `instance_running` waiter polls every 15 s, up to 40 times. Polling every 15 s needs only 1.3 calls a second here, but a job learns that its instance is running at 45 s instead of 32 s. This example assumes the first poll after 32 s gets through; a refused poll would make it later.
 
 ## Try it
 
-1. Press play at the defaults. With Reuse a stable request key = Off, Remove the failed attempt resources = Off, the Extra servers reading is 1.
-2. Reuse the create request key on retry. With Reuse a stable request key = On, Remove the failed attempt resources = Off, the Extra servers reading is 0.
-3. Compensate failed resources before retry. With Reuse a stable request key = Off, Remove the failed attempt resources = On, the Extra servers reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: a new call on retry, an unfiltered DescribeInstances, a poll every second. **Duplicate instances** reads 20 and **Throttled calls per second** 10.
+2. Turn on **Retry with the same ClientToken**. Each retry finds the first call's record. **Duplicate instances** reads 0 and **Retries matched by token** 20.
+3. Set **DescribeInstances call** to One InstanceId. The same 20 calls a second come out of the 500 bucket. **Throttled calls per second** reads 0.
+4. Set **DescribeInstances call** back to unfiltered and **Poll every** to 15 s. **Throttled calls per second** stays 0, but **Seen running after** reads 45 s.
 
 ## Sources
 
-- [OpenStack Compute API Guide](https://docs.openstack.org/api-guide/compute/)
+- [Ensuring idempotency in Amazon EC2 API requests (Amazon EC2 Developer Guide)](https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-idempotency.html): mutating requests return before their asynchronous workflows complete; client token of up to 64 ASCII characters; same token and parameters succeed without further action; IdempotentParameterMismatch; Regional and zonal idempotency of RunInstances
+- [Request throttling for the Amazon EC2 API (Amazon EC2 Developer Guide)](https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-throttling.html): per account and Region, token bucket, RequestLimitExceeded; unfiltered and unpaginated DescribeInstances 50 and 10 a second; single resource ID 500 and 500; RunInstances request bucket 5 and 2, resource bucket 1000 and 2; polling advice
+- [Eventual consistency in the Amazon EC2 API (Amazon EC2 Developer Guide)](https://docs.aws.amazon.com/ec2/latest/devguide/eventual-consistency.html): InvalidInstanceID.NotFound right after RunInstances does not mean the instance does not exist; describe with exponential backoff
+- [RunInstances (Amazon EC2 API Reference)](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html): ClientToken, a randomly generated token if none is given; MinCount and MaxCount
+- [Making retries safe with idempotent APIs (Amazon Builders' Library)](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/): how EC2 keeps a client request identifier, why the SDK and CLI generate one, semantically equivalent replies, retention and parameter mismatch
+- [State change events for Amazon EC2 instances (Amazon EC2 User Guide)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/monitoring-instance-state-changes.html): the EC2 Instance State-change Notification event sent to EventBridge, source aws.ec2, detail.state
+- [botocore ec2 waiters-2.json (boto/botocore on GitHub)](https://github.com/boto/botocore/blob/develop/botocore/data/ec2/2016-11-15/waiters-2.json): the InstanceRunning waiter, DescribeInstances every 15 s, 40 attempts, InvalidInstanceID.NotFound retried
