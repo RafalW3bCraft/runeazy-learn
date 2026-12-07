@@ -1,35 +1,28 @@
 ## Overview
 
-A managed cache backup preserves a recoverable data state outside the active process. RDB snapshots can support recovery and migration, but their age determines which later writes are absent. The service must distinguish a validated restore from a failed or merely started operation.
+A provider backs up every customer's Valkey without being asked, and the promise rests on three things: how much memory it keeps free for a background save, how often the service dumps its data, and where a failed service gets its data back from. This lesson follows one single-node Aiven for Valkey service with the figures Aiven publishes: maxmemory at 70% of usable memory, a local RDB dump every 10 minutes and a backup every 12 hours. You choose how fast the application writes, the persistence setting and the failure. The 8 GB node, the full cache, the 4-minute dump and the write rates are this example's values.
 
 ## How it works
 
-- **Mechanism:** Create a snapshot under the chosen persistence policy, store it with resource identity and access controls, and restore it into an isolated compatible instance. The example has six live records and a snapshot prefix of four. Validation failure prevents publication rather than advertising an empty ready cache.
-- **Worked example:** The live cache has six records but the stored RDB example contains four. Restoring that snapshot returns those four and omits the two later writes. A failed validation is modeled as zero restored records, not an empty cache that is ready for traffic.
-- **Operational decisions:** Measure snapshot freshness and restore duration against the cache service contract. Verify format compatibility, credentials and data after restoration, and keep backup access tenant-scoped. Some cache workloads can rebuild from a source of truth; others hold important state and need a much stronger durability plan.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-live-prefix: records 1..6
-RDB-backup-prefix: records 1..4
-restore-result: four records, two later writes absent
-endpoint-publication: after validation succeeds
-```
+- **Maxmemory leaves room for a dump:** Aiven for Valkey sets maxmemory to 70% of the node's memory after a management overhead of 350 MiB, and keeps the rest for work that needs extra memory, such as the fork behind every disk dump. This example's 8 GB node (8192 MB, counting 1 GB as 1024 MB and the overhead as 350 MB) has 7842 MB usable and a maxmemory of 5489 MB. The cache is full, so 2353 MB is left over.
+- **Writes during a dump copy pages:** to dump, Valkey forks; the child writes the dataset to a temporary RDB file and renames it to dump.rdb when it is complete. Parent and child share memory pages until the parent changes one, and then that page is copied. Aiven's own example: 4 minutes at 5 MB a second adds about 1.2 GB. Here 5 MB a second for 240 s copies 1200 MB and leaves 1153 MB. The model copies one MB per MB written, at most the whole dataset; real copy-on-write copies whole pages, so small scattered writes copy more.
+- **Too many copies end in swap:** when the copies need more memory than is left, the node swaps. Aiven describes what follows: the child has to swap unfinished pages, becomes I/O bound and slower, the parent diverges further, and the node may become unresponsive and need replacement. Aiven calls about 5 MB a second manageable in most situations and about 50 MB a second likely to fail. Here anything over 9 MB a second does not fit: at 15 MB a second a dump needs 3600 MB. In this model a swapping dump always ends with a replaced node.
+- **Frequent snapshots serve a restart:** with `valkey_persistence` set to `rdb` and `frequent_snapshots` on, its default, the service writes a local dump every 10 minutes so it can recover recent data after a restart. If only the Valkey process crashes, it restarts on the same node and loads dump.rdb, losing at most the last 10 minutes. With `frequent_snapshots` off, dumps happen only when a backup is taken, so the same crash can lose 12 hours; the node then forks twice a day instead of every 10 minutes.
+- **A lost node restores the backup:** backups go to object storage in the service's cloud region every 12 hours, or every 24 hours once `backup_hour` is set. A lost node takes its disk and its local dumps with it. On a single-node plan Aiven creates a new node that restores the latest backup, and the service is down meanwhile; every write after that backup is lost, up to 720 minutes here even with frequent snapshots. Plans with a standby promote it instead, and need the backup only when every node is lost.
+- **Persistence off keeps nothing:** `valkey_persistence` off writes no RDB dump at all: no fork, no copy-on-write and no backups. The service cannot be forked, `frequent_snapshots` and `backup_hour` have no effect, and a restart or power-off loses every key. That can suit a cache the application refills from its database; nothing else.
 
 ## Try it
 
-1. Press play at the defaults. With Snapshot contains records through = 4, Snapshot passes restore validation = On, the Restored records reading is 4.
-2. Reject the snapshot during validation. With Snapshot contains records through = 4, Snapshot passes restore validation = Off, the Restored records reading is 0.
-3. Restore a validated snapshot through record six. With Snapshot contains records through = 6, Snapshot passes restore validation = On, the Restored records reading is 6.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 5 MB/s of writes, frequent snapshots on and a process crash. **Copy-on-write in a dump** reads 1200 MB, **Memory left in a dump** 1153 MB and **Writes lost, worst case** 10 min.
+2. Set **Write rate** to 15 MB/s. The copies no longer fit: **Copy-on-write in a dump** reads 3600 MB, **Memory left in a dump** none: swapping, and **Writes lost, worst case** 720 min.
+3. Set **Persistence** to valkey_persistence off. No dump means no fork: **Copy-on-write in a dump** reads 0 MB and **Memory left in a dump** 2353 MB, but **Writes lost, worst case** reads everything.
+4. Set **Write rate** to 5 MB/s, **Persistence** to frequent snapshots and **Failure** to Node lost. **Restored from** reads latest backup and **Writes lost, worst case** 720 min.
 
 ## Sources
 
-- [Valkey docs: Persistence](https://valkey.io/topics/persistence/)
+- [Memory management and persistence in Aiven for Valkey (Aiven docs)](https://aiven.io/docs/products/valkey/concepts/memory-usage): maxmemory at 70% of available RAM minus overhead, plus 5% for the replication backlog on multi-node services; a dump every 10 minutes by default; the 4 minutes at 5 MB a second example of about 1.2 GB; swap can make a node unresponsive and need replacement; about 5 MB a second manageable, about 50 MB a second likely to fail; overhead 350 MiB
+- [Advanced parameters for Aiven for Valkey (Aiven docs)](https://aiven.io/docs/products/valkey/reference/advanced-params): valkey_persistence rdb or off; frequent_snapshots, default true, a local RDB dump every 10 minutes; with off, no dumps, no backups or forks, all data lost on restart or power-off
+- [Aiven for Valkey service backups (Aiven docs)](https://aiven.io/docs/products/valkey/howto/configure-backups): backups in object storage in the service's region; backup_hour and backup_minute; the frequency changes from 12 to 24 hours once backup_hour is set
+- [High availability in Aiven for Valkey (Aiven docs)](https://aiven.io/docs/products/valkey/concepts/high-availability): a lost node is replaced; a single-node service restores from the latest backup and is unavailable meanwhile; writes after the last backup are lost
+- [Persistence (Valkey docs)](https://valkey.io/topics/persistence/) and [FAQ (Valkey docs)](https://valkey.io/topics/faq/): RDB snapshotting forks a child that writes a temporary file and renames it; parent and child share pages until one changes them; copy RDB files while the server runs and keep one outside the machine
+- [INFO (Valkey docs)](https://valkey.io/commands/info/) and [src/rdb.c, branch 8.1 (Valkey on GitHub)](https://github.com/valkey-io/valkey/blob/8.1/src/rdb.c): current_cow_size, rdb_last_cow_size and rdb_last_bgsave_status; the log lines Background saving started by pid and Background saving terminated with success

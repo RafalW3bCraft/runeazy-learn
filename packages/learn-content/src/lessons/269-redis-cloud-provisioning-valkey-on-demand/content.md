@@ -1,35 +1,30 @@
 ## Overview
 
-A managed Valkey service turns a cache request into a running process, memory budget, network endpoint and credentials. Each step can succeed or fail independently. The platform needs persistent desired state so a retry can complete the same customer request safely.
+A customer asks for a Valkey cluster with three shards. The provider's control plane starts three nodes in cluster mode, joins them with CLUSTER MEET and gives each primary its share of the 16384 hash slots with CLUSTER ADDSLOTSRANGE, then checks the cluster and hands the endpoint over. Here the control plane's worker stops after the second primary, so slots 10923 to 16383 have no owner. You choose how many primaries got their slots, the cluster-require-full-coverage setting and the ready check, and watch what the customer's requests get back. Replicas and timings are left out, and keys are taken to be spread evenly over the slots.
 
 ## How it works
 
-- **Mechanism:** Allocate resources under a stable operation identity, render validated configuration, start the cache and verify readiness before publishing its endpoint. Reconciliation discovers existing resources instead of creating another unrelated instance after a timeout. The experiment retries a failed user-setup phase and counts leftover extra servers.
-- **Worked example:** The first create attempt allocates a host and disk but fails before user setup. A second attempt succeeds. Reusing resource identities by request key or compensating the failed allocation avoids leaving the first extra server behind.
-- **Operational decisions:** Validate engine version, memory class, network placement and authentication policy before allocation. Reserve capacity consistently with quotas and expose progress to the customer. A port accepting connections is weaker than a ready service with the intended ACLs, persistence policy and monitoring attached.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-operation: cache-create-42
-intent: memory-64MiB, version-approved, private-endpoint
-phases: reserve -> allocate -> configure -> verify -> publish
-retry: reconcile the same operation identity
-```
+- **Every slot needs an owner:** Valkey Cluster maps every key to one of 16384 hash slots, and a slot serves keys only once some primary owns it. CLUSTER INFO reports `cluster_slots_assigned`, which the documentation says should be 16384. `valkey-cli --cluster create` with three primaries splits the slots into 0 to 5460, 5461 to 10922 and 10923 to 16383, and ends with "[OK] All 16384 slots covered". The tutorial asks for at least three primaries.
+- **Slots are assigned one primary at a time:** a create is a series of commands, not one atomic step. In this example the control plane meets the nodes, then sends CLUSTER ADDSLOTSRANGE to each primary in turn; valkey-cli also flushes the slots node by node and stops at the first failure. A worker that dies between two calls leaves the earlier primaries with their ranges and the later ones with none. Running the plan again does not repair it: a node refuses a slot that is already assigned, with "Slot 0 is already busy".
+- **Full coverage stops every query:** `cluster-require-full-coverage` is yes by default. Then the cluster state is fail while any slot is unbound, the log says "At least one hash slot is not served by any available node", and with `cluster-allow-reads-when-down` at its default of no every command with a key gets "CLUSTERDOWN The cluster is down", even keys whose shard is healthy. With no primary owning any slot, the cluster also fails its quorum check, whatever the setting.
+- **Partial coverage serves some keys:** with `cluster-require-full-coverage no` an unbound slot no longer fails the cluster: `cluster_state` reads ok, keys in owned slots are served and keys in the gap get "CLUSTERDOWN Hash slot not served". With 10923 of 16384 slots owned, 66.7% of requests succeed in this example. Amazon ElastiCache's parameter reference lists this parameter with a default of no.
+- **PING is not a ready check:** a command without a key, such as PING or CLUSTER INFO, is answered in every cluster state, so every node answering PING proves only that the processes run. `cluster_state:ok` is better, but with full coverage off it reads ok while a third of the slots have no owner.
+- **Check the slots and fill the gap:** a safe ready check reads `cluster_slots_assigned:16384` as well as `cluster_state:ok`. When slots are missing, the fix is to assign only the missing range, with CLUSTER ADDSLOTSRANGE 10923 16383 on the primary that should own it, or `valkey-cli --cluster fix`; the documentation names fixing unassigned slots as a use of CLUSTER ADDSLOTSRANGE. Only then is the endpoint handed over.
 
 ## Try it
 
-1. Press play at the defaults. With Reuse a stable request key = Off, Remove the failed attempt resources = Off, the Extra servers reading is 1.
-2. Reuse the create request key on retry. With Reuse a stable request key = On, Remove the failed attempt resources = Off, the Extra servers reading is 0.
-3. Compensate failed resources before retry. With Reuse a stable request key = Off, Remove the failed attempt resources = On, the Extra servers reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: two of three primaries got their slots, full coverage on, ready check PING. **Requests served** reads 0 %, **cluster_state** fail and **Create status** available.
+2. Set **Ready check** to cluster_state:ok. The control plane sees fail and holds the endpoint back. **Create status** reads creating and **Requests served** 0 %.
+3. Switch off **cluster-require-full-coverage**. The cluster turns ok with slots 10923 to 16383 still unowned. **Create status** reads available and **Requests served** 66.7 %.
+4. Set **Ready check** to 16384 slots assigned. The control plane gives shard 3 its range. **cluster_slots_assigned** reads 16384 and **Requests served** 100 %.
 
 ## Sources
 
-- [Valkey docs: Administration](https://valkey.io/topics/admin/)
+- [Cluster tutorial (Valkey docs)](https://valkey.io/topics/cluster-tutorial/): cluster-require-full-coverage is yes by default, and with no the cluster serves the keys it still covers; cluster-allow-reads-when-down is no by default; a working cluster needs at least three primaries; valkey-cli --cluster create and the line [OK] All 16384 slots covered
+- [CLUSTER INFO (Valkey docs)](https://valkey.io/commands/cluster-info/): cluster_state is fail if at least one hash slot is unbound, in error state or if the majority of primaries cannot be reached; cluster_slots_assigned should be 16384; cluster_size counts primaries serving at least one slot
+- [CLUSTER ADDSLOTSRANGE and CLUSTER ADDSLOTS (Valkey docs)](https://valkey.io/commands/cluster-addslotsrange/): used to split the slots among the primaries of a new cluster and to fix a cluster where certain slots are unassigned; a node refuses slots that are already assigned
+- [valkey.conf (Valkey 8.1)](https://github.com/valkey-io/valkey/blob/8.1/valkey.conf): by default cluster nodes stop accepting queries if at least one hash slot is uncovered, and accept them again as soon as all slots are covered
+- [src/cluster_legacy.c, src/cluster.c and src/valkey-cli.c (Valkey 8.1)](https://github.com/valkey-io/valkey/blob/8.1/src/cluster_legacy.c): clusterUpdateState fails the cluster on an unbound slot only with full coverage required, and on a lost quorum of slot-owning primaries; getNodeByQuery answers keyless commands in every state and returns CLUSTERDOWN The cluster is down or CLUSTERDOWN Hash slot not served; the create splits 16384 slots evenly and stops at the first failed assignment; Slot is already busy
+- [Creating a replication group in Valkey or Redis OSS (Cluster Mode Enabled) from scratch (Amazon ElastiCache docs)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Replication.CreatingReplGroup.NoExistingCluster.Cluster.html): one create-replication-group call creates the group and all its nodes; 1 to 500 shards; each node group's Slots range, allocated equally when omitted
+- [Engine specific parameters (Amazon ElastiCache docs)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html): cluster-require-full-coverage, default no, modifiable, takes effect immediately; cluster-allow-reads-when-down, default no
+- [ReplicationGroup (Amazon ElastiCache API Reference)](https://docs.aws.amazon.com/AmazonElastiCache/latest/APIReference/API_ReplicationGroup.html): Status is one of creating, available, modifying, deleting, create-failed or snapshotting

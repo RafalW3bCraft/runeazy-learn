@@ -1,35 +1,29 @@
 ## Overview
 
-One expensive cache command can delay unrelated requests sharing the same command execution queue. Separate tenant processes help establish independent execution boundaries, but they can still compete for host CPU, memory bandwidth and network capacity.
+On a shared Valkey server every tenant's commands are executed by the same main thread, one at a time. So one tenant's slow command is every tenant's latency. Here three tenants share one server and one keyspace of 2 million keys. Once a minute tenant A's job lists its keys with `KEYS tenant_a:*`, while tenant B reads 2000 times a second with a 50 ms client timeout. You choose how A lists its keys, how big the keyspace is, and whether the provider removes `@dangerous` commands from tenant users. The server settings are Valkey 8.1 defaults; the tenants, rates, timeout and key counts are this example's.
 
 ## How it works
 
-- **Mechanism:** The example places a fast command directly behind a slow command. On the same execution queue it waits for the slow command to complete. Enabling independent execution capacity removes this specific queue dependency, without asserting that merely starting another process creates free physical CPU.
-- **Worked example:** A fast request arrives immediately behind a slow command on one execution queue. It waits for that command to finish. An independent execution queue with dedicated capacity removes this particular queue wait; sharing the same CPU can still create contention outside the model.
-- **Operational decisions:** Inspect slow commands, value sizes, scripts and latency distributions per tenant. Bound risky operations through suitable ACL and service policy, and use host scheduling controls where needed. Separate command execution from socket I/O concurrency when explaining performance; more I/O helpers do not make every command execute concurrently.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-shared-queue: slow(20ms) -> fast(arrives immediately after slow starts)
-fast-queue-wait: 20ms
-independent-capacity-example: fast-queue-wait=0ms
-shared-host-contention: outside this queue-only model
-```
+- **One thread runs every tenant:** Valkey's latency guide says a single process executes all client commands sequentially. I/O can be handled concurrently in the background, by io-threads for example, but only one command executes at any moment, so when one is slow all other clients wait for it. On a shared server those other clients are other customers.
+- **KEYS walks the whole keyspace:** KEYS is O(N) in the number of keys in the database, whatever the pattern: `KEYS tenant_a:*` checks every tenant's keys to find A's. The docs' example is a 1 million key database scanned in 40 ms on an entry level laptop. This model uses exactly that rate, so 2 million keys hold the thread for 80 ms. Anything over 10000 microseconds, the default `commandlog-execution-slower-than`, lands in the slow log.
+- **Neighbours pay the wait:** tenant B's GETs that arrive during those 80 ms queue behind A's command: 160 of them, the worst waiting the whole 80 ms. Those that arrived in the first 30 ms wait over B's 50 ms timeout, 60 a minute. Tenant B did nothing wrong, and tenant A's own job saw nothing worse than an 80 ms reply.
+- **The provider takes KEYS away:** KEYS is in the `@dangerous` ACL category. A provider can create each tenant user with `+@all -@dangerous`, and the server then rejects KEYS with `NOPERM User tenant_a has no permissions to run the 'keys' command`, logged in ACL LOG. The error lands on the tenant that sent the command, and nobody waits. Upstash does something similar by size: its Redis service disables KEYS once a database passes about 100,000 keys.
+- **SCAN spreads the same work:** `SCAN cursor MATCH tenant_a:* COUNT 1000` does a small step of the same walk per call: about 1000 keys, 0.04 ms at the same rate. 2000 calls cover 2 million keys, the main thread still spends 80 ms on it in all, but other tenants' commands run between the calls. MATCH is applied after keys are read, and a key may come back twice, so the job must cope with duplicates.
+- **COUNT sets the pace:** COUNT is a hint for the work per call and defaults to 10. At COUNT 10 the job needs 200,000 calls; at the 1 ms round trip this example assumes, one listing takes 200 s, longer than the minute between runs. Upstash recommends COUNT 1000. Deletes are a different case: from Valkey 8.0 `lazyfree-lazy-user-del` is yes by default, so DEL frees a big value in the background like UNLINK.
 
 ## Try it
 
-1. Press play at the defaults. With Slow command execution time = 20 ms, Use independent command execution capacity = Off, the Fast command wait ms reading is 20.
-2. Give the fast request independent execution capacity. With Slow command execution time = 20 ms, Use independent command execution capacity = On, the Fast command wait ms reading is 0.
-3. Share execution again behind a fifty-millisecond command. With Slow command execution time = 50 ms, Use independent command execution capacity = Off, the Fast command wait ms reading is 50.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: tenant A runs KEYS tenant_a:* over 2 million keys and no ACL rule is set. **Tenant B worst wait** reads 80 ms and **Tenant B timeouts** 60.
+2. Switch on **ACL -@dangerous for tenants**. **Tenant A NOPERM errors** reads 1 and **Tenant B worst wait** 0 ms.
+3. Keep the rule and set **Tenant A lists keys with** to SCAN COUNT 1000. **Calls per listing** reads 2000, **Tenant A listing time** 2.08 s and **Tenant B worst wait** 0.04 ms.
+4. Set **Tenant A lists keys with** to SCAN COUNT 10, the default COUNT. **Calls per listing** reads 200000 and **Tenant A listing time** 200.08 s.
 
 ## Sources
 
-- [Valkey docs: Diagnosing latency issues](https://valkey.io/topics/latency/)
+- [Diagnosing latency issues (Valkey docs)](https://valkey.io/topics/latency/): Valkey sequential command execution, latency generated by slow commands, KEYS as a very common source of latency
+- [KEYS (Valkey docs)](https://valkey.io/commands/keys/): O(N) in the keys of the database, 1 million keys in 40 milliseconds on an entry level laptop, ACL categories including @dangerous
+- [SCAN (Valkey docs)](https://valkey.io/commands/scan/): O(1) per call, COUNT as a hint with a default of 10, MATCH applied after retrieval, elements returned more than once
+- [ACL (Valkey docs)](https://valkey.io/topics/acl/): +@all -@dangerous and the dangerous category, which includes KEYS
+- [valkey.conf, 8.1 branch (valkey-io/valkey)](https://github.com/valkey-io/valkey/blob/8.1/valkey.conf): commandlog-execution-slower-than 10000 and lazyfree-lazy-user-del yes by default from Valkey 8.0
+- [src/acl.c, 8.1 branch (valkey-io/valkey)](https://github.com/valkey-io/valkey/blob/8.1/src/acl.c): the NOPERM message has no permissions to run the command
+- [How to List Keys in Redis Safely With SCAN (Upstash)](https://upstash.com/kb/redis-keys-vs-scan): KEYS disabled on Upstash Redis past about 100,000 keys, stock Redis 8 measurements and COUNT 1000

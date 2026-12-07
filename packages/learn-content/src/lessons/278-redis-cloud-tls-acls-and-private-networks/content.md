@@ -1,36 +1,29 @@
 ## Overview
 
-A managed cache should control network reachability, transport protection and command authorization independently. TLS protects connections, ACLs restrict authenticated users, and private networking limits exposure. Backing-storage encryption addresses another boundary when persistence is enabled.
+A provider runs a customer's Valkey 9.2 node on a VM with two addresses: a private 10.0.1.5, shared with the customer's app at 10.0.2.20, and a public 203.0.113.7 with no firewall in front of port 6379. Scanners on the internet try port 6379 on every public address, and a node that answers them without a password can lose all its data. You choose what Valkey listens on, protected-mode, and how clients must connect. The 40000 keys, the app's 2000 commands a second and the scanner's four-command script are this example's.
 
 ## How it works
 
-- **Mechanism:** The stage counts three configured controls: encrypted transport, encrypted backing storage and restricted network reachability. It is a checklist rather than a security score. ACL command and key permissions still need separate validation with the actual customer role; a private endpoint does not authorize every caller on that network.
-- **Worked example:** The checklist tracks three independent operator controls: transport encryption, backing-storage encryption and restricted network reachability. The count reports configured checks, not a security score or a cryptographic test. Authentication and permissions need separate verification.
-- **Operational decisions:** Require appropriate client certificate verification and test ACL rules for both permitted and rejected commands. Rotate credentials and certificates through a rehearsed workflow, including replica and management connections. Protect backups and support tools as well as the client endpoint, and avoid placing plaintext secrets in shared logs.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-client: verify server TLS identity
-network: authorized private paths only
-ACL: minimum command and key permissions
-persistence: encrypted storage under managed keys
-operator-access: separately authenticated and audited
-```
+- **Bind decides who can connect:** the valkey.conf Valkey ships sets `bind 127.0.0.1 -::1`, so only clients on the same host can connect; the app gets connection refused. `bind 10.0.1.5` listens on the private address only, and `bind * -::*` on every interface, the public one too. The file's own warning: on a host exposed to the internet, binding every interface exposes the instance to everybody. This example keeps the public address on its own interface, as on many VPS hosts; on EC2 it is translated to the private one instead.
+- **Protected mode refuses remote clients:** with `protected-mode yes`, the default, and no password on the default user, Valkey accepts only loopback and Unix socket clients. Everyone else gets `-DENIED Running in protected mode` and is disconnected. In the 9.2 source the check ignores bind, so the app on the private network is refused too. The error message lists the fixes, and the first one, `CONFIG SET protected-mode no`, is the dangerous one.
+- **The default user can run everything:** Valkey creates the `default` user as `on nopass ~* &* +@all`. With nopass every new connection is logged in as that user without AUTH, and it may run every command on every key. So with protected mode off, anyone who reaches the port has full access; a single FLUSHALL deletes the whole data set, as Valkey's security page warns.
+- **Protected configs stop the file writes:** published attacks on exposed Redis used `CONFIG SET dir /var/spool/cron` and `dbfilename root`, then SAVE, to plant a cron job, or a rogue primary plus `MODULE LOAD` to run their own code. Valkey makes `dir` and `dbfilename` protected configs and blocks MODULE by default (`enable-protected-configs no`, `enable-module-command no`), so both get an error. In this example 2 of the scanner's 4 commands are accepted.
+- **REPLICAOF still replaces the data:** REPLICAOF is still allowed for the default user. `REPLICAOF 198.51.100.66 6379` makes the node a replica of the scanner's server, and the full sync flushes the old data: all 40000 keys are gone. With `replica-read-only yes`, the app's reads now get the rogue's data and its writes get `-READONLY`, here 1500 of 2000 commands a second still answered.
+- **A password needs TLS around it:** `requirepass` sets a password for the default user, so the scanner gets `-NOAUTH` and its list of common passwords fails against a long random one. But AUTH and every value still cross the network in clear text. `port 0` with `tls-port 6379` accepts only TLS, and `tls-auth-clients yes`, the default, demands a client certificate signed by the node's CA, so the scanner's handshake fails before AUTH. ACL users other than default are described here, not modelled.
 
 ## Try it
 
-1. Press play at the defaults. With Require encrypted transport = On, Use encrypted backing storage = On, Restrict network reachability = On, the Enabled controls reading is 3.
-2. Disable encrypted transport in the checklist. With Require encrypted transport = Off, Use encrypted backing storage = On, Restrict network reachability = On, the Enabled controls reading is 2.
-3. Disable all three illustrated controls. With Require encrypted transport = Off, Use encrypted backing storage = Off, Restrict network reachability = Off, the Enabled controls reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the shipped defaults: bind 127.0.0.1 -::1, protected-mode on, no password. **Customer keys lost** reads 0, but so does **App commands OK/s**.
+2. Set **bind** to every interface. The scanner reaches port 6379 now. **Scanner gets** reads -DENIED protected mode, and **App commands OK/s** stays 0.
+3. Switch **protected-mode** off. The scanner's REPLICAOF is accepted. **Customer keys lost** reads 40000 and **Attack commands accepted** 2 of 4.
+4. Set **Client access** to password over TLS only. The scanner's handshake fails. **Customer keys lost** reads 0 and **Plaintext commands/s** 0.
 
 ## Sources
 
-- [Valkey docs: TLS](https://valkey.io/topics/tls/)
+- [valkey.conf (Valkey 9.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2/valkey.conf): bind 127.0.0.1 -::1 and its warning about exposing every interface; protected-mode yes; enable-protected-configs, enable-debug-command and enable-module-command default to no; port 0 with tls-port; tls-auth-clients defaults to requiring client certificates; replica-read-only yes; requirepass sets the default user's password
+- [src/networking.c, src/config.c and src/acl.c (Valkey 9.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2/src/networking.c): clientAcceptHandler sends -DENIED to any non-local client while protected mode is on and the default user is nopass; dir and dbfilename are PROTECTED_CONFIG and fail with can't set protected config; the default user is created with +@all ~* &* on nopass alldbs
+- [Security (Valkey documentation)](https://valkey.io/topics/security/): Valkey is designed for trusted clients in trusted environments; a single FLUSHALL deletes the data set; protected mode; passwords can be tested quickly, so make them long; AUTH is sent unencrypted unless TLS is enabled
+- [ACL (Valkey documentation)](https://valkey.io/topics/acl/): the default user is on nopass ~* &* +@all, and with nopass new connections are authenticated as default without AUTH
+- [TLS (Valkey documentation)](https://valkey.io/topics/tls/): tls-port, port 0 to disable the plaintext port, and mutual TLS by default with tls-auth-clients
+- [REPLICAOF (Valkey documentation)](https://valkey.io/commands/replicaof/): REPLICAOF host port makes the server a replica of another server, discarding the old dataset; ACL categories @admin and @dangerous
+- [Exposed Redis Instances Abused for Remote Code Execution, Cryptocurrency Mining (Trend Micro, 2020)](https://www.trendmicro.com/en_us/research/20/d/exposed-redis-instances-abused-for-remote-code-execution-cryptocurrency-mining.html): scans of port 6379 with masscan, a list of weak passwords, CONFIG SET dir /var/spool/cron, and SLAVEOF to a rogue master followed by MODULE LOAD

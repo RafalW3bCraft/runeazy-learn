@@ -1,37 +1,29 @@
 ## Overview
 
-A cache memory setting and a container memory limit cover different quantities. Allocator overhead, client buffers, replication state and fork copy-on-write can consume memory outside the intended dataset budget. A service that ignores this headroom can be killed while its dataset appears within maxmemory.
+A provider runs each customer's Valkey primary in a container with a memory limit, 10 GiB here. The cache is full: used_memory sits at maxmemory and keys are evicted. Then a new replica, after a failover or a scale-up, asks for a full sync. The primary forks a child that streams an RDB snapshot and, until the replica has loaded it, keeps every new write in that replica's output buffer. Neither the buffer nor the pages the fork copies count against maxmemory, but both count against the container. You choose maxmemory, the write rate during the sync and the replica's output buffer limit. The 512 MiB of other process memory and the 32 MiB/s snapshot rate are this example's values.
 
 ## How it works
 
-- **Mechanism:** Budget the counted cache memory together with other process and container charges under the intended workload. The example adds data, a fixed overhead and fork copy-on-write pages before comparing the peak with the container limit. It is a capacity illustration rather than a prediction of allocator RSS.
-- **Worked example:** The example combines 48 MiB of counted cache data, eight MiB of other process overhead and twenty MiB of fork copy-on-write pages. The 76 MiB peak exceeds a 64 MiB container by twelve. maxmemory alone does not cap every byte charged to the container.
-- **Operational decisions:** Observe used_memory, resident memory, fragmentation, client buffers and fork behavior during persistence or rewrite. Set policy and headroom based on peak tests rather than one idle sample. Limits, eviction and out-of-memory failures need documented customer behavior, especially when the workload contains large values or many connections.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-counted-cache-memory: 48 MiB
-other-process-overhead: 8 MiB
-fork-COW-pages: 20 MiB
-illustrative-peak: 76 MiB
-container-limit: 64 MiB
-excess: 12 MiB
-```
+- **maxmemory counts only part of the process:** maxmemory limits the memory Valkey counts for eviction, roughly used_memory. The operating system sees used_memory_rss, which INFO says also holds fragmentation, code, shared libraries and stack. Here a full cache of 8192 MiB plus this example's 512 MiB of other process memory is 8704 MiB before anything else happens. With maxmemory 10gb in a 10 GiB container the process passes the limit before the cache is even full.
+- **Replica buffers sit on top of maxmemory:** during a full sync the primary buffers all new writes for the replica. valkey.conf says the replica output buffers are subtracted from the used memory count, and evict.c leaves out the replication buffer beyond repl-backlog-size, so evicting keys, whose deletions would fill the buffer again, cannot empty the database. The other side: the buffer grows on top of maxmemory, here 10 MiB for every second of writes. INFO shows it as mem_not_counted_for_evict.
+- **A fork copies every page written:** the forked child shares the parent's pages until the parent writes to one; then the page is copied. The Valkey docs warn that a save can use up to 2 times the memory normally used, in proportion to the pages written meanwhile. This model copies one MiB of pages per MiB written; real pages are 4 KiB or more, so scattered small writes can copy more.
+- **The container limit kills the whole process:** the child is born into the parent's cgroup, so its copied pages count against the same limit. When a cgroup reaches memory.max and the kernel cannot reclaim enough, the OOM killer is invoked in it, and Kubernetes reports the container as OOMKilled. maxmemory never refuses this memory: the process simply dies, the cache restarts empty and the replica's sync is lost.
+- **Buffer limits trade the sync for the primary:** client-output-buffer-limit replica 256mb 64mb 60, the default, closes a replica at once at 256 MB, or after 60 s over 64 MB. A multi-gigabyte sync with steady writes passes that in seconds, so the replica is cut off and starts again from scratch, forever. Aiven sets the limit to 20% of the memory Valkey may use; no limit at all lets the sync finish only if the container has room.
+- **Headroom comes from a lower maxmemory:** the reliable fix is room: a lower maxmemory leaves memory that eviction does not see, and a smaller dataset also streams faster. Aiven sets maxmemory to 70% of available RAM for this reason. Moderate write rates during a sync help too. Since Valkey 8.0 dual-channel replication can move the buffer to the replica instead; this model keeps it on the primary.
 
 ## Try it
 
-1. Press play at the defaults. With Container memory limit = 64 MiB, Counted cache memory = 48 MiB, Illustrated fork copy-on-write = 20 MiB, the Peak budget excess MiB reading is 12.
-2. Reduce changed pages during the fork to eight MiB. With Container memory limit = 64 MiB, Counted cache memory = 48 MiB, Illustrated fork copy-on-write = 8 MiB, the Peak budget excess MiB reading is 0.
-3. Keep twenty MiB of changed pages with a ninety-six MiB container. With Container memory limit = 96 MiB, Counted cache memory = 48 MiB, Illustrated fork copy-on-write = 20 MiB, the Peak budget excess MiB reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: maxmemory 8gb, 10 MiB/s of writes and the default replica buffer limit. **Full sync** reads cut off at 25.6 s, restarts, and **Memory needed at peak** 9216 MiB, with 1024 MiB of headroom.
+2. Set **Replica buffer limit** to 0 0 0 (no limit). **Container** reads OOM killed at 76.8 s and **Memory needed at peak** 13824 MiB, 3584 MiB over the limit.
+3. Set **Writes during the sync** to 5 MiB/s. Still **OOM killed**, now at 153.6 s: **Memory needed at peak** reads 11264 MiB, 1024 MiB over.
+4. Set **maxmemory** to 7gb. The container holds: **Full sync** reads complete at 224 s and **Headroom** 320 MiB.
 
 ## Sources
 
-- [Valkey docs: Memory optimization](https://valkey.io/topics/memory-optimization/)
+- [valkey.conf (Valkey 8.1 on GitHub)](https://github.com/valkey-io/valkey/blob/8.1/valkey.conf): maxmemory, and replica output buffers subtracted from the used memory count; client-output-buffer-limit replica 256mb 64mb 60 and pubsub 32mb 8mb 60; repl-backlog-size 10mb; dual-channel-replication-enabled no
+- [src/evict.c (Valkey 8.1 on GitHub)](https://github.com/valkey-io/valkey/blob/8.1/src/evict.c): freeMemoryGetNotCountedMemory leaves out the replication buffer beyond the backlog size and the AOF buffer; getMaxmemoryState subtracts it before comparing with maxmemory
+- [Key eviction (Valkey docs)](https://valkey.io/topics/lru-cache/): replication and AOF buffers are not included in the used memory compared with maxmemory; set maxmemory lower with replication; mem_not_counted_for_evict
+- [Replication (Valkey docs)](https://valkey.io/topics/replication/): a full sync forks a background process for the RDB snapshot and buffers all new writes meanwhile; diskless sync by default; dual-channel replication since Valkey 8.0
+- [Administration (Valkey docs)](https://valkey.io/topics/admin/) and [INFO (Valkey docs)](https://valkey.io/commands/info/): a save can use up to 2 times the memory normally used; used_memory, used_memory_rss, mem_fragmentation_ratio and current_cow_size
+- [Control Group v2 (Linux kernel docs)](https://docs.kernel.org/admin-guide/cgroup-v2.html) and [Assign Memory Resources to Containers and Pods (Kubernetes docs)](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/): a forked child is born into its parent's cgroup; the OOM killer at memory.max; OOMKilled
+- [Memory management and persistence in Aiven for Valkey (Aiven docs)](https://aiven.io/docs/products/valkey/concepts/memory-usage): maxmemory at 70% of available RAM, the replica output buffer limit at 20%, and syncs that overflow it start from scratch

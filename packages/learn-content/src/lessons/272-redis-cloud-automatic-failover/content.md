@@ -1,36 +1,27 @@
 ## Overview
 
-Sentinel monitors a primary and replicas and coordinates failover when the primary is judged unavailable. Detection and promotion authority are separate conditions. A managed platform must also route clients to the newly chosen primary and handle asynchronous replication loss.
+A provider runs each customer's Valkey in cluster mode: here three shards, with primaries A, B and C. Primary A has two replicas, replica-a1 and replica-a2, and the app writes keys in A's hash slots. Valkey finds a failed primary and promotes a replica by itself, with no Sentinel: the other primaries vote. You choose what goes wrong (A crashes, or a network cut leaves A and the app alone for 4 s or 60 s), cluster-node-timeout and how many replicas A has. The 1000 writes a second and the two cut lengths are this example's values.
 
 ## How it works
 
-- **Mechanism:** A configured quorum establishes objective down state, while failover leader authorization needs a majority of Sentinels. With five monitors, a down quorum of two does not itself provide the three votes needed for majority authorization. The example also requires an eligible replica and omits protocol timing.
-- **Worked example:** Five Sentinels use a down-detection quorum of two. A failover still needs majority authorization, so two can agree that a primary is down without electing an authorized failover leader. Three reachable agreeing Sentinels plus an eligible replica permit promotion in this simplified example.
-- **Operational decisions:** Place Sentinels across appropriate failure domains, test partitions and verify client discovery. Account for writes that were acknowledged but not replicated before promotion. Sentinel is not a strong consistency layer; application retries and the handling of a returning former primary need deliberate testing.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-Sentinels: 5
-down-detection-quorum: 2
-majority-for-failover: 3
-additional-prerequisite: eligible replica
-client-action: discover and reconnect to the authorized primary
-```
+- **A node is suspected after the node timeout:** every node pings the others over the cluster bus, and at least every half node timeout to each node it has no fresh news about. When a ping has been waiting longer than `cluster-node-timeout`, 15000 ms by default in valkey.conf, the node flags the silent one PFAIL, a possible failure. This example takes the flag to appear exactly at the timeout, on every node at once.
+- **A majority of primaries confirms FAIL:** PFAIL is one node's opinion. It becomes FAIL when a majority of the primaries have reported PFAIL or FAIL within twice the node timeout; the node that sees this logs "Marking node ... as failing (quorum reached)" and broadcasts FAIL. Here B and C are 2 of the 3 primaries, enough. Only a FAIL primary can be replaced.
+- **The freshest replica asks first:** a replica waits 500 ms, plus a random 0 to 500 ms, plus 1000 ms per rank, then asks every primary for a vote; rank 0 is the replica with the most replication data. replica-a1 is rank 0, so its worst case is 1 s, and it wins with votes from a majority of primaries. A replica that lost its primary for longer than node timeout x 10 + 10 s (cluster-replica-validity-factor and repl-ping-replica-period) does not try: 160 s at the defaults.
+- **A cut off primary stops taking writes:** replication is asynchronous, and the last failover wins. If a cut leaves A with the app on the minority side, A still answers OK until it has not reached a majority of primaries for the node timeout; then it logs "I am part of a minority partition" and refuses writes. Everything it accepted until then is lost once replica-a1 is promoted: 15 s at 1000 writes a second is 15000 writes. A crash can also lose the last writes not yet replicated; this example does not count those.
+- **A short timeout fails over on a blip:** a shorter timeout shortens both the outage after a crash and the window of writes a cut-off primary can lose. But a cut shorter than the timeout causes no failover at all and loses nothing, while a cut longer than it promotes a replica and throws away the old primary's writes, even if the network was back a second later. A small timeout also means more cluster bus pings.
+- **A shard without a replica stops the cluster:** with `cluster-require-full-coverage yes`, the default, a node stops accepting queries when any hash slot is not served. If A fails with no replica, its slots have no primary and every shard answers `-CLUSTERDOWN The cluster is down` until A returns. Replica migration (`cluster-migration-barrier 1`) can move a spare replica to an orphaned primary beforehand; this example does not model it.
 
 ## Try it
 
-1. Press play at the defaults. With Sentinels agreeing and reachable = 3, An eligible replica is available = On, the Promoted replicas reading is 1.
-2. Leave only two of five Sentinels reachable. With Sentinels agreeing and reachable = 2, An eligible replica is available = On, the Promoted replicas reading is 0.
-3. Restore three Sentinels but remove the eligible replica. With Sentinels agreeing and reachable = 3, An eligible replica is available = Off, the Promoted replicas reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: primary A crashes, cluster-node-timeout 15 s, two replicas. **Writes failing, worst case** reads 16 s and **Writes lost** 0.
+2. Set **Fault** to a 60 s split. Primary A keeps saying OK for 15 s before it refuses writes. **Writes lost** reads 15000.
+3. Set **cluster-node-timeout** to 5 s. A refuses writes sooner and replica-a1 is promoted at 6 s. **Writes lost** reads 5000.
+4. Set **Fault** to a 4 s cut. The cut heals before the timeout, so nobody is flagged FAIL. **Failover** reads none and **Writes lost** 0.
 
 ## Sources
 
-- [Valkey docs: High availability with Valkey Sentinel](https://valkey.io/topics/sentinel/)
+- [Valkey Cluster specification](https://valkey.io/topics/cluster-spec/): write safety and availability with partitions; PFAIL after NODE_TIMEOUT; FAIL when a majority of primaries report it within NODE_TIMEOUT * 2; replica election, the delay 500 ms + random 0 to 500 ms + REPLICA_RANK * 1000 ms, votes from a majority of primaries, configEpoch; the minority side refuses writes after NODE_TIMEOUT
+- [valkey.conf (Valkey 8.1 on GitHub)](https://github.com/valkey-io/valkey/blob/8.1/valkey.conf): cluster-node-timeout 15000; cluster-replica-validity-factor 10 and the (node-timeout * factor) + repl-ping-replica-period rule; repl-ping-replica-period 10; cluster-require-full-coverage yes; cluster-migration-barrier 1
+- [src/cluster_legacy.c (Valkey 8.1 on GitHub)](https://github.com/valkey-io/valkey/blob/8.1/src/cluster_legacy.c): clusterHandleReplicaFailover (now + 500 + random() % 500 + rank * 1000), clusterGetReplicaRank, clusterUpdateState (minority partition, rejoin delay), the log lines Marking node as failing (quorum reached) and Failover election won
+- [Preventing Pipeline Calls from Crashing Redis Clusters (Grab Engineering)](https://engineering.grab.com/preventing-pipeline-calls-from-crashing-redis-clusters): Grab's Apollo service, its ElastiCache Redis Cluster of 3 shards with 2 replicas each, and the outage when the client kept using a failed replica
+- [Minimizing downtime in ElastiCache by using Multi-AZ with Valkey and Redis OSS (Amazon ElastiCache)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html): with cluster mode enabled automatic failover is always on; the replica with the least replication lag is promoted

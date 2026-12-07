@@ -1,35 +1,29 @@
 ## Overview
 
-Managed caches can isolate customers with separate processes or other explicit service boundaries. Shared infrastructure still needs per-tenant ownership and authorization. Database numbers and key prefixes alone do not provide a universal security boundary for a public cache service.
+A platform shares Valkey caches between its tenants instead of running one cache each. Every tenant gets an ACL user, and tenant Kite's user is meant to reach only keys named `kite:*` and channels named `kite:*`. Here Kite's app runs eight probes against the shared cache: its own GET and SCAN, a GET of tenant Lark's key, SCAN 0 MATCH *, KEYS *, FLUSHALL, CLIENT LIST and SUBSCRIBE lark:events. You choose Kite's access string, whether each tenant gets its own numbered database, and how many tenants there are. Each tenant holding 500 keys and the 40 tenants are this example's numbers.
 
 ## How it works
 
-- **Mechanism:** Authenticate the caller, resolve a trusted tenant scope and authorize each resource access. Separate processes can provide distinct memory limits, command queues and configurations, while host and operator access remain shared dependencies. The owner-check example illustrates cross-tenant authorization without simulating process isolation.
-- **Worked example:** One allowed read and two cross-tenant read attempts use explicit owner labels. Enforcing the illustrated tenant check returns no other tenant data. Authentication, database roles and trusted context construction are prerequisites beyond this simple owner comparison.
-- **Operational decisions:** Test credentials against another customer endpoint, backup, snapshot and support path. Scope command permissions and key patterns deliberately when using ACLs. Keep tenant identity intact through poolers and proxies; a shared network path or a naming convention is not proof that an unauthorized command will be rejected.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-tenant-A -> process-A -> memory-budget-A
-tenant-B -> process-B -> memory-budget-B
-request-owner-check: required before endpoint or backup access
-shared-host-controls: CPU, network, operator privileges
-```
+- **One ACL user per tenant:** after AUTH a connection runs as one user, and the user's rules decide which commands it may call, which keys it may name (`~kite:*`) and which channels it may use (`&kite:*`). GET lark:cart:3 fails with NOPERM. The built-in default user is `on nopass ~* &* +@all`, so a shared cache must switch it off or every unauthenticated connection can do anything. Amazon ElastiCache does the same with access strings on users in user groups, at most 100 users per group.
+- **Key patterns check only named keys:** Valkey checks key patterns only for commands that take key names as arguments. SCAN, KEYS, DBSIZE and RANDOMKEY take none, so `~kite:*` filters nothing: SCAN 0 MATCH * walks the whole database and hands Kite the key names of all 39 other tenants, 19500 of them. The values stay protected; the names (customer ids, emails in keys) do not. The model follows SCAN's cursor to the end in one go.
+- **Dangerous commands cross tenants:** with `+@all` a tenant may call FLUSHALL, which deletes every tenant's keys (20000 here), KEYS, CLIENT LIST, which shows every connection's user, address and last command, and INFO, which counts every database's keys. All of them are in the @dangerous category, so `-@dangerous` removes them in one rule. SCAN is not in it: it is @keyspace, @read and @slow.
+- **Channels ignore databases:** a channel pattern is checked for PUBLISH and SUBSCRIBE, and since `acl-pubsub-default` is `resetchannels` a new user gets no channels at all. Pub/Sub has no relation to database numbers: a message published in database 10 reaches a subscriber in database 1. So channels need their own tenant prefix even when every tenant has a database, and PUBSUB CHANNELS, which takes no channel argument, still lists every active channel.
+- **Removing keyspace commands costs SCAN:** adding `-@keyspace` takes SCAN, KEYS, DBSIZE and RANDOMKEY away, and the leak with them. It also takes DEL, EXISTS, EXPIRE and TTL, which the string adds back one by one. The cost is Kite's own cleanup job: SCAN 0 MATCH kite:* is now refused, so Kite cannot find its own keys either. Seven of the eight probes are refused.
+- **A database per tenant:** since Valkey 9.1 a user can be held to its own databases with `db=1`. SCAN and KEYS then see only that database, FLUSHALL needs every database and is refused, and SELECT of another tenant's database fails with NOPERM. The catch is the number of databases: 16 by default, raised only at startup (ElastiCache allows 1 to 10000 after a restart), and in cluster mode `cluster-databases` defaults to 1. At 16 tenants a cache, 40 tenants need 3 caches; a cache per tenant would need 40.
 
 ## Try it
 
-1. Press play at the defaults. With Enforce tenant scope on access = On, the Cross-tenant reads reading is 0.
-2. Bypass tenant filtering. With Enforce tenant scope on access = Off, the Cross-tenant reads reading is 2.
-3. Restore the tenant boundary. With Enforce tenant scope on access = On, the Cross-tenant reads reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: Kite's `~kite:*` string, one shared database 0 and 40 tenants. **Key names of other tenants** reads 19500 while **Lark keys Kite can read** reads 0.
+2. Set **Access string** to `~* &* +@all`. **Keys a FLUSHALL would wipe** reads 20000, **Lark keys Kite can read** 500 and **CLIENT LIST and INFO** open.
+3. Set **Access string** to `same, plus -@keyspace`. **Key names of other tenants** reads 0, but **SCAN of own keys** reads NOPERM and **Probes refused** 7 of 8.
+4. Set **Access string** back to `~kite:* &kite:* +@all -@dangerous` and turn on **A database per tenant (db=)**. **Key names of other tenants** reads 0, **SCAN of own keys** works and **Caches needed** reads 3.
 
 ## Sources
 
-- [Valkey docs: ACL](https://valkey.io/topics/acl/)
+- [ACL (Valkey documentation)](https://valkey.io/topics/acl/): rules for commands, categories, key patterns, channel patterns and databases (db=, alldbs, resetdbs); the default user `on nopass ~* &* +@all`; @dangerous includes FLUSHALL, KEYS, CLIENT, INFO and CONFIG; @keyspace includes DEL, DBSIZE, KEYS, EXPIRE, TTL and FLUSHALL; FLUSHALL needs alldbs; new connections start in database 0; managed services exclude configuration commands
+- [src/acl.c, src/server.c and src/commands/*.json (valkey-io/valkey, 9.0 branch)](https://github.com/valkey-io/valkey/blob/9.0/src/acl.c): ACLSelectorCheckCmd checks key patterns only when the command has keys and channel patterns only for publish and subscribe channels; scan.json, keys.json, dbsize.json and pubsub-channels.json declare no key or channel specs; setImplicitACLCategories adds @admin and @dangerous to ADMIN commands such as CLIENT LIST
+- [Pub/Sub (Valkey documentation)](https://valkey.io/topics/pubsub/): Pub/Sub has no relation to the key space or database numbers; prefix channels for scoping
+- [SELECT (Valkey documentation)](https://valkey.io/commands/select/): 16 databases by default, changed only at startup; multiple databases in cluster mode from Valkey 9.0; access restricted with ACL database permissions and NOPERM on SELECT
+- [Role-Based Access Control (RBAC) (Amazon ElastiCache User Guide)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Clusters.RBAC.html): access strings, user groups as security boundaries between clients of one cache, the default user, limits of 100 users per user group, 1000 users and 100 user groups, db= from Valkey 9.1
+- [Supported and restricted Valkey, Memcached, and Redis OSS commands (Amazon ElastiCache)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/SupportedCommands.html): commands ElastiCache withholds, such as CONFIG, DEBUG and ACL SETUSER, and the extra ones withheld on serverless caches, including KEYS and CLIENT LIST
+- [Engine specific parameters (Amazon ElastiCache)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html): databases defaults to 16, 1 to 10000, after a restart; cluster-databases set at creation for Valkey 9.0 and later

@@ -174,12 +174,38 @@ import { pgmonCycle, pgmonStats, pgmonConfig } from './scenarios/pgcMonitor'
 import { pgmeterCycle, pgmeterStats, pgmeterConfig } from './scenarios/pgcMetering'
 import { pglabCycle, pglabStats, pglabConfig } from './scenarios/pgcLabs'
 import { pgtenantCycle, pgtenantStats, pgtenantConfig } from './scenarios/pgcTenancy'
+import { vklabCycle, vklabStats, vklabConfig } from './scenarios/vkcLabs'
+import { vkbackupCycle, vkbackupStats, vkbackupConfig } from './scenarios/vkcBackup'
+import { vkmemoryCycle, vkmemoryStats, vkmemoryConfig } from './scenarios/vkcMemory'
+import { vkupgradeCycle, vkupgradeStats, vkupgradeConfig } from './scenarios/vkcUpgrade'
+import { vksecCycle, vksecStats, vksecConfig } from './scenarios/vkcSecurity'
+import { vktenantCycle, vktenantStats, vktenantConfig } from './scenarios/vkcTenancy'
+import { vkmeterCycle, vkmeterStats, vkmeterConfig } from './scenarios/vkcMetering'
+import { vkprovCycle, vkprovStats, vkprovConfig } from './scenarios/vkcProvision'
+import { vkmonCycle, vkmonStats, vkmonConfig } from './scenarios/vkcMonitor'
+import { vknoisyCycle, vknoisyStats, vknoisyConfig } from './scenarios/vkcNoisy'
+import { vkfailCycle, vkfailStats, vkfailConfig } from './scenarios/vkcFailover'
+import { vksettingsCycle, vksettingsStats, vksettingsConfig } from './scenarios/vkcSettings'
+import { vkreshardCycle, vkreshardStats, vkreshardConfig } from './scenarios/vkcReshard'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
   ...Object.fromEntries((Object.keys(SYSTEM_DESIGN_MODELS) as SystemDesignTopic[]).map((id) => [id, systemDesignScenario(id)])),
   ...Object.fromEntries((Object.keys(CACHE_LEARNING_TOPICS) as (keyof typeof CACHE_LEARNING_TOPICS)[]).map((id) => [id, cacheLearningScenario(id)])),
   ...Object.fromEntries((Object.keys(MANAGED_CACHE_TOPICS) as (keyof typeof MANAGED_CACHE_TOPICS)[]).map((id) => [id, managedCacheScenario(id)])),
+  'redis-cloud-resharding-live': cycledScenario({ cycle: vkreshardCycle, stats: vkreshardStats, config: vkreshardConfig }),
+  'redis-cloud-settings-customers-may-change': cycledScenario({ cycle: vksettingsCycle, stats: vksettingsStats, config: vksettingsConfig }),
+  'redis-cloud-automatic-failover': cycledScenario({ cycle: vkfailCycle, stats: vkfailStats, config: vkfailConfig }),
+  'redis-cloud-noisy-neighbours': cycledScenario({ cycle: vknoisyCycle, stats: vknoisyStats, config: vknoisyConfig }),
+  'redis-cloud-monitoring-every-cache': cycledScenario({ cycle: vkmonCycle, stats: vkmonStats, config: vkmonConfig }),
+  'redis-cloud-provisioning-valkey-on-demand': cycledScenario({ cycle: vkprovCycle, stats: vkprovStats, config: vkprovConfig }),
+  'redis-cloud-metering-memory-and-requests': cycledScenario({ cycle: vkmeterCycle, stats: vkmeterStats, config: vkmeterConfig }),
+  'redis-cloud-multi-tenancy': cycledScenario({ cycle: vktenantCycle, stats: vktenantStats, config: vktenantConfig }),
+  'redis-cloud-tls-acls-and-private-networks': cycledScenario({ cycle: vksecCycle, stats: vksecStats, config: vksecConfig }),
+  'redis-cloud-upgrades-without-downtime': cycledScenario({ cycle: vkupgradeCycle, stats: vkupgradeStats, config: vkupgradeConfig }),
+  'redis-cloud-memory-limits-that-hold': cycledScenario({ cycle: vkmemoryCycle, stats: vkmemoryStats, config: vkmemoryConfig }),
+  'redis-cloud-backups-and-restore': cycledScenario({ cycle: vkbackupCycle, stats: vkbackupStats, config: vkbackupConfig }),
+  'redis-cloud-labs-on-demand': cycledScenario({ cycle: vklabCycle, stats: vklabStats, config: vklabConfig }),
   ...Object.fromEntries((Object.keys(CLOUD_BUILD_TOPICS) as (keyof typeof CLOUD_BUILD_TOPICS)[]).map((id) => [id, cloudBuildingScenario(id)])),
   // Rebuilt from their sources: these two override the shared cloud-building model.
   'cloud-build-erasure-coding': cycledScenario({ cycle: ecCycle, stats: ecStats, config: ecConfig }),

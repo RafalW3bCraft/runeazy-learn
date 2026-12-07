@@ -1,34 +1,31 @@
 ## Overview
 
-A managed cache exposes selected settings while preserving the controls needed to operate the service. Customers may need eviction or workload-related options, but arbitrary filesystem and process configuration can conflict with backups, security and platform automation.
+A provider runs Valkey for many customers, and each customer wants to tune its own cache. Valkey marks every config as modifiable, immutable or protected, and the provider adds a layer of its own: customers lose the CONFIG command and change settings through the provider's API, which knows which changes it may apply at once, which need a restart and which no customer may make. Here a customer asks for one change on its node. You choose the setting, whether it goes through the provider API or through the customer's own CONFIG SET (with its ACL denying or allowing the command), and enable-protected-configs. The single node, its 200 client connections and the 20 s restart are this example's.
 
 ## How it works
 
-- **Mechanism:** Validate each requested setting against an explicit service allowlist and permitted value range before applying it. The example permits maxmemory-policy and reserves dir for the operator. This is an example platform policy rather than a claim that Valkey inherently forbids customers from using the CONFIG command.
-- **Worked example:** The platform permits maxmemory-policy but reserves the persistence directory for its operator. The guarded safe change is accepted and the reserved change rejected. Bypassing the allowlist exposes the reserved configuration surface; this is a platform-policy example, not the complete Valkey CONFIG command.
-- **Operational decisions:** Separate runtime changes from restart-required changes and report when a setting actually takes effect. Keep desired configuration versioned so restarts reproduce it. Apply suitable ACL restrictions and validate interactions with persistence and memory policy; blocking one dangerous command name is not a complete configuration-security design.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-customer-config-allowlist: [maxmemory-policy]
-operator-reserved: [dir, persistence-paths, service-credentials]
-apply: validate-name -> validate-value -> persist-intent -> reconcile
-```
+- **Every config has a flag:** Valkey's `config.c` declares every config with flags. `maxmemory-policy` is modifiable: CONFIG SET changes it, and the CONFIG SET page says new values take effect starting with the next command executed. `databases` (16 by default) is immutable, so it is read only at startup. `dir` and `dbfilename` are protected. CONFIG SET checks every flag before it changes anything, and an immutable one is refused with "CONFIG SET failed (possibly related to argument 'databases') - can't set immutable config".
+- **Immutable means a restart:** to change `databases`, someone writes it into valkey.conf and restarts valkey-server. Here the provider API accepts `databases 32`, its agent writes the file and restarts the node: 20 s without service and 200 connections dropped, this example's figures. Providers document the same rule: on Aiven a new `valkey_number_of_databases` restarts the Valkey service, ElastiCache lists `databases` as taking effect after restart, and Memorystore for Valkey lets you set it only when you create the instance.
+- **Protected configs guard the files:** `dir` is the working directory where Valkey writes its RDB file and AOF, and `dbfilename` names the RDB file. valkey.conf says configs that control the files the server writes are protected to reduce the attack surface. `enable-protected-configs`, itself immutable, decides who may change them: `no`, the default, refuses every connection with "can't set protected config", `local` allows only 127.0.0.1, ::1 and Unix sockets, and `yes` allows any connection. The customer here connects over the network, so `local` refuses it as `no` does.
+- **dir plus SAVE writes anywhere:** in 2015 antirez showed why this matters. With CONFIG open, he set `dir` to a `.ssh` directory and `dbfilename` to `authorized_keys`, and SAVE wrote the dataset, with his public key inside it, to that file. Here, with CONFIG allowed and `enable-protected-configs yes`, `CONFIG SET dir /home/valkey/.ssh` returns +OK and the next SAVE writes wherever the valkey user may write. The model stops at that +OK; the SAVE itself is described, not modelled.
+- **Providers take CONFIG away:** CONFIG SET is in the `@admin` and `@dangerous` ACL categories. Aiven for Valkey disables config, acl, debug, save, shutdown and other commands; Amazon ElastiCache restricts config; Memorystore for Valkey answers CONFIG SET and CONFIG GET with NOPERM. Here the customer's user is `+@all -@admin -@dangerous`, so any CONFIG SET gets "NOPERM User app has no permissions to run the 'config|set' command". valkey.conf calls `rename-command` deprecated and recommends ACLs for this job.
+- **The provider API owns the config:** the provider's API holds the configuration: `avn service update -c` on Aiven, a parameter group on ElastiCache, `gcloud memorystore instances update --update-engine-configs` on Google, where Google says the instance keeps the change when it restarts. The API checks an allowlist, applies the change and stores it for the next restart or replacement node. A customer's own CONFIG SET lives only in memory: unless CONFIG REWRITE writes it back, the next restart starts from valkey.conf again. That is why **Kept after a restart** reads no for it.
 
 ## Try it
 
-1. Press play at the defaults. With Request a reserved directory setting = Off, Enforce the service setting allowlist = On, the Accepted changes reading is 1.
-2. Request the reserved directory setting. With Request a reserved directory setting = On, Enforce the service setting allowlist = On, the Accepted changes reading is 0.
-3. Bypass the allowlist for that reserved setting. With Request a reserved directory setting = On, Enforce the service setting allowlist = Off, the Accepted changes reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: maxmemory-policy allkeys-lru through the provider API. **Downtime for the change** reads 0 s and **Changes applied** 1.
+2. Set **Setting to change** to databases 32. The agent writes valkey.conf and restarts the node. **Downtime for the change** reads 20 s and **Connections dropped** 200.
+3. Set **How it is sent** to CONFIG SET, ACL allows and **Setting to change** to dir. Valkey replies can't set protected config, so **Changes applied** reads 0.
+4. Set **enable-protected-configs** to yes. CONFIG SET dir now returns +OK. **Changes applied** reads 1 and **Customer can write files** reads anywhere valkey can.
 
 ## Sources
 
-- [Valkey docs: ACL](https://valkey.io/topics/acl/)
+- [valkey.conf (Valkey 8.1 on GitHub)](https://github.com/valkey-io/valkey/blob/8.1/valkey.conf): enable-protected-configs, enable-debug-command and enable-module-command with no, yes and local; dir and dbfilename protected to reduce the attack surface; databases 16; dir ./; maxmemory-policy noeviction by default; rename-command deprecated in favour of ACLs
+- [src/config.c (Valkey 8.1 on GitHub)](https://github.com/valkey-io/valkey/blob/8.1/src/config.c): configSetCommand refuses IMMUTABLE_CONFIG and PROTECTED_CONFIG with can't set immutable config and can't set protected config; allowProtectedAction; dir and dbfilename are PROTECTED_CONFIG, databases and enable-protected-configs IMMUTABLE_CONFIG, maxmemory-policy MODIFIABLE_CONFIG
+- [CONFIG SET (Valkey documentation)](https://valkey.io/commands/config-set/): reconfigures the server at run time without a restart; new values take effect starting with the next command executed; ACL categories @admin, @dangerous, @slow
+- [CONFIG REWRITE (Valkey documentation)](https://valkey.io/commands/config-rewrite/): rewrites valkey.conf to reflect the configuration changed with CONFIG SET
+- [A few things about Redis security (antirez)](http://antirez.com/news/96): CONFIG SET dir and dbfilename followed by SAVE write the dataset into ~/.ssh/authorized_keys
+- [Advanced parameters for Aiven for Valkey (Aiven docs)](https://aiven.io/docs/products/valkey/reference/advanced-params): valkey_maxmemory_policy default noeviction; valkey_number_of_databases 1 to 128, changing it restarts the Valkey service; valkey_io_threads replaces the service nodes on Valkey 8.1
+- [Restricted commands in Aiven for Valkey (Aiven docs)](https://aiven.io/docs/products/valkey/reference/restricted-commands): config, acl, debug, bgsave, save, shutdown, monitor and others are disabled
+- [Engine specific parameters (Amazon ElastiCache User Guide)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html) and [Supported and restricted commands](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/SupportedCommands.html): databases default 16, changes take effect after restart; maxmemory-policy changes take place immediately; config is unavailable
+- [Supported instance configurations](https://cloud.google.com/memorystore/docs/valkey/supported-instance-configurations) and [Supported and blocked commands (Memorystore for Valkey)](https://cloud.google.com/memorystore/docs/valkey/supported-commands): databases set only at creation, up to 100; CONFIG SET and CONFIG GET return NOPERM

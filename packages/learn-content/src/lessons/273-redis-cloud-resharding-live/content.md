@@ -1,35 +1,31 @@
 ## Overview
 
-A clustered cache can move hash slots to rebalance capacity or add nodes. Clients may keep an old slot map while keys move. The migration protocol and redirect handling let compatible clients find the data during this transition.
+A provider runs a customer's cache as a Valkey cluster of 3 shards and adds a fourth while it keeps serving. About a quarter of the 16,384 hash slots, 4096, must move to the new shard. Legacy slot migration moves them key by key: valkey-cli marks each slot, copies its keys in batches with MIGRATE, and clients are redirected with ASK meanwhile. Valkey 9.0 added atomic slot migration, which copies whole slot ranges node to node and hands them over at once. You choose the method, valkey-cli's --cluster-pipeline and the size of the largest hash in a moving slot. The data, 40 GB of 16 KB strings (160 keys per slot), and the 300 microsecond round trip come from the Valkey project's own test; the transfer rate of 256 MB a second and the big hash are this example's.
 
 ## How it works
 
-- **Mechanism:** A source slot enters a migrating state and a destination imports it while keys transfer. ASK is a temporary redirect during migration; MOVED tells a client about slot ownership. The example moves three same-slot keys and keeps one logical owner per key, then publishes the destination as final owner.
-- **Worked example:** Three example keys share one moving slot. Before migration they exist at the source; after each move they exist at the destination. A stale client can be redirected with ASK during the move, while the final owner map is updated when the slot is complete. This example keeps one logical copy of each key.
-- **Operational decisions:** Use cluster-aware clients and test redirected commands, retries and multi-key operations. Monitor migration load and stop conditions so rebalancing does not overwhelm the serving nodes. Live resharding does not mean every command is guaranteed uninterrupted under every failure, and cross-slot operation rules still apply.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-keys: [{tenant-a}:one, {tenant-a}:two, {tenant-a}:three]
-slot-state: source=MIGRATING, destination=IMPORTING
-partial-move: ASK for migrated keys via stale source
-complete: publish destination owner, then MOVED for stale clients
-```
+- **MIGRATING and IMPORTING mark a slot:** in legacy slot migration valkey-cli first sends `CLUSTER SETSLOT 0 IMPORTING <source-id>` to the new shard and `CLUSTER SETSLOT 0 MIGRATING <target-id>` to the source. The source still answers for every key of slot 0 it has; a key it does not have is answered with an ASK redirect to the target, so new keys are created there. valkey-cli then repeats `CLUSTER GETKEYSINSLOT` and `MIGRATE ... KEYS` until the slot is empty, and ends with `CLUSTER SETSLOT 0 NODE <target-id>`.
+- **ASK sends one query elsewhere:** `-ASK 0 shard4:6379` tells the client to send only this query to shard 4, preceded by `ASKING`, and to keep using shard 1 for slot 0 afterwards, because the next key may still be there. Without ASKING, an importing node answers `-MOVED` back to the owner. Once the slot is finished the source answers `-MOVED`, and the client updates its slot map. Valkey's specification says a client that cannot follow ASK is not a complete cluster client.
+- **Split keys get TRYAGAIN:** a multi-key command such as `MGET {u:7}:a {u:7}:b` needs all its keys on one node. While a slot moves, keys that are split between source and target, or do not exist, get `-TRYAGAIN`; the client retries later or reports the error. Atomic slot migration leaves every key on the source until the handover, so clients see neither ASK nor TRYAGAIN.
+- **Every batch costs round trips:** the Valkey blog counts the legacy cost per slot as 2 round trips for SETSLOT to begin, 3 for each batch (GETKEYSINSLOT, MIGRATE and the transfer) and 2 to end. With valkey-cli's default batch of 10 keys, 160 keys make 16 batches: 52 round trips per slot, 212,992 for 4096 slots, over a minute of waiting at 300 microseconds each. A batch of 100 needs 40,960, but each MIGRATE then carries ten times the data.
+- **A big key moves in one piece:** MIGRATE is atomic and blocks both nodes while it transfers a key, and it sends each key as one `RESTORE-ASKING` with the whole serialized value. At this example's 256 MB a second a 768 MB hash holds both nodes for 3 s. Worse, the target refuses any argument longer than `proto-max-bulk-len`, 512 MB by default: the key stays on the source, and valkey-cli stops with the slot still MIGRATING. The model takes the payload as the hash's size and leaves the hash alone in the last slot.
+- **Atomic slot migration copies first:** `CLUSTER MIGRATESLOTS SLOTSRANGE 0 1364 NODE <target-id>` starts a job on the source. A forked child sends a snapshot of the slots as ordinary commands, a hash as HSET commands of 64 fields each; the source then sends the writes made meanwhile, pauses writes briefly, and the target takes ownership of the whole range at once. valkey-cli 9.1 and later sends one such command per source with `--cluster-use-atomic-slot-migration`. The brief pause and the fork's memory are described here, not modelled.
 
 ## Try it
 
-1. Press play at the defaults. With Keys migrated to destination = 0, the Keys still at source reading is 3.
-2. Migrate two of the three keys. With Keys migrated to destination = 2, the Keys still at source reading is 1.
-3. Migrate the final key. With Keys migrated to destination = 3, the Keys still at source reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: legacy slot migration and --cluster-pipeline 10. **Round trips in the move** reads 212992 and **Waiting on round trips** 63.9 s.
+2. Set **--cluster-pipeline** to 100. Fewer, larger batches. **Round trips in the move** reads 40960 and **Both nodes blocked for** 6.1 ms per MIGRATE.
+3. Set **Largest hash in a moving slot** to 768 MB. Its RESTORE is longer than proto-max-bulk-len. **Slots on shard 4** reads 4095 and **Both nodes blocked for** 3000 ms.
+4. Set **Migration method** to atomic slot migration. The hash goes as 64-field HSETs. **Slots on shard 4** reads 4096 and **Round trips in the move** 3.
 
 ## Sources
 
-- [Valkey docs: Cluster specification](https://valkey.io/topics/cluster-spec/)
+- [Cluster specification (Valkey docs)](https://valkey.io/topics/cluster-spec/): live resharding; legacy slot migration with SETSLOT MIGRATING, IMPORTING and NODE, GETKEYSINSLOT and MIGRATE; ASK and ASKING against MOVED; TRYAGAIN for multi-key operations on split or missing keys; big keys and latency; atomic slot migration as the recommended method since Valkey 9.0
+- [Atomic slot migration (Valkey docs)](https://valkey.io/topics/atomic-slot-migration/): CLUSTER MIGRATESLOTS, GETSLOTMIGRATIONS and CANCELSLOTMIGRATIONS; forked snapshot, streamed mutations, write pause and handover; importing slots hidden from clients; client-output-buffer-limit and slot-migration-max-failover-repl-bytes
+- [Resharding, Reimagined: Introducing Atomic Slot Migration (Valkey blog, 2025-10-29)](https://valkey.io/blog/atomic-slot-migration/): the legacy steps and their problems; round trips per slot and per batch; 4096 slots, 160 keys per slot and a batch of 10 make 212,992 round trips; measured times for 3 to 4 shards
+- [MIGRATE (Valkey command reference)](https://valkey.io/commands/migrate/): DUMP and DEL on the source, RESTORE on the target; atomic, blocks the two instances; timeout as idle time; KEYS for several keys in one call
+- [CLUSTER MIGRATESLOTS (Valkey command reference)](https://valkey.io/commands/cluster-migrateslots/): syntax, several ranges and targets in one call, since 9.0.0
+- [src/cluster.c, src/networking.c and src/valkey-cli.c (Valkey 9.2 branch)](https://github.com/valkey-io/valkey/blob/9.2/src/valkey-cli.c): migrateCommand sends one RESTORE-ASKING per key; bulk arguments over proto_max_bulk_len are refused; --cluster-pipeline defaults to 10 and a failed MIGRATE stops the rebalance; --cluster-use-atomic-slot-migration
+- [valkey.conf (Valkey 9.2 branch)](https://github.com/valkey-io/valkey/blob/9.2/valkey.conf): proto-max-bulk-len 512mb; cluster-manual-failover-timeout also bounds MIGRATESLOTS finalization; slot-migration-max-failover-repl-bytes 0; cluster-slot-migration-log-max-len 1000
+- [Scaling Valkey or Redis OSS (Cluster Mode Enabled) clusters (Amazon ElastiCache User Guide)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/scaling-redis-cluster-mode-enabled.html): online resharding and rebalancing; large items not migrated; modify-replication-group-shard-configuration
+- [Online cluster resizing (Amazon ElastiCache User Guide)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/best-practices-online-resharding.html): CPU headroom, free memory before scaling in, off-peak hours, client timeouts
