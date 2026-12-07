@@ -1,36 +1,28 @@
 ## Overview
 
-Cluster API represents cluster infrastructure and machine lifecycle through Kubernetes custom resources and controllers. A management cluster reconciles those objects toward the requested state. Provider integrations translate that intent into infrastructure and bootstrap operations.
+A provider creates each customer's Kubernetes cluster with Cluster API: Cluster, MachineDeployment and Machine objects live in a management cluster, and controllers there create the virtual machines. Here one node pool has 10 worker Machines, checked by one MachineHealthCheck with Giant Swarm's timeouts. You choose what goes wrong (one VM's kubelet stops, a host with 3 of the VMs fails, or the cluster's API server becomes unreachable to every kubelet), the limit `unhealthyLessThanOrEqualTo`, and how many Machines the pool has. The host size of 3 VMs is this example's.
 
 ## How it works
 
-- **Desired-state reconciliation:** A controller retry should reconcile the same resource identity and observed state. The example interrupts bootstrap for the third desired Machine, then compares a stable retry with an injected duplicate-identity bug. Creating an unrelated Machine for every retry is deliberately shown as faulty behavior, not described as normal Cluster API operation.
-- **Worked example:** The cluster desires three workers and already has two Machines. An interrupted third bootstrap is retried. A stable worker-3 identity keeps the final object count at three; inventing a new Machine on each attempt leaves four. The duplicate path is an injected controller fault, not normal Cluster API behavior.
-- **Operational decisions:** Inspect conditions, ownership, provider references and infrastructure state before forcing lifecycle changes. Protect credentials and management-cluster backups, and understand the selected provider and API versions. The sample names conceptual resources without prescribing an unverified YAML apiVersion or calling a real infrastructure provider.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-management objects: Cluster, control-plane provider, MachineDeployment
-desired workers: 3
-existing: worker-1, worker-2
-interrupted bootstrap: worker-3
-retry: reconcile worker-3, preserve its resource identity
-```
+- **A Machine is unhealthy after a timeout:** when a kubelet stops posting status, the node lifecycle controller sets the Node's Ready condition to Unknown after `--node-monitor-grace-period`, 50 s by default. The MachineHealthCheck lists node conditions with a timeout each; Giant Swarm uses 10 minutes for Ready Unknown and Ready False. A Node that never joins is unhealthy after `nodeStartupTimeoutSeconds`, 600 by default and 8 minutes at Giant Swarm; a deleted Node counts at once. This example flags every affected Machine at exactly 50 s plus 10 minutes.
+- **Its owner deletes and replaces it:** the MachineHealthCheck only marks a Machine, with the condition OwnerRemediated False. Its owner, a MachineSet or a KubeadmControlPlane, deletes it and creates a new one; the provider deletes the VM and boots another. A MachineDeployment can cap this with `remediation.maxInFlight`. A `templateRef` hands the Machine to an outside remediation controller instead, for example one that reboots bare metal. Boot time is not counted here.
+- **Too many unhealthy stops all remediation:** before marking anything, the controller counts the Machines it checks that are not healthy. If that is more than `unhealthyLessThanOrEqualTo`, it marks none of them: `remediationsAllowed` is 0, the condition RemediationAllowed is False with reason TooManyUnhealthy, and an event RemediationRestricted is recorded. The default is 100%, which the book warns turns short-circuiting off.
+- **A cluster wide fault is not a machine fault:** if the load balancer in front of the API server fails, every kubelet stops reporting and every Node goes Unknown, while their pods keep running. At 100% the MachineHealthCheck has all 10 Machines deleted, with their pods, and the new VMs cannot join either until the API server is back. The proposal behind the feature compares it to the node lifecycle controller slowing evictions when many nodes in a zone are down.
+- **The limit rounds down per node pool:** a percentage is taken of the Machines checked and rounded down: 40% of 25 is 10, 40% of 6 is 2. Giant Swarm sets 20% for each worker pool, so a pool of 10 allows 2 and a failed host with 3 VMs is not repaired until someone acts; a pool of 15 allows 3. `unhealthyInRange`, such as "[3-5]", sets both ends and takes precedence. In the real controller, Machines still within their timeout or still booting also count as not healthy; this example leaves that out.
+- **Control planes are remediated one at a time:** a KubeadmControlPlane remediates only when it has at least two control plane Machines, no other remediation or deletion is in progress, and removing the member keeps etcd quorum. `maxRetry`, `retryPeriodSeconds` and `minHealthyPeriodSeconds` (3600 by default) limit retries. Giant Swarm gives control planes 40%: of 3 Machines, 1. This example models a worker pool only.
 
 ## Try it
 
-1. Press play at the defaults. With Reconcile a stable Machine identity = Off, the Extra Machine objects reading is 1.
-2. Retry against the same Machine identity. With Reconcile a stable Machine identity = On, the Extra Machine objects reading is 0.
-3. Inject unrelated identities for each retry again. With Reconcile a stable Machine identity = Off, the Extra Machine objects reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: one kubelet stops, the limit is 100%, 10 Machines. **Machines replaced** reads 1.
+2. Set **Fault** to the API server becoming unreachable. All 10 Nodes go Unknown, and **Running machines deleted** reads 10.
+3. Set **unhealthyLessThanOrEqualTo** to 20%. Now 10 unhealthy is more than 2, so **Remediation** reads TooManyUnhealthy and **Machines replaced** 0.
+4. Set **Fault** to a host with 3 VMs failing. Three is still more than 2: **Machines replaced** reads 0 and **Workers serving after** 7 of 10.
 
 ## Sources
 
-- [The Cluster API Book: Concepts](https://cluster-api.sigs.k8s.io/user/concepts)
+- [Configure a MachineHealthCheck (The Cluster API Book)](https://cluster-api.sigs.k8s.io/tasks/automated-machine-management/healthchecking): node condition timeouts, nodeStartupTimeoutSeconds default 10 minutes, remediation by the owner, remediation.triggerIf.unhealthyLessThanOrEqualTo with the default 100%, rounding down (40% of 25 and of 6), unhealthyInRange, skip and pause annotations, the KubeadmControlPlane rules and maxRetry, retryPeriodSeconds, minHealthyPeriodSeconds
+- [machinehealthcheck_controller.go (Cluster API release-1.14)](https://github.com/kubernetes-sigs/cluster-api/blob/release-1.14/core/reconcilers/machinehealthcheck/machinehealthcheck_controller.go): isAllowedRemediation, getMaxUnhealthy with GetScaledValueFromIntOrPercent rounding down, unhealthy = expectedMachines - currentHealthy, RemediationAllowed False with reason TooManyUnhealthy, event RemediationRestricted
+- [machinedeployment_types.go (Cluster API release-1.14)](https://github.com/kubernetes-sigs/cluster-api/blob/release-1.14/api/core/v1beta2/machinedeployment_types.go): MachineDeploymentRemediationSpec.maxInFlight
+- [kube-controller-manager (Kubernetes reference)](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/): --node-monitor-grace-period default 50s, --node-monitor-period 5s
+- [_helpers_machinehealthcheck.tpl (giantswarm/cluster chart)](https://github.com/giantswarm/cluster/blob/main/helm/cluster/templates/clusterapi/_helpers_machinehealthcheck.tpl): 20% for workers, 40% for control planes, Ready Unknown and False for 10m0s, nodeStartupTimeout 8m0s
+- [Machine health checking proposal (Cluster API)](https://github.com/kubernetes-sigs/cluster-api/blob/release-1.14/docs/proposals/20191030-machine-health-checking.md): why the short-circuit exists, compared with the node lifecycle controller's zone handling

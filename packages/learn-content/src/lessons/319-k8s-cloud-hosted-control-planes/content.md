@@ -1,36 +1,29 @@
 ## Overview
 
-Hosted control planes run customer control-plane components as workloads in a management environment. This can improve resource utilization and centralize operation, while creating dependencies on the management cluster. Tenant control planes and tenant worker nodes remain separate parts of the design.
+A provider runs Kubernetes clusters for its customers with Gardener. A customer's cluster, a shoot, has only worker nodes; its control plane (etcd, kube-apiserver, kube-controller-manager, kube-scheduler and more) runs as pods in a seed cluster that the provider operates. Here one seed has zones A, B and C with four seed nodes each and hosts 96 shoots, all with the same failure tolerance. You choose that failure tolerance (none, node or zone), a fault in zone C (one seed node, or the whole zone) and how many shoots the seed hosts. The four nodes per zone and the 96 shoots are this example's numbers.
 
 ## How it works
 
-- **Management failure domains:** Placing control-plane pods on management hosts changes which failures remove their replicas. The example counts pods lost from one host, not unavailable tenant clusters. A tenant can remain available if its other replicas, API routing and storage satisfy the intended high-availability requirements.
-- **Worked example:** The shared management host carries two tenant control-plane pods, so its loss removes two replicas. A dedicated illustrated host contains one such pod and loses one. The metric counts lost pods rather than unavailable tenant clusters: other control-plane replicas can preserve service when placed correctly.
-- **Operational decisions:** Spread replicas across suitable management failure domains and protect tenant-specific state and credentials. Plan management-cluster upgrades, capacity, recovery and API reachability independently of the worker fleet. A namespace boundary alone should not be presented as complete isolation for untrusted control-plane workloads.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-management cluster:
-  tenant A control-plane pods
-  tenant B control-plane pods
-tenant worker pools: separate workload environments
-loss counter: control-plane pod replicas, not customer outage count
-```
+- **A seed hosts many control planes:** Gardener creates a namespace per shoot in a seed and deploys the shoot's control plane into it as ordinary Deployments and StatefulSets; its architecture page recommends one seed per cloud provider and region. A seed has a capacity for shoots: the example gardenlet configuration sets `resources.capacity.shoots: 200`, and the Gardener scheduler skips a seed that would go over it. If a control plane is down, the shoot's pods keep running on its workers, but nothing can change them: no self-healing, no autoscaling.
+- **Failure tolerance sets the replicas:** a shoot asks for high availability with `spec.controlPlane.highAvailability.failureTolerance.type`, `node` or `zone`. Gardener's replica conventions: without it, etcd 1, kube-apiserver at least 2, each controller 1; with either type, etcd 3, kube-apiserver at least 3, each controller 2. Counting only those four components, that is 5 pods per shoot or 10, so 96 shoots need 480 pods or 960. Gardener runs more per shoot, such as etcd-events, a VPN and monitoring; this example leaves them out.
+- **Node tolerance stays in one zone:** with `node`, the replicas of each component go to different seed nodes, through a topology spread on `kubernetes.io/hostname` with `whenUnsatisfiable: DoNotSchedule`, and the three etcd members sit on three nodes. But the shoot's namespace gets exactly one seed zone, and its pods a node affinity for it. Losing a seed node costs a shoot at most one of three etcd members; losing the zone costs all three. Gardener's guide says it plainly: a zone outage can still take down the control plane, individual node outages won't.
+- **Zone tolerance spreads over three zones:** with `zone`, Gardener picks three seed zones for the shoot and adds a second spread on `topology.kubernetes.io/zone`, so there is at least one replica per zone and one etcd member in each. The scheduler only places such a shoot on a seed with at least three zones. A lost zone leaves two of three etcd members, a quorum, and the guide expects only a few seconds of failover. The price: more pods, and traffic between zones, which Gardener otherwise avoids because providers typically charge for it.
+- **A seed zone carries a third of the shoots:** a shoot without `zone` gets one seed zone, picked at random; this example spreads them evenly, so 32 of the 96 live in zone C. When zone C fails, all 32 lose their API server at once, whether they had `node` or none. When one seed node fails, only shoots that had a single etcd member on it go down: a quarter of zone C's shoots, 8, and only without a failure tolerance.
+- **Zonal volumes pin a control plane:** etcd keeps its data on a persistent volume, and Gardener notes that existing volumes are bound to the zone they were created in. Without a failure tolerance, control plane pods are recreated best-effort on another node, when resources are available; this example counts those shoots as down until then. A control plane in a lost zone cannot move to another zone and waits for it. For the same reason a shoot cannot change from `node` to `zone`, and an HA control plane cannot go back to non-HA.
 
 ## Try it
 
-1. Press play at the defaults. With Two tenant control-plane pods share this host = On, The illustrated management host fails = On, the Control-plane pods lost reading is 2.
-2. Use a dedicated host with one control-plane pod. With Two tenant control-plane pods share this host = Off, The illustrated management host fails = On, the Control-plane pods lost reading is 1.
-3. Keep the shared host healthy. With Two tenant control-plane pods share this host = On, The illustrated management host fails = Off, the Control-plane pods lost reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: failure tolerance node, seed zone C fails, 96 shoots. **Shoot API servers down** reads 32.
+2. Set **Fault** to one seed node. Each of 8 shoots loses one of three etcd members, and **Shoot API servers down** reads 0.
+3. Set **Failure tolerance** to none. The failed node held the only etcd member of 8 shoots: **Shoot API servers down** reads 8.
+4. Set **Failure tolerance** to zone and **Fault** to one seed zone. **Shoot API servers down** reads 0, and **Seed zones required** reads 3.
 
 ## Sources
 
-- [HyperShift docs: architecture diagrams](https://hypershift.pages.dev/reference/architecture/)
+- [Highly Available Shoot Control Plane (Gardener documentation)](https://github.com/gardener/gardener/blob/master/docs/usage/high-availability/shoot_high_availability.md): failure tolerance types node and zone; etcd quorum size of 3; a seed with at least 3 zones for zone; allowed and disallowed transitions; volumes bound to their zone; the skip-readiness annotation in a zone outage
+- [High Availability of Deployed Components (Gardener documentation)](https://github.com/gardener/gardener/blob/master/docs/development/high-availability-of-components.md): replica counts per component type without HA, with node and with zone; topology spread constraints on hostname and zone; one seed zone or three per shoot namespace; cross-zone traffic avoided
+- [Implementing High Availability and Tolerating Zone Outages (Gardener documentation)](https://github.com/gardener/gardener/blob/master/docs/usage/high-availability/shoot_high_availability_best_practices.md): best-effort recreation without a failure tolerance; node survives node outages, not a zone outage; zone recommended for productive clusters despite higher resource consumption
+- [Architecture (Gardener documentation)](https://github.com/gardener/gardener/blob/master/docs/concepts/architecture.md): seed and shoot clusters, control planes as pods, one seed per IaaS and region
+- [Gardener Scheduler (Gardener documentation)](https://github.com/gardener/gardener/blob/master/docs/concepts/scheduler.md): seed filtering by capacity for shoots and by at least three zones for zone
+- [kubeapiserver.go (gardener/gardener on GitHub)](https://github.com/gardener/gardener/blob/master/pkg/gardenlet/operation/botanist/kubeapiserver.go): kube-apiserver minReplicas 2, 3 with an HA control plane, maxReplicas 6
+- [20-componentconfig-gardenlet.yaml (gardener/gardener on GitHub)](https://github.com/gardener/gardener/blob/master/example/20-componentconfig-gardenlet.yaml): resources.capacity.shoots 200

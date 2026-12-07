@@ -1,70 +1,145 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: a 5 GiB burst, a quota of 8 GiB, no defrag."
     ],
     "watch": [
-      "Writable control planes"
+      "DB size",
+      "In use",
+      "Free inside the file"
     ],
     "see": [
-      "With Unavailable etcd members = 1, API server is available = On, the Writable control planes reading is 1."
+      "**DB size** reads 6 GiB while **In use** reads 1 GiB."
     ],
-    "why": "The example requires an available API server and a majority of three etcd members for control-plane writes. Existing worker Pods remain represented when that write path fails. This distinction explains why applications can continue running while scheduling, updates or reconciliation are impaired.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "The burst took the file from 1 GiB to 6 GiB, 75% of the quota, so every write was accepted. The job then deleted its objects and kube-apiserver compacted: 1 GiB is in use, but the 5 GiB freed stays inside the file until a defrag.",
+    "then": "Now give the cluster etcd's own default quota.",
+    "wait": 10,
+    "idea": "Compaction frees space only inside the file",
     "expect": [
       {
-        "stat": "Writable control planes",
+        "stat": "DB size",
         "goes": "above",
-        "value": 0.98
+        "value": 5.5
       },
       {
-        "stat": "Writable control planes",
+        "stat": "DB size",
         "goes": "below",
-        "value": 1.02
-      }
-    ]
-  },
-  {
-    "do": [
-      "Lose two of the three etcd members."
-    ],
-    "watch": [
-      "Writable control planes"
-    ],
-    "see": [
-      "With Unavailable etcd members = 2, API server is available = On, the Writable control planes reading is 0."
-    ],
-    "why": "At the baseline, the example control plane has three etcd members and needs two to accept writes, plus an available API server. Existing six worker Pods remain in the diagram when control-plane writes fail. Their continued execution does not mean scheduling, updates or reconciliation still work.",
-    "then": "Compare this run with the third setup. Track Writable control planes as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
-    "expect": [
+        "value": 6.5
+      },
       {
-        "stat": "Writable control planes",
+        "stat": "In use",
+        "goes": "above",
+        "value": 0.5
+      },
+      {
+        "stat": "In use",
+        "goes": "below",
+        "value": 1.5
+      },
+      {
+        "stat": "Burst refused",
         "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Keep an etcd majority but lose the API endpoint."
+      "Set **quota-backend-bytes** to 2 GiB, etcd's own default."
     ],
     "watch": [
-      "Writable control planes"
+      "Burst refused",
+      "API writes now",
+      "Alarm"
     ],
     "see": [
-      "With Unavailable etcd members = 1, API server is available = Off, the Writable control planes reading is 0."
+      "**Burst refused** reads 4 GiB, and **API writes now** stays refused: NOSPACE."
     ],
-    "why": "Design API endpoints, certificate rotation, etcd recovery and control-plane placement together. Separate tenant credentials and storage, monitor each cluster and rehearse failure modes. The stage is a managed-service teaching design, not an actual provisioner or a claim that Kubernetes guarantees uninterrupted workloads during every control-plane failure.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "After 1 GiB of the burst the file reaches 2 GiB. etcd raises NOSPACE for all three members and refuses every later write. The job can still delete its objects and compaction still runs, but the file stays 2 GiB and the alarm stays raised.",
+    "then": "Defragment and disarm.",
+    "wait": 10,
+    "idea": "A full etcd refuses every write",
     "expect": [
       {
-        "stat": "Writable control planes",
+        "stat": "Burst refused",
+        "goes": "above",
+        "value": 3.5
+      },
+      {
+        "stat": "Burst refused",
+        "goes": "below",
+        "value": 4.5
+      },
+      {
+        "stat": "DB size",
+        "goes": "above",
+        "value": 1.5
+      },
+      {
+        "stat": "DB size",
+        "goes": "below",
+        "value": 2.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Turn on **Defrag and disarm**."
+    ],
+    "watch": [
+      "API writes now",
+      "DB size",
+      "Members serving"
+    ],
+    "see": [
+      "**DB size** reads 1 GiB and **API writes now** reads accepted."
+    ],
+    "why": "Each follower, then the leader, is defragmented in turn, so 2 of 3 members keep a quorum throughout. Every file shrinks to the 1 GiB in use, and etcdctl alarm disarm clears NOSPACE. Only both steps together bring writes back.",
+    "then": "Try Gardener's 8 GiB with a bigger burst.",
+    "wait": 10,
+    "idea": "Defragment one member at a time",
+    "expect": [
+      {
+        "stat": "DB size",
+        "goes": "above",
+        "value": 0.5
+      },
+      {
+        "stat": "DB size",
+        "goes": "below",
+        "value": 1.5
+      },
+      {
+        "stat": "Free inside the file",
         "goes": "zero"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set the quota back to 8 GiB and **Burst of objects** to 8 GiB."
+    ],
+    "watch": [
+      "Burst refused",
+      "Quota alert at peak",
+      "Alarm"
+    ],
+    "see": [
+      "**Burst refused** reads 1 GiB and **Quota alert at peak** DbSizeLimitCrossed."
+    ],
+    "why": "1 GiB of live data plus 8 GiB is more than 8 GiB, so even the suggested maximum fills: the last 1 GiB is refused and the alarm is raised. On the way up the file passed 80% and 95% of the quota, where Gardener's alerts fire.",
+    "then": "Try a 6 GiB burst: only the 80% warning fires.",
+    "wait": 10,
+    "idea": "Alert before the alarm",
+    "expect": [
+      {
+        "stat": "Burst refused",
+        "goes": "above",
+        "value": 0.5
+      },
+      {
+        "stat": "Burst refused",
+        "goes": "below",
+        "value": 1.5
       }
     ]
   }

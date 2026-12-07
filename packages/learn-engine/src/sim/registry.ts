@@ -205,6 +205,10 @@ import { cbupgradeCycle, cbupgradeStats, cbupgradeConfig } from './scenarios/cbd
 import { cbmeterCycle, cbmeterStats, cbmeterConfig } from './scenarios/cbdMeter'
 import { cblabsCycle, cblabsStats, cblabsConfig } from './scenarios/cbdLabs'
 import { cbapiCycle, cbapiStats, cbapiConfig } from './scenarios/cbdApi'
+import { k8sctlCycle, k8sctlStats, k8sctlConfig } from './scenarios/k8cControl'
+import { k8shostCycle, k8shostStats, k8shostConfig } from './scenarios/k8cHosted'
+import { k8spoolCycle, k8spoolStats, k8spoolConfig } from './scenarios/k8cPools'
+import { k8scapiCycle, k8scapiStats, k8scapiConfig } from './scenarios/k8cCapi'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -228,6 +232,10 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   // Rebuilt from their sources: these two override the shared cloud-building model.
   'cloud-build-erasure-coding': cycledScenario({ cycle: ecCycle, stats: ecStats, config: ecConfig }),
   'cloud-build-quotas-and-limits': cycledScenario({ cycle: bqCycle, stats: bqStats, config: bqConfig }),
+  'k8s-cloud-cluster-api': cycledScenario({ cycle: k8scapiCycle, stats: k8scapiStats, config: k8scapiConfig }),
+  'k8s-cloud-node-pools': cycledScenario({ cycle: k8spoolCycle, stats: k8spoolStats, config: k8spoolConfig }),
+  'k8s-cloud-hosted-control-planes': cycledScenario({ cycle: k8shostCycle, stats: k8shostStats, config: k8shostConfig }),
+  'k8s-cloud-a-control-plane-per-customer': cycledScenario({ cycle: k8sctlCycle, stats: k8sctlStats, config: k8sctlConfig }),
   'cloud-build-the-cloud-api': cycledScenario({ cycle: cbapiCycle, stats: cbapiStats, config: cbapiConfig }),
   'cloud-build-labs-on-demand': cycledScenario({ cycle: cblabsCycle, stats: cblabsStats, config: cblabsConfig }),
   'cloud-build-metering-and-billing': cycledScenario({ cycle: cbmeterCycle, stats: cbmeterStats, config: cbmeterConfig }),
