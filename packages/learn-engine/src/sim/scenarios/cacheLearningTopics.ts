@@ -1,4 +1,4 @@
-/** Redis/Valkey command and internals lessons, plus managed cluster provisioning. */
+/** Redis/Valkey command and internals lessons. */
 export const CACHE_LEARNING_TOPICS = {
   "redis-use-strings-and-counters": "counter",
   "redis-use-hashes-lists-and-sets": "collections",
@@ -35,10 +35,6 @@ export const CACHE_LEARNING_TOPICS = {
   "redis-inside-replication-and-the-backlog": "backlog",
   "redis-inside-how-sentinel-fails-over": "sentinel",
   "redis-inside-cluster-16-384-hash-slots": "slot",
-  "redis-inside-the-cluster-bus-and-gossip": "gossip",
-  "k8s-cloud-a-control-plane-per-customer": "k8s-control",
-  "k8s-cloud-hosted-control-planes": "k8s-hosted",
-  "k8s-cloud-node-pools": "k8s-pool",
-  "k8s-cloud-cluster-api": "k8s-api"
+  "redis-inside-the-cluster-bus-and-gossip": "gossip"
 } as const
 export type CacheLearningTopic = keyof typeof CACHE_LEARNING_TOPICS

@@ -1,7 +1,6 @@
 import type { Params } from '../../types'
 import type { Scenario, Stat } from '../types'
 import { COLORS, every, p } from '../types'
-import { managedCacheReading } from './managedCache'
 import { CACHE_LEARNING_TOPICS, type CacheLearningTopic } from './cacheLearningTopics'
 
 const result = (label: string, value: number, detail: string, trace: string[]) => ({ label, value, detail, trace })
@@ -176,7 +175,13 @@ export function cacheLearningReading(topic: CacheLearningTopic, params: Params) 
       const restored = mode === 'rdb' ? 2 : durableAof
       return result('Recovered write prefix', restored, mode === 'rdb' ? 'RDB snapshot through write 2' : 'Use durable AOF prefix', ['acknowledged writes=1..6', 'RDB contains prefix 1..2', `durable AOF contains prefix 1..${durableAof}`, `selected mode=${mode}; restore through ${restored}`])
     }
-    case 'sentinel': return managedCacheReading('redis-cloud-automatic-failover', params)
+    case 'sentinel': {
+      const votes = p(params, 'votes', 3)
+      const down = votes >= 2
+      const elected = votes >= 3
+      const eligible = p(params, 'eligible', true)
+      return result('Promoted replicas', Number(down && elected && eligible), elected ? eligible ? 'Majority and eligible replica' : 'No eligible replica' : down ? 'Down quorum; no majority' : 'No down-detection quorum', [`Sentinels=5; down quorum=2; election majority=3`, `reachable agreeing monitors=${votes}`, `objective down=${down}`, `majority authorization=${elected}`, `eligible replica=${eligible}`])
+    }
     case 'cluster': {
       const tagged = p(params, 'tagged', true)
       const keys = tagged ? ['{user:7}:name', '{user:7}:cart'] : ['foo', 'bar']
@@ -312,33 +317,6 @@ export function cacheLearningReading(topic: CacheLearningTopic, params: Params) 
         trace.push(`round ${round}: informed=[${[...informed].join(',')}]`)
       }
       return result('Peers with the update', informed.size, 'Membership update propagation', trace)
-    }
-    case 'k8s-control': {
-      const failed = p(params, 'failed', 1)
-      const api = p(params, 'api', true)
-      return result('Writable control planes', Number(3 - failed >= 2 && api), 'Six existing worker Pods', [`etcd members up=${3 - failed} of 3`, 'etcd write quorum=2', `API available=${api}`, 'example worker Pods remain 6'])
-    }
-    case 'k8s-hosted': {
-      const shared = p(params, 'shared', true)
-      const failed = p(params, 'failed', true)
-      return result('Control-plane pods lost', failed ? shared ? 2 : 1 : 0, 'Replica loss; not outage count', [`placement=${shared ? 'two tenant control-plane pods on one management host' : 'one control-plane pod on this dedicated host'}`, `host failed=${failed}`, 'other replicas and tenant workers are outside this example'])
-    }
-    case 'k8s-pool': {
-      const desired = p(params, 'desired', 4)
-      const capacity = p(params, 'capacity', 3)
-      const admitted = Math.min(desired, capacity, 5)
-      return result('Unfilled node requests', desired - admitted, `${admitted} / ${desired} nodes available`, [`desired=${desired}; pool maximum=5`, `available machines=${capacity}`, `ready nodes in final-state example=${admitted}`])
-    }
-    case 'k8s-api': {
-      const stable = p(params, 'stable', false)
-      const machines = new Set(['worker-1', 'worker-2'])
-      const trace = ['desired replicas=3; two worker Machines exist']
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const id = stable ? 'worker-3' : `new-attempt-${attempt}`
-        machines.add(id)
-        trace.push(`${id}: ${attempt === 1 ? 'bootstrap interrupted' : 'bootstrap completes'}`)
-      }
-      return result('Extra Machine objects', machines.size - 3, stable ? 'Retry reconciles same identity' : 'Fault: duplicate retry object', trace)
     }
   }
 }

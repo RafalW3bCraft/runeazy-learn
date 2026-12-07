@@ -38,11 +38,6 @@ describe('PostgreSQL execution examples', () => {
       expect(postgresReading(topic('visibility'), { snapshot, committed: true }).value).toBe(snapshot > 8 ? 2 : 1)
     }
   })
-  it('requires a physical replay base and continuous WAL through the target', () => {
-    for (const target of [4, 8, 12]) for (const archive of [4, 8, 12]) for (const physical of [true, false]) {
-      expect(postgresReading(topic('backup'), { target, archive, physical }).value).toBe(Number(physical && archive >= target))
-    }
-  })
   it('bounds leases by clients, pool size and server budget', () => {
     for (const clients of [1, 20, 40]) for (const pool of [1, 10, 30]) for (const limit of [1, 10, 30]) {
       expect(postgresReading(topic('pool'), { clients, pool, limit }).value).toBe(clients - Math.min(clients, pool, limit))
@@ -53,30 +48,10 @@ describe('PostgreSQL execution examples', () => {
     expect(waitCycle(false, false).cycle).toBe(false)
     expect(waitCycle(true, true).cycle).toBe(false)
   })
-  it('guards replacement promotion and distinguishes an unfenced former primary fault', () => {
-    for (const oldStopped of [true, false]) for (const ready of [true, false]) for (const promote of [true, false]) {
-      expect(postgresReading(topic('upgrade'), { oldStopped, ready, promote }).value).toBe(Number(!oldStopped) + Number(oldStopped && ready && promote))
-    }
-    expect(postgresReading(topic('ha'), { dcs: false, oldAlive: false, fence: true }).value).toBe(0)
-    expect(postgresReading(topic('ha'), { dcs: true, oldAlive: true, fence: false }).value).toBe(2)
-    expect(postgresReading(topic('ha'), { dcs: true, oldAlive: true, fence: true }).value).toBe(1)
-  })
-  it('reconciles retries without orphaning a duplicate host', () => {
-    expect(postgresReading(topic('provision'), {}).value).toBe(1)
-    expect(postgresReading(topic('provision'), { idempotent: true }).value).toBe(0)
-    expect(postgresReading(topic('provision'), { compensate: true }).value).toBe(0)
-  })
-  it('keeps snapshot retention, tenant scope, storage layers and lab leases observable', () => {
+  it('keeps snapshot retention observable', () => {
     expect(postgresReading(topic('vacuum'), { oldest: 6 }).value).toBe(5)
     expect(postgresReading(topic('vacuum'), { oldest: 14 }).value).toBe(12)
     expect(postgresReading(topic('vacuum'), { oldest: 14, run: false }).value).toBe(0)
-    expect(postgresReading(topic('tenant'), {}).value).toBe(0)
-    expect(postgresReading(topic('tenant'), { enforce: false }).value).toBe(2)
-    expect(postgresReading(topic('storage'), { volume: 20 }).value).toBe(2)
-    expect(postgresReading(topic('storage'), { volume: 20, filesystem: 20 }).value).toBe(12)
-    expect(postgresReading(topic('storage'), { volume: 10, filesystem: 30 }).value).toBe(2)
-    expect(postgresReading(topic('labs'), { age: 60, ttl: 60, lease: false }).value).toBe(0)
-    expect(postgresReading(topic('labs'), { age: 120, lease: true }).value).toBe(1)
   })
   it('queues queries behind a waiting ALTER and bounds it with lock_timeout (tools/rollout/pg_migration.py)', () => {
     expect(migrationRun('alter', 30, 0)).toMatchObject({ stalled: 250, worst: 25, attempts: 1, done: 30 })
@@ -246,7 +221,7 @@ describe('PostgreSQL execution examples', () => {
       expect(items.length).toBeGreaterThan(0)
       expect(items.every((item) => typeof item === 'string' && Boolean(getLesson(item)))).toBe(true)
     }
-    for (const id of Object.keys(POSTGRES_TOPICS) as PostgresTopic[]) {
+    for (const id of page.levels.flatMap((level) => level.items).filter((item): item is string => typeof item === 'string' && item.startsWith('pg-'))) {
       const lesson = getLesson(id)!
       expect(COURSE.filter((entry) => entry.id === id)).toHaveLength(1)
       expect(lesson.quiz).toHaveLength(3)

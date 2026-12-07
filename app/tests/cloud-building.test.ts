@@ -6,7 +6,7 @@ import { getLesson } from '@runeazy/learn-content/lessons'
 import { controlDefaults, presentScene } from '@runeazy/learn-engine/sceneData'
 import { SimEngine } from '@runeazy/learn-engine/sim/engine'
 import { CLOUD_BUILD_TOPICS, type CloudBuildTopic } from '@runeazy/learn-engine/sim/scenarios/cloudBuildingTopics'
-import { cloudBuildingReading, natMappings, snapshotBlocks, tenantRun } from '@runeazy/learn-engine/sim/scenarios/cloudBuilding'
+import { fabricReading, tenantRun } from '@runeazy/learn-engine/sim/scenarios/cloudBuilding'
 import { cbapiOutcome } from '@runeazy/learn-engine/sim/scenarios/cbdApi'
 import { cblabsOutcome } from '@runeazy/learn-engine/sim/scenarios/cbdLabs'
 import { cbmeterOutcome } from '@runeazy/learn-engine/sim/scenarios/cbdMeter'
@@ -40,37 +40,9 @@ describe('cloud construction', () => {
       }
     }
   })
-  it('tracks retained block identity across live writes and snapshot deletion', () => {
-    for (let writes = 0; writes <= 4; writes++) {
-      const blocks = snapshotBlocks(writes, false)
-      expect(blocks.retained).toHaveLength(4 + writes)
-      expect(blocks.snapshot).toEqual(['base-0', 'base-1', 'base-2', 'base-3'])
-      expect(snapshotBlocks(writes, true).retained).toHaveLength(4)
-      expect(new Set(blocks.live).size).toBe(4)
-    }
-  })
-  it('allocates unique public translation ports and reverses replies to the correct owner', () => {
-    for (const ports of [1, 2, 3]) {
-      const nat = natMappings(ports)
-      expect(nat.mappings.length + nat.waiting.length).toBe(3)
-      expect(new Set(nat.mappings.map((entry) => entry.publicPort)).size).toBe(ports)
-      for (const entry of nat.mappings) expect(nat.reply(entry.publicPort)).toBe(entry.source)
-      expect(nat.reply(9999)).toBeUndefined()
-    }
-  })
-  it('refuses startup without verified image bytes and keeps provisioning failures non-ready', () => {
-    for (const valid of [true, false]) for (const cached of [true, false]) for (const network of [true, false]) {
-      expect(cloudBuildingReading(topic('images'), { valid, cached, network }).value).toBe(Number(valid && (cached || network)))
-    }
-    expect(cloudBuildingReading(topic('baremetal'), { failed: 'install', retry: false }).value).toBe(0)
-    expect(cloudBuildingReading(topic('baremetal'), { failed: 'install', retry: true }).value).toBe(1)
-  })
-  it('distinguishes failure scopes, forwarding policy and finite fabric paths', () => {
-    expect(['cell', 'zone', 'region'].map((scope) => cloudBuildingReading(topic('domains'), { scope }).value)).toEqual([2, 4, 12])
-    expect(cloudBuildingReading(topic('overlay'), { same: false, bypass: false }).value).toBe(0)
-    expect(cloudBuildingReading(topic('overlay'), { same: false, bypass: true }).value).toBe(1)
-    expect(cloudBuildingReading(topic('fabric'), { spines: 2, failed: 2 }).value).toBe(0)
-    expect(cloudBuildingReading(topic('fabric'), { spines: 4, failed: 1 }).value).toBe(3)
+  it('counts only the equal-cost paths through surviving spines', () => {
+    expect(fabricReading({ spines: 2, failed: 2 }).value).toBe(0)
+    expect(fabricReading({ spines: 4, failed: 1 }).value).toBe(3)
   })
   it('draws one path per configured spine and sends packets only through surviving spines', () => {
     const scene = getLesson(topic('fabric'))!.scene
@@ -91,14 +63,6 @@ describe('cloud construction', () => {
     })
     expect(run(2, 2).tags.size).toBe(0)
     expect(run(4, 1).tags).toEqual(new Set(['via Spine 2', 'via Spine 3', 'via Spine 4']))
-  })
-  it('requires k surviving fragments and the configured replica minimum', () => {
-    for (let parity = 1; parity <= 4; parity++) for (let lost = 0; lost <= 5; lost++) {
-      expect(cloudBuildingReading(topic('erasure'), { parity, lost }).value).toBe(Number(4 + parity - lost >= 4))
-    }
-    for (let failed = 0; failed <= 2; failed++) for (let minimum = 1; minimum <= 3; minimum++) {
-      expect(cloudBuildingReading(topic('rbd'), { failed, minimum }).value).toBe(Number(3 - failed >= minimum))
-    }
   })
   it('shares host CPU per thread, per cgroup weight, by cap or by pinning (tools/rollout/tenant_cpu.py)', () => {
     expect(tenantRun('none', 8, 150)).toMatchObject({ capA: 0.44, overloaded: true, served: 89, timeouts: 61 })
@@ -346,8 +310,8 @@ describe('cloud construction', () => {
     expect(cbapiOutcome({ ...base, poll: 15 })).toMatchObject({ rate: 1.3, throttled: 0, seen: 45, pollsPerJob: 3 })
     expect(cbapiOutcome({ ...base, describe: 'id', poll: 15 }).duplicates).toBe(20)
   })
-  it('fulfills all three setups for every new shared cloud lesson through the engine', () => {
-    for (const id of Object.keys(CLOUD_BUILD_TOPICS) as CloudBuildTopic[]) {
+  it('fulfills all three setups for every cloud-build lesson through the engine', () => {
+    for (const id of BUILD_CLOUD.levels.flatMap((level) => level.items).filter((item): item is string => typeof item === 'string' && item.startsWith('cloud-build-'))) {
       const lesson = getLesson(id)!
       expect(lesson.walkthroughs).toHaveLength(3)
       expect(lesson.quiz).toHaveLength(3)

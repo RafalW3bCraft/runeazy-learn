@@ -77,15 +77,10 @@ describe('Redis and Valkey learning examples', () => {
     expect(cacheLearningReading(topic('backlog'), { last: 50, sameId: true }).value).toBe(1)
     expect(cacheLearningReading(topic('backlog'), { last: 100, sameId: false }).value).toBe(1)
   })
-  it('separates control-plane quorum, hosting blast radius and node-pool capacity', () => {
-    expect(cacheLearningReading(topic('k8s-control'), { failed: 2, api: true }).value).toBe(0)
-    expect(cacheLearningReading(topic('k8s-control'), { failed: 1, api: true }).value).toBe(1)
-    expect(cacheLearningReading(topic('k8s-control'), { failed: 0, api: false }).value).toBe(0)
-    expect(cacheLearningReading(topic('k8s-hosted'), { shared: true, failed: true }).value).toBe(2)
-    expect(cacheLearningReading(topic('k8s-hosted'), { shared: false, failed: true }).value).toBe(1)
-    expect(cacheLearningReading(topic('k8s-pool'), { desired: 6, capacity: 6 }).value).toBe(1)
-    expect(cacheLearningReading(topic('k8s-api'), { stable: true }).value).toBe(0)
-    expect(cacheLearningReading(topic('k8s-api'), { stable: false }).value).toBe(1)
+  it('requires a majority separately from the down-detection quorum', () => {
+    expect(cacheLearningReading(topic('sentinel'), { votes: 2, eligible: true })).toMatchObject({ value: 0, detail: 'Down quorum; no majority' })
+    expect(cacheLearningReading(topic('sentinel'), { votes: 3, eligible: true }).value).toBe(1)
+    expect(cacheLearningReading(topic('sentinel'), { votes: 5, eligible: false }).value).toBe(0)
   })
   it('opens every Redis/Valkey track and the Kubernetes provisioning module', () => {
     const redis = SOFTWARE.find((product) => product.id === 'redis')!
@@ -153,7 +148,8 @@ describe('Redis and Valkey learning examples', () => {
     expect(k8scapiOutcome({ ...base, max: 0 })).toMatchObject({ allowed: false, replaced: 0 })
   })
   it('fulfills every new experiment through the registered simulation engine', () => {
-    for (const id of Object.keys(CACHE_LEARNING_TOPICS) as CacheLearningTopic[]) {
+    const kube = SOFTWARE.find((product) => product.id === 'kubernetes')!.page.levels.find((level) => level.track === 'cloud' && level.name === 'Clusters on demand')!
+    for (const id of [...Object.keys(CACHE_LEARNING_TOPICS), ...(kube.items as string[])]) {
       const lesson = getLesson(id)!
       expect(COURSE.filter((entry) => entry.id === id)).toHaveLength(1)
       expect(lesson.walkthroughs).toHaveLength(3)

@@ -1,7 +1,6 @@
 import type { Params } from '../../types'
 import type { ConfigFile, Scenario, SimContext, Stat } from '../types'
 import { COLORS, SPEED, every, p } from '../types'
-import { postgresReading } from './postgres'
 import { CLOUD_BUILD_TOPICS, type CloudBuildTopic } from './cloudBuildingTopics'
 
 const result = (label: string, value: number, detail: string, trace: string[]) => ({ label, value, detail, trace })
@@ -29,127 +28,11 @@ export function fabricLoad(params: Params) {
   return { up, load, linkUse, overloaded: up > 0 && linkUse > 100, detect, detectText: detect === 'hold' ? '3 s or more' : 'milliseconds' }
 }
 
-/** Reference counts of immutable block identities, including the live disk and retained snapshot. */
-export function snapshotBlocks(writes: number, deleted: boolean) {
-  const snapshot = ['base-0', 'base-1', 'base-2', 'base-3']
-  const live = snapshot.map((block, index) => index < writes ? `new-${index}` : block)
-  const retained = new Set([...live, ...(deleted ? [] : snapshot)])
-  return { live, snapshot: deleted ? [] : snapshot, retained: [...retained] }
-}
-export function natMappings(ports: number) {
-  const flows = ['10.0.0.1:5000', '10.0.0.2:5000', '10.0.0.3:5000']
-  const mappings = flows.slice(0, ports).map((source, index) => ({ source, publicPort: 10000 + index }))
-  return { mappings, waiting: flows.slice(ports), reply: (port: number) => mappings.find((entry) => entry.publicPort === port)?.source }
-}
-export function cloudBuildingReading(topic: CloudBuildTopic, params: Params) {
-  switch (CLOUD_BUILD_TOPICS[topic]) {
-    case 'domains': {
-      const scope = p(params, 'scope', 'cell')
-      const instances = Array.from({ length: 12 }, (_, i) => ({ zone: Math.floor(i / 4), cell: Math.floor(i / 2) }))
-      const affected = instances.filter((instance) => scope === 'region' || (scope === 'zone' ? instance.zone === 0 : instance.cell === 0))
-      return result('Affected instances', affected.length, `${scope} failure in one region`, instances.map((instance, i) => `VM ${i + 1}: zone=${instance.zone} cell=${instance.cell}; ${affected.includes(instance) ? 'affected' : 'outside fault'}`))
-    }
-    case 'products': {
-      const service = p(params, 'service', 'iaas')
-      const tasks = ['user access', 'application code', 'runtime settings', 'guest OS', 'guest patching', 'guest capacity']
-      const customer = service === 'iaas' ? tasks : service === 'paas' ? tasks.slice(0, 3) : tasks.slice(0, 1)
-      return result('Customer tasks', customer.length, `Illustrative ${service} boundary`, tasks.map((task) => `${task}: ${customer.includes(task) ? 'customer' : 'provider'} in example`))
-    }
-    case 'colo': {
-      const power = p(params, 'power', 40)
-      const load = p(params, 'load', 20)
-      const overhead = p(params, 'pue', 1.5)
-      return result('Remaining facility kW', Math.max(0, power - load * overhead), 'Single power-budget example', [`facility allocation=${power} kW`, `IT load=${load} kW`, `illustrative PUE=${overhead}`, `facility demand=${load * overhead} kW`])
-    }
-    case 'power': {
-      const load = p(params, 'load', 40)
-      const pue = p(params, 'pue', 1.5)
-      return result('Facility kW', load * pue, 'Illustrative steady load', [`IT load=${load} kW`, `PUE=${pue}`, `facility load=${load * pue} kW`, `overhead=${load * (pue - 1)} kW`])
-    }
-    case 'baremetal': {
-      const failed = p(params, 'failed', 'none')
-      const retried = p(params, 'retry', false)
-      const stages = ['discover', 'boot', 'install', 'configure', 'verify']
-      const trace: string[] = []
-      let ready = true
-      for (const stage of stages) {
-        if (stage === failed) {
-          trace.push(`${stage}: first attempt fails`)
-          if (!retried) { ready = false; break }
-          trace.push(`${stage}: retry succeeds with same machine identity`)
-        } else trace.push(`${stage}: complete`)
-      }
-      return result('Ready hosts', Number(ready), ready ? 'Verification completed' : `Stopped at ${failed}`, trace)
-    }
-    case 'hostos': {
-      const target = p(params, 'target', 2)
-      const reconcile = p(params, 'reconcile', false)
-      const versions = [1, 1, 2].map((version) => reconcile ? target : version)
-      return result('Hosts with drift', versions.filter((version) => version !== target).length, `Desired image revision ${target}`, versions.map((version, i) => `host ${i + 1}: actual ${version}, desired ${target}`))
-    }
-    case 'hardware': {
-      const failed = p(params, 'failed', true)
-      const spare = p(params, 'spare', 2)
-      const moved = failed && p(params, 'evacuate', false) ? Math.min(2, spare) : 0
-      return result('Unavailable VMs', failed ? 2 - moved : 0, `${moved} restarted on spare host`, ['host C holds two example VMs', `host failed=${failed}`, `spare VM slots=${spare}`, `restart placements=${moved}`])
-    }
-    case 'hypervisor': {
-      const capacity = p(params, 'capacity', 32)
-      const count = p(params, 'vms', 3)
-      const reserve = p(params, 'reserve', 4)
-      return result('Unreserved host GiB', Math.max(0, capacity - reserve - count * 8), 'Each VM reserves eight GiB', [`host=${capacity} GiB`, `host reserve=${reserve} GiB`, `guest requests=${count * 8} GiB`, `requests fit=${count * 8 + reserve <= capacity}`])
-    }
-    case 'images': {
-      const cached = p(params, 'cached', false)
-      const valid = p(params, 'valid', true)
-      const network = p(params, 'network', true)
-      const ready = valid && (cached || network)
-      return result('Bootable VMs', Number(ready), !valid ? 'Image verification rejected' : ready ? cached ? 'Verified cached image' : 'Download then verify and boot' : 'Image download unavailable', [`verified image=${valid}`, `cache present=${cached}`, `download path=${network}`, ready ? `illustrative startup=${cached ? 4 : 10} seconds` : 'do not start guest'])
-    }
-    case 'fabric': {
-      const paths = fabricPaths(params)
-      return result('Available fabric paths', paths.filter(({ up }) => up).length, 'Two leaves; equal-cost example',
-        paths.map(({ name, up }) => `Leaf A → ${name} → Leaf B: ${up ? 'available' : 'withdrawn'}`))
-    }
-    case 'overlay': {
-      const same = p(params, 'same', false)
-      const bypass = p(params, 'bypass', false)
-      const delivered = same || bypass
-      return result('Delivered packets', Number(delivered), same ? 'Same tenant VNI' : bypass ? 'Fault: VNI check bypassed' : 'Different tenant; denied', ['source VNI=101; inner destination=10.0.0.8', `destination VNI=${same ? 101 : 102}`, `tenant policy bypass=${bypass}`, delivered ? 'forward packet' : 'reject cross-tenant packet'])
-    }
-    case 'nat': {
-      const nat = natMappings(p(params, 'ports', 2))
-      return result('Untranslated flows', nat.waiting.length, `${nat.mappings.length} unique PAT entries`, [...nat.mappings.map((entry) => `${entry.source} -> public:${entry.publicPort}; reply returns to ${nat.reply(entry.publicPort)}`), ...nat.waiting.map((flow) => `${flow}: no translation port`)])
-    }
-    case 'rbd': {
-      const failed = p(params, 'failed', 1)
-      const minimum = p(params, 'minimum', 2)
-      const healthy = ['OSD A', 'OSD B', 'OSD C'].slice(failed)
-      return result('Write admitted', Number(healthy.length >= minimum), `${healthy.length} / 3 copies reachable`, ['one replicated placement group in example', `unavailable OSD count=${failed}`, `pool min_size=${minimum}`, `available copies=${healthy.join(',') || 'none'}`])
-    }
-    case 'erasure': {
-      const parity = p(params, 'parity', 2)
-      const lost = p(params, 'lost', 2)
-      const surviving = Array.from({ length: 4 + parity }, (_, i) => i >= lost)
-      const available = surviving.filter(Boolean).length
-      return result('Recoverable stripes', Number(available >= 4), `${available} fragments; need 4`, surviving.map((up, i) => `fragment ${i + 1}: ${up ? 'available' : 'lost'}`))
-    }
-    case 'snapshot': {
-      const blocks = snapshotBlocks(p(params, 'writes', 2), p(params, 'deleted', false))
-      return result('Retained unique blocks', blocks.retained.length, `${blocks.snapshot.length} snapshot references`, [`snapshot=[${blocks.snapshot.join(',')}]`, `live=[${blocks.live.join(',')}]`, `unique retained=[${blocks.retained.join(',')}]`])
-    }
-    case 'api': return postgresReading('pg-cloud-provisioning-on-demand', params)
-    case 'iam': {
-      const writer = p(params, 'writer', false)
-      const deny = p(params, 'deny', false)
-      return result('Authorized writes', Number(writer && !deny), 'Static role-policy example', ['authentication produces trusted subject', `project writer role=${writer}`, `explicit policy deny=${deny}`, writer && !deny ? 'authorize create' : 'deny create'])
-    }
-    case 'quota': return postgresReading('pg-cloud-noisy-neighbours', params)
-    case 'tenant': return postgresReading('pg-cloud-multi-tenancy', params)
-    case 'upgrade': return postgresReading('pg-cloud-upgrades-without-downtime', params)
-    case 'billing': return postgresReading('pg-cloud-metering-and-billing', params)
-    case 'labs': return postgresReading('pg-cloud-labs-on-demand', params)
-  }
+/** The leaf-spine lesson's reading: which equal-cost paths through the spines are still announced. */
+export function fabricReading(params: Params) {
+  const paths = fabricPaths(params)
+  return result('Available fabric paths', paths.filter(({ up }) => up).length, 'Two leaves; equal-cost example',
+    paths.map(({ name, up }) => `Leaf A → ${name} → Leaf B: ${up ? 'available' : 'withdrawn'}`))
 }
 // ── Multi-tenancy and isolation: two Firecracker microVMs on one host, separated by cgroup v2 CPU controls ──
 
@@ -251,61 +134,39 @@ function tenantScenario(): Scenario<TenantState> {
 
 interface State { timer: { t: number }; cursor: number; signature: string }
 export function cloudBuildingScenario(topic: CloudBuildTopic): Scenario<State> {
-  if (topic === 'cloud-build-multi-tenancy-and-isolation') return tenantScenario() as unknown as Scenario<State>
-  const fabric = CLOUD_BUILD_TOPICS[topic] === 'fabric'
+  if (CLOUD_BUILD_TOPICS[topic] === 'tenant') return tenantScenario() as unknown as Scenario<State>
   return {
     init: () => ({ timer: { t: 0 }, cursor: 0, signature: '' }),
     tick(state, ctx, dt) {
       const signature = JSON.stringify(ctx.params)
       if (signature !== state.signature) { state.signature = signature; state.cursor = 0; state.timer.t = 0 }
-      if (fabric) {
-        const available = fabricPaths(ctx.params).filter(({ up }) => up)
-        if (!available.length) return
-        every(state.timer, ctx.traffic * 2, dt, () => {
-          const path = available[state.cursor % available.length]
-          ctx.emit({ hops: ['client', path.id, 'result'], color: COLORS.request, tag: `via ${path.name}` })
-          state.cursor++
-        })
-        return
-      }
-      const observation = cloudBuildingReading(topic, ctx.params)
+      const available = fabricPaths(ctx.params).filter(({ up }) => up)
+      if (!available.length) return
       every(state.timer, ctx.traffic * 2, dt, () => {
-        if (state.cursor >= observation.trace.length) return
-        ctx.emit({ hops: ['client', 'control', ['a', 'b', 'c'][state.cursor % 3], 'result'], color: COLORS.request, tag: observation.trace[state.cursor].slice(0, 60) })
+        const path = available[state.cursor % available.length]
+        ctx.emit({ hops: ['client', path.id, 'result'], color: COLORS.request, tag: `via ${path.name}` })
         state.cursor++
       })
     },
     stats(_state, ctx): Stat[] {
-      const observation = cloudBuildingReading(topic, ctx.params)
-      if (fabric) return [
+      const observation = fabricReading(ctx.params)
+      const f = fabricLoad(ctx.params)
+      return [
         { node: 'result', label: observation.label, value: String(observation.value), num: observation.value },
-        ...(() => {
-          const f = fabricLoad(ctx.params)
-          return [
-            { node: 'client', label: 'Spine link use', value: f.up ? `${f.linkUse}%` : 'none', num: f.linkUse, tone: f.overloaded || !f.up ? 'bad' : 'good' } as Stat,
-            { node: 'client', label: 'Failure detected in', value: f.detectText, tone: f.detect === 'hold' ? 'bad' : 'good' } as Stat,
-          ]
-        })(),
+        { node: 'client', label: 'Spine link use', value: f.up ? `${f.linkUse}%` : 'none', num: f.linkUse, tone: f.overloaded || !f.up ? 'bad' : 'good' },
+        { node: 'client', label: 'Failure detected in', value: f.detectText, tone: f.detect === 'hold' ? 'bad' : 'good' },
         ...fabricPaths(ctx.params).map(({ id, up, name }): Stat => ({
           node: id, label: 'Route', value: up ? 'Available' : 'Withdrawn', tone: up ? 'good' : 'bad',
           failure: up ? undefined : `${name} withdrawn`,
         })),
       ]
-      return [
-        { node: 'result', label: observation.label, value: String(observation.value), num: observation.value },
-        { node: 'control', label: 'Example state', value: observation.detail },
-        { node: 'client', label: 'Recorded decisions', value: String(observation.trace.length), num: observation.trace.length },
-      ]
     },
     config(_state, ctx) {
-      const observation = cloudBuildingReading(topic, ctx.params)
-      if (fabric) {
-        const f = fabricLoad(ctx.params)
-        return [{ node: 'client', path: 'ecmp', text: `${observation.trace.join('\n')}\noffered load ${f.load}% of full fabric over ${f.up} path${f.up === 1 ? '' : 's'}: ${f.up ? `${f.linkUse}% per spine link` : 'no route'}\nfailure detection: ${f.detect === 'hold' ? 'BGP hold timer (minimum 3 s)' : 'link-down trigger (fast fallover)'}` }]
-      }
-      return [{ node: 'control', path: '/example/cloud-operation.txt', text: `Teaching example; no cloud resources are allocated\n${observation.trace.join('\n')}\n${observation.label}=${observation.value}` }]
+      const observation = fabricReading(ctx.params)
+      const f = fabricLoad(ctx.params)
+      return [{ node: 'client', path: 'ecmp', text: `${observation.trace.join('\n')}\noffered load ${f.load}% of full fabric over ${f.up} path${f.up === 1 ? '' : 's'}: ${f.up ? `${f.linkUse}% per spine link` : 'no route'}\nfailure detection: ${f.detect === 'hold' ? 'BGP hold timer (minimum 3 s)' : 'link-down trigger (fast fallover)'}` }]
     },
-    cutEdges: fabric ? (params) => fabricPaths(params).filter(({ up }) => !up)
-      .flatMap(({ id }): [string, string][] => [['client', id], [id, 'result']]) : undefined,
+    cutEdges: (params) => fabricPaths(params).filter(({ up }) => !up)
+      .flatMap(({ id }): [string, string][] => [['client', id], [id, 'result']]),
   }
 }

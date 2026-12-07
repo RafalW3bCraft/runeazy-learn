@@ -98,13 +98,6 @@ export function postgresReading(topic: PostgresTopic, params: Params): Reading {
       const active = Math.min(clients, capacity)
       return reading('Queued clients', clients - active, `${active} leased server sessions`, clients, 'Lease requests', Array.from({ length: clients }, (_, i) => `client ${i + 1}: ${i < active ? `lease ${i + 1}` : 'waiting for lease'}`))
     }
-    case 'backup': {
-      const physical = p(params, 'physical', true)
-      const target = p(params, 'target', 10)
-      const archive = p(params, 'archive', 12)
-      const reached = physical && archive >= target
-      return reading('Recovery target reached', Number(reached), !physical ? 'Logical dump is not WAL base' : reached ? `Replayed through ${target}` : `Missing WAL after ${archive}`, target - 4, 'WAL records required', ['base backup at record 4', ...Array.from({ length: Math.max(0, Math.min(target, archive) - 4) }, (_, i) => physical ? `replay record ${i + 5}` : `record ${i + 5}: cannot replay onto dump`), reached ? 'target reached; stop recovery' : 'target unavailable'])
-    }
     case 'rank': {
       const queries = [{ id: 'Q1', calls: p(params, 'calls', 10000), mean: 1 }, { id: 'Q2', calls: 10, mean: 100 }, { id: 'Q3', calls: 100, mean: 25 }]
       const byTotal = p(params, 'total', true)
@@ -166,70 +159,6 @@ export function postgresReading(topic: PostgresTopic, params: Params): Reading {
       const end = p(params, 'end', 12)
       const confirmed = p(params, 'confirmed', 4)
       return reading('Retained WAL records', end - confirmed, `Consumer confirmed ${confirmed}`, end, 'WAL end position', Array.from({ length: end }, (_, i) => `record ${i + 1}: ${i < confirmed ? 'acknowledged prefix' : 'retained by example'}`))
-    }
-    case 'provision': {
-      const servers = new Set<string>()
-      const trace: string[] = []
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const key = p(params, 'idempotent', false) ? 'request-42' : `attempt-${attempt}`
-        servers.add(key)
-        trace.push(`${key}: ensure host and disk`)
-        if (attempt === 1) {
-          trace.push('user setup fails; retry needed')
-          if (p(params, 'compensate', false)) { servers.delete(key); trace.push('remove failed allocation') }
-        } else trace.push('database ready')
-      }
-      return reading('Extra servers', servers.size - 1, `${servers.size} allocated server(s)`, 2, 'Create attempts', trace)
-    }
-    case 'tenant': {
-      const requests = [{ reader: 'A', owner: 'A' }, { reader: 'A', owner: 'B' }, { reader: 'B', owner: 'A' }]
-      let crossReads = 0
-      const trace = requests.map(({ reader, owner }) => {
-        const allowed = !p(params, 'enforce', true) || reader === owner
-        if (allowed && reader !== owner) crossReads++
-        return `${reader} reads ${owner}: ${allowed ? 'returned' : 'denied'}`
-      })
-      return reading('Cross-tenant reads', crossReads, 'Trusted owner-label example', requests.length, 'Read attempts', trace)
-    }
-    case 'ha': {
-      const replacement = p(params, 'dcs', true)
-      const oldWritable = p(params, 'oldAlive', false) && !p(params, 'fence', true)
-      return reading('Writable primaries', Number(replacement) + Number(oldWritable), oldWritable ? 'Fault: old leader unfenced' : 'Old lease expired / fenced', 2, 'Candidate database nodes', ['old leader lease expires', `old writer active=${oldWritable}`, `DCS authorizes replacement=${replacement}`])
-    }
-    case 'upgrade': {
-      const stopped = p(params, 'oldStopped', false)
-      const promoted = stopped && p(params, 'ready', false) && p(params, 'promote', false)
-      return reading('Writable endpoints', Number(!stopped) + Number(promoted), promoted ? 'Replacement promoted' : stopped ? 'No writable endpoint' : 'Old writer serves', 2, 'Version candidates', [`old fenced=${stopped}`, `candidate ready=${p(params, 'ready', false)}`, `promotion guard passed=${promoted}`])
-    }
-    case 'quota': {
-      const capacity = p(params, 'capacity', 8)
-      const a = Math.min(capacity, p(params, 'limitA', 8), 8)
-      const b = Math.min(4, capacity - a)
-      return reading('Tenant B admitted work', b, `A admitted ${a}; B ${b}`, 12, 'Requested work slots', [`capacity=${capacity}`, `A requests 8; admitted ${a}`, `B requests 4; admitted ${b}`])
-    }
-    case 'storage': {
-      const volume = p(params, 'volume', 10)
-      const filesystem = Math.min(volume, p(params, 'filesystem', 10))
-      return reading('Free database GiB', filesystem - 8, `Usable file system ${filesystem} GiB`, 8, 'Used database GiB', [`backing volume=${volume} GiB`, `usable file system=${filesystem} GiB`, 'used=8 GiB', `free=${filesystem - 8} GiB`])
-    }
-    case 'protections': {
-      const checks = ['tls', 'rest', 'private'].map((key) => ({ key, enabled: p(params, key, true) }))
-      return reading('Enabled controls', checks.filter((check) => check.enabled).length, 'Checklist, not security score', checks.length, 'Independent controls', checks.map((check) => `${check.key}: ${check.enabled ? 'enabled' : 'disabled'}`))
-    }
-    case 'monitor': {
-      const errors = p(params, 'errors', 2)
-      const requests = p(params, 'aggregate', false) ? 8 : 4
-      return reading('Observed error percent', errors / requests * 100, `${errors} failures / ${requests} requests`, requests, 'Observed requests', ['A: 4 requests', `A: ${errors} failures`, 'B: 4 requests, 0 failures', `selected denominator=${requests}`])
-    }
-    case 'billing': {
-      const storage = p(params, 'storage', 10)
-      const hours = p(params, 'hours', 4)
-      return reading('Storage GiB-hours', storage * hours, 'One usage unit; no price', hours, 'Observed hours', Array.from({ length: hours }, (_, i) => `hour ${i + 1}: add ${storage} GiB-hours; cumulative=${(i + 1) * storage}`))
-    }
-    case 'labs': {
-      const expired = p(params, 'age', 90) >= p(params, 'ttl', 60)
-      const live = !expired || p(params, 'lease', false)
-      return reading('Live sandboxes', Number(live), live ? 'Retained by age or lease' : 'Eligible for idle cleanup', 1, 'Provisioned sandboxes', [`age=${p(params, 'age', 90)} minutes`, `TTL=${p(params, 'ttl', 60)} minutes`, `active lease=${p(params, 'lease', false)}`, live ? 'retain sandbox' : 'mark eligible for cleanup'])
     }
   }
 }
@@ -380,7 +309,7 @@ export function postgresScenario(topic: PostgresTopic): Scenario<State> {
       const result = postgresReading(topic, ctx.params)
       return [
         { node: 'result', label: result.label, value: String(result.value), num: result.value },
-        { node: 'control', label: 'Model state', value: result.detail, failure: POSTGRES_TOPICS[topic] === 'backup' && !result.value ? 'Recovery target unreachable · ' + result.detail : undefined },
+        { node: 'control', label: 'Model state', value: result.detail },
         { node: 'client', label: result.inputLabel, value: String(result.inputs), num: result.inputs },
       ]
     },

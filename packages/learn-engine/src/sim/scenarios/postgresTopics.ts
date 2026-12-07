@@ -4,7 +4,6 @@ export const POSTGRES_TOPICS = {
   "pg-use-reading-explain": "planner",
   "pg-use-migrations-without-downtime": "migration",
   "pg-use-connection-pooling-with-pgbouncer": "pool",
-  "pg-use-backups-and-point-in-time-recovery": "backup",
   "pg-use-watching-it-pg-stat-statements": "rank",
   "pg-use-read-replicas-in-practice": "replica",
   "pg-use-partitioning-big-tables": "partition",
@@ -12,7 +11,6 @@ export const POSTGRES_TOPICS = {
   "pg-inside-8-kb-pages-and-shared-buffers": "buffers",
   "pg-inside-heap-tuples-and-the-tuple-header": "visibility",
   "pg-inside-b-tree-indexes": "tree",
-  "pg-inside-mvcc-and-snapshots": "visibility",
   "pg-inside-wal-and-checkpoints": "redo",
   "pg-inside-vacuum-and-autovacuum": "vacuum",
   "pg-inside-locks-and-deadlocks": "deadlock",
@@ -21,18 +19,6 @@ export const POSTGRES_TOPICS = {
   "pg-inside-the-executor-and-its-nodes": "planner",
   "pg-inside-streaming-replication": "stream",
   "pg-inside-crash-recovery": "redo",
-  "pg-inside-logical-decoding": "slot",
-  "pg-cloud-provisioning-on-demand": "provision",
-  "pg-cloud-multi-tenancy": "tenant",
-  "pg-cloud-connection-pooling-at-the-edge": "pool",
-  "pg-cloud-high-availability-with-patroni": "ha",
-  "pg-cloud-backups-and-point-in-time-restore": "backup",
-  "pg-cloud-upgrades-without-downtime": "upgrade",
-  "pg-cloud-noisy-neighbours": "quota",
-  "pg-cloud-storage-that-grows": "storage",
-  "pg-cloud-encryption-and-network-isolation": "protections",
-  "pg-cloud-monitoring-every-database": "monitor",
-  "pg-cloud-metering-and-billing": "billing",
-  "pg-cloud-labs-on-demand": "labs"
+  "pg-inside-logical-decoding": "slot"
 } as const
 export type PostgresTopic = keyof typeof POSTGRES_TOPICS

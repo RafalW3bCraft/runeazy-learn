@@ -2,8 +2,6 @@ import { systemDesignScenario } from './scenarios/systemDesign'
 import { SYSTEM_DESIGN_MODELS, type SystemDesignTopic } from './scenarios/systemDesignModels'
 import { cacheLearningScenario } from './scenarios/cacheLearning'
 import { CACHE_LEARNING_TOPICS } from './scenarios/cacheLearningTopics'
-import { managedCacheScenario } from './scenarios/managedCache'
-import { MANAGED_CACHE_TOPICS } from './scenarios/managedCacheTopics'
 import { cloudBuildingScenario } from './scenarios/cloudBuilding'
 import { CLOUD_BUILD_TOPICS } from './scenarios/cloudBuildingTopics'
 import { postgresScenario } from './scenarios/postgres'
@@ -214,7 +212,6 @@ import { k8scapiCycle, k8scapiStats, k8scapiConfig } from './scenarios/k8cCapi'
 const SCENARIOS: Record<string, Scenario<any>> = {
   ...Object.fromEntries((Object.keys(SYSTEM_DESIGN_MODELS) as SystemDesignTopic[]).map((id) => [id, systemDesignScenario(id)])),
   ...Object.fromEntries((Object.keys(CACHE_LEARNING_TOPICS) as (keyof typeof CACHE_LEARNING_TOPICS)[]).map((id) => [id, cacheLearningScenario(id)])),
-  ...Object.fromEntries((Object.keys(MANAGED_CACHE_TOPICS) as (keyof typeof MANAGED_CACHE_TOPICS)[]).map((id) => [id, managedCacheScenario(id)])),
   'redis-cloud-resharding-live': cycledScenario({ cycle: vkreshardCycle, stats: vkreshardStats, config: vkreshardConfig }),
   'redis-cloud-settings-customers-may-change': cycledScenario({ cycle: vksettingsCycle, stats: vksettingsStats, config: vksettingsConfig }),
   'redis-cloud-automatic-failover': cycledScenario({ cycle: vkfailCycle, stats: vkfailStats, config: vkfailConfig }),
