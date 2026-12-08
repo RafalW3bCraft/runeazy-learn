@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { getLesson, lessons } from '@runeazy/learn-content/lessons'
+import { MODEL_FOOTPRINT } from '@runeazy/learn-engine/models'
 import { DEFAULT_NEEDS, addPart, designCount, designFromQuery, designFromScene, designLink, emptyDesign, formatWhole, freePlace, needsEstimate, parseBytes, parseCount, parseMs, readDesign, runPlan, simCacheItems, SIM_CACHE, SIM_ITEMS } from '../src/lib/design'
 
 /** The canvas in its frame (DESIGN 17): requirements, the estimates worked out from them, a design from a topic, a link. */
@@ -59,6 +60,16 @@ describe('the design canvas, requirements and estimates', () => {
       const made = designFromScene(l.meta.title, l.scene)
       expect(readDesign(JSON.parse(JSON.stringify(made))), l.meta.id).toEqual(made)
     }
+  })
+
+  it('draws every part of every topic: each scene names a type the stage has a model for', () => {
+    // An unknown type has no footprint, and the stage's label pass throws on every frame: the stage stays empty.
+    const known = new Set(Object.keys(MODEL_FOOTPRINT))
+    const unknown: string[] = []
+    for (const l of lessons)
+      for (const [where, scene] of [['scene', l.scene], ['real', l.real?.scene]] as const)
+        for (const n of scene?.nodes ?? []) if (!known.has(n.type)) unknown.push(`${l.meta.id} ${where} ${n.id}: ${n.type}`)
+    expect(unknown).toEqual([])
   })
 
   it('puts a part where it is dropped, or where the dashed box shows', () => {
