@@ -1,33 +1,31 @@
 ## Overview
 
-A B-tree index organizes ordered keys into pages connected through a hierarchy. A lookup follows separator ranges from the root toward a leaf. This avoids visiting every leaf for a selective key search, while still requiring heap visibility checks in many plans.
+A B-tree index is a tree of 8 kB pages: a root, a few internal pages and, in most indexes over 99% of the pages, leaf pages that hold one entry per row in key order. An insert walks from the root to the one leaf where its key belongs. When that leaf is full, PostgreSQL splits it in two, and where it splits depends on where the key landed. Here an `events` table gets 200000 rows, one INSERT at a time, each with a new primary key. You choose the key generator, the index's `fillfactor`, and whether the index is rebuilt with `REINDEX` after the load. Then a checkpoint runs and 10000 more rows arrive. The model simulates the leaf pages entry by entry with PostgreSQL's split rule; the table, the row counts and its random sequence are this example's.
 
 ## How it works
 
-- **Mechanism:** Internal pages direct a search to a child range and leaf pages contain indexed entries. Page splits keep the structure searchable as it grows. The teaching tree has at most four children per internal page and a configurable number of keys per leaf, so its visited-page count comes from an actual bounded tree traversal.
-- **Worked example:** Sorted keys are grouped into leaves and each internal page has at most four children. A lookup for the middle key visits one page per level. Thirty-two keys with four per leaf need three levels in this bounded tree.
-- **Operational decisions:** Index column order, selectivity and ordering requirements influence whether a tree is useful to a query. Extra indexes increase write and maintenance cost. Real PostgreSQL B-trees have sibling links, concurrent split handling, deduplication and page layout rules absent from this small static example; tree height is not a measured query runtime.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Thirty-two keys with four per leaf need three levels in this bounded tree. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-CREATE INDEX stock_qty_idx ON stock(qty);
-EXPLAIN SELECT * FROM stock WHERE qty = 5;
-```
+- **A full leaf page splits:** each leaf entry is an 8-byte header (the row's address and a size field) plus the key, and each page also spends 4 bytes per entry on its item identifier. A bigint key takes 20 bytes, so about 407 entries fit in a page; a uuid takes 28 bytes, about 291. When an insert does not fit, PostgreSQL first tries to make room: it deletes entries already known to be dead, runs bottom-up deletion against old row versions (PostgreSQL 14 and later) and merges duplicates into posting lists (deduplication, PostgreSQL 13 and later). Only then does it split the page and add a downlink for the new page to the parent, which may split in turn. Here every key is new and unique, so none of that frees anything and every full page splits.
+- **Increasing keys split at fillfactor:** a `bigserial` key is always the largest so far, so every insert goes to the rightmost leaf. When that page splits, `_bt_findsplitloc` leaves the left page `fillfactor` percent full, 90 by default, and starts the new rightmost page with the rest. The result is an index whose pages are about 90% full: 545 leaf pages, 4.3 MB. A backend also caches the rightmost leaf, so most of these inserts skip the walk down from the root.
+- **Random keys split pages in half:** `gen_random_uuid()` puts each key at a random place, so inserts land on every leaf. A full leaf that is not the rightmost splits 50:50, leaving two half-full pages that slowly fill again. In this model the 200000 rows end up on 1043 leaf pages, 65.9% full on average, and the index is 8.2 MB instead of 4.3 MB.
+- **Each changed page is a full page in WAL:** with `full_page_writes` on, the default, the first change to a page after a checkpoint writes the whole 8 kB page to WAL. 10000 increasing keys after a checkpoint change only the rightmost leaf and the new pages behind it: 1 full-page image. 10000 random keys change every leaf: 1043 full-page images, 8.1 MB of WAL for the index alone. This is the cost Buildkite measured on its primary database.
+- **REINDEX packs pages to fillfactor:** `fillfactor` is used only when an index is built or rebuilt and when it grows at the right end. `REINDEX` rebuilds the random-key index from sorted keys at 90%: 767 pages, and the next 10000 inserts find room without a single split. It does not bring the inserts together: they still change all 767 pages. At `fillfactor` 100 the documentation warns of a sudden flood of page splits, and here 687 of the 688 pages split.
+- **Time ordered UUIDs behave like a sequence:** `uuidv7()`, new in PostgreSQL 18, starts each value with a millisecond timestamp and keeps one session's values ascending, so the index behaves like a sequence again: 1 full-page image and 90% full pages. Each entry is still 28 bytes instead of 20, so the index has 767 leaf pages where `bigserial` needs 547. With many sessions the values arrive slightly out of order; this model uses one session.
 
 ## Try it
 
-1. Press play at the defaults. With Indexed keys = 32, Keys per leaf page = 4, the Index pages visited reading is 3.
-2. Fit sixteen keys in each leaf. With Indexed keys = 32, Keys per leaf page = 16, the Index pages visited reading is 2.
-3. Index 128 keys with four keys per leaf. With Indexed keys = 128, Keys per leaf page = 4, the Index pages visited reading is 4.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Thirty-two keys with four per leaf need three levels in this bounded tree. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: `bigserial` keys, fillfactor 90 and no REINDEX. **Leaf pages** reads 545, **Average leaf fill** 90.2% and **Full-page images** 1.
+2. Set **Key generator** to gen_random_uuid(). **Average leaf fill** drops to 65.9%, **Leaf pages** rises to 1043 and **Full-page images** to 1043: every leaf changes.
+3. Turn on **REINDEX after the load**. **Average leaf fill** is 89.6% and **Leaf pages** 767, but **Full-page images** is still 767.
+4. Set **Key generator** to uuidv7(). **Full-page images** falls to 1 and **Page splits logged** is 38; **Leaf pages** stays 767, 40% more than bigserial.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 64.1. B-Tree Indexes](https://www.postgresql.org/docs/17/btree.html)
+- [65.1. B-Tree Indexes (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/btree.html): 65.1.4.1 B-Tree Structure (metapage, leaf and internal pages, over 99% leaf pages, page splits cascade upwards, root split adds a level); 65.1.4.2 Bottom-up Index Deletion and simple deletion, tried when a page split is anticipated, before PostgreSQL 14 only simple deletion; 65.1.4.3 Deduplication into posting lists, lazily when a new item cannot fit and deletion freed too little, enabled by default
+- [CREATE INDEX (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/sql-createindex.html): fillfactor for B-trees, leaf pages filled to it during initial builds and when extending the index at the right, default 90, 10 to 100, values of 50 to 90 smooth out page splits, 100 only for static tables or a sudden flood of page splits; deduplicate_items default on
+- [ALTER INDEX (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/sql-alterindex.html): SET ( storage_parameter ) does not modify the index immediately; rebuild with REINDEX, as in SET (fillfactor = 75) then REINDEX INDEX
+- [66.6. Database Page Layout (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/storage-page-layout.html): 8 kB pages, a 24-byte page header, 4-byte item identifiers, special space, an index's first page as metapage
+- [19.5. Write Ahead Log (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/runtime-config-wal.html): full_page_writes writes the entire content of each page to WAL during its first modification after a checkpoint, default on
+- [9.14. UUID Functions (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/functions-uuid.html): gen_random_uuid() and uuidv4() return random UUIDs; uuidv7() is time-ordered, millisecond timestamp plus sub-millisecond timestamp plus random
+- [F.33. pgstattuple (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/pgstattuple.html): pgstatindex reports tree_level, internal_pages, leaf_pages, avg_leaf_density and leaf_fragmentation; index_size includes the metapage
+- [nbtsplitloc.c, nbtinsert.c, nbtree.h and itup.h (PostgreSQL REL_18_STABLE)](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/access/nbtree/nbtsplitloc.c): a rightmost leaf split leaves the left page leaffillfactor% full, any other leaf of a single-column index splits 50:50; BTREE_DEFAULT_FILLFACTOR 90, BTREE_NONLEAF_FILLFACTOR 70; the rightmost-leaf fastpath cache in _bt_search_insert; IndexTupleData is a 6-byte heap TID and a 2-byte t_info
+- [Goodbye integers. Hello UUIDv7! (Buildkite blog, 2023)](https://buildkite.com/resources/blog/goodbye-integers-hello-uuids/): integer primary keys with UUID secondary keys; poor index locality of random UUIDs; time-ordered UUIDv4-compatible keys with a 48-bit timestamp, with other changes over 6 weeks a 50% lower WAL rate on the primary; UUIDv7 primary keys for all new tables

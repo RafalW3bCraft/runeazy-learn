@@ -1,303 +1,223 @@
 [
   {
     "id": "baseline",
-    "title": "The baseline system",
-    "summary": "Press play at the defaults. With Acquire the same pair in opposite order = On, Abort one victim transaction = Off, the Wait cycles reading is 1.",
+    "title": "Two syncs, one deadlock",
+    "summary": "Follow round 1 at the defaults: two upserts in different orders, a one-second sleep, a check and a victim.",
     "level": "beginner",
     "kind": "normal",
     "overview": {
-      "text": "Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed. With Acquire the same pair in opposite order = On, Abort one victim transaction = Off, the Wait cycles reading is 1.",
+      "text": "Two Catalog syncs upsert the same 8 entries at almost the same moment. Their rows come from a Go map, so each has its own order. deadlock_timeout is 1000 ms and log_lock_waits is on. Follow what PostgreSQL does, millisecond by millisecond.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "deadlock_timeout",
+          "1000 ms"
         ],
         [
-          "Metric",
-          "Wait cycles"
+          "Syncs",
+          "2"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Rows",
+          "8, Go map order"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed. With Acquire the same pair in opposite order = On, Abort one victim transaction = Off, the Wait cycles reading is 1. The settings for this example are reverse=True, abort=False.",
+        "title": "Two upserts start",
+        "subtitle": "Same rows, different orders.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "sync",
+          "pg",
+          "detector",
+          "log"
         ],
+        "text": "Sync 1 (pid 4101) starts at 41 ms with the order 3, 8, 5, 7, 6, 1, 4, 2; sync 2 (pid 4102) at 39 ms with 1, 7, 5, 8, 6, 3, 4, 2. Every entry already exists, so each row of the upsert is a conflict, and ON CONFLICT DO UPDATE locks the row before it updates it. Each lock is held until the transaction ends.",
         "callouts": {
-          "result": "Wait cycles: 1.00"
+          "sync": "2 syncs"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "1.00"
+            "Row lock",
+            "5 ms each here"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation",
-          "text": "SELECT pid, pg_blocking_pids(pid) AS blockers, wait_event_type, wait_event\nFROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;"
+          "title": "sync 1",
+          "text": "INSERT INTO catalog_entries (id, name)\nVALUES (3, ...), (8, ...), (5, ...), (7, ...), ...\nON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name;"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
+            "label": "INSERT ... ON CONFLICT",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Sync 1: rows 3, 8, 5 ..."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "sync",
+              "pg"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "INSERT ... ON CONFLICT",
+            "kind": "request",
+            "info": "Sync 2: rows 1, 7, 5 ..."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Represent each waiting transaction as an edge toward the transaction blocking it. If A waits for B and B waits for A, the wait-for graph contains a cycle. A common lock acquisition order avoids this particular cycle, while aborting a victim removes its held locks and breaks the illustrated dependency. With Acquire the same pair in opposite order = On, Abort one victim transaction = Off, the Wait cycles reading is 1. The settings for this example are reverse=True, abort=False.",
-        "show": [],
+        "title": "Each holds what the other needs",
+        "subtitle": "A cycle at 54 ms.",
+        "focus": [
+          "pg"
+        ],
+        "text": "By 51 ms sync 1 holds rows 3 and 8 and asks for row 5, which sync 2 locked at 49 ms. It waits. At 54 ms sync 2 asks for row 8, held by sync 1, and waits too. Sync 1 waits for sync 2 and sync 2 for sync 1: neither transaction can ever finish on its own, because a row lock is only released at the end of the transaction.",
         "callouts": {
-          "result": "Wait cycles: 1.00"
+          "pg": "1 waits for 2, 2 for 1"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "1.00"
+            "Cycle closed",
+            "54 ms"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = True\nabort = False\nWait cycles = 1.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
+            "label": "lock row 5: wait",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Held by sync 2."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "sync",
+              "pg"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "lock row 8: wait",
+            "kind": "request",
+            "info": "Held by sync 1."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A holds the first lock and waits for B, while B holds the second and waits for A. The explicit wait-for graph contains one cycle. A consistent acquisition order or removing one victim breaks that cycle. With Acquire the same pair in opposite order = On, Abort one victim transaction = Off, the Wait cycles reading is 1. The settings for this example are reverse=True, abort=False.",
-        "show": [],
+        "title": "A second of nothing",
+        "subtitle": "Sleeping, not checking.",
+        "focus": [
+          "detector"
+        ],
+        "text": "PostgreSQL does not look for deadlocks when a session starts waiting. Each session goes to sleep with a timer of deadlock_timeout, 1000 ms, because most waits end sooner and the check is expensive: it locks the whole shared lock table while it searches. For almost a second both syncs sit idle, holding five rows between them that any other writer would also have to wait for.",
         "callouts": {
-          "result": "Wait cycles: 1.00"
+          "detector": "timers at 1051, 1054 ms"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "1.00"
+            "deadlock_timeout",
+            "1000 ms, the default"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = True\nabort = False\nWait cycles = 1.00"
+          "title": "pg_stat_activity, meanwhile",
+          "text": "pid   wait_event_type  wait_event     pg_blocking_pids\n4101  Lock             transactionid  {4102}\n4102  Lock             transactionid  {4101}"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "pg",
+              "detector"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "waiting: timer set",
+            "kind": "internal",
+            "info": "Sync 1 at 51 ms."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "pg",
+              "detector"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "waiting: timer set",
+            "kind": "internal",
+            "info": "Sync 2 at 54 ms."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Keep transactions short, acquire related resources in a consistent order and retry an aborted transaction as a whole when appropriate. Use pg_blocking_pids to investigate blockers rather than assuming every timeout is a deadlock. Statement cancellation, lock timeouts and deadlock errors have different meanings and recovery implications. With Acquire the same pair in opposite order = On, Abort one victim transaction = Off, the Wait cycles reading is 1. The settings for this example are reverse=True, abort=False.",
-        "show": [],
+        "title": "Sync 1 checks first",
+        "subtitle": "And aborts itself.",
+        "focus": [
+          "detector",
+          "sync"
+        ],
+        "text": "At 1051 ms sync 1's timer fires. Its check follows the arrows: sync 1 waits for sync 2, sync 2 waits for sync 1, back to the start. That is a deadlock, and the session that found it cancels its own request. Sync 1 gets the error; the transaction aborts and its locks on rows 3 and 8 are released. Sync 2's own check, due at 1054 ms, never runs.",
         "callouts": {
-          "result": "Wait cycles: 1.00"
+          "sync": "sync 1: ERROR 40P01"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "1.00"
+            "Victim",
+            "sync 1, first to check"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = True\nabort = False\nWait cycles = 1.00"
+          "title": "server log",
+          "text": "LOG:  process 4101 detected deadlock while waiting for\n      ShareLock on transaction 1001 after 1000.000 ms\nERROR:  deadlock detected\nDETAIL:  Process 4101 waits for ShareLock on transaction 1001;\n         blocked by process 4102.\n         Process 4102 waits for ShareLock on transaction 1000;\n         blocked by process 4101."
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "detector",
+              "pg"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "cycle: cancel my request",
+            "kind": "error",
+            "info": "Sync 1 is the victim."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "pg",
+              "log"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "deadlock detected",
+            "kind": "internal",
+            "info": "Counted in pg_stat_database."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. With Acquire the same pair in opposite order = On, Abort one victim transaction = Off, the Wait cycles reading is 1. The settings for this example are reverse=True, abort=False.",
-        "show": [],
+        "title": "Sync 2 finishes",
+        "subtitle": "One retry later.",
+        "text": "Sync 2 gets row 8, then its last rows, works 400 ms and commits. Sync 1 must run again from the start: a deadlock aborts the whole transaction, not one statement. Over 20 rounds at these settings 10 rounds deadlock, each one leaving both syncs stuck about 990 ms, and 30 of 40 syncs commit the first time. As in incident.io's case, a later retry fixes the data, but every abort pages someone.",
         "callouts": {
-          "result": "Wait cycles: 1.00"
+          "pg": "Deadlocks: 10"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "1.00"
+            "Syncs committed",
+            "30 of 40"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = True\nabort = False\nWait cycles = 1.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
+            "label": "COMMIT",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Sync 2 commits its work."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "pg",
+              "sync"
             ],
-            "label": "state returned",
+            "label": "COMMIT ok",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Sync 1 is retried later."
           }
         ]
       }
@@ -305,303 +225,223 @@
   },
   {
     "id": "changed-setting",
-    "title": "Change one setting",
-    "summary": "Acquire resources in a common order. With Acquire the same pair in opposite order = Off, Abort one victim transaction = Off, the Wait cycles reading is 0.",
+    "title": "Four syncs at once",
+    "summary": "With four overlapping syncs in map order, cycles multiply and the victim is not always the first to wait. Sorting turns them into a queue.",
     "level": "expert",
-    "kind": "tradeoff",
+    "kind": "failure",
     "overview": {
-      "text": "Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed. With Acquire the same pair in opposite order = Off, Abort one victim transaction = Off, the Wait cycles reading is 0.",
+      "text": "The Catalog sync is now triggered from four places at once: periodically and whenever state changes. Rows are still in Go map order and deadlock_timeout is 1000 ms. Over 20 rounds, 42 of 80 syncs are aborted. Then the team sorts the rows.",
       "facts": [
         [
-          "Scenario",
-          "Acquire resources in a common order."
+          "Syncs",
+          "4"
         ],
         [
-          "Metric",
-          "Wait cycles"
+          "Deadlocks",
+          "42 in 20 rounds"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Committed",
+          "38 of 80"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed. With Acquire the same pair in opposite order = Off, Abort one victim transaction = Off, the Wait cycles reading is 0. The settings for this example are reverse=False, abort=False.",
+        "title": "More pairs that can cross",
+        "subtitle": "42 deadlocks in 20 rounds.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "sync",
+          "pg",
+          "detector",
+          "log"
         ],
+        "text": "With four syncs in random orders there are six pairs that can each lock two rows in opposite order, and a cycle can run through three syncs as well as two. After one victim is aborted, the survivors still cross each other, and a round can produce a second and a third deadlock. 42 of the 80 syncs are aborted; only 38 commit the first time.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "pg": "Deadlocks: 42"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Committed",
+            "38 of 80"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation",
-          "text": "SELECT pid, pg_blocking_pids(pid) AS blockers, wait_event_type, wait_event\nFROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;"
+          "title": "pg_stat_database",
+          "text": "SELECT deadlocks FROM pg_stat_database\nWHERE datname = current_database();\n deadlocks\n-----------\n        42"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
+            "label": "INSERT ... ON CONFLICT",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Four orders at once."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "pg",
+              "sync"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "ERROR 40P01",
+            "kind": "error",
+            "info": "Two or three per round."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Represent each waiting transaction as an edge toward the transaction blocking it. If A waits for B and B waits for A, the wait-for graph contains a cycle. A common lock acquisition order avoids this particular cycle, while aborting a victim removes its held locks and breaks the illustrated dependency. With Acquire the same pair in opposite order = Off, Abort one victim transaction = Off, the Wait cycles reading is 0. The settings for this example are reverse=False, abort=False.",
-        "show": [],
+        "title": "Waits behind a deadlock",
+        "subtitle": "Innocent waiters.",
+        "focus": [
+          "detector"
+        ],
+        "text": "A sync that only waits for a member of a cycle is not in the cycle. If its timer fires first, its check follows the arrows into the loop and never comes back to itself, so it reports no deadlock and goes back to sleep; resolving that loop is left to the sessions in it. Meanwhile it is stuck as long as they are, and log_lock_waits logs it as still waiting.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "detector": "cycle not mine"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Checks with no cycle",
+            "24"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = False\nabort = False\nWait cycles = 0.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "pg",
+              "detector"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "check: sync 3",
+            "kind": "internal",
+            "info": "Its arrows enter a loop."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "detector",
+              "pg"
             ],
-            "label": "state returned",
+            "label": "no deadlock for me",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Keep sleeping."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "At baseline, a holds the first lock and waits for B, while B holds the second and waits for A. The explicit wait-for graph contains one cycle. A consistent acquisition order or removing one victim breaks that cycle. With Acquire the same pair in opposite order = Off, Abort one victim transaction = Off, the Wait cycles reading is 0. The settings for this example are reverse=False, abort=False.",
-        "show": [],
+        "title": "Not always the first waiter",
+        "subtitle": "Whoever checks first.",
+        "focus": [
+          "detector",
+          "sync"
+        ],
+        "text": "PostgreSQL's lock manager README says it plainly: the deadlock is resolved by the first session in the cycle to run its check. With two syncs that is the one that started waiting first. With four, a session may join a cycle long after it began waiting, or after its single check has already run and found nothing. Here only 29 of the 42 victims were the first in the round to wait. The documentation says which transaction is aborted is difficult to predict.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "sync": "29 of 42 first waiters"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Victim",
+            "first in cycle to check"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = False\nabort = False\nWait cycles = 0.00"
+          "title": "src/backend/storage/lmgr/README",
+          "text": "It is not certain that a deadlock will be resolved by\naborting the last-to-wait process.  If earlier waiters\nin the cycle have not yet run CheckDeadLock, then the\nfirst one to do so will be the victim."
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "detector",
+              "pg"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "cycle: cancel my request",
+            "kind": "error",
+            "info": "Whoever's timer fired first."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "pg",
+              "log"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "deadlock detected",
+            "kind": "internal",
+            "info": "DETAIL lists the cycle."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Keep transactions short, acquire related resources in a consistent order and retry an aborted transaction as a whole when appropriate. Use pg_blocking_pids to investigate blockers rather than assuming every timeout is a deadlock. Statement cancellation, lock timeouts and deadlock errors have different meanings and recovery implications. With Acquire the same pair in opposite order = Off, Abort one victim transaction = Off, the Wait cycles reading is 0. The settings for this example are reverse=False, abort=False.",
-        "show": [],
+        "title": "Retries are not a fix",
+        "subtitle": "They add contention.",
+        "focus": [
+          "sync"
+        ],
+        "text": "Every abort must rerun the whole transaction, and a retry that starts at once meets the same syncs again. incident.io's post lists retries with significant jitter as a fallback, along with an explicit FOR UPDATE at the start or an advisory lock, and warns that all of these reduce parallelism and raise the chance of lock timeouts. The real fix is the order.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "sync": "42 reruns"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Fallback",
+            "retry with jitter"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = False\nabort = False\nWait cycles = 0.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "retry after jitter",
+            "kind": "retry",
+            "info": "Same rows, new random order."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "pg",
+              "sync"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "ERROR 40P01",
+            "kind": "error",
+            "info": "It can deadlock again."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. With Acquire the same pair in opposite order = Off, Abort one victim transaction = Off, the Wait cycles reading is 0. The settings for this example are reverse=False, abort=False.",
-        "show": [],
+        "title": "Sort the rows",
+        "subtitle": "A queue instead of cycles.",
+        "text": "With the VALUES list sorted by id, every sync locks row 1 first. The one that gets it takes the other seven before anyone else holds any, and the rest wait on row 1 in turn. Deadlocks drop to 0 and all 80 syncs commit. The cost is a queue: the fourth sync waits up to 1296 ms, past deadlock_timeout, so 20 checks find no cycle and 20 waits are logged.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "pg": "Deadlocks: 0"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Longest lock wait",
+            "1296 ms"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = False\nabort = False\nWait cycles = 0.00"
+          "title": "the fix, in Go",
+          "text": "sort.Slice(entries, func(i, j int) bool {\n    return entries[i].ID < entries[j].ID\n})"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
+            "label": "VALUES sorted by id",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Every sync starts at row 1."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "pg",
+              "log"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "still waiting ... 1000 ms",
+            "kind": "internal",
+            "info": "The fourth sync, once a round."
           }
         ]
       }
@@ -609,303 +449,224 @@
   },
   {
     "id": "comparison",
-    "title": "Compare a second setup",
-    "summary": "Keep opposite acquisition and abort one victim. With Acquire the same pair in opposite order = On, Abort one victim transaction = On, the Wait cycles reading is 0.",
+    "title": "Choosing deadlock_timeout",
+    "summary": "Weigh a faster deadlock check against the checks and log lines it adds to ordinary waits.",
     "level": "expert",
     "kind": "tradeoff",
     "overview": {
-      "text": "Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed. With Acquire the same pair in opposite order = On, Abort one victim transaction = On, the Wait cycles reading is 0.",
+      "text": "A team that still sees deadlocks asks whether to lower deadlock_timeout so they are found sooner, and another team asks whether to raise it to quiet the log. Compare 200, 1000 and 3000 ms on the same two syncs in map order.",
       "facts": [
         [
-          "Scenario",
-          "Keep opposite acquisition and abort one victim."
+          "Default",
+          "1s"
         ],
         [
-          "Metric",
-          "Wait cycles"
+          "Who may set it",
+          "superuser or SET privilege"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "log_lock_waits",
+          "on"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed. With Acquire the same pair in opposite order = On, Abort one victim transaction = On, the Wait cycles reading is 0. The settings for this example are reverse=True, abort=True.",
+        "title": "What the setting decides",
+        "subtitle": "The wait before the check.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "sync",
+          "pg",
+          "detector",
+          "log"
         ],
+        "text": "deadlock_timeout is the time a session waits on a lock before it checks for a deadlock. The documentation's reasoning: the check is relatively expensive, deadlocks should be rare, so wait first. It also decides when log_lock_waits logs a wait, and pg_stat_lock, new in PostgreSQL 19, counts only waits longer than it. Only superusers and roles with the SET privilege can change it.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "detector": "1000 ms"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Default",
+            "1s"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation",
-          "text": "SELECT pid, pg_blocking_pids(pid) AS blockers, wait_event_type, wait_event\nFROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;"
+          "title": "postgresql.conf",
+          "text": "deadlock_timeout = 1s     # the default\nlog_lock_waits = on       # the default since 19"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "pg",
+              "detector"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "waiting: timer set",
+            "kind": "internal",
+            "info": "One check per wait."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "pg",
+              "log"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "still waiting ... 1000 ms",
+            "kind": "internal",
+            "info": "Only waits past the timeout."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Represent each waiting transaction as an edge toward the transaction blocking it. If A waits for B and B waits for A, the wait-for graph contains a cycle. A common lock acquisition order avoids this particular cycle, while aborting a victim removes its held locks and breaks the illustrated dependency. With Acquire the same pair in opposite order = On, Abort one victim transaction = On, the Wait cycles reading is 0. The settings for this example are reverse=True, abort=True.",
-        "show": [],
+        "title": "200 ms",
+        "subtitle": "Faster resolution.",
+        "focus": [
+          "detector"
+        ],
+        "text": "At 200 ms the same 10 rounds deadlock, but each cycle is broken about 190 ms after it forms instead of 990 ms. The victim gets its error sooner and the survivor's row locks stop blocking other writers sooner. Nothing else about the deadlock changes: the same transaction is aborted and must be retried.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "detector": "Stuck: 190 ms"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Deadlocks",
+            "10, unchanged"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = True\nabort = True\nWait cycles = 0.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "detector",
+              "pg"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "cycle at 200 ms",
+            "kind": "error",
+            "info": "Victim aborted sooner."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "pg",
+              "sync"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "ERROR 40P01",
+            "kind": "error",
+            "info": "Same victim, same retry."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "At baseline, a holds the first lock and waits for B, while B holds the second and waits for A. The explicit wait-for graph contains one cycle. A consistent acquisition order or removing one victim breaks that cycle. With Acquire the same pair in opposite order = On, Abort one victim transaction = On, the Wait cycles reading is 0. The settings for this example are reverse=True, abort=True.",
-        "show": [],
+        "title": "The price at 200 ms",
+        "subtitle": "Checks that find nothing.",
+        "focus": [
+          "detector",
+          "log"
+        ],
+        "text": "In the other 10 rounds one sync simply waits about 400 ms for the other to commit. At 1000 ms that wait ends unnoticed. At 200 ms it outlasts the timer, so it runs a check, which locks every lock-table partition while it searches and finds nothing, and log_lock_waits writes a still waiting line. Checks with no cycle goes from 0 to 10 and Lock waits logged from 10 to 20.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "log": "Lock waits logged: 20"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Checks with no cycle",
+            "10"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = True\nabort = True\nWait cycles = 0.00"
+          "title": "server log at 200 ms",
+          "text": "LOG:  process 4102 still waiting for ShareLock on\n      transaction 1000 after 200.000 ms\nLOG:  process 4102 acquired ShareLock on transaction\n      1000 after 412.000 ms"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "pg",
+              "detector"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "check at 200 ms",
+            "kind": "internal",
+            "info": "An ordinary wait."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "pg",
+              "log"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "still waiting ... 200 ms",
+            "kind": "internal",
+            "info": "Noise in the log."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Keep transactions short, acquire related resources in a consistent order and retry an aborted transaction as a whole when appropriate. Use pg_blocking_pids to investigate blockers rather than assuming every timeout is a deadlock. Statement cancellation, lock timeouts and deadlock errors have different meanings and recovery implications. With Acquire the same pair in opposite order = On, Abort one victim transaction = On, the Wait cycles reading is 0. The settings for this example are reverse=True, abort=True.",
-        "show": [],
+        "title": "3000 ms",
+        "subtitle": "Quiet, and slow to recover.",
+        "focus": [
+          "sync",
+          "detector"
+        ],
+        "text": "At 3000 ms no ordinary wait reaches the timer, but each deadlock holds both syncs for about 2990 ms before one is aborted, and every other writer that needs their rows waits behind them. The documentation's advice is to keep the value above your typical transaction time, here about 435 ms, and it calls 1 s about the smallest value you would want in practice; on a heavily loaded server you might raise it.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "sync": "stuck 2990 ms"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Advice",
+            "above typical transaction time"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = True\nabort = True\nWait cycles = 0.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
+            "label": "lock row 8: wait",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Waits almost 3 s."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "detector",
+              "pg"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "cycle at 3000 ms",
+            "kind": "error",
+            "info": "Victim aborted late."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. With Acquire the same pair in opposite order = On, Abort one victim transaction = On, the Wait cycles reading is 0. The settings for this example are reverse=True, abort=True.",
-        "show": [],
+        "title": "Fix the order, keep the default",
+        "subtitle": "Tuning is not a cure.",
+        "text": "No value of deadlock_timeout removes a deadlock; it only decides how long the cycle lasts and how many innocent waits get checked. Sorting the rows removes the cycle at every setting. For investigating, the documentation suggests a shorter deadlock_timeout for a while, so that log_lock_waits shows more of the waits; then set it back.",
         "callouts": {
-          "result": "Wait cycles: 0.00"
+          "pg": "sorted: Deadlocks 0"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Wait cycles"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Investigating",
+            "lower it for a while"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "reverse = True\nabort = True\nWait cycles = 0.00"
+          "title": "psql, as a superuser",
+          "text": "ALTER SYSTEM SET deadlock_timeout = '200ms';\nSELECT pg_reload_conf();\n-- after the investigation\nALTER SYSTEM RESET deadlock_timeout;\nSELECT pg_reload_conf();"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
+            "label": "VALUES sorted by id",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "No cycle at any timeout."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "pg",
+              "log"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "waits at 200 ms",
+            "kind": "internal",
+            "info": "More detail while you look."
           }
         ]
       }

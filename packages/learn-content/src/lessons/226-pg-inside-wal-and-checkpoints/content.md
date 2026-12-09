@@ -1,34 +1,29 @@
 ## Overview
 
-Write-ahead logging records changes before the affected data pages may be persisted. Checkpoints establish a recovery starting point and arrange for dirty data to reach storage. Together they separate ordinary buffer updates from the work needed after a crash.
+PostgreSQL writes every change to the write-ahead log (WAL) before the changed data page may reach disk, and a checkpoint later writes the dirty pages out and gives crash recovery a newer starting point, the redo point. Checkpoints have a second cost that is easy to miss: with `full_page_writes` on, the first change to each page after a checkpoint puts the whole 8 kB page into WAL. Here an application updates rows of a hot table spread over 70,000 pages, the way Krawl updates its ip_stats table on almost every request. You choose the update rate, `checkpoint_timeout` and `max_wal_size`. The table size, the 150-byte record per update and the even spread of updates are this example's values.
 
 ## How it works
 
-- **Mechanism:** The WAL-before-data rule prevents a data page from reaching durable storage ahead of the log needed to recover it. Commit durability depends on configuration and the durable WAL boundary. A checkpoint reduces the history recovery needs to inspect, but it does not make all future updates immediately durable.
-- **Worked example:** The example has durable WAL through position twelve and a checkpoint redo position of four. Eight logical records remain to replay. Advancing the checkpoint reduces that range; records beyond the durable prefix are outside recovery guarantees.
-- **Operational decisions:** Watch WAL generation, checkpoint pacing and storage latency together. Forcing frequent checkpoints can increase write pressure and full-page image volume. The model counts logical records after a checkpoint position rather than bytes, page images or actual redo time, and it assumes the illustrated WAL prefix is durable.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Advancing the checkpoint reduces that range; records beyond the durable prefix are outside recovery guarantees. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SHOW synchronous_commit;
-SHOW checkpoint_timeout;
-SELECT pg_current_wal_lsn();
-```
+- **A checkpoint starts on time or on WAL:** the checkpointer begins a checkpoint every `checkpoint_timeout` (default 5 min) or when `max_wal_size` (default 1 GB) is about to be exceeded, whichever comes first. In the source the WAL trigger is lower than the setting: `max_wal_size` in 16 MB segments divided by 1 + `checkpoint_completion_target`, so at 1 GB a checkpoint is requested once about 512 MB of WAL follow the redo point, leaving room for the WAL written while the checkpoint itself runs.
+- **The first change after a checkpoint logs the page:** a page write cut short by a crash can leave a torn page that the row-level WAL record cannot repair. So the first change to a page whose LSN is not newer than the redo point carries a full image of the page; later changes in the same cycle add only their record. At the defaults half of the 90,000 updates in a cycle touch a page for the first time, and page images are 97% of the WAL.
+- **Frequent checkpoints make more WAL:** every checkpoint resets the rule for every page, so shorter cycles mean more images. At 6000 updates/s the 512 MB trigger is reached in 26 s and the server writes 68.5 GB of WAL an hour, and the larger WAL makes the next checkpoint come sooner. With `max_wal_size` at 4 GB the checkpoints are timed again and the same load writes 9.4 GB an hour, as each page now takes many changes per image.
+- **The log says when checkpoints come too often:** `log_checkpoints` is on by default and logs each checkpoint with its cause, `time` or `wal`. When checkpoints caused by WAL come closer together than `checkpoint_warning` (30 s by default), the server also logs checkpoints are occurring too frequently with a hint to increase `max_wal_size`. `pg_stat_checkpointer` counts timed and requested checkpoints, and `pg_stat_wal` counts records, page images and their bytes; `wal_fpi_bytes` is new in PostgreSQL 19.
+- **The checkpointer spreads its writes:** writing all dirty pages at once would flood the disk, so the checkpointer paces its writes to finish at `checkpoint_completion_target` (default 0.9) of the interval. At the defaults 50,648 pages go out over 270 s, 1.5 MB/s; at 6000 updates/s the same work squeezes into 24 s, 20.7 MB/s.
+- **Fewer checkpoints are not free:** a longer interval means more WAL to replay after a crash and more space in pg_wal, and `max_wal_size` is a soft limit that bursts can exceed. `wal_compression` shrinks the page images at some CPU cost. Turning `full_page_writes` off also cuts WAL, but the documentation warns it can lead to silent or unrecoverable corruption after a system failure. The model leaves out index pages, inserts, the background writer and the free-space hole PostgreSQL leaves out of each image.
 
 ## Try it
 
-1. Press play at the defaults. With Checkpoint redo position = 4, Durable WAL position = 12, the Redo records reading is 8.
-2. Advance the checkpoint position to ten. With Checkpoint redo position = 10, Durable WAL position = 12, the Redo records reading is 2.
-3. Keep the earlier checkpoint and extend durable WAL to sixteen. With Checkpoint redo position = 4, Durable WAL position = 16, the Redo records reading is 12.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Advancing the checkpoint reduces that range; records beyond the durable prefix are outside recovery guarantees. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: 300 updates/s, checkpoint_timeout 5 min and max_wal_size 1 GB. **Checkpoints per hour** reads 12, all with cause time, **WAL per hour** 4.8 GB and **Page images in WAL** 97%.
+2. Set **Update rate** to 6000 updates/s, a backlog being worked off. WAL reaches 512 MB in 26 s, so each checkpoint is requested. **Seconds apart** reads 26, **Too-frequent warning** logged and **WAL per hour** 68.5 GB.
+3. Keep 6000 updates/s and set **max_wal_size** to 4 GB. The trigger moves to 2128 MB, out of reach in 5 minutes. **Checkpoint cause** reads time, **WAL per hour** 9.4 GB and **Page images in WAL** 68%.
+4. Set **Update rate** to 300, **checkpoint_timeout** to 15 min and **max_wal_size** to 3 GB, as Krawl did. **Checkpoints per hour** reads 4, **WAL per hour** 2.2 GB and **Checkpoint write rate** 0.7 MB/s.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 28.3. Write-Ahead Logging (WAL)](https://www.postgresql.org/docs/17/wal-intro.html)
+- [28.5. WAL Configuration (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/wal-configuration.html): a checkpoint every checkpoint_timeout or when max_wal_size is about to be exceeded, defaults 5 minutes and 1 GB; with full_page_writes the first modification of a page after each checkpoint logs the entire page, so a smaller interval increases WAL volume; checkpoint_completion_target 0.9; the checkpoint_warning message; max_wal_size is never a hard limit
+- [19.5. Write Ahead Log (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-wal.html): full_page_writes and why turning it off risks corruption; wal_compression compresses full page images; checkpoint_timeout from 30 s to one day; checkpoint_warning 30 s; max_wal_size a soft limit
+- [27.2. The Cumulative Statistics System (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/monitoring-stats.html): pg_stat_checkpointer num_timed, num_requested and num_done; pg_stat_wal wal_records, wal_fpi, wal_bytes and wal_fpi_bytes
+- [19.8. Error Reporting and Logging (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-logging.html): log_checkpoints, on by default
+- [28.6. WAL Internals (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/wal-internals.html): WAL segment files of normally 16 MB, divided into pages of normally 8 kB
+- [xlog.c, xloginsert.c and checkpointer.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/access/transam/xlog.c): CalculateCheckpointSegments and XLogCheckpointNeeded; a page is backed up when its LSN is not newer than RedoRecPtr, minus the hole between pd_lower and pd_upper; the too frequently message only for checkpoints caused by WAL; the checkpoint complete log line
+- [Krawl issue 358: tune the write path in the default release](https://github.com/BlessedRebuS/Krawl/issues/358): about 97 GB of WAL a day for a 10 GB database, 38% of WAL records full-page images, and the drop after raising max_wal_size and checkpoint_timeout and adding wal_compression

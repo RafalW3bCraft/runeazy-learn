@@ -1,82 +1,151 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: SELECT count(*) of the 2 GB events table, shared_buffers 4 GB."
     ],
     "watch": [
-      "Example page reads"
+      "Hit ratio after job",
+      "Buffer strategy",
+      "Warm pages evicted"
     ],
     "see": [
-      "With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 2, the Example page reads reading is 8."
+      "**Hit ratio after job** reads 99.0% and **Buffer strategy** bulkread ring, 2304 kB."
     ],
-    "why": "A heap page contains a fixed header, item identifiers, free space and tuple bytes. Line pointers let tuples move within a page while item positions remain addressable. The example reserves 24 header bytes and four bytes per item, includes the tuple header in the chosen footprint, and uses a small LRU cache to make reuse visible.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "The table has 262144 pages, more than NBuffers / 4 = 131072, so the scan gets a bulkread ring of 288 buffers and reuses them for every page. The hot and warm pages are never touched, and the shop's reads find 99% of their pages as before.",
+    "then": "Make the table smaller.",
+    "wait": 10,
+    "idea": "Big scans read through a ring",
     "expect": [
       {
-        "stat": "Example page reads",
+        "stat": "Hit ratio after job",
         "goes": "above",
-        "value": 7.98
+        "value": 98.5
       },
       {
-        "stat": "Example page reads",
+        "stat": "Hit ratio after job",
         "goes": "below",
-        "value": 8.02
+        "value": 99.5
+      },
+      {
+        "stat": "Warm pages evicted",
+        "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Keep all four example pages in shared buffers."
+      "Set **Table size** to 1 GB."
     ],
     "watch": [
-      "Example page reads"
+      "Hit ratio after job",
+      "Warm pages evicted",
+      "Buffer strategy"
     ],
     "see": [
-      "With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 4, the Example page reads reading is 4."
+      "131072 pages is not more than a quarter of the pool. **Hit ratio after job** reads 96.4% and **Warm pages evicted** 1024 MB."
     ],
-    "why": "At the baseline, an 8192-byte page reserves 24 bytes for its header and four bytes per line pointer. The simplified 128-byte tuple footprint fits 61 tuples per page, so 200 rows span four pages. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer.",
-    "then": "Compare this run with the third setup. Track Example page reads as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "The test is strictly more than NBuffers / 4, so a table of exactly a quarter is read with the normal clock sweep. Its 131072 pages come in at usage_count 1 and take the place of 1 GB of warm pages; 2560 MB of warm pages are left: 90 + 9 x 2560 / 3584 = 96.4%.",
+    "then": "Now make the job write.",
+    "wait": 10,
+    "idea": "The clock sweep picks a victim",
     "expect": [
       {
-        "stat": "Example page reads",
+        "stat": "Hit ratio after job",
         "goes": "above",
-        "value": 3.98
+        "value": 95.9
       },
       {
-        "stat": "Example page reads",
+        "stat": "Hit ratio after job",
         "goes": "below",
-        "value": 4.02
+        "value": 96.9
+      },
+      {
+        "stat": "Warm pages evicted",
+        "goes": "above",
+        "value": 1023.5
+      },
+      {
+        "stat": "Warm pages evicted",
+        "goes": "below",
+        "value": 1024.5
       }
     ]
   },
   {
     "do": [
-      "Increase tuple footprint to 512 bytes."
+      "Set **Table size** to 2 GB and **Nightly job** to UPDATE every row."
     ],
     "watch": [
-      "Example page reads"
+      "Warm pages evicted",
+      "Hit ratio after job",
+      "Buffer strategy"
     ],
     "see": [
-      "With Rows to scan = 200, Tuple footprint bytes = 512, Buffer page slots = 2, the Example page reads reading is 28."
+      "The ring degrades. **Warm pages evicted** reads 2048 MB and **Hit ratio after job** 93.9%."
     ],
-    "why": "Use EXPLAIN with BUFFERS to distinguish shared-buffer hits from reads, then account for the operating-system cache too. PostgreSQL buffer replacement is not the exact LRU policy used here, and a shared read does not prove a physical disk operation. Alignment, TOAST, free space and dead tuples also affect real page occupancy.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "The scan starts with a bulkread ring, but each page it updates is dirty and needs a WAL flush before reuse, so StrategyRejectBuffer drops it and the clock sweep supplies another buffer. All 2 GB of the table end up in the pool in place of warm pages: 90 + 9 x 1536 / 3584 = 93.9%.",
+    "then": "Try VACUUM, which also dirties pages.",
+    "wait": 10,
+    "idea": "Dirty pages break the read ring",
     "expect": [
       {
-        "stat": "Example page reads",
+        "stat": "Warm pages evicted",
         "goes": "above",
-        "value": 27.98
+        "value": 2047.5
       },
       {
-        "stat": "Example page reads",
+        "stat": "Warm pages evicted",
         "goes": "below",
-        "value": 28.02
+        "value": 2048.5
+      },
+      {
+        "stat": "Hit ratio after job",
+        "goes": "above",
+        "value": 93.4
+      },
+      {
+        "stat": "Hit ratio after job",
+        "goes": "below",
+        "value": 94.4
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Nightly job** to VACUUM."
+    ],
+    "watch": [
+      "Buffers the job fills",
+      "Hit ratio after job",
+      "Warm pages evicted"
+    ],
+    "see": [
+      "It dirties pages too, but keeps them in its own ring. **Buffers the job fills** reads 2 MB and **Hit ratio after job** 99.0%."
+    ],
+    "why": "VACUUM gets a ring of vacuum_buffer_usage_limit, 2MB or 256 buffers. When a ring buffer is dirty it flushes WAL and writes the page itself instead of giving the buffer up, so the job never grows past 2 MB.",
+    "then": "Try a bigger shared_buffers with the UPDATE.",
+    "wait": 10,
+    "idea": "VACUUM keeps its own ring",
+    "expect": [
+      {
+        "stat": "Buffers the job fills",
+        "goes": "above",
+        "value": 1.5
+      },
+      {
+        "stat": "Buffers the job fills",
+        "goes": "below",
+        "value": 2.5
+      },
+      {
+        "stat": "Hit ratio after job",
+        "goes": "above",
+        "value": 98.5
+      },
+      {
+        "stat": "Hit ratio after job",
+        "goes": "below",
+        "value": 99.5
       }
     ]
   }

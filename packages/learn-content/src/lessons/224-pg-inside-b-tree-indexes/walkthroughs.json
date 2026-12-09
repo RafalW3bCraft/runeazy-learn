@@ -1,303 +1,234 @@
 [
   {
     "id": "baseline",
-    "title": "The baseline system",
-    "summary": "Press play at the defaults. With Indexed keys = 32, Keys per leaf page = 4, the Index pages visited reading is 3.",
+    "title": "An append-only events table",
+    "summary": "Follow bigserial keys into a B-tree index: one rightmost leaf, splits at fillfactor and a single full-page image.",
     "level": "beginner",
     "kind": "normal",
     "overview": {
-      "text": "A B-tree index organizes ordered keys into pages connected through a hierarchy. A lookup follows separator ranges from the root toward a leaf. This avoids visiting every leaf for a selective key search, while still requiring heap visibility checks in many plans. With Indexed keys = 32, Keys per leaf page = 4, the Index pages visited reading is 3.",
+      "text": "The events table has a bigserial primary key, so PostgreSQL maintains a B-tree index events_pkey with the default fillfactor of 90. 200000 rows arrive one INSERT at a time. Follow where each entry goes, what a split does, and what the next 10000 rows cost in WAL after a checkpoint.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "Key",
+          "bigserial, 8 bytes"
         ],
         [
-          "Metric",
-          "Index pages visited"
+          "fillfactor",
+          "90"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Thirty-two keys with four per leaf need three levels in this bounded tree. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Rows",
+          "200000, then 10000"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A B-tree index organizes ordered keys into pages connected through a hierarchy. A lookup follows separator ranges from the root toward a leaf. This avoids visiting every leaf for a selective key search, while still requiring heap visibility checks in many plans. With Indexed keys = 32, Keys per leaf page = 4, the Index pages visited reading is 3. The settings for this example are keys=32, leaf=4.",
+        "title": "The walk down",
+        "subtitle": "Root, internal page, leaf.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "root",
+          "leaves",
+          "wal"
         ],
+        "text": "Each INSERT also adds an entry to events_pkey: the key and the address of the new row. To place it, PostgreSQL starts at the root, follows the downlink whose range holds the key, and reaches the one leaf page where the key belongs. With 545 leaf pages the tree has three levels, so a lookup reads 3 pages. Each leaf is an 8 kB page with room for 407 entries of 20 bytes.",
         "callouts": {
-          "result": "Index pages visited: 3.00"
+          "root": "3 pages per lookup"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "Entry",
+            "8 + 8 bytes, + 4"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation",
-          "text": "CREATE INDEX stock_qty_idx ON stock(qty);\nEXPLAIN SELECT * FROM stock WHERE qty = 5;"
+          "title": "schema.sql",
+          "text": "CREATE TABLE events (\n  id bigserial PRIMARY KEY,\n  payload jsonb\n);"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "root",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "INSERT",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Root to leaf for this key."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "leaves",
+              "wal"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "WAL record",
+            "kind": "internal",
+            "info": "The new entry is logged."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Internal pages direct a search to a child range and leaf pages contain indexed entries. Page splits keep the structure searchable as it grows. The teaching tree has at most four children per internal page and a configurable number of keys per leaf, so its visited-page count comes from an actual bounded tree traversal. With Indexed keys = 32, Keys per leaf page = 4, the Index pages visited reading is 3. The settings for this example are keys=32, leaf=4.",
-        "show": [],
+        "title": "Always the right end",
+        "subtitle": "Every key is the largest.",
+        "focus": [
+          "app",
+          "leaves"
+        ],
+        "text": "A sequence only grows, so each new key is larger than every key already in the index. The leaf it belongs on is always the rightmost one. PostgreSQL notices: a backend that inserted on the rightmost leaf caches it, and as long as the next key still belongs there and fits, it skips the walk down from the root. nbtinsert.c calls this the fastpath.",
         "callouts": {
-          "result": "Index pages visited: 3.00"
+          "leaves": "rightmost leaf"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "Fastpath",
+            "rightmost leaf cached"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 32\nleaf = 4\nIndex pages visited = 3.00"
+          "title": "nbtinsert.c, _bt_search_insert (REL_18_STABLE)",
+          "text": "if (P_RIGHTMOST(opaque) && P_ISLEAF(opaque) && ...\n    PageGetFreeSpace(page) > insertstate->itemsz && ...)\n    return NULL;  /* use the cached leaf, no descent */"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "app",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "INSERT, cached leaf",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "No walk from the root."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "app",
+              "leaves"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "INSERT, cached leaf",
+            "kind": "request",
+            "info": "Same page, next key."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Sorted keys are grouped into leaves and each internal page has at most four children. A lookup for the middle key visits one page per level. Thirty-two keys with four per leaf need three levels in this bounded tree. With Indexed keys = 32, Keys per leaf page = 4, the Index pages visited reading is 3. The settings for this example are keys=32, leaf=4.",
-        "show": [],
+        "title": "A split at fillfactor",
+        "subtitle": "367 stay, 41 move.",
+        "focus": [
+          "leaves",
+          "root"
+        ],
+        "text": "When the 408th entry does not fit, the rightmost leaf splits. For a rightmost page, _bt_findsplitloc aims to leave the left page fillfactor percent full instead of half, so 367 of the entries stay and the new right page starts with the remaining 41. The split adds a downlink to the parent. The left page will never get another insert: no key will be smaller than its high key again.",
         "callouts": {
-          "result": "Index pages visited: 3.00"
+          "leaves": "left page 90% full"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "Left page",
+            "367 of 407"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 32\nleaf = 4\nIndex pages visited = 3.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "leaves",
+              "root"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "add downlink",
+            "kind": "internal",
+            "info": "For the new rightmost page."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "leaves",
+              "wal"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "split record",
+            "kind": "internal",
+            "info": "Both halves are logged."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Index column order, selectivity and ordering requirements influence whether a tree is useful to a query. Extra indexes increase write and maintenance cost. Real PostgreSQL B-trees have sibling links, concurrent split handling, deduplication and page layout rules absent from this small static example; tree height is not a measured query runtime. With Indexed keys = 32, Keys per leaf page = 4, the Index pages visited reading is 3. The settings for this example are keys=32, leaf=4.",
-        "show": [],
+        "title": "200000 rows later",
+        "subtitle": "545 pages, 90.2% full.",
+        "text": "After 200000 inserts the index has 545 leaf pages, all 90% full except the last, and 3 internal pages above them: 4.3 MB with the metapage. pgstatindex from the pgstattuple extension reports these numbers for a real index; its avg_leaf_density is the average fill of the leaves.",
         "callouts": {
-          "result": "Index pages visited: 3.00"
+          "leaves": "avg_leaf_density 90.2"
         },
         "facts": [
           [
-            "Example",
-            "1"
+            "Leaf pages",
+            "545"
           ],
           [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "Size",
+            "4.3 MB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 32\nleaf = 4\nIndex pages visited = 3.00"
+          "title": "psql (model numbers)",
+          "text": "SELECT tree_level, leaf_pages, avg_leaf_density\nFROM pgstatindex('events_pkey');\n tree_level | leaf_pages | avg_leaf_density\n          2 |        545 |             90.2"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "root",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "SELECT pgstatindex",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Reads every page once."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "leaves",
+              "app"
             ],
-            "label": "state returned",
+            "label": "545 leaves, 90.2",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Model numbers."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Thirty-two keys with four per leaf need three levels in this bounded tree. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. With Indexed keys = 32, Keys per leaf page = 4, the Index pages visited reading is 3. The settings for this example are keys=32, leaf=4.",
-        "show": [],
+        "title": "After a checkpoint",
+        "subtitle": "One full-page image.",
+        "focus": [
+          "wal"
+        ],
+        "text": "full_page_writes is on by default: after a checkpoint, the first change to each page writes the whole 8 kB page to WAL, so a torn write can be repaired in crash recovery. The next 10000 rows change only the rightmost leaf, which is logged whole once, and the 28 pages created behind it by 28 splits. Full-page images reads 1.",
         "callouts": {
-          "result": "Index pages visited: 3.00"
+          "wal": "1 full-page image"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "Splits",
+            "28"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 32\nleaf = 4\nIndex pages visited = 3.00"
+          "title": "postgresql.conf",
+          "text": "full_page_writes = on      # default\ncheckpoint_timeout = 5min  # default"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "leaves",
+              "wal"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "full-page image",
+            "kind": "internal",
+            "info": "The rightmost leaf, once."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "app",
+              "leaves"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "INSERT, cached leaf",
+            "kind": "request",
+            "info": "10000 more, all at the right end."
           }
         ]
       }
@@ -305,303 +236,231 @@
   },
   {
     "id": "changed-setting",
-    "title": "Change one setting",
-    "summary": "Fit sixteen keys in each leaf. With Indexed keys = 32, Keys per leaf page = 16, the Index pages visited reading is 2.",
+    "title": "Random UUID primary keys",
+    "summary": "Switch the key to gen_random_uuid(): splits all over the index, pages two thirds full and a full-page image for every leaf.",
     "level": "expert",
-    "kind": "tradeoff",
+    "kind": "failure",
     "overview": {
-      "text": "A B-tree index organizes ordered keys into pages connected through a hierarchy. A lookup follows separator ranges from the root toward a leaf. This avoids visiting every leaf for a selective key search, while still requiring heap visibility checks in many plans. With Indexed keys = 32, Keys per leaf page = 16, the Index pages visited reading is 2.",
+      "text": "A team changes events to use uuid keys from gen_random_uuid(), so ids can be made anywhere and do not reveal counts. Nothing else changes. The index grows to almost twice the size, and after every checkpoint the primary writes far more WAL. Follow why.",
       "facts": [
         [
-          "Scenario",
-          "Fit sixteen keys in each leaf."
+          "Key",
+          "uuid, 16 bytes"
         ],
         [
-          "Metric",
-          "Index pages visited"
+          "Generator",
+          "gen_random_uuid()"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Thirty-two keys with four per leaf need three levels in this bounded tree. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "fillfactor",
+          "90"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A B-tree index organizes ordered keys into pages connected through a hierarchy. A lookup follows separator ranges from the root toward a leaf. This avoids visiting every leaf for a selective key search, while still requiring heap visibility checks in many plans. With Indexed keys = 32, Keys per leaf page = 16, the Index pages visited reading is 2. The settings for this example are keys=32, leaf=16.",
+        "title": "Keys anywhere",
+        "subtitle": "Every leaf takes inserts.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "root",
+          "leaves",
+          "wal"
         ],
+        "text": "gen_random_uuid() returns version 4 UUIDs: random apart from the version and variant bits. Consecutive keys have nothing to do with each other, so each insert walks to a different leaf, chosen by a random key. The rightmost-leaf cache is useless, and every leaf page takes new entries at the same slow rate.",
         "callouts": {
-          "result": "Index pages visited: 2.00"
+          "app": "gen_random_uuid()"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "2.00"
+            "Entry",
+            "8 + 16 bytes, + 4"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation",
-          "text": "CREATE INDEX stock_qty_idx ON stock(qty);\nEXPLAIN SELECT * FROM stock WHERE qty = 5;"
+          "title": "schema.sql",
+          "text": "CREATE TABLE events (\n  id uuid DEFAULT gen_random_uuid() PRIMARY KEY,\n  payload jsonb\n);"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "root",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "INSERT, random key",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "A different leaf each time."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "app",
+              "root",
+              "leaves"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "INSERT, random key",
+            "kind": "request",
+            "info": "Another one, far away."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Internal pages direct a search to a child range and leaf pages contain indexed entries. Page splits keep the structure searchable as it grows. The teaching tree has at most four children per internal page and a configurable number of keys per leaf, so its visited-page count comes from an actual bounded tree traversal. With Indexed keys = 32, Keys per leaf page = 16, the Index pages visited reading is 2. The settings for this example are keys=32, leaf=16.",
-        "show": [],
+        "title": "Splits in the middle",
+        "subtitle": "50:50, not 90:10.",
+        "focus": [
+          "leaves"
+        ],
+        "text": "A uuid leaf holds 291 entries. When one in the middle of the index is full, it is not the rightmost page, and _bt_findsplitloc splits it to equalize free space: 146 entries stay, the rest move to the new page. Both halves are about half full, and random inserts refill them only slowly. The fillfactor of 90 is not used for these splits at all.",
         "callouts": {
-          "result": "Index pages visited: 2.00"
+          "leaves": "50:50 split"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "2.00"
+            "Left page",
+            "146 of 291"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 32\nleaf = 16\nIndex pages visited = 2.00"
+          "title": "nbtsplitloc.c (REL_18_STABLE)",
+          "text": "else\n{\n    /* Other leaf page.  50:50 page split. */\n    usemult = false;\n    fillfactormult = 0.50;\n}"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "leaves",
+              "root"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "add downlink",
+            "kind": "internal",
+            "info": "After a 50:50 split."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "leaves",
+              "wal"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "split record",
+            "kind": "internal",
+            "info": "Logged like any split."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "At baseline, sorted keys are grouped into leaves and each internal page has at most four children. A lookup for the middle key visits one page per level. Thirty-two keys with four per leaf need three levels in this bounded tree. With Indexed keys = 32, Keys per leaf page = 16, the Index pages visited reading is 2. The settings for this example are keys=32, leaf=16.",
-        "show": [],
+        "title": "Two thirds full",
+        "subtitle": "1043 pages, 8.2 MB.",
+        "text": "After 200000 rows the leaves are 65.9% full on average and there are 1043 of them. With uuidv7() and the same 28-byte entries the rows fit in 764 pages. The tree is still 3 levels high, so a single lookup costs the same, but the index takes 8.2 MB of disk and of shared buffers instead of 6 MB, and the most recent rows are spread over all of it.",
         "callouts": {
-          "result": "Index pages visited: 2.00"
+          "leaves": "avg_leaf_density 65.9"
         },
         "facts": [
           [
-            "Example",
-            "2"
+            "Leaf pages",
+            "1043"
           ],
           [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "2.00"
+            "Fill",
+            "65.9%"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 32\nleaf = 16\nIndex pages visited = 2.00"
+          "title": "psql (model numbers)",
+          "text": "SELECT leaf_pages, avg_leaf_density\nFROM pgstatindex('events_pkey');\n leaf_pages | avg_leaf_density\n       1043 |             65.9"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "app",
+              "root",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "SELECT pgstatindex",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Leaf density of the index."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "leaves",
+              "app"
             ],
-            "label": "state returned",
+            "label": "1043 leaves, 65.9",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Model numbers."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Index column order, selectivity and ordering requirements influence whether a tree is useful to a query. Extra indexes increase write and maintenance cost. Real PostgreSQL B-trees have sibling links, concurrent split handling, deduplication and page layout rules absent from this small static example; tree height is not a measured query runtime. With Indexed keys = 32, Keys per leaf page = 16, the Index pages visited reading is 2. The settings for this example are keys=32, leaf=16.",
-        "show": [],
+        "title": "Every leaf after a checkpoint",
+        "subtitle": "1043 full-page images.",
+        "focus": [
+          "leaves",
+          "wal"
+        ],
+        "text": "After the next checkpoint, 10000 random inserts reach almost every leaf, and the first change to each writes the whole page to WAL: 1043 full-page images, 8.1 MB for this one index, where bigserial wrote one. On a busy primary this repeats after every checkpoint, and replicas and archives receive all of it. pg_stat_wal counts full-page images in wal_fpi.",
         "callouts": {
-          "result": "Index pages visited: 2.00"
+          "wal": "1043 full-page images"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "2.00"
+            "WAL from images",
+            "8.1 MB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 32\nleaf = 16\nIndex pages visited = 2.00"
+          "title": "psql",
+          "text": "SELECT wal_records, wal_fpi, wal_bytes\nFROM pg_stat_wal;"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "leaves",
+              "wal"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "full-page image",
+            "kind": "internal",
+            "info": "One per leaf changed."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "leaves",
+              "wal"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "full-page image",
+            "kind": "internal",
+            "info": "Another leaf, another 8 kB."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Thirty-two keys with four per leaf need three levels in this bounded tree. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. With Indexed keys = 32, Keys per leaf page = 16, the Index pages visited reading is 2. The settings for this example are keys=32, leaf=16.",
-        "show": [],
+        "title": "What Buildkite saw",
+        "subtitle": "Half the WAL.",
+        "text": "Buildkite describes the same effect: random UUIDs insert at random places in the index, and recent rows end up dispersed instead of at the right-hand end. When it switched to UUIDs with a 48-bit timestamp first, together with other changes over six weeks, the WAL rate of its primary database fell by 50%, with a similar drop in write IO. The fix is the key, not a setting.",
         "callouts": {
-          "result": "Index pages visited: 2.00"
+          "app": "time-ordered keys"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "2.00"
+            "Buildkite WAL rate",
+            "50% lower"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 32\nleaf = 16\nIndex pages visited = 2.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "app",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "INSERT, time-ordered",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Back to the right end."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "leaves",
+              "wal"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "WAL record",
+            "kind": "internal",
+            "info": "No new full page per insert."
           }
         ]
       }
@@ -609,303 +468,225 @@
   },
   {
     "id": "comparison",
-    "title": "Compare a second setup",
-    "summary": "Index 128 keys with four keys per leaf. With Indexed keys = 128, Keys per leaf page = 4, the Index pages visited reading is 4.",
+    "title": "Fillfactor, REINDEX or a new key",
+    "summary": "Weigh a REINDEX, a different fillfactor and a time-ordered key against what each one fixes and what it costs.",
     "level": "expert",
     "kind": "tradeoff",
     "overview": {
-      "text": "A B-tree index organizes ordered keys into pages connected through a hierarchy. A lookup follows separator ranges from the root toward a leaf. This avoids visiting every leaf for a selective key search, while still requiring heap visibility checks in many plans. With Indexed keys = 128, Keys per leaf page = 4, the Index pages visited reading is 4.",
+      "text": "The random-UUID index is two thirds full and changes every leaf after each checkpoint. Three remedies are on the table: rebuild it with REINDEX, change its fillfactor, or change the key generator. Each fixes something different, and one of them makes things worse.",
       "facts": [
         [
-          "Scenario",
-          "Index 128 keys with four keys per leaf."
+          "Now",
+          "1043 pages, 65.9%"
         ],
         [
-          "Metric",
-          "Index pages visited"
+          "Options",
+          "REINDEX, fillfactor, key"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Thirty-two keys with four per leaf need three levels in this bounded tree. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Rows",
+          "200000"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A B-tree index organizes ordered keys into pages connected through a hierarchy. A lookup follows separator ranges from the root toward a leaf. This avoids visiting every leaf for a selective key search, while still requiring heap visibility checks in many plans. With Indexed keys = 128, Keys per leaf page = 4, the Index pages visited reading is 4. The settings for this example are keys=128, leaf=4.",
+        "title": "REINDEX at 90",
+        "subtitle": "767 pages, no splits yet.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "root",
+          "leaves",
+          "wal"
         ],
+        "text": "REINDEX builds the index again from sorted keys and fills each leaf to the fillfactor: 767 pages, 89.6% full. The next 10000 random inserts fit in the free 10% without a single split. They still land everywhere, so all 767 pages change and are logged whole after the checkpoint, and as pages fill up the 50:50 splits and the two-thirds average come back.",
         "callouts": {
-          "result": "Index pages visited: 4.00"
+          "leaves": "767 pages, 89.6%"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "Full-page images",
+            "767"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation",
-          "text": "CREATE INDEX stock_qty_idx ON stock(qty);\nEXPLAIN SELECT * FROM stock WHERE qty = 5;"
+          "title": "psql",
+          "text": "REINDEX INDEX CONCURRENTLY events_pkey;"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "root",
+              "leaves"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "REINDEX",
+            "kind": "internal",
+            "info": "Leaves rebuilt 90% full."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "leaves",
+              "wal"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "full-page image",
+            "kind": "internal",
+            "info": "Random inserts still reach all."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Internal pages direct a search to a child range and leaf pages contain indexed entries. Page splits keep the structure searchable as it grows. The teaching tree has at most four children per internal page and a configurable number of keys per leaf, so its visited-page count comes from an actual bounded tree traversal. With Indexed keys = 128, Keys per leaf page = 4, the Index pages visited reading is 4. The settings for this example are keys=128, leaf=4.",
-        "show": [],
+        "title": "REINDEX at 100",
+        "subtitle": "A flood of splits.",
+        "focus": [
+          "leaves"
+        ],
+        "text": "Set fillfactor to 100 and rebuild, and the pages are packed: 688 pages, 99.9% full. The documentation warns that unless the table never changes, even a few inserts then cause a sudden flood of page splits. Here the first insert into each page splits it: 687 splits in the next 10000 rows, the index doubles to 1375 pages and falls to 52.5% full.",
         "callouts": {
-          "result": "Index pages visited: 4.00"
+          "leaves": "687 splits"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "Pages after",
+            "1375"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 128\nleaf = 4\nIndex pages visited = 4.00"
+          "title": "psql",
+          "text": "ALTER INDEX events_pkey SET (fillfactor = 100);\nREINDEX INDEX events_pkey;  -- only for a static table"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "app",
+              "root",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "INSERT, random key",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Into a page with no room."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "leaves",
+              "root"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "add downlink",
+            "kind": "internal",
+            "info": "Almost every page splits."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "At baseline, sorted keys are grouped into leaves and each internal page has at most four children. A lookup for the middle key visits one page per level. Thirty-two keys with four per leaf need three levels in this bounded tree. With Indexed keys = 128, Keys per leaf page = 4, the Index pages visited reading is 4. The settings for this example are keys=128, leaf=4.",
-        "show": [],
+        "title": "A lower fillfactor",
+        "subtitle": "Room, paid in space.",
+        "focus": [
+          "leaves"
+        ],
+        "text": "A fillfactor of 50 to 90 at build time can smooth out page splits in a young index that will take many inserts, the documentation says. It is used only by builds and at the right end: for a bigserial index at 70, every page is left 70% full forever, because nothing is ever inserted to the left of the right end again. 702 pages instead of 545, for no benefit.",
         "callouts": {
-          "result": "Index pages visited: 4.00"
+          "leaves": "702 pages at 70"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "bigserial at 70",
+            "702 pages"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 128\nleaf = 4\nIndex pages visited = 4.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "app",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "INSERT, cached leaf",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Always the right end."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "leaves",
+              "root"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "add downlink",
+            "kind": "internal",
+            "info": "Each split leaves 70%."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Index column order, selectivity and ordering requirements influence whether a tree is useful to a query. Extra indexes increase write and maintenance cost. Real PostgreSQL B-trees have sibling links, concurrent split handling, deduplication and page layout rules absent from this small static example; tree height is not a measured query runtime. With Indexed keys = 128, Keys per leaf page = 4, the Index pages visited reading is 4. The settings for this example are keys=128, leaf=4.",
-        "show": [],
+        "title": "A time-ordered key",
+        "subtitle": "uuidv7(): 1 full-page image.",
+        "focus": [
+          "app",
+          "leaves"
+        ],
+        "text": "uuidv7(), new in PostgreSQL 18, begins each UUID with a Unix timestamp in milliseconds and keeps one session's values ascending, using 12 more bits for a sub-millisecond fraction. Inserts go to the right end again: 90% full pages, 38 rightmost splits and 1 full-page image per 10000 rows. The values are still valid UUIDs, so the column type does not change.",
         "callouts": {
-          "result": "Index pages visited: 4.00"
+          "wal": "1 full-page image"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "Leaf pages",
+            "767"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 128\nleaf = 4\nIndex pages visited = 4.00"
+          "title": "schema.sql",
+          "text": "ALTER TABLE events\n  ALTER COLUMN id SET DEFAULT uuidv7();"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "INSERT, uuidv7()",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Rightmost leaf, cached."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "leaves",
+              "wal"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "WAL record",
+            "kind": "internal",
+            "info": "One page logged whole."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Thirty-two keys with four per leaf need three levels in this bounded tree. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. With Indexed keys = 128, Keys per leaf page = 4, the Index pages visited reading is 4. The settings for this example are keys=128, leaf=4.",
-        "show": [],
+        "title": "What remains",
+        "subtitle": "16 bytes against 8.",
+        "text": "A uuid entry is 28 bytes and a bigint one 20, so a time-ordered UUID index is still 40% larger: 767 leaf pages against 547 after the same REINDEX. Buildkite judged that overhead marginal next to the rest of a row. And with many sessions inserting at once, uuidv7() values interleave a little near the right end, which this one-session model leaves out.",
         "callouts": {
-          "result": "Index pages visited: 4.00"
+          "leaves": "767 vs 547"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Index pages visited"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "bigserial rebuilt",
+            "547 pages"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "keys = 128\nleaf = 4\nIndex pages visited = 4.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "app",
+              "root",
+              "leaves"
             ],
-            "label": "work submitted",
+            "label": "INSERT",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Same path, bigger entries."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "leaves",
+              "app"
             ],
-            "label": "state returned",
+            "label": "767 leaves",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "40% more than bigserial."
           }
         ]
       }

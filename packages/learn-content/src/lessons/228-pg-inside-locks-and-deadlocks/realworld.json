@@ -1,416 +1,343 @@
 {
   "parts": [
-    "client"
+    "workers",
+    "db"
   ],
-  "where": "This mechanism sits between incoming work and its execution, shaping how parts communicate, share state and complete requests.",
-  "company": "PostgreSQL",
-  "system": "Locks and deadlocks",
-  "headline": "Locks and deadlocks: a documented mechanism illustrated with a small workload.",
-  "story": "This lesson uses PostgreSQL documentation or the linked infrastructure reference to explain locks and deadlocks. Represent each waiting transaction as an edge toward the transaction blocking it. Its diagram and numbers are teaching examples, rather than production observations.",
+  "where": "incident.io's Catalog sync: background syncs, triggered periodically and on state changes, that bulk upsert catalog rows into Postgres in one transaction each.",
+  "company": "incident.io",
+  "system": "Catalog sync bulk upserts",
+  "headline": "incident.io traced occasional deadlock errors in its Catalog sync to two identical bulk upserts whose rows came out of a Go map in random order.",
+  "story": "The Catalog sync runs concurrently from several parts of the app. Now and then one failed with ERROR: deadlock detected (SQLSTATE 40P01). It was retried soon, so customers barely noticed, but it paged engineers. Postgres logs showed the waiting query and the one blocking it: the same upsert, from the same code. The rows had been put in a Go map, so each upsert locked them in a different order. Sorting the rows ended it.",
   "facts": [
     [
-      "Product",
-      "PostgreSQL"
+      "Error",
+      "deadlock detected, 40P01"
     ],
     [
-      "Track",
-      "Engine internals"
+      "Statement",
+      "bulk upsert, ON CONFLICT"
     ],
     [
-      "Scope",
-      "Bounded teaching example"
+      "Cause",
+      "rows in Go map order"
+    ],
+    [
+      "Fix",
+      "sort before upserting"
     ]
   ],
-  "takeaway": "Use the documented mechanism to explain the result, and measure your own workload before extrapolating the model.",
+  "takeaway": "One statement can take many row locks, one by one. Give every transaction the same lock order, and read the deadlock's log line before adding retries.",
   "sources": [
     {
-      "label": "PostgreSQL 17 docs: 13.3. Explicit Locking",
-      "url": "https://www.postgresql.org/docs/17/explicit-locking.html"
+      "label": "incident.io blog: Debugging deadlocks in Postgres (Louis Heath, February 4, 2025)",
+      "url": "https://incident.io/blog/debugging-deadlocks-in-postgres"
+    },
+    {
+      "label": "PostgreSQL 19 docs: 13.3. Explicit Locking",
+      "url": "https://www.postgresql.org/docs/19/explicit-locking.html"
+    },
+    {
+      "label": "PostgreSQL 19 docs: 19.12. Lock Management",
+      "url": "https://www.postgresql.org/docs/19/runtime-config-locks.html"
+    },
+    {
+      "label": "PostgreSQL source: src/backend/storage/lmgr/README (REL_19_STABLE)",
+      "url": "https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/storage/lmgr/README"
     }
   ],
   "asOf": "2026",
   "scene": {
     "nodes": [
       {
-        "id": "client",
-        "type": "client",
-        "pos": [
-          -9,
-          0,
-          0
-        ],
-        "label": "TRANSACTIONS",
-        "info": "Client: Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed.",
-        "failable": false
-      },
-      {
-        "id": "control",
+        "id": "app",
         "type": "service",
         "pos": [
-          -5,
+          -6.5,
           0,
-          0
+          -2.5
         ],
-        "label": "WAIT GRAPH",
-        "info": "Operation: Represent each waiting transaction as an edge toward the transaction blocking it. If A waits for B and B waits for A, the wait-for graph contains a cycle. A common lock acquisition order avoids this particular cycle, while aborting a victim removes its held locks and breaks the illustrated dependency.",
-        "failable": false
+        "label": "APP TRIGGERS",
+        "info": "Several parts of incident.io's app start a Catalog sync: on a periodic schedule, and when state is known to be shifting. So two syncs of the same data often overlap."
       },
       {
-        "id": "a",
+        "id": "sync",
         "type": "worker",
+        "tech": "go",
         "pos": [
+          -2.5,
           0,
-          0,
-          -4
+          2.5
         ],
-        "label": "TRANSACTION A",
-        "info": "Input state: A holds the first lock and waits for B, while B holds the second and waits for A. The explicit wait-for graph contains one cycle. A consistent acquisition order or removing one victim breaks that cycle.",
-        "failable": false
+        "label": "CATALOG SYNC",
+        "info": "Go code that collects catalog rows in a map, turns them into a slice and upserts them in one INSERT with ON CONFLICT DO UPDATE, inside a transaction."
       },
       {
-        "id": "b",
-        "type": "worker",
+        "id": "pg",
+        "type": "database",
+        "tech": "postgresql",
         "pos": [
+          2,
           0,
-          0,
-          0
+          -1
         ],
-        "label": "TRANSACTION B",
-        "info": "Decision: Keep transactions short, acquire related resources in a consistent order and retry an aborted transaction as a whole when appropriate. Use pg_blocking_pids to investigate blockers rather than assuming every timeout is a deadlock. Statement cancellation, lock timeouts and deadlock errors have different meanings and recovery implications.",
-        "failable": false
+        "label": "POSTGRES",
+        "info": "Takes the row locks of a bulk upsert one by one, in the order of the rows. Two upserts in different orders can each hold a row the other needs."
       },
       {
-        "id": "c",
-        "type": "worker",
-        "pos": [
-          0,
-          0,
-          4
-        ],
-        "label": "VICTIM CHOICE",
-        "info": "Applied state: The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.",
-        "failable": false
-      },
-      {
-        "id": "result",
+        "id": "logs",
         "type": "service",
         "pos": [
-          6,
+          6.5,
           0,
-          0
+          2.5
         ],
-        "label": "CYCLE CHECK",
-        "info": "Result: The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.",
-        "failable": false
+        "label": "POSTGRES LOGS",
+        "info": "Searched by trace ID around the time of the error, they showed the process ID 1381687, its query and the full query blocking it, in one log line."
+      },
+      {
+        "id": "traces",
+        "type": "service",
+        "pos": [
+          2.5,
+          0,
+          5.5
+        ],
+        "label": "TRACES",
+        "info": "Following both trace IDs showed the two competing queries were exactly the same and came from the same code."
       }
     ],
     "edges": [
       [
-        "client",
-        "control"
+        "app",
+        "sync"
       ],
       [
-        "control",
-        "a"
+        "sync",
+        "pg"
       ],
       [
-        "control",
-        "b"
+        "pg",
+        "logs"
       ],
       [
-        "control",
-        "c"
-      ],
-      [
-        "a",
-        "result"
-      ],
-      [
-        "b",
-        "result"
-      ],
-      [
-        "c",
-        "result"
+        "sync",
+        "traces"
       ]
-    ],
-    "sim": {
-      "kind": "pg-inside-locks-and-deadlocks",
-      "controls": [
-        {
-          "type": "toggle",
-          "key": "reverse",
-          "label": "Acquire the same pair in opposite order",
-          "default": true,
-          "target": [
-            "control"
-          ]
-        },
-        {
-          "type": "toggle",
-          "key": "abort",
-          "label": "Abort one victim transaction",
-          "default": false,
-          "target": [
-            "control"
-          ]
-        }
-      ],
-      "legend": [
-        {
-          "color": "#ffc53d",
-          "label": "Work or request"
-        },
-        {
-          "color": "#34d399",
-          "label": "Successful result"
-        },
-        {
-          "color": "#60a5fa",
-          "label": "Peer update"
-        }
-      ]
-    }
+    ]
   },
   "walk": {
     "id": "real",
-    "title": "The mechanism in a real system",
-    "summary": "Locks and deadlocks: a simplified view of the mechanism described in the primary reference.",
-    "level": "beginner",
-    "kind": "normal",
+    "title": "incident.io's Catalog sync deadlock",
+    "summary": "How incident.io found why two identical upserts deadlocked, as its engineering blog tells it.",
+    "level": "associate",
+    "kind": "failure",
     "overview": {
-      "text": "PostgreSQL: Locks and deadlocks. Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed.",
+      "text": "incident.io's engineering blog describes an occasional deadlock in the sync of its Catalog product: low customer impact, because the sync was retried, but enough pager noise that the team wanted a proper fix.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "Product",
+          "Catalog"
         ],
         [
-          "Metric",
-          "Wait cycles"
+          "Language",
+          "Go"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Error",
+          "SQLSTATE 40P01"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
+        "title": "Syncs that overlap",
+        "subtitle": "Triggered from many places.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "sync",
+          "pg",
+          "logs",
+          "traces"
         ],
+        "text": "The Catalog sync keeps catalog data up to date. It runs periodically and is also started from other parts of the app when state is known to be shifting, so several syncs of the same data can run at the same moment. Each one writes its rows with a single bulk upsert inside a transaction.",
         "callouts": {
-          "result": "PostgreSQL"
+          "sync": "concurrent syncs"
         },
         "facts": [
           [
-            "Product",
-            "PostgreSQL"
+            "Trigger",
+            "periodic and on change"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "sync"
             ],
-            "label": "work submitted",
+            "label": "start sync",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Periodic or on a state change."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "app",
+              "sync"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "start sync",
+            "kind": "request",
+            "info": "Another trigger, same data."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Represent each waiting transaction as an edge toward the transaction blocking it. If A waits for B and B waits for A, the wait-for graph contains a cycle. A common lock acquisition order avoids this particular cycle, while aborting a victim removes its held locks and breaks the illustrated dependency. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "An occasional 40P01",
+        "subtitle": "Retried, but paging.",
+        "focus": [
+          "sync",
+          "pg"
+        ],
+        "text": "Now and then a sync failed with ERROR: deadlock detected (SQLSTATE 40P01). The customer impact was low, since the sync would be retried before long and all would be well, but the error made pager noise and suggested that something was amiss, so the team looked for a proper solution.",
         "callouts": {
-          "result": "Engine internals"
+          "pg": "deadlock detected"
         },
         "facts": [
           [
-            "Track",
-            "Engine internals"
+            "Impact",
+            "low: retried"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
+            "label": "INSERT ... ON CONFLICT",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "A bulk upsert."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "pg",
+              "sync"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "ERROR 40P01",
+            "kind": "error",
+            "info": "deadlock detected."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A holds the first lock and waits for B, while B holds the second and waits for A. The explicit wait-for graph contains one cycle. A consistent acquisition order or removing one victim breaks that cycle. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Reading the logs",
+        "subtitle": "One line had it all.",
+        "focus": [
+          "pg",
+          "logs"
+        ],
+        "text": "Following their runbook for lock problems, they took the error's timestamp and trace ID and searched the Postgres logs around that time. One log line gave the process ID, 1381687, the query it was running and the full query blocking it. Usually the details are spread over several lines, found by searching for each trace ID and process ID in turn.",
         "callouts": {
-          "result": "Bounded teaching example"
+          "logs": "pid 1381687"
         },
         "facts": [
           [
-            "Scope",
-            "Bounded teaching example"
+            "Searched by",
+            "trace ID and PID"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "pg",
+              "logs"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "deadlock detected",
+            "kind": "internal",
+            "info": "With both queries."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "sync",
+              "traces"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "trace ID",
+            "kind": "internal",
+            "info": "Links the error to the query."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Keep transactions short, acquire related resources in a consistent order and retry an aborted transaction as a whole when appropriate. Use pg_blocking_pids to investigate blockers rather than assuming every timeout is a deadlock. Statement cancellation, lock timeouts and deadlock errors have different meanings and recovery implications. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Two identical queries",
+        "subtitle": "Same code, both sides.",
+        "focus": [
+          "traces"
+        ],
+        "text": "The two competing queries were exactly the same, and their traces showed they came from the same code. Two transactions that take the same locks in the same order should only wait for each other, not deadlock. So the order could not be the same, although the code was.",
         "callouts": {
-          "result": "PostgreSQL"
+          "traces": "same code path"
         },
         "facts": [
           [
-            "Product",
-            "PostgreSQL"
+            "Queries",
+            "identical"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "sync",
+              "traces"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "trace 1",
+            "kind": "internal",
+            "info": "Catalog sync upsert."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "sync",
+              "traces"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "trace 2",
+            "kind": "internal",
+            "info": "The same upsert."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Random order, then sorted",
+        "subtitle": "A Go map was the cause.",
+        "focus": [
+          "sync",
+          "pg"
+        ],
+        "text": "The rows had been placed in a Go map and turned back into a slice, so their order was random every time. Postgres locked the rows of the bulk upsert one by one, in that order, so two upserts of the same rows could cross. The batches were small, so the team sorted the rows before upserting, and the deadlocks stopped.",
         "callouts": {
-          "result": "Engine internals"
+          "pg": "no more deadlocks"
         },
         "facts": [
           [
-            "Track",
-            "Engine internals"
+            "Fix",
+            "sort the rows"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "sync",
+              "pg"
             ],
-            "label": "work submitted",
+            "label": "VALUES sorted",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Every sync locks in one order."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "pg",
+              "sync"
             ],
-            "label": "state returned",
+            "label": "COMMIT ok",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "No cycle can form."
           }
         ]
       }

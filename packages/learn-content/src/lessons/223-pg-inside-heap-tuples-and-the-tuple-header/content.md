@@ -1,32 +1,30 @@
 ## Overview
 
-A heap row version carries metadata that helps PostgreSQL decide which transactions can see it. An UPDATE commonly produces a new version rather than overwriting one universal visible row. The tuple header and line pointer connect physical storage with concurrency rules.
+A PostgreSQL table is a heap of 8 kB pages, and every row version on a page starts with a tuple header. An UPDATE never changes a row in place: it writes a new version and links the old one to it. Whether that new version also needs a new entry in every index depends on two things: did an indexed column change, and is there room on the same page? Here a trips table is loaded into fresh pages, and then one UPDATE statement changes every row of heap page 0 once. You choose the table's fillfactor, which column the UPDATE changes and how many indexes the table has. The 120-byte rows and the index list are this example's.
 
 ## How it works
 
-- **Mechanism:** xmin identifies the inserting transaction; xmax can represent deletion or update state and has additional meanings controlled by flags. A line pointer locates the tuple within its page. Visibility requires transaction status and snapshot membership, so comparing two transaction numbers alone is not the complete PostgreSQL algorithm.
-- **Worked example:** The old tuple was inserted by transaction two and replaced by transaction eight. The new version has xmin eight. A snapshot cutoff of six sees version one; a later snapshot sees version two only when the updater is committed in this simplified visibility example.
-- **Operational decisions:** System columns can illustrate version metadata in a disposable database, but application identity should use declared keys rather than ctid. Updates can move tuples and maintenance can change physical locations. The simulation fixes two versions and one updater to isolate the visibility decision without pretending to model multixacts, wraparound or every header flag.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A snapshot cutoff of six sees version one; a later snapshot sees version two only when the updater is committed in this simplified visibility example. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SELECT ctid, xmin, xmax, id, qty FROM stock ORDER BY id;
-```
+- **Every row version carries a 23 byte header:** a heap tuple starts with t_xmin, t_xmax and t_cid (4 bytes each), t_ctid (6), t_infomask2 and t_infomask (2 each) and t_hoff (1): 23 bytes on most machines. A null bitmap, one bit per column, follows only if the row has a NULL, and the data starts at t_hoff, a multiple of MAXALIGN (8 here), so these rows have a 24-byte header. Each version also needs a 4-byte line pointer, and the page has a 24-byte header of its own. With 96 bytes of data a version takes 120 bytes, and 65 rows fill an 8 kB page.
+- **The old version points to the new one:** an UPDATE writes a complete new version and sets the old version's t_ctid, the (page, line pointer) address of this or a newer version, to point at it. If the update is heap-only, the old version is flagged HEAP_HOT_UPDATED and the new one HEAP_ONLY_TUPLE in t_infomask2. Which of the two a query may see is decided by t_xmin and t_xmax, the subject of the MVCC lesson.
+- **Fillfactor keeps room for updates:** fillfactor is a percentage from 10 to 100, 100 by default. An INSERT puts a row on a page only if 8192 * (100 - fillfactor) / 100 bytes would still be free: 2457 bytes at 70, so page 0 takes 46 rows instead of 65. An UPDATE may use that reserve for a new version on the same page. The price is space: a million trips take 120.2 MB of heap at 100 and 169.8 MB at 70.
+- **A heap only tuple needs no index entry:** an update is heap-only (HOT) when it changes no column used by the table's indexes, compared bit for bit, and the new version fits on the old one's page. Then no index gets an entry: an index scan reaches the old version's line pointer and follows t_ctid along the chain, without reading another page. At fillfactor 70, 19 of page 0's 46 updates are HOT before the page is full.
+- **Changing an indexed column writes every index:** an update that changes an indexed column, or whose new version goes to another page, is not HOT, and the new version gets an entry in every index of the table, even indexes whose columns did not change. Changing driver_id with 12 indexes adds 12 index entries per row, each with its own WAL. Columns in an index expression or a partial index's WHERE clause count as indexed; BRIN indexes summarize pages and do not prevent HOT. pg_stat_user_tables counts n_tup_hot_upd and, since PostgreSQL 16, n_tup_newpage_upd.
+- **Pruning frees space between updates:** once no snapshot can see an old version any more, the next access to a page with less free space than the larger of the fillfactor reserve and a tenth of the page can prune it without VACUUM: the old version's line pointer becomes a redirect to the live version, and versions in between are removed. That makes room for later HOT updates. It cannot remove versions the running statement is still deleting, so the single UPDATE in this model gets no help from it; across many short transactions a modest fillfactor goes further.
 
 ## Try it
 
-1. Press play at the defaults. With Snapshot transaction cutoff = 6, Updater transaction eight committed = On, the Visible version reading is 1.
-2. Take a later snapshot after updater commit. With Snapshot transaction cutoff = 10, Updater transaction eight committed = On, the Visible version reading is 2.
-3. Keep updater eight uncommitted in the later snapshot. With Snapshot transaction cutoff = 10, Updater transaction eight committed = Off, the Visible version reading is 1.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A snapshot cutoff of six sees version one; a later snapshot sees version two only when the updater is committed in this simplified visibility example. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: fillfactor 100, the UPDATE changes status, 3 indexes. Page 0 holds 65 rows with 104 bytes free, so no new version fits. **Index entries added** reads 195, **HOT updates** 0 and **Moved to another page** 65.
+2. Set **fillfactor** to 70. Page 0 now holds 46 rows with 2460 bytes free. **HOT updates** reads 19, **Moved to another page** 27 and **Index entries added** 81.
+3. Set **fillfactor** to 50. Every new version fits on page 0 and none needs an index entry. **HOT updates** reads 32, **Index entries added** 0 and **Table size, 1M trips** 244.1 MB.
+4. Set **Column the UPDATE changes** to driver_id and **Indexes on trips** to 12. Every version still fits, but none is HOT. **Index entries added** reads 384 and **Moved to another page** 0.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 65.6. Database Page Layout](https://www.postgresql.org/docs/17/storage-page-layout.html)
+- [66.6. Database Page Layout (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/storage-page-layout.html): pages usually 8 kB; a 24-byte page header; 4-byte item identifiers; the HeapTupleHeaderData fields, 23 bytes on most machines; the optional null bitmap; t_hoff a multiple of MAXALIGN
+- [66.7. Heap-Only Tuples (HOT) (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/storage-hot.html): the two conditions for HOT, no new index entries, summarizing indexes such as BRIN, removal of old versions during normal operation, and fillfactor making HOT more likely
+- [CREATE TABLE (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/sql-createtable.html): fillfactor between 10 and 100, 100 by default; INSERT packs pages only to that percentage and the rest is reserved for updating rows on the page
+- [ALTER TABLE (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/sql-altertable.html): SET (storage_parameter) does not modify the table contents immediately; a rewrite such as VACUUM FULL or CLUSTER applies it
+- [27.2. The Cumulative Statistics System (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/monitoring-stats.html): n_tup_upd, n_tup_hot_upd and n_tup_newpage_upd in pg_stat_all_tables; idx_scan in pg_stat_all_indexes
+- [F.23. pageinspect (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/pageinspect.html): get_raw_page, page_header, heap_page_items and heap_tuple_infomask_flags
+- [README.HOT, heapam.c, hio.c and htup_details.h (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/access/heap/README.HOT): the HOT chain and its flags, indexed columns including partial-index predicates, bitwise comparison, every index updated otherwise; heap_update's same-page check without the fillfactor reserve; RelationGetBufferForTuple's reserve for inserts; pruning when free space is below the larger of the fillfactor reserve and BLCKSZ/10
+- [Why Uber Engineering Switched from Postgres to MySQL (Uber Engineering blog, 2016, archived copy)](https://web.archive.org/web/20161223144227/https://eng.uber.com/mysql-migration/): Uber's account of write amplification on Postgres 9.2

@@ -1,32 +1,29 @@
 ## Overview
 
-EXPLAIN exposes the plan selected for a query. It helps distinguish a bad cardinality estimate from expensive execution of an otherwise sensible plan. Read the tree, estimates, loops and buffers together instead of treating the word index as a guarantee of speed.
+EXPLAIN shows the plan PostgreSQL chose for a query and what the planner expected each step to cost and return. EXPLAIN (ANALYZE, BUFFERS) runs the query as well and prints, next to every estimate, what really happened: rows, loops, time and the 8 kB blocks it touched. Here a screen lists pending orders with their items. When statistics were last gathered 50 orders were pending; after an outage there are thousands. You choose how many are pending, whether ANALYZE has run since, and enable_nestloop. The tables and the timings are this example's: 1,000,000 orders, 3,000,000 order items, a warm cache and 0.005 ms per block.
 
 ## How it works
 
-- **Mechanism:** Each plan node has estimated work and row counts. EXPLAIN ANALYZE executes the statement and adds observed timing, rows and loop counts. Per-loop averages must be interpreted with loops, while parent times include child work. Cost units are planner estimates and are not milliseconds.
-- **Worked example:** The table has 1000 rows. A sequential scan costs 1000 teaching units; the index path costs three setup units plus four per matching row. The planner chooses using the estimate while the actual-work counter uses the real match count.
-- **Operational decisions:** Start with the first large estimated-versus-actual row mismatch. Then inspect filtering, repeated loops, spill evidence and buffer activity. Run ANALYZE after meaningful data changes and compare representative parameters. EXPLAIN ANALYZE on a write executes that write; use a safe test database or a carefully controlled transaction.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. The planner chooses using the estimate while the actual-work counter uses the real match count. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE customer_id = 42;
-```
+- **Estimates come before the run:** every plan line shows `cost=start..total`, `rows` and `width`, all estimates. Costs are in arbitrary units (by default seq_page_cost 1.0, cpu_tuple_cost 0.01, cpu_operator_cost 0.0025), not milliseconds, and a node's cost includes its children. ANALYZE adds `actual time` in milliseconds, `rows` and `loops`. The first thing to look for is the lowest node whose estimated rows and actual rows are far apart. Since PostgreSQL 18 actual rows print with two decimals, as in `rows=3.00`.
+- **Loops multiply the per-loop numbers:** a nested loop runs its inner side once per outer row. For such a node `loops` counts the executions, and `actual time` and `rows` are averages per execution, so multiply by `loops` to get totals. Buffers are different: they are already totals. Here the Index Scan on order_items shows `rows=3.00 loops=50000` and `time=0.020`: 150,000 rows and 1,000 ms.
+- **A wrong estimate picks the wrong join:** the planner costs a nested loop as the outer scan plus one inner probe per estimated outer row. In this simplified cost model that is 24,500 + 8 per row, against 92,000 for a hash join that reads order_items once, so the nested loop wins below 8,437 estimated rows. With the estimate stuck at 50 it is chosen for 50,000 pending orders, and the inner scan runs 50,000 times instead of 50.
+- **Buffers count every block touched:** `Buffers: shared hit=` counts blocks found in shared buffers, `read=` blocks fetched from the operating system or disk. The counts are not distinct (a block touched twice counts twice) and include the node's children. Each probe here touches 4 blocks, so 50,000 loops add 200,000. Since PostgreSQL 18, ANALYZE includes BUFFERS by default. Timing changes with the cache; the number of buffers does not, which is why GitLab's reviewers compare buffers.
+- **Fix the estimate not the plan:** autovacuum analyzes a table after 50 + 10% of its rows have changed, 100,050 for orders, so a backlog of 50,000 leaves the old estimate in place. `ANALYZE orders` gives the planner 50,000 and it picks the hash join itself. `SET enable_nestloop = off` also produces the hash join, but only discourages nested loops, leaves the estimate wrong and applies to every query in the session.
+- **EXPLAIN ANALYZE really runs the query:** ANALYZE executes the statement, so an UPDATE or DELETE really changes data: wrap it in BEGIN and ROLLBACK. The measured time adds timing overhead and leaves out sending rows to the client. Results on a small table do not carry over to a large one, which is why the plan should come from data shaped like production.
 
 ## Try it
 
-1. Press play at the defaults. With Actual matches = 5%, Estimated matches = 5%, An index is available = On, the Actual work units reading is 203.
-2. Match half the rows while estimating one percent. With Actual matches = 50%, Estimated matches = 1%, An index is available = On, the Actual work units reading is 2003.
-3. Refresh the estimate to fifty percent. With Actual matches = 50%, Estimated matches = 50%, An index is available = On, the Actual work units reading is 1000.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. The planner chooses using the estimate while the actual-work counter uses the real match count. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: 50 pending orders, statistics from the last ANALYZE and enable_nestloop on. **Shared hit buffers** reads 12200, **Inner loops** 50 and **Execution Time** 61 ms.
+2. Set **Pending orders** to 50000. **Rows estimated** still reads 50, but **Inner loops** reads 50000, **Shared hit buffers** 212000 (1656 MB) and **Execution Time** 1060 ms.
+3. Switch **enable_nestloop** off. **Join chosen** reads Hash Join, **Inner loops** 1, **Shared hit buffers** 42000 and **Execution Time** 210 ms, while **Rows estimated** is still 50.
+4. Switch enable_nestloop back on and **Run ANALYZE on orders**. **Rows estimated** reads 50000 and the planner picks Hash Join by cost: **Execution Time** 210 ms.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 14.1. Using EXPLAIN](https://www.postgresql.org/docs/17/using-explain.html)
+- [14.1. Using EXPLAIN (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/using-explain.html): cost in arbitrary units and including child nodes; rows emitted, not scanned; actual time in milliseconds; loops with per-execution averages to be multiplied by loops; BUFFERS counts non-distinct blocks of a node and its children, implied by ANALYZE; side effects and BEGIN/ROLLBACK; caveats on timing overhead and small tables
+- [EXPLAIN (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/sql-explain.html): what a buffer hit, read, dirtied and written mean; buffers included by default with ANALYZE; the ANALYZE option executes the statement
+- [19.7. Query Planning (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-query.html): enable_nestloop only discourages nested loops; seq_page_cost 1.0, random_page_cost 4.0, cpu_tuple_cost 0.01, cpu_operator_cost 0.0025
+- [24.1. Routine Vacuuming (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/routine-vacuuming.html) and [19.10. Vacuuming](https://www.postgresql.org/docs/19/runtime-config-vacuum.html): analyze threshold = autovacuum_analyze_threshold (50) + autovacuum_analyze_scale_factor (0.1) x number of tuples
+- [E.7. Release 18 (PostgreSQL docs)](https://www.postgresql.org/docs/18/release-18.html): BUFFERS included in EXPLAIN ANALYZE, fractional row counts, Index Searches and disabled nodes shown
+- [explain.c, costsize.c and pathnode.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/commands/explain.c): rows = ntuples / nloops printed as rows=%.2f loops=%.0f; initial_cost_nestloop adds one inner rescan per estimated outer row; compare_path_costs prefers fewer disabled nodes
+- [Understanding EXPLAIN plans (GitLab Docs)](https://docs.gitlab.com/development/database/understanding_explain_plans/) and [Database Review Guidelines (GitLab Docs)](https://docs.gitlab.com/development/database_review/): which statistics are per-loop and which are totals, 8 KB buffers, the 512 MB flag, and plans from Database Lab

@@ -1,32 +1,28 @@
 ## Overview
 
-pg_stat_statements groups query activity so repeated work becomes visible. A query that looks fast in isolation can consume most database time when it runs thousands of times. The lesson compares total cost with cost per call.
+pg_stat_statements keeps one row of counters for every distinct statement a PostgreSQL server runs. Here a shop's database has it loaded, and an engineer reads its view an hour after calling `pg_stat_statements_reset()`. The web app shows 20,000 order pages an hour and fetches each order's items with a query of its own, checkouts call the PL/pgSQL function `apply_discounts`, and a report job runs a slow monthly query. You choose the column the engineer ranks by, how many item queries one page makes, and `pg_stat_statements.track`. The statement counts and times are this example's, and every call takes exactly its statement's mean time.
 
 ## How it works
 
-- **Mechanism:** Calls, total_exec_time, mean_exec_time, rows and buffer counters describe different aspects of a normalized statement. The highest mean time and highest total time need not identify the same query. The extension must be loaded and created, and its counters describe activity since their reset rather than an arbitrary dashboard window.
-- **Worked example:** The short query takes one millisecond, the rare slow query runs ten times at 100 milliseconds, and a third query runs 100 times at 25 milliseconds. Ranking by total versus mean time identifies different optimization candidates.
-- **Operational decisions:** Rank by total time to find large aggregate opportunities, then investigate execution plans and the application call pattern. Keep a reset timestamp and comparable windows. Parameter normalization and query identifiers affect grouping; avoid exposing sensitive query text indiscriminately. Slow calls can also be waiting for locks rather than spending all their time computing.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Ranking by total versus mean time identifies different optimization candidates. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SELECT queryid, calls, total_exec_time, mean_exec_time FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
-```
+- **Constants become parameters:** the module groups statements by a queryid hashed from the parsed query, so `WHERE order_id = 41` and `WHERE order_id = 42` share one row, shown as `WHERE order_id = $1`. The 25 item lookups of every page all add to that row: 500,000 calls an hour. Since PostgreSQL 18 a list of constants is squashed too, so `IN (1, 2, 3)` and `IN (1, 2, 3, 4)` share the row `IN ($1 /*, ... */)`. The view keeps one row per database, user, queryid and top-level flag.
+- **Total time finds the biggest load:** `total_exec_time` is the time of every call added up, in milliseconds. At 0.35 ms the item lookup never looks slow, but 500,000 calls make 175 s of the hour's 340 s, 51.5%, so it tops the list. Loading a page's items with one query instead of 25 saves more server time than any other fix here.
+- **Mean time finds the slowest call:** ordered by `mean_exec_time`, the monthly report leads at 4000 ms a call. It runs 12 times an hour, though: 48 s, 14.1% of the total. Whoever waits for the report feels it; the server mostly does not. The mean hides the call count, and `max_exec_time` and `stddev_exec_time` show whether some calls are far slower than the mean.
+- **Calls finds the chattiest statement:** ordered by `calls`, the products lookup leads with 1,200,000 calls in 24 s, 7.1% of the time. A high count with a tiny mean costs the database little; it is still worth asking whether the application calls it in a loop or could cache the answer.
+- **Nested statements need track all:** `pg_stat_statements.track` is `top` by default and counts only statements a client sent, so `SELECT apply_discounts($1)` is one row of 93 s and what is slow inside it stays hidden. With `all`, the statements the function runs get rows of their own with `toplevel` false, and its UPDATE of cart_items shows 84 s of the 93. The function's row still includes that time, so the column's sum counts it twice: 259 s against the 172 s really spent. Only superusers can change `track`.
+- **Counters run since the last reset:** every counter grows from the last `pg_stat_statements_reset()`, whose time `pg_stat_statements_info.stats_reset` records, and by default it survives a clean restart, because `pg_stat_statements.save` is on. To see whether a fix worked, reset, wait a comparable period and read again; `pg_stat_statements_reset(0, 0, queryid)` clears a single statement.
 
 ## Try it
 
-1. Press play at the defaults. With Calls of the short query = 10000, Rank by total execution time = On, the Top query total ms reading is 10000.
-2. Reduce the short query to one hundred calls. With Calls of the short query = 100, Rank by total execution time = On, the Top query total ms reading is 2500.
-3. Rank by mean time instead. With Calls of the short query = 10000, Rank by total execution time = Off, the Top query total ms reading is 1000.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Ranking by total versus mean time identifies different optimization candidates. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: ranked by total_exec_time, 25 item queries per page, track = top. **Top statement** reads order_items lookup, **Top statement share** 51.5% and **Top statement total** 175 s.
+2. Set **Rank by** to mean_exec_time. The rarely run report rises to the top. **Top statement** reads monthly sales report, **Top statement mean** 4000 ms and **Top statement share** 14.1%.
+3. Set **Rank by** to total_exec_time and **Item queries per page view** to 1. The N+1 lookup is fixed and the function leads. **Top statement** reads apply_discounts(), **Top statement share** 54.1% and **Time executing / hour** 172 s.
+4. Set **pg_stat_statements.track** to all. The statements inside the function appear. **Rows in the view** reads 6, **Slowest nested statement** UPDATE cart_items, 84 s and **Top statement share** 35.9%.
 
 ## Sources
 
-- [PostgreSQL 17 docs: F.30. pg_stat_statements — track statistics of SQL planning and execution](https://www.postgresql.org/docs/17/pgstatstatements.html)
+- [F.32. pg_stat_statements (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/pgstatstatements.html): loaded through shared_preload_libraries, with a restart; one row per database ID, user ID, query ID and top-level flag; constants replaced by $1, $2; lists of constants squashed to IN ($1 /*, ... */); calls, total_exec_time, mean_exec_time, max_exec_time, stddev_exec_time in milliseconds; track top (default), all or none, superusers only; save on by default; pg_stat_statements_reset(userid, dbid, queryid, minmax_only) and stats_reset; pg_read_all_stats to see other users' query text
+- [E.7. Release 18 (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/release-18.html): query id computation of constant lists considers only the first and last constants; SET values are parameterized
+- [19.9. Run-time Statistics (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/runtime-config-statistics.html): compute_query_id defaults to auto, which lets pg_stat_statements turn query identifiers on; track_io_timing is off by default
+- [pg_stat_statements.c (PostgreSQL REL_18_STABLE)](https://github.com/postgres/postgres/blob/REL_18_STABLE/contrib/pg_stat_statements/pg_stat_statements.c): pgss_enabled(level) counts only nesting level 0 under track = top; the executor hooks raise nesting_level around ExecutorRun; the entry key holds userid, dbid, queryid and toplevel = (nesting_level == 0); each execution adds 1 to calls and its time to total_time
+- [Expensive Queries (Heroku Dev Center)](https://devcenter.heroku.com/articles/expensive-queries): the Diagnose tab's categories such as most time consuming and most frequently invoked, up to the last seven days; slow query logs with parameter values; pg:outliers; resetting statistics
+- [pg:outliers (Heroku CLI source)](https://github.com/heroku/cli/blob/main/src/commands/pg/outliers.ts): orders pg_stat_statements by total_exec_time, shows each row's share of the total as prop_exec_time, the current user's rows only, 10 by default, --reset calls pg_stat_statements_reset()

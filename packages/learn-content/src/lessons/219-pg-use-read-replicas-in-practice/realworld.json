@@ -1,420 +1,350 @@
 {
   "parts": [
-    "client"
+    "server1",
+    "cache",
+    "db",
+    "replicas"
   ],
-  "where": "This mechanism sits between incoming work and its execution, shaping how parts communicate, share state and complete requests.",
-  "company": "PostgreSQL",
-  "system": "Read replicas in practice",
-  "headline": "Read replicas in practice: a documented mechanism illustrated with a small workload.",
-  "story": "This lesson uses PostgreSQL documentation or the linked infrastructure reference to explain read replicas in practice. Asynchronous replay allows the primary to acknowledge a commit before a standby applies it. Its diagram and numbers are teaching examples, rather than production observations.",
+  "where": "GitLab's Rails and Sidekiq processes: an in-process load balancer sends writes to the PostgreSQL primary and reads to replicas, tracking LSNs in Redis.",
+  "company": "GitLab",
+  "system": "GitLab's database load balancing",
+  "headline": "GitLab sends reads to PostgreSQL replicas and keeps a user on the primary after a write until a replica has replayed that write's LSN.",
+  "story": "GitLab's Rails code routes every write, locking read and transaction to the primary and other reads to replicas. After a write it records the primary's LSN in Redis for that user and reads from the primary until a replica's pg_last_wal_replay_lsn() reaches it, or 30 s pass. Sidekiq jobs carry the LSN in their payload. Replicas too far behind are skipped, and a read cancelled by a query conflict is retried on other hosts.",
   "facts": [
     [
-      "Product",
-      "PostgreSQL"
+      "Primary sticking",
+      "up to 30 s"
     ],
     [
-      "Track",
-      "Practical use"
+      "max_replication_lag_time",
+      "60 s"
     ],
     [
-      "Scope",
-      "Bounded teaching example"
+      "max_replication_difference",
+      "8 MB"
+    ],
+    [
+      "replica_check_interval",
+      "60 s"
     ]
   ],
-  "takeaway": "Use the documented mechanism to explain the result, and measure your own workload before extrapolating the model.",
+  "takeaway": "Route reads by freshness, not by habit: remember the write's LSN, read from the primary until a replica has it, skip lagging replicas and retry reads that hit recovery conflicts.",
   "sources": [
     {
-      "label": "PostgreSQL 17 docs: 26.2. Log-Shipping Standby Servers",
-      "url": "https://www.postgresql.org/docs/17/warm-standby.html"
+      "label": "GitLab Docs: Database load balancing",
+      "url": "https://docs.gitlab.com/administration/postgresql/database_load_balancing/"
+    },
+    {
+      "label": "GitLab Docs: Database load balancing (developer guide)",
+      "url": "https://docs.gitlab.com/development/database/load_balancing/"
+    },
+    {
+      "label": "PostgreSQL 19 docs: 26.4. Hot Standby",
+      "url": "https://www.postgresql.org/docs/19/hot-standby.html"
+    },
+    {
+      "label": "PostgreSQL 19 docs: 26.2.9. Read-Your-Writes Consistency",
+      "url": "https://www.postgresql.org/docs/19/warm-standby.html#WARM-STANDBY-READ-YOUR-WRITES"
     }
   ],
   "asOf": "2026",
   "scene": {
     "nodes": [
       {
-        "id": "client",
-        "type": "client",
-        "pos": [
-          -9,
-          0,
-          0
-        ],
-        "label": "READ REQUEST",
-        "info": "Client: A read replica can absorb eligible reads while the primary handles writes. Its useful consistency is determined by how much committed history it has applied, not just whether the connection succeeds. Route reads according to the freshness the feature requires.",
-        "failable": false
-      },
-      {
-        "id": "control",
+        "id": "rails",
         "type": "service",
         "pos": [
           -5,
           0,
-          0
+          4
         ],
-        "label": "READ ROUTER",
-        "info": "Operation: Asynchronous replay allows the primary to acknowledge a commit before a standby applies it. A user reading the standby immediately afterward may miss their own write. A primary read, session routing policy or waiting for a known replay position can address a specific freshness requirement, each with different costs.",
-        "failable": false
+        "label": "RAILS + SIDEKIQ",
+        "info": "GitLab's web and background processes. Each has the load balancer built in: ConnectionProxy picks the primary or a replica for every query."
       },
       {
-        "id": "a",
-        "type": "worker",
+        "id": "redis",
+        "type": "cache",
         "pos": [
-          0,
+          -6,
           0,
           -4
         ],
+        "label": "REDIS",
+        "info": "Holds the sticking state: for each user (or other id) the primary's LSN after their last write, compared with atomic Lua scripts."
+      },
+      {
+        "id": "primary",
+        "type": "database",
+        "tech": "postgresql",
+        "pos": [
+          0,
+          0,
+          -1
+        ],
         "label": "PRIMARY",
-        "info": "Input state: The primary has twelve committed records and the replica has replayed four. A read from that replica sees only its applied prefix. Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement.",
-        "failable": false
+        "info": "Takes every write, every SELECT ... FOR UPDATE and, by default, every transaction. Reads fall back here when no replica is usable."
       },
       {
-        "id": "b",
-        "type": "worker",
+        "id": "replicas",
+        "type": "database",
+        "tech": "postgresql",
         "pos": [
+          5,
           0,
-          0,
-          0
+          2
         ],
-        "label": "WAL STREAM",
-        "info": "Decision: Classify reads before sending them to replicas: historical reports differ from account confirmations. Monitor replay positions and recovery conflicts, and define behavior when lag exceeds the acceptable bound. A replica is not an independent backup against every logical deletion, because it normally replays that deletion too.",
-        "failable": false
+        "label": "REPLICAS",
+        "info": "Streaming replicas that serve reads. Three is a common starting point in GitLab's docs. A replica that lags too far is skipped until it catches up."
       },
       {
-        "id": "c",
-        "type": "worker",
-        "pos": [
-          0,
-          0,
-          4
-        ],
-        "label": "STANDBY",
-        "info": "Applied state: The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.",
-        "failable": false
-      },
-      {
-        "id": "result",
+        "id": "dns",
         "type": "service",
         "pos": [
           6,
           0,
-          0
+          -4
         ],
-        "label": "VISIBLE PREFIX",
-        "info": "Result: The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.",
-        "failable": false
+        "label": "CONSUL DNS",
+        "info": "Optional service discovery: the record postgresql-ha.service.consul lists the replicas, checked every 60 s by default."
       }
     ],
     "edges": [
       [
-        "client",
-        "control"
+        "rails",
+        "primary"
       ],
       [
-        "control",
-        "a"
+        "rails",
+        "replicas"
       ],
       [
-        "control",
-        "b"
+        "rails",
+        "redis"
       ],
       [
-        "control",
-        "c"
+        "primary",
+        "replicas"
       ],
       [
-        "a",
-        "result"
-      ],
-      [
-        "b",
-        "result"
-      ],
-      [
-        "c",
-        "result"
+        "rails",
+        "dns"
       ]
-    ],
-    "sim": {
-      "kind": "pg-use-read-replicas-in-practice",
-      "controls": [
-        {
-          "type": "slider",
-          "key": "applied",
-          "label": "Replica applied through record",
-          "min": 0,
-          "max": 12,
-          "step": 1,
-          "default": 4,
-          "unit": "",
-          "target": [
-            "control"
-          ]
-        },
-        {
-          "type": "toggle",
-          "key": "replica",
-          "label": "Read from the replica",
-          "default": true,
-          "target": [
-            "control"
-          ]
-        }
-      ],
-      "legend": [
-        {
-          "color": "#ffc53d",
-          "label": "Work or request"
-        },
-        {
-          "color": "#34d399",
-          "label": "Successful result"
-        },
-        {
-          "color": "#60a5fa",
-          "label": "Peer update"
-        }
-      ]
-    }
+    ]
   },
   "walk": {
     "id": "real",
-    "title": "The mechanism in a real system",
-    "summary": "Read replicas in practice: a simplified view of the mechanism described in the primary reference.",
-    "level": "beginner",
+    "title": "GitLab's database load balancing",
+    "summary": "How GitLab routes queries between its PostgreSQL primary and replicas without serving users their own stale writes.",
+    "level": "associate",
     "kind": "normal",
     "overview": {
-      "text": "PostgreSQL: Read replicas in practice. A read replica can absorb eligible reads while the primary handles writes. Its useful consistency is determined by how much committed history it has applied, not just whether the connection succeeds. Route reads according to the freshness the feature requires.",
+      "text": "GitLab documents the load balancer inside its Rails and Sidekiq processes: how it decides between primary and replicas, how it sticks a user to the primary after a write using LSNs, how it skips lagging replicas and what it does with query conflicts.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "Writes",
+          "always the primary"
         ],
         [
-          "Metric",
-          "Visible committed records"
+          "Sticking",
+          "by LSN, up to 30 s"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Lag limit",
+          "60 s or 8 MB"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A read replica can absorb eligible reads while the primary handles writes. Its useful consistency is determined by how much committed history it has applied, not just whether the connection succeeds. Route reads according to the freshness the feature requires. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
+        "title": "Each query gets a host",
+        "subtitle": "Writes to the primary.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "rails",
+          "redis",
+          "primary",
+          "replicas",
+          "dns"
         ],
+        "text": "For every query, ConnectionProxy asks in order: is it a write, is the session already stuck to the primary, is it a locking read such as SELECT ... FOR UPDATE, is a use_primary block active? Any yes goes to the primary; anything else to a replica. Transactions go to the primary by default.",
         "callouts": {
-          "result": "PostgreSQL"
+          "rails": "ConnectionProxy"
         },
         "facts": [
           [
-            "Product",
-            "PostgreSQL"
+            "Default for reads",
+            "a replica"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "rails",
+              "primary"
             ],
-            "label": "work submitted",
+            "label": "INSERT, UPDATE, DELETE",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Always the primary."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "rails",
+              "replicas"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "SELECT",
+            "kind": "request",
+            "info": "A replica if nothing forbids it."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Asynchronous replay allows the primary to acknowledge a commit before a standby applies it. A user reading the standby immediately afterward may miss their own write. A primary read, session routing policy or waiting for a known replay position can address a specific freshness requirement, each with different costs. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "A write sticks the user",
+        "subtitle": "The LSN goes to Redis.",
+        "focus": [
+          "rails",
+          "redis"
+        ],
+        "text": "After a write, GitLab records the primary's current LSN in Redis under the user's id. Until a replica's pg_last_wal_replay_lsn() reaches that LSN, that user's reads go to the primary. It unsticks as soon as a replica has caught up, or after 30 s whatever the replication state.",
         "callouts": {
-          "result": "Practical use"
+          "redis": "user id: write LSN"
         },
         "facts": [
           [
-            "Track",
-            "Practical use"
+            "Stick ends",
+            "replica LSN or 30 s"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "rails",
+              "redis"
             ],
-            "label": "work submitted",
+            "label": "stick: write LSN",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Keyed by namespace and id."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "rails",
+              "primary"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "SELECT, stuck",
+            "kind": "request",
+            "info": "Until a replica has the LSN."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The primary has twelve committed records and the replica has replayed four. A read from that replica sees only its applied prefix. Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Jobs carry the LSN",
+        "subtitle": "Sidekiq waits briefly.",
+        "focus": [
+          "rails",
+          "replicas"
+        ],
+        "text": "When a Sidekiq job is enqueued, the current LSN goes into its payload. Before the job runs, GitLab checks whether a replica has reached it: up to 5 attempts over 0.5 s for high-urgency workers, 3 over 1.5 s for others. If none has, the job reads from the primary.",
         "callouts": {
-          "result": "Bounded teaching example"
+          "rails": "LSN in job payload"
         },
         "facts": [
           [
-            "Scope",
-            "Bounded teaching example"
+            "Regular workers",
+            "3 tries over 1.5 s"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "rails",
+              "replicas"
             ],
-            "label": "work submitted",
+            "label": "replay LSN reached?",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Before the job reads."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "rails",
+              "primary"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "SELECT, fallback",
+            "kind": "request",
+            "info": "No replica caught up in time."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Classify reads before sending them to replicas: historical reports differ from account confirmations. Monitor replay positions and recovery conflicts, and define behavior when lag exceeds the acceptable bound. A replica is not an independent backup against every logical deletion, because it normally replays that deletion too. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Lagging replicas are skipped",
+        "subtitle": "60 s or 8 MB.",
+        "focus": [
+          "replicas",
+          "dns"
+        ],
+        "text": "Every 60 to 120 s, randomized per process, the balancer compares each replica's pg_last_wal_replay_lsn() with the primary. A replica more than max_replication_lag_time (60 s) behind is skipped; when time cannot be judged, for example with no recent writes, it uses the byte difference against max_replication_difference (8 MB).",
         "callouts": {
-          "result": "PostgreSQL"
+          "replicas": "lag check"
         },
         "facts": [
           [
-            "Product",
-            "PostgreSQL"
+            "replica_check_interval",
+            "60 s"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "rails",
+              "replicas"
             ],
-            "label": "work submitted",
+            "label": "pg_last_wal_replay_lsn()",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Behind by more than 60 s?"
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "rails",
+              "dns"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "postgresql-ha.service.consul",
+            "kind": "request",
+            "info": "Current list of replicas."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Conflicts are retried",
+        "subtitle": "Then the primary.",
+        "focus": [
+          "rails",
+          "replicas"
+        ],
+        "text": "A read on a replica can fail with a query conflict, the serialization failure PostgreSQL raises when replay cancels a query. GitLab retries it across the replicas up to host_list.length * 3 times before reading from the primary, and logs it in database_load_balancing.log. If every replica is offline, reads also fall back to the primary.",
         "callouts": {
-          "result": "Practical use"
+          "replicas": "SQLSTATE 40001"
         },
         "facts": [
           [
-            "Track",
-            "Practical use"
+            "Retries",
+            "hosts × 3"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "replicas",
+              "rails"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "conflict with recovery",
+            "kind": "error",
+            "info": "Query cancelled by replay."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "rails",
+              "primary"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "SELECT, retried",
+            "kind": "request",
+            "info": "After the replica retries."
           }
         ]
       }

@@ -1,75 +1,143 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: a 1000 GB table, a 2 ms cost delay, PostgreSQL 19."
     ],
     "watch": [
-      "Reclaimed versions"
+      "Freeze vacuum time",
+      "Peak XID age",
+      "Writes refused"
     ],
     "see": [
-      "With Oldest snapshot retention boundary = 6, Committed dead-version records = 12, Run vacuum cleanup = On, the Reclaimed versions reading is 5."
+      "**Freeze vacuum time** reads 9.4 h, **Peak XID age** 370 million and **Writes refused** 0 h."
     ],
-    "why": "A dead version is not immediately reclaimable merely because its deleting transaction committed. Old snapshots and replication-related retention can keep it needed. The example uses a conservative oldest-snapshot boundary and reclaims only committed deletion identifiers strictly older than that boundary.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "Each page costs 22 (a disk read, 2, plus dirtying it, 20), so the worker sleeps 2 ms after every 9 pages: about 3860 pages, 30 MB, a second. 131 million pages take 9.4 h, during which 170 million more XIDs are used: age 370 million, far from any limit.",
+    "then": "Make the worker sleep ten times longer.",
+    "wait": 10,
+    "idea": "The cost delay throttles vacuum",
     "expect": [
       {
-        "stat": "Reclaimed versions",
+        "stat": "Freeze vacuum time",
         "goes": "above",
-        "value": 4.98
+        "value": 8.9
       },
       {
-        "stat": "Reclaimed versions",
+        "stat": "Freeze vacuum time",
         "goes": "below",
-        "value": 5.02
+        "value": 9.9
+      },
+      {
+        "stat": "Writes refused",
+        "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Release old snapshots up to boundary fourteen."
+      "Set **Autovacuum cost delay** to 20 ms."
     ],
     "watch": [
-      "Reclaimed versions"
+      "Failsafe",
+      "Freeze vacuum time",
+      "Peak XID age"
     ],
     "see": [
-      "With Oldest snapshot retention boundary = 14, Committed dead-version records = 12, Run vacuum cleanup = On, the Reclaimed versions reading is 12."
+      "The vacuum crawls until age 1.6 billion, then the failsafe switches the delay off. **Failsafe** reads on at 1603 million, **Freeze vacuum time** 78 h and **Peak XID age** 1604 million."
     ],
-    "why": "At the baseline, twelve dead versions have committed deletion identifiers one through twelve. This conservative example reclaims identifiers strictly below the oldest snapshot boundary. Boundary six permits five removals, while boundary fourteen permits all twelve.",
-    "then": "Compare this run with the third setup. Track Reclaimed versions as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "At 20 ms the worker manages 447 pages, 3.5 MB, a second. After 77.8 h the table's age passes vacuum_failsafe_age; at the next 4 GB check VACUUM stops sleeping and the last 5.8 million pages go at disk speed in 4 minutes.",
+    "then": "Try the same on a server without a failsafe.",
+    "wait": 10,
+    "idea": "The failsafe drops the brakes",
     "expect": [
       {
-        "stat": "Reclaimed versions",
+        "stat": "Peak XID age",
         "goes": "above",
-        "value": 11.98
+        "value": 1603.5
       },
       {
-        "stat": "Reclaimed versions",
+        "stat": "Peak XID age",
         "goes": "below",
-        "value": 12.02
+        "value": 1604.5
+      },
+      {
+        "stat": "Freeze vacuum time",
+        "goes": "above",
+        "value": 77.5
+      },
+      {
+        "stat": "Freeze vacuum time",
+        "goes": "below",
+        "value": 78.5
       }
     ]
   },
   {
     "do": [
-      "Leave cleanup disabled."
+      "Set **Server version** to PostgreSQL 13."
     ],
     "watch": [
-      "Reclaimed versions"
+      "Writes refused",
+      "Peak XID age",
+      "Cost per page"
     ],
     "see": [
-      "With Oldest snapshot retention boundary = 14, Committed dead-version records = 12, Run vacuum cleanup = Off, the Reclaimed versions reading is 0."
+      "There is no failsafe and a page read costs 10, not 2. **Writes refused** reads 2.5 h and **Peak XID age** 2146 million."
     ],
-    "why": "Inspect dead tuple estimates, autovacuum progress, long-running transactions and retention sources before increasing maintenance frequency. Ordinary VACUUM usually makes space reusable within the relation rather than returning the whole file to the operating system. VACUUM FULL rewrites the table and has a different locking and space profile.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "Each page now costs 30, so the vacuum runs at 329 pages a second and needs 110.6 h. After 108.1 h the age reaches one million short of wraparound and PostgreSQL 13 refuses new XIDs; the vacuum keeps running and writes come back only when it ends.",
+    "then": "Take the sleeps away altogether.",
+    "wait": 10,
+    "idea": "Near wraparound writes stop",
     "expect": [
       {
-        "stat": "Reclaimed versions",
+        "stat": "Writes refused",
+        "goes": "above",
+        "value": 2.0
+      },
+      {
+        "stat": "Writes refused",
+        "goes": "below",
+        "value": 3.0
+      },
+      {
+        "stat": "Peak XID age",
+        "goes": "above",
+        "value": 2145.5
+      },
+      {
+        "stat": "Peak XID age",
+        "goes": "below",
+        "value": 2146.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Autovacuum cost delay** to 0 ms, still on PostgreSQL 13."
+    ],
+    "watch": [
+      "Freeze vacuum time",
+      "Writes refused"
+    ],
+    "see": [
+      "With no sleeps the vacuum runs at disk speed. **Freeze vacuum time** reads 1.4 h and **Writes refused** 0 h."
+    ],
+    "why": "A delay of 0 turns cost-based throttling off, so only the disk limits the vacuum: 25600 pages, 200 MB, a second. The price is that the vacuum now competes with the application for all of that I/O for 1.4 h.",
+    "then": "Look at the failsafe and the stop limit in the source.",
+    "wait": 10,
+    "idea": "Age 200 million forces a vacuum",
+    "expect": [
+      {
+        "stat": "Freeze vacuum time",
+        "goes": "above",
+        "value": 0.8999999999999999
+      },
+      {
+        "stat": "Freeze vacuum time",
+        "goes": "below",
+        "value": 1.9
+      },
+      {
+        "stat": "Writes refused",
         "goes": "zero"
       }
     ]

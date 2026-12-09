@@ -1,341 +1,616 @@
 [
   {
-    "kind": "sequence",
-    "title": "Read replicas in practice",
+    "kind": "timeline",
+    "idea": "overview",
+    "title": "One report, one cleanup record",
     "setup": {
-      "actors": [
+      "lanes": [
         {
-          "id": "s0",
-          "label": "Writer"
+          "id": "rep",
+          "label": "Report"
         },
         {
-          "id": "s1",
-          "label": "Primary WAL"
+          "id": "rpl",
+          "label": "Replay"
         },
         {
-          "id": "s2",
-          "label": "Replica"
-        },
-        {
-          "id": "s3",
-          "label": "Read result"
+          "id": "app",
+          "label": "Own reads"
         }
-      ]
+      ],
+      "from": 0,
+      "to": 60,
+      "unit": "s"
     },
     "steps": [
       {
-        "say": "A read replica can absorb eligible reads while the primary handles writes."
-      },
-      {
-        "say": "Writer → Primary WAL. Acknowledge commit.",
-        "msgs": [
+        "say": "At t = 0 the report starts one long SELECT on the replica. Replay runs 0.2 s behind the primary, so every user's read is fresh.",
+        "events": [
           {
-            "from": "s0",
-            "to": "s1",
-            "label": "Acknowledge commit",
-            "tone": "now"
-          }
-        ]
-      },
-      {
-        "say": "Primary WAL → Replica. Send and replay WAL.",
-        "msgs": [
+            "lane": "rep",
+            "at": 0,
+            "to": 50,
+            "label": "SELECT runs",
+            "tone": "work"
+          },
           {
-            "from": "s1",
-            "to": "s2",
-            "label": "Send and replay WAL",
-            "tone": "now"
-          }
-        ]
-      },
-      {
-        "say": "Replica → Read result. Read applied version.",
-        "msgs": [
-          {
-            "from": "s2",
-            "to": "s3",
-            "label": "Read applied version",
+            "lane": "rpl",
+            "at": 0,
+            "to": 20,
+            "label": "replaying",
             "tone": "ok"
           }
-        ]
+        ],
+        "now": 10
+      },
+      {
+        "say": "At 20 s a cleanup record arrives for rows the report can still see. The standby must apply it, so replay stops and waits.",
+        "events": [
+          {
+            "lane": "rpl",
+            "at": 20,
+            "to": 50,
+            "label": "waiting",
+            "tone": "bad"
+          }
+        ],
+        "now": 20
+      },
+      {
+        "say": "Saves keep committing on the primary, but the replica does not show them. From 21 s, users reading their own save get the old row.",
+        "events": [
+          {
+            "lane": "app",
+            "at": 21,
+            "to": 50,
+            "label": "stale reads",
+            "tone": "bad"
+          }
+        ],
+        "now": 35
+      },
+      {
+        "say": "At 50 s, 30 s after the record arrived, the report is cancelled. Replay resumes and catches up; 1450 reads were stale.",
+        "events": [
+          {
+            "lane": "rep",
+            "at": 50,
+            "label": "cancelled",
+            "tone": "bad"
+          },
+          {
+            "lane": "rpl",
+            "at": 50,
+            "to": 60,
+            "label": "replaying",
+            "tone": "ok"
+          }
+        ],
+        "now": 50
       }
-    ],
-    "idea": "overview"
+    ]
   },
   {
     "kind": "sequence",
-    "title": "Mechanism",
+    "idea": "a-standby-shows-a-committed-prefix",
+    "title": "Committed on the primary, not yet here",
     "setup": {
       "actors": [
         {
-          "id": "s0",
-          "label": "Writer"
+          "id": "a",
+          "label": "Web app"
         },
         {
-          "id": "s1",
-          "label": "Primary WAL"
+          "id": "p",
+          "label": "Primary"
         },
         {
-          "id": "s2",
+          "id": "r",
           "label": "Replica"
-        },
-        {
-          "id": "s3",
-          "label": "Read result"
         }
       ]
     },
     "steps": [
       {
-        "say": "Asynchronous replay allows the primary to acknowledge a commit before a standby applies it."
-      },
-      {
-        "say": "A user reading the standby immediately afterward may miss their own write.",
+        "say": "The user saves. The primary flushes the commit to its WAL and answers: replication is asynchronous, so it does not wait for the replica.",
         "msgs": [
           {
-            "from": "s0",
-            "to": "s1",
-            "label": "Acknowledge commit",
-            "tone": "now"
-          }
-        ]
-      },
-      {
-        "say": "A primary read, session routing policy or waiting for a known replay position can address a specific freshness requirement, each with different costs.",
-        "msgs": [
+            "from": "a",
+            "to": "p",
+            "label": "UPDATE notes, COMMIT"
+          },
           {
-            "from": "s1",
-            "to": "s2",
-            "label": "Send and replay WAL",
-            "tone": "now"
-          }
-        ]
-      },
-      {
-        "say": "Replica → Read result. Read applied version.",
-        "msgs": [
-          {
-            "from": "s2",
-            "to": "s3",
-            "label": "Read applied version",
+            "from": "p",
+            "to": "a",
+            "label": "COMMIT ok",
             "tone": "ok"
           }
         ]
+      },
+      {
+        "say": "The WAL streams to the replica, which writes it and then replays it. Only replay makes the change visible to new snapshots there.",
+        "msgs": [
+          {
+            "from": "p",
+            "to": "r",
+            "label": "WAL with commit record"
+          }
+        ]
+      },
+      {
+        "say": "A read that reaches the replica before the commit record is replayed sees the row as it was before the save.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "r",
+            "label": "SELECT body"
+          },
+          {
+            "from": "r",
+            "to": "a",
+            "label": "old body",
+            "tone": "bad"
+          }
+        ]
+      },
+      {
+        "say": "Once the commit record is replayed, a new snapshot sees the save. synchronous_commit = remote_apply would hold COMMIT until then.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "r",
+            "label": "SELECT body"
+          },
+          {
+            "from": "r",
+            "to": "a",
+            "label": "new body",
+            "tone": "ok"
+          }
+        ],
+        "note": {
+          "at": "r",
+          "text": "remote_apply waits for replay"
+        }
       }
-    ],
-    "idea": "mechanism"
+    ]
+  },
+  {
+    "kind": "sequence",
+    "idea": "read-your-writes-by-lsn",
+    "title": "Wait for the save's LSN",
+    "setup": {
+      "actors": [
+        {
+          "id": "a",
+          "label": "Web app"
+        },
+        {
+          "id": "p",
+          "label": "Primary"
+        },
+        {
+          "id": "r",
+          "label": "Replica"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "After the save commits, the app asks the primary for its WAL insert position, which is at or after the commit record.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "p",
+            "label": "COMMIT"
+          },
+          {
+            "from": "a",
+            "to": "p",
+            "label": "pg_current_wal_insert_lsn"
+          },
+          {
+            "from": "p",
+            "to": "a",
+            "label": "0/3A0F2C8"
+          }
+        ]
+      },
+      {
+        "say": "Before reading, the app runs WAIT FOR LSN on the replica. It returns success once replay has passed that position.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "r",
+            "label": "WAIT FOR LSN '0/3A0F2C8'"
+          },
+          {
+            "from": "r",
+            "to": "a",
+            "label": "success",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "say": "The read now sees the save. If replay is stuck, the wait lasts until it moves on, or until a TIMEOUT you set.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "r",
+            "label": "SELECT body"
+          },
+          {
+            "from": "r",
+            "to": "a",
+            "label": "new body",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "say": "GitLab does not wait: it checks pg_last_wal_replay_lsn() and reads from the primary until the replica has the save.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "r",
+            "label": "pg_last_wal_replay_lsn()"
+          },
+          {
+            "from": "a",
+            "to": "p",
+            "label": "SELECT body"
+          }
+        ],
+        "note": {
+          "at": "r",
+          "text": "WAIT FOR is new in PostgreSQL 19"
+        }
+      }
+    ]
+  },
+  {
+    "kind": "sequence",
+    "idea": "cleanup-can-conflict-with-a-standby-query",
+    "title": "Early cleanup",
+    "setup": {
+      "actors": [
+        {
+          "id": "q",
+          "label": "Report"
+        },
+        {
+          "id": "r",
+          "label": "Replica"
+        },
+        {
+          "id": "p",
+          "label": "Primary"
+        },
+        {
+          "id": "v",
+          "label": "Autovacuum"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "The report's snapshot on the replica can see versions of notes rows that are being updated on the primary.",
+        "msgs": [
+          {
+            "from": "q",
+            "to": "r",
+            "label": "SELECT ... (60 s)"
+          }
+        ]
+      },
+      {
+        "say": "On the primary no transaction needs those old versions any more, so autovacuum removes them. The primary knows nothing of the report.",
+        "msgs": [
+          {
+            "from": "v",
+            "to": "p",
+            "label": "remove dead versions",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "say": "The removal is WAL-logged as a cleanup record with a conflict horizon, and streams to the replica like any other change.",
+        "msgs": [
+          {
+            "from": "p",
+            "to": "r",
+            "label": "cleanup record"
+          }
+        ]
+      },
+      {
+        "say": "Applying it would pull rows from under the report. The standby cannot skip it, so replay stops and waits for the report.",
+        "msgs": [
+          {
+            "from": "r",
+            "to": "q",
+            "label": "conflict on snapshot",
+            "tone": "bad"
+          }
+        ],
+        "mark": {
+          "r": "bad"
+        }
+      }
+    ]
+  },
+  {
+    "kind": "timeline",
+    "idea": "the-delay-limit-cancels-the-query",
+    "title": "30 s from the record's receipt",
+    "setup": {
+      "lanes": [
+        {
+          "id": "rec",
+          "label": "Cleanup rec."
+        },
+        {
+          "id": "rep",
+          "label": "Report"
+        }
+      ],
+      "from": 0,
+      "to": 100,
+      "unit": "s"
+    },
+    "steps": [
+      {
+        "say": "The record arrives at 20 s. GetStandbyLimitTime takes its receipt time plus max_standby_streaming_delay: 50 s.",
+        "events": [
+          {
+            "lane": "rec",
+            "at": 20,
+            "label": "received",
+            "tone": "slow"
+          },
+          {
+            "lane": "rec",
+            "at": 20,
+            "to": 50,
+            "label": "grace 30 s",
+            "tone": "work"
+          }
+        ],
+        "now": 20
+      },
+      {
+        "say": "A 45 s report ends at 45 s, inside the grace period. Replay waited 25 s and nothing is cancelled.",
+        "events": [
+          {
+            "lane": "rep",
+            "at": 0,
+            "to": 45,
+            "label": "45 s report",
+            "tone": "ok"
+          }
+        ],
+        "now": 45
+      },
+      {
+        "say": "A 60 s or 90 s report is still running at 50 s: ERROR canceling statement due to conflict with recovery, SQLSTATE 40001.",
+        "events": [
+          {
+            "lane": "rep",
+            "at": 50,
+            "label": "cancelled",
+            "tone": "bad"
+          }
+        ],
+        "now": 50
+      },
+      {
+        "say": "The limit is on replay, not on the query: a replica already behind leaves later queries less grace. -1 means wait forever.",
+        "events": [
+          {
+            "lane": "rec",
+            "at": 50,
+            "to": 100,
+            "label": "-1: still waits",
+            "tone": "slow"
+          }
+        ],
+        "now": 80,
+        "note": "Retry a cancelled query: it may well succeed"
+      }
+    ]
   },
   {
     "kind": "grid",
-    "title": "Compare Visible committed records",
+    "idea": "a-paused-replay-delays-every-reader",
+    "title": "A 60 s report under each rule",
     "setup": {
       "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
+        "Replay paused",
+        "Stale reads",
+        "Cancelled"
       ],
       "rows": [
-        "Replica applied through record",
-        "Read from the replica",
-        "Visible committed records"
+        "30 s limit",
+        "-1",
+        "feedback"
       ],
-      "layout": "comparison"
+      "rowHeading": "rule"
     },
     "steps": [
       {
-        "say": "Baseline reads 4 for Visible committed records. Settings are Replica applied through record = 4, Read from the replica = On.",
+        "say": "Each rule handles the same report and the same cleanup record. Count how long replay stops and what readers see.",
         "cells": [
           [
-            "4",
+            "",
             "",
             ""
           ],
           [
-            "On",
+            "",
             "",
             ""
           ],
           [
-            {
-              "t": "4",
-              "tone": "ok"
-            },
+            "",
             "",
             ""
           ]
-        ],
-        "note": "Visible committed records · 4"
+        ]
       },
       {
-        "say": "Setup 1 reads 12 for Visible committed records. Settings are Replica applied through record = 4, Read from the replica = Off.",
+        "say": "The 30 s limit stops replay from 20 s to 50 s, then cancels the report. 29 s of reads, 50 a second, miss their own save.",
         "cells": [
           [
-            "4",
-            "4",
-            ""
-          ],
-          [
-            "On",
-            "Off",
-            ""
-          ],
-          [
-            "4",
+            "30 s",
+            "1450",
             {
-              "t": "12",
-              "tone": "ok"
-            },
-            ""
-          ]
-        ],
-        "note": "Visible committed records · 12"
-      },
-      {
-        "say": "Setup 2 reads 12 for Visible committed records. Settings are Replica applied through record = 12, Read from the replica = On.",
-        "cells": [
-          [
-            "4",
-            "4",
-            "12"
-          ],
-          [
-            "On",
-            "Off",
-            "On"
-          ],
-          [
-            "4",
-            "12",
-            {
-              "t": "12",
-              "tone": "ok"
+              "t": "yes",
+              "tone": "bad"
             }
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
           ]
-        ],
-        "note": "Visible committed records · 12"
+        ]
       },
       {
-        "say": "Compare visible committed records using the same example. Baseline 4 · Setup 1 12 · Setup 2 12.",
+        "say": "-1 lets the report finish, but replay stops for 40 s, and every reader of the replica sees data that much older.",
         "cells": [
           [
-            "4",
-            "4",
-            "12"
+            "30 s",
+            "1450",
+            {
+              "t": "yes",
+              "tone": "bad"
+            }
           ],
           [
-            "On",
-            "Off",
-            "On"
+            {
+              "t": "40 s",
+              "tone": "bad"
+            },
+            {
+              "t": "1950",
+              "tone": "bad"
+            },
+            "no"
           ],
           [
-            "4",
-            "12",
-            "12"
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "With feedback no conflicting record is written: replay never stops and nobody is cancelled. The cost moves to the primary.",
+        "cells": [
+          [
+            "30 s",
+            "1450",
+            {
+              "t": "yes",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "40 s",
+              "tone": "bad"
+            },
+            {
+              "t": "1950",
+              "tone": "bad"
+            },
+            "no"
+          ],
+          [
+            {
+              "t": "0 s",
+              "tone": "ok"
+            },
+            {
+              "t": "0",
+              "tone": "ok"
+            },
+            "no"
           ]
         ],
-        "note": "Read across the columns to compare visible committed records."
+        "note": "Separate replicas for failover and for reports"
       }
-    ],
-    "idea": "worked-example"
+    ]
   },
   {
-    "kind": "grid",
-    "title": "Operational decisions",
+    "kind": "bars",
+    "idea": "feedback-moves-the-cost-to-the-primary",
+    "title": "Dead versions kept for the report",
     "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Replica applied through record",
-        "Read from the replica",
-        "Visible committed records"
-      ],
-      "layout": "comparison"
+      "bars": [
+        {
+          "id": "s15",
+          "label": "15 s report",
+          "max": 6000,
+          "unit": ""
+        },
+        {
+          "id": "s60",
+          "label": "60 s report",
+          "max": 6000,
+          "unit": ""
+        },
+        {
+          "id": "s120",
+          "label": "120 s report",
+          "max": 6000,
+          "unit": ""
+        }
+      ]
     },
     "steps": [
       {
-        "say": "Classify reads before sending them to replicas: historical reports differ from account confirmations.",
-        "cells": [
-          [
-            "4",
-            "4",
-            "12"
-          ],
-          [
-            "On",
-            "Off",
-            "On"
-          ],
-          [
-            "4",
-            "12",
-            "12"
-          ]
-        ],
-        "note": "Read across the columns to compare visible committed records."
+        "say": "With hot_standby_feedback the replica sends its oldest xmin to the primary at most every 10 s, wal_receiver_status_interval.",
+        "values": {}
       },
       {
-        "say": "Monitor replay positions and recovery conflicts, and define behavior when lag exceeds the acceptable bound."
+        "say": "VACUUM on the primary then keeps every version the report could see: here every save during the report, 50 a second.",
+        "values": {
+          "s15": 750
+        },
+        "tones": {
+          "s15": "ok"
+        }
       },
       {
-        "say": "A replica is not an independent backup against every logical deletion, because it normally replays that deletion too."
+        "say": "A 60 s report holds 3000 versions; pg_stat_replication shows its xmin in backend_xmin.",
+        "values": {
+          "s15": 750,
+          "s60": 3000
+        },
+        "tones": {
+          "s60": "bad"
+        }
       },
       {
-        "say": "Use the worked example to compare the inputs and measured result."
+        "say": "A 120 s report holds 6000. The docs say this is no worse than running the report on the primary.",
+        "values": {
+          "s15": 750,
+          "s60": 3000,
+          "s120": 6000
+        },
+        "tones": {
+          "s120": "bad"
+        },
+        "note": "Feedback stops cleanup conflicts only, not lock conflicts"
       }
-    ],
-    "idea": "operational-decisions"
-  },
-  {
-    "kind": "grid",
-    "title": "Model boundaries",
-    "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Replica applied through record",
-        "Read from the replica",
-        "Visible committed records"
-      ],
-      "layout": "comparison"
-    },
-    "steps": [
-      {
-        "say": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources.",
-        "cells": [
-          [
-            "4",
-            "4",
-            "12"
-          ],
-          [
-            "On",
-            "Off",
-            "On"
-          ],
-          [
-            "4",
-            "12",
-            "12"
-          ]
-        ],
-        "note": "Read across the columns to compare visible committed records."
-      },
-      {
-        "say": "Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement."
-      },
-      {
-        "say": "Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
-      }
-    ],
-    "idea": "model-boundaries"
+    ]
   }
 ]

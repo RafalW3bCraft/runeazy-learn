@@ -1,76 +1,155 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: `synchronous_commit` on, `FIRST 1 (s1, s2)`, no fault."
     ],
     "watch": [
-      "Replay lag records"
+      "Commit latency",
+      "Waiting on SyncRep",
+      "Lost if primary dies"
     ],
     "see": [
-      "With Primary durable record = 12, Replica applied record = 4, the Replay lag records reading is 8."
+      "**Commit latency** reads 4 ms, **Waiting on SyncRep** 3 and **Lost if primary dies** 0."
     ],
-    "why": "The primary WAL sender and standby WAL receiver transport changes, while recovery applies them. Sent, written, flushed and replayed positions answer different questions. The record counter measures the whole gap from primary durability to standby replay. Adjacent WAL positions tell you where it accumulated.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "The commit is flushed on the primary in 1 ms, then waits until s1, the synchronous standby, reports it flushed: a 2 ms round trip plus its 1 ms flush. At 1000 commits a second, 3 connections are in that wait at any moment, and every acknowledged commit is on s1's disk.",
+    "then": "Make s1's disk slow.",
+    "wait": 10,
+    "idea": "A walsender streams WAL to each standby",
     "expect": [
       {
-        "stat": "Replay lag records",
+        "stat": "Commit latency",
         "goes": "above",
-        "value": 7.98
+        "value": 3.5
       },
       {
-        "stat": "Replay lag records",
+        "stat": "Commit latency",
         "goes": "below",
-        "value": 8.02
-      }
-    ]
-  },
-  {
-    "do": [
-      "Replay through record twelve."
-    ],
-    "watch": [
-      "Replay lag records"
-    ],
-    "see": [
-      "Both primary and standby are at record 12. The replay backlog falls to 0 records."
-    ],
-    "why": "Replay has applied every record through 12, so subtracting the two positions leaves zero records to apply.",
-    "then": "Compare this run with the third setup. Track Replay lag records as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
-    "expect": [
+        "value": 4.5
+      },
       {
-        "stat": "Replay lag records",
+        "stat": "Waiting on SyncRep",
+        "goes": "above",
+        "value": 2.5
+      },
+      {
+        "stat": "Waiting on SyncRep",
+        "goes": "below",
+        "value": 3.5
+      },
+      {
+        "stat": "Lost if primary dies",
         "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Keep replay at four while the primary reaches sixteen."
+      "Set **Fault** to s1 disk slow."
     ],
     "watch": [
-      "Replay lag records"
+      "Commit latency",
+      "Waiting on SyncRep",
+      "s1 flush_lag"
     ],
     "see": [
-      "The primary is at record 16 and the standby is at record 4. The replay backlog rises to 12 records."
+      "s1 is still the synchronous standby, so each commit waits for its 40 ms flush. **Commit latency** reads 43 ms and **Waiting on SyncRep** 42."
     ],
-    "why": "Choose asynchronous or synchronous behavior according to durability and availability requirements. Monitor replication positions, slot retention and standby recovery conflicts. A standby can consume disk or CPU slowly even when the network is healthy; investigate which stage is falling behind before changing transport settings.",
-    "then": "Open Diagnose a lagging standby and compare adjacent byte positions in two reports.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "FIRST picks by position in the list, not by speed. s1 is connected and streaming, so it stays the synchronous standby; the primary releases a commit only at s1's flush position, 42 ms after the local flush. s2 has the WAL after 5 ms, but as a potential standby it does not count.",
+    "then": "Let any one standby answer.",
+    "wait": 10,
+    "idea": "FIRST waits by priority",
     "expect": [
       {
-        "stat": "Replay lag records",
+        "stat": "Commit latency",
         "goes": "above",
-        "value": 11.98
+        "value": 42.5
       },
       {
-        "stat": "Replay lag records",
+        "stat": "Commit latency",
         "goes": "below",
-        "value": 12.02
+        "value": 43.5
+      },
+      {
+        "stat": "Waiting on SyncRep",
+        "goes": "above",
+        "value": 41.5
+      },
+      {
+        "stat": "Waiting on SyncRep",
+        "goes": "below",
+        "value": 42.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **synchronous_standby_names** to ANY 1 (s1, s2)."
+    ],
+    "watch": [
+      "Commit latency",
+      "Waiting on SyncRep",
+      "s2 sync_state"
+    ],
+    "see": [
+      "The first reply from either standby now releases a commit. **Commit latency** reads 6 ms and **Waiting on SyncRep** 5."
+    ],
+    "why": "Both standbys are quorum candidates and one reply is enough. For ANY the primary takes the newest flush position among them, so s2's reply after 5 ms releases the commit while s1's slow disk is still busy.",
+    "then": "Take both standbys away.",
+    "wait": 10,
+    "idea": "ANY waits for a quorum",
+    "expect": [
+      {
+        "stat": "Commit latency",
+        "goes": "above",
+        "value": 5.5
+      },
+      {
+        "stat": "Commit latency",
+        "goes": "below",
+        "value": 6.5
+      },
+      {
+        "stat": "Waiting on SyncRep",
+        "goes": "above",
+        "value": 4.5
+      },
+      {
+        "stat": "Waiting on SyncRep",
+        "goes": "below",
+        "value": 5.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Fault** to s1 and s2 down."
+    ],
+    "watch": [
+      "Commits completed / s",
+      "Waiting on SyncRep",
+      "Commit latency"
+    ],
+    "see": [
+      "No listed standby can answer, so commits stop. **Commits completed / s** reads 0, **Waiting on SyncRep** 100 and **Commit latency** never returns."
+    ],
+    "why": "ANY 1 needs at least one connected, streaming standby from the list, and there is none. Each commit is already in the primary's WAL, but the backend waits in SyncRep until a standby returns or synchronous_standby_names is emptied. All 100 pool connections fill up.",
+    "then": "Set synchronous_standby_names to '' (none) and watch the commits flow, unprotected.",
+    "wait": 10,
+    "idea": "Too few standbys stop every commit",
+    "expect": [
+      {
+        "stat": "Commits completed / s",
+        "goes": "zero"
+      },
+      {
+        "stat": "Waiting on SyncRep",
+        "goes": "above",
+        "value": 99.5
+      },
+      {
+        "stat": "Waiting on SyncRep",
+        "goes": "below",
+        "value": 100.5
       }
     ]
   }

@@ -1,76 +1,143 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: DEFAULT with a primary key, 100k rows, streaming off."
     ],
     "watch": [
-      "Retained WAL records"
+      "Spilled to disk",
+      "Decoded changes",
+      "Received after COMMIT"
     ],
     "see": [
-      "With WAL end record = 12, Consumer confirmed record = 4, the Retained WAL records reading is 8."
+      "**Decoded changes** reads 48.8 MB, under the 64MB limit, so **Spilled to disk** reads 0 MB."
     ],
-    "why": "A logical slot tracks confirmed consumption and the earlier restart position required to reconstruct changes. Output plugins and publication settings determine the emitted representation. The example uses one consumer boundary as a simplified retention rule; real retained WAL depends on restart_lsn, other slots and server retention configuration.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "100,000 new row images at 512 bytes each fit in the reorder buffer, and the key did not change, so no old row was logged. The walsender holds them until it decodes the COMMIT, then sends the whole transaction: all 48.8 MB arrives after COMMIT.",
+    "then": "Take the primary key away.",
+    "wait": 10,
+    "idea": "Changes leave in commit order",
     "expect": [
       {
-        "stat": "Retained WAL records",
-        "goes": "above",
-        "value": 7.98
+        "stat": "Spilled to disk",
+        "goes": "zero"
       },
       {
-        "stat": "Retained WAL records",
+        "stat": "Decoded changes",
+        "goes": "above",
+        "value": 48.3
+      },
+      {
+        "stat": "Decoded changes",
         "goes": "below",
-        "value": 8.02
+        "value": 49.3
       }
     ]
   },
   {
     "do": [
-      "Advance consumer confirmation through record twelve."
+      "Set **Replica identity** to DEFAULT, no primary key."
     ],
     "watch": [
-      "Retained WAL records"
+      "Rows changed",
+      "Decoded changes",
+      "UPDATE result"
     ],
     "see": [
-      "With WAL end record = 12, Consumer confirmed record = 12, the Retained WAL records reading is 0."
+      "The UPDATE fails on the publisher and nothing is decoded. **Rows changed** reads 0 and **Decoded changes** 0 MB."
     ],
-    "why": "At the baseline, a logical consumer has confirmed through record four while the example WAL end is twelve. Eight record units remain retained by this simplified consumer boundary. Production slot retention also depends on restart positions, other slots and server settings.",
-    "then": "Compare this run with the third setup. Track Retained WAL records as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "DEFAULT without a primary key records nothing about the old row, so the subscriber could not find it. Because shop_pub publishes updates, PostgreSQL refuses the UPDATE itself: cannot update table orders because it does not have a replica identity and publishes updates.",
+    "then": "Make the whole row the key.",
+    "wait": 10,
+    "idea": "No identity means no UPDATE",
     "expect": [
       {
-        "stat": "Retained WAL records",
+        "stat": "Rows changed",
+        "goes": "zero"
+      },
+      {
+        "stat": "Decoded changes",
         "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Leave confirmation at four while WAL reaches sixteen."
+      "Set **Replica identity** to FULL, no primary key."
     ],
     "watch": [
-      "Retained WAL records"
+      "Spilled to disk",
+      "Rows read per change",
+      "Decoded changes"
     ],
     "see": [
-      "With WAL end record = 16, Consumer confirmed record = 4, the Retained WAL records reading is 12."
+      "Every change now carries the old row too. **Decoded changes** reads 97.7 MB, **Spilled to disk** 64 MB and **Rows read per change** 500000."
     ],
-    "why": "Monitor slot activity and retained bytes, set deliberate limits, and plan what happens when a slot becomes unusable. A consumer can receive changes again around a crash boundary, so downstream handling needs idempotency or transactional progress tracking. Replica identity influences how updates and deletes identify affected rows.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "Two 512-byte images per change make 97.7 MB, so the reorder buffer reaches 64MB once and the walsender writes those changes to disk, to read back at COMMIT. On the subscriber the whole old row is the key, and with no index it can use, each change is a sequential scan.",
+    "then": "Stream the transaction instead.",
+    "wait": 10,
+    "idea": "FULL costs memory and lookups",
     "expect": [
       {
-        "stat": "Retained WAL records",
+        "stat": "Spilled to disk",
         "goes": "above",
-        "value": 11.98
+        "value": 63.5
       },
       {
-        "stat": "Retained WAL records",
+        "stat": "Spilled to disk",
         "goes": "below",
-        "value": 12.02
+        "value": 64.5
+      },
+      {
+        "stat": "Rows read per change",
+        "goes": "above",
+        "value": 499999.5
+      },
+      {
+        "stat": "Rows read per change",
+        "goes": "below",
+        "value": 500000.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Subscription streaming** to parallel."
+    ],
+    "watch": [
+      "Streamed before COMMIT",
+      "Spilled to disk",
+      "Received after COMMIT"
+    ],
+    "see": [
+      "The 64 MB goes to the subscriber before COMMIT instead of to disk. **Streamed before COMMIT** reads 64 MB, **Spilled to disk** 0 MB and **Received after COMMIT** 33.7 MB."
+    ],
+    "why": "With streaming the walsender evicts the largest transaction by sending it inside Stream Start and Stream Stop messages. A parallel apply worker applies it while the job is still running; the remaining 33.7 MB follows with the stream commit.",
+    "then": "Try on instead of parallel.",
+    "wait": 10,
+    "idea": "Streaming sends before COMMIT",
+    "expect": [
+      {
+        "stat": "Streamed before COMMIT",
+        "goes": "above",
+        "value": 63.5
+      },
+      {
+        "stat": "Streamed before COMMIT",
+        "goes": "below",
+        "value": 64.5
+      },
+      {
+        "stat": "Spilled to disk",
+        "goes": "zero"
+      },
+      {
+        "stat": "Received after COMMIT",
+        "goes": "above",
+        "value": 33.2
+      },
+      {
+        "stat": "Received after COMMIT",
+        "goes": "below",
+        "value": 34.2
       }
     ]
   }

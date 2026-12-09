@@ -1,34 +1,28 @@
 ## Overview
 
-After an unclean shutdown PostgreSQL uses durable WAL to recover data pages to a consistent state. It does not recover acknowledged work from arbitrary memory that never reached the required durable boundary. Recovery depends on the storage stack honoring the persistence assumptions.
+When PostgreSQL stops without a clean shutdown, for example in a power cut, its data files hold some recent changes and miss others. On the next start the server reads pg_control, finds the redo point of the last completed checkpoint and replays the WAL from there to its end before it accepts a single connection. Here a database writes 1.5 MB of WAL a second and the power fails at the worst moment, just before a checkpoint finishes, while 3 data pages are being written. You choose checkpoint_timeout, max_wal_size and full_page_writes. The write rate, the replay speed of 25 MB/s and the 3 torn pages are this example's values.
 
 ## How it works
 
-- **Mechanism:** Recovery starts from the checkpoint redo position and processes the relevant durable WAL history. Redo must account for page state and record applicability rather than blindly adding every SQL operation twice. The lab represents this as a finite ordered record range to expose how checkpoint position changes replay work.
-- **Worked example:** The example has durable WAL through position twelve and a checkpoint redo position of four. Eight logical records remain to replay. Advancing the checkpoint reduces that range; records beyond the durable prefix are outside recovery guarantees.
-- **Operational decisions:** Exercise crash recovery on disposable systems and verify application invariants after restart. Understand the durability implications of fsync and synchronous_commit settings before changing them. Crash recovery repairs a physical state after interruption; it does not undo an authorized but mistaken DELETE that was already committed.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Advancing the checkpoint reduces that range; records beyond the durable prefix are outside recovery guarantees. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SHOW fsync;
-SHOW full_page_writes;
-SELECT pg_is_in_recovery();
-```
+- **Redo starts at the last redo point:** a checkpoint writes every dirty page to disk and then records in pg_control where its redo record is: every change before that position is already in the data files. After a crash the startup process reads pg_control and the checkpoint record and scans the WAL forward from the redo point, logging `redo starts at`. For each record it compares the page's LSN and skips changes the page already has. Recovery time is the time to read and apply that WAL: here 25 MB a second.
+- **A checkpoint starts by time or by WAL:** the checkpointer begins a checkpoint every `checkpoint_timeout` (5 min by default, from 30 s to one day), or sooner if `max_wal_size` (1 GB by default) is about to be exceeded. In the source, the size trigger is the WAL since the last redo point reaching max_wal_size / (1 + checkpoint_completion_target): at 1 GB that is 33 segments of 16 MB, 528 MB. At 1.5 MB a second the timer comes first, every 300 s.
+- **The worst crash replays almost two intervals:** a checkpoint's writes are spread to finish at `checkpoint_completion_target`, 0.9 by default, of the interval, and its redo point counts only once it completes. A crash just before the next checkpoint completes replays one whole interval plus 0.9 of the next: 1.9 x 300 s x 1.5 MB/s = 855 MB, 34 s here. The documentation names this cost: spreading checkpoints out lengthens recovery.
+- **The WAL budget bounds the replay:** raising checkpoint_timeout to 30 min does not make recovery six times longer. At 1.5 MB a second the 528 MB size trigger now fires first, every 352 s, so the worst replay stops at 1.9 x 528 = 1003 MB, close to max_wal_size. Raise max_wal_size to 16 GB as well, a common way to cut checkpoint I/O, and the timer rules again: 5130 MB to replay, 205 s.
+- **Full page images repair torn pages:** PostgreSQL writes 8 kB pages, but a disk stores smaller sectors, so a power cut can leave a page half old and half new. With `full_page_writes` on, the default, the first change to each page after a checkpoint logs the whole page in WAL. Redo copies that image over whatever is on disk, even a page that looks newer, then applies the later changes, so all 3 torn pages are repaired. The price is extra WAL after each checkpoint.
+- **Without them a torn page stops recovery:** row-level WAL records cannot rebuild a page that is half overwritten. With full_page_writes off, redo reads the torn page itself. Data checksums, on by default for new clusters since PostgreSQL 18, catch it: the startup process fails with invalid page in block, and the server does not start. Without checksums the damage can stay silent. The docs allow turning it off only where the file system prevents partial page writes, as ZFS does. This model keeps the WAL rate the same when it is off.
 
 ## Try it
 
-1. Press play at the defaults. With Checkpoint redo position = 4, Durable WAL position = 12, the Redo records reading is 8.
-2. Advance the checkpoint position to ten. With Checkpoint redo position = 10, Durable WAL position = 12, the Redo records reading is 2.
-3. Keep the earlier checkpoint and extend durable WAL to sixteen. With Checkpoint redo position = 4, Durable WAL position = 16, the Redo records reading is 12.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Advancing the checkpoint reduces that range; records beyond the durable prefix are outside recovery guarantees. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: checkpoint_timeout 5 min, max_wal_size 1 GB and full_page_writes on. **WAL to replay, worst case** reads 855 MB and **Recovery time** 34 s.
+2. Set **checkpoint_timeout** to 30 min. Checkpoints now start by max_wal_size, every 352 s. **WAL to replay, worst case** reads 1003 MB and **Recovery time** 40 s.
+3. Set **max_wal_size** to 16 GB as well. The timer starts checkpoints again, every 1800 s. **WAL to replay, worst case** reads 5130 MB and **Recovery time** 205 s.
+4. Go back to the defaults and switch **full_page_writes** off. The 3 torn pages cannot be rebuilt. **Torn pages repaired** reads 0 and **After the crash** Startup aborted.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 28.1. Reliability](https://www.postgresql.org/docs/17/wal-reliability.html)
+- [28.5. WAL Configuration (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/wal-configuration.html): crash recovery starts at the redo record named by the latest checkpoint; a checkpoint every checkpoint_timeout or when max_wal_size is about to be exceeded, 5 minutes and 1 GB by default; more frequent checkpoints allow faster recovery; the first change of a page after a checkpoint logs the whole page; spreading checkpoints with checkpoint_completion_target affects recovery time
+- [28.6. WAL Internals (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/wal-internals.html): recovery reads pg_control, then the checkpoint record, then redoes forward from its WAL location; with full page images all pages changed since the checkpoint are restored to a consistent state
+- [28.1. Reliability and 28.2. Data Checksums (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/wal-reliability.html): PostgreSQL writes 8192 bytes at a time and a power loss can leave some sectors written; full page images let crash recovery restore partially written pages; full_page_writes can be off only on file systems that prevent partial page writes, such as ZFS; data pages are checksummed by default
+- [19.5. Write Ahead Log (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-wal.html): full_page_writes, default on, and the unrecoverable or silent corruption risk when off; wal_compression, default off; checkpoint_timeout from 30 s to one day; checkpoint_completion_target 0.9; max_wal_size 1 GB, and increasing it or checkpoint_timeout can increase crash recovery time
+- [xlog.c, checkpointer.c, xlogrecovery.c and xlogutils.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/access/transam/xlog.c): CalculateCheckpointSegments and XLogCheckpointNeeded; the checkpoint interval is measured from each checkpoint's start; the messages redo starts at and redo done at; a full-page image is restored even over a page that looks newer
+- [Deep dive on Amazon Aurora and Amazon RDS for PostgreSQL architecture and features (AWS Database Blog)](https://aws.amazon.com/blogs/database/is-amazon-rds-for-postgresql-or-amazon-aurora-postgresql-a-better-choice-for-me/): RDS for PostgreSQL replays the WAL since the last checkpoint, 5 minutes apart by default; Aurora PostgreSQL does not checkpoint and its storage replays redo on demand after a crash

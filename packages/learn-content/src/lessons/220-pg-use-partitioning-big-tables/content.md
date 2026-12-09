@@ -1,33 +1,30 @@
 ## Overview
 
-Partitioning gives one logical table several physical children, often divided by time. It can make retention and bounded scans manageable. It does not automatically accelerate every query or distribute PostgreSQL across machines.
+payment_events is one logical table split by month on created_at. On 1 December 2026 it has 12 monthly partitions with data, December 2025 to November 2026, and 3 empty ones ahead; a job retires the oldest month and creates a new one each month. You choose the query, how the oldest month is removed, and whether the table has a DEFAULT partition. The 10 million rows a month, the 30 s report running when the job starts, the 2000 queries a second and the 2 million stray rows in the default partition are this example's numbers. The behaviour is PostgreSQL 18's, as its documentation describes it.
 
 ## How it works
 
-- **Mechanism:** Partition bounds define which child can hold a row. The planner or executor can skip children when predicates can be related to those bounds. A query selecting one month can avoid eleven other monthly partitions; a predicate without usable bounds may still inspect all twelve.
-- **Worked example:** The example has twelve monthly partitions. A compatible bound selecting one month scans one partition; an unprunable predicate visits all twelve. Selecting three months with compatible bounds visits three partitions.
-- **Operational decisions:** Choose keys aligned with common filters and retention operations. Create future partitions before writes need them, verify pruning with EXPLAIN, and plan attachment and detachment locks. Unique constraints on a partitioned table have partition-key requirements. Avoid excessive tiny partitions that add planning and maintenance overhead.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Selecting three months with compatible bounds visits three partitions. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-CREATE TABLE events (occurred_at date NOT NULL, payload jsonb) PARTITION BY RANGE (occurred_at);
-CREATE TABLE events_2026_11 PARTITION OF events FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
-```
+- **Rows are routed by range bounds:** `CREATE TABLE ... PARTITION BY RANGE (created_at)` makes a partitioned table with no storage of its own. Each partition is an ordinary table that holds `FOR VALUES FROM (lower) TO (upper)`, the lower bound included and the upper bound excluded, so a row from 1 December goes to the December partition. A row that fits no partition is refused with `no partition of relation "payment_events" found for row`, which is why partitions are created ahead of time.
+- **The planner prunes partitions:** with `enable_partition_pruning` on, the default, the planner compares the WHERE clause with each partition's bounds and leaves out every partition that cannot hold a matching row. The November report reads 1 partition of 15. Pruning uses the bounds, not indexes, and `EXPLAIN` shows only the partitions that are left.
+- **The executor prunes the rest:** a prepared statement on a generic plan, `created_at >= $1`, gives the planner no value to compare. The executor prunes instead, when the plan starts and the parameters are known: `EXPLAIN` shows `Subplans Removed: 14`. By default the first five executions get custom plans with the values filled in. Partitions removed at this stage are still locked.
+- **No key means every partition:** a query on `merchant_id` alone says nothing about created_at, so all 15 partitions are scanned, each through its own index if it has one. PostgreSQL has no index that spans partitions, which is also why a primary key or unique constraint must include created_at. More partitions mean more planning time and memory when pruning cannot remove them.
+- **Retire a month by detaching it:** `DELETE` of the oldest month marks 10 million rows dead, writes each change to WAL and leaves VACUUM to clean up; plain VACUUM makes the space reusable but does not usually give it back to the operating system. `DROP TABLE p2025_12` removes it at once, but needs an ACCESS EXCLUSIVE lock on the parent, which waits behind the 30 s report while every new query, 60000 here, waits behind it. `DETACH PARTITION ... CONCURRENTLY` takes only SHARE UPDATE EXCLUSIVE, which blocks no reads or writes; then the standalone table is dropped.
+- **The default partition has a price:** a DEFAULT partition catches rows that fit no other partition. The price: every new partition makes PostgreSQL scan the default, under an ACCESS EXCLUSIVE lock on it, to prove it holds no rows for the new range, unless a CHECK constraint proves it already. And `DETACH ... CONCURRENTLY` is refused while a default partition exists, so this job fails and December 2025 stays. Adyen calls the default partition the root of all evil and removed them.
 
 ## Try it
 
-1. Press play at the defaults. With Predicate supports partition pruning = On, Matching monthly partitions = 1, the Partitions scanned reading is 1.
-2. Use a predicate that cannot prune this example. With Predicate supports partition pruning = Off, Matching monthly partitions = 1, the Partitions scanned reading is 12.
-3. Match three monthly partitions with pruning. With Predicate supports partition pruning = On, Matching monthly partitions = 3, the Partitions scanned reading is 3.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Selecting three months with compatible bounds visits three partitions. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: the November report, retention by DELETE, no default partition. **Partitions scanned** reads 1 of 15, **Rows deleted** 10000000 and **Dead tuples left** 10000000.
+2. Set **Query** to Lookup by merchant, no date. Nothing in the WHERE clause mentions created_at. **Partitions scanned** reads 15 of 15.
+3. Set **Retention of the oldest month** to DETACH CONCURRENTLY, then DROP. **Rows deleted** and **Dead tuples left** read 0, and **Queries queued** 0.
+4. Switch on **Default partition**. The job is refused and the old month stays. **Months past retention** reads 1, **Partitions scanned** 16 and **Rows scanned at attach** 2000000.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 5.12. Table Partitioning](https://www.postgresql.org/docs/17/ddl-partitioning.html)
+- [5.12. Table Partitioning (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/ddl-partitioning.html): partitioned tables have no storage; range bounds inclusive below and exclusive above; inserting a row that maps to no partition is an error; DROP TABLE and DETACH PARTITION avoid the VACUUM overhead of a bulk DELETE; DROP TABLE takes ACCESS EXCLUSIVE on the parent and DETACH CONCURRENTLY SHARE UPDATE EXCLUSIVE; pruning at plan time and at executor startup, Subplans Removed; unique constraints must include the partition key; planning cost of many partitions
+- [ALTER TABLE (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/sql-altertable.html): DETACH PARTITION CONCURRENTLY runs two transactions, waits for all transactions using the partitioned table, cannot run in a transaction block and is not allowed with a default partition; ATTACH PARTITION scans the default partition under ACCESS EXCLUSIVE unless a CHECK constraint proves it
+- [CREATE TABLE (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/sql-createtable.html): PARTITION OF ... DEFAULT; adding a partition scans the default partition to check it holds no rows for the new bounds
+- [13.3. Explicit Locking (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/explicit-locking.html): ACCESS EXCLUSIVE conflicts with every mode and is the only one that blocks a plain SELECT; DELETE takes ROW EXCLUSIVE; SHARE UPDATE EXCLUSIVE does not conflict with ROW EXCLUSIVE or ACCESS SHARE
+- [PREPARE (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/sql-prepare.html) and [19.7. Query Planning (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/runtime-config-query.html): the first five executions use custom plans, then a generic plan may be chosen; plan_cache_mode; enable_partition_pruning defaults to on
+- [24.1. Routine Vacuuming (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/routine-vacuuming.html): standard VACUUM removes dead row versions and makes the space reusable, but does not in general return it to the operating system
+- [commands/tablecmds.c and executor/execPartition.c (PostgreSQL REL_18_STABLE)](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/commands/tablecmds.c): the errors cannot detach partitions concurrently when a default partition exists, and no partition of relation found for row
+- [A Deep Dive into Table partitioning, parts 2 to 4 (Adyen)](https://www.adyen.com/knowledge-hub/partitioning-at-adyen): how Adyen partitions tables of over 20 TB, keeps free partitions ahead, detaches and drops old ones, and why it avoids the default partition

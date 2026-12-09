@@ -1,32 +1,30 @@
 ## Overview
 
-Logical decoding turns WAL activity into a stream of logical changes for consumers. A replication slot records progress so a disconnected consumer can resume, while potentially retaining WAL and other resources. Reliable delivery requires consumer coordination as well as server-side decoding.
+Logical decoding reads PostgreSQL's write-ahead log and turns it back into row changes: this row was inserted, that one updated, in transactions, in the order they committed. Built-in logical replication runs it in a walsender with the pgoutput plugin. Here an archive job runs one UPDATE of 100,000 rows of an orders table that a PostgreSQL 19 subscriber copies through a publication. You choose the table's replica identity, the size of the UPDATE and the subscription's streaming option. The 512 bytes of decoding memory per row image and the table's 1,000,000 rows are this example's.
 
 ## How it works
 
-- **Mechanism:** A logical slot tracks confirmed consumption and the earlier restart position required to reconstruct changes. Output plugins and publication settings determine the emitted representation. The example uses one consumer boundary as a simplified retention rule; real retained WAL depends on restart_lsn, other slots and server retention configuration.
-- **Worked example:** A logical consumer has confirmed through record four while the example WAL end is twelve. Eight record units remain retained by this simplified consumer boundary. Production slot retention also depends on restart positions, other slots and server settings.
-- **Operational decisions:** Monitor slot activity and retained bytes, set deliberate limits, and plan what happens when a slot becomes unusable. A consumer can receive changes again around a crash boundary, so downstream handling needs idempotency or transactional progress tracking. Replica identity influences how updates and deletes identify affected rows.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Production slot retention also depends on restart positions, other slots and server settings. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SELECT slot_name, active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots;
-```
+- **Changes leave in commit order:** the walsender decodes WAL as it is written, but keeps each transaction's changes in its reorder buffer and hands them to the output plugin only when it decodes the COMMIT, so a subscriber receives whole committed transactions in commit order and nothing of one that aborts. A slot's position is saved only at checkpoints, so after a crash some changes can be sent again.
+- **Replica identity names the old row:** for UPDATE and DELETE the WAL record carries an old-row image chosen by REPLICA IDENTITY. DEFAULT logs the old primary key columns, and for an UPDATE only when a key column changed or is stored out of line; USING INDEX does the same with a unique index; FULL logs every column; NOTHING logs nothing. Our archive UPDATE leaves the key alone, so DEFAULT logs no old row at all.
+- **No identity means no UPDATE:** a published table needs a replica identity to publish UPDATE and DELETE, so the subscriber can find the row. DEFAULT without a primary key behaves as NOTHING, and PostgreSQL then refuses the statement on the publisher: cannot update table "orders" because it does not have a replica identity and publishes updates. INSERT still works.
+- **FULL costs memory and lookups:** FULL makes any table publishable, but every UPDATE now carries the whole old row: twice the decoding memory here, 97.7 MB instead of 48.8 MB. On the subscriber the old row is the key; without a btree or hash index it can use, each change is found by a sequential scan, here about 500,000 rows read per change. The docs call FULL a fallback.
+- **Big transactions spill to disk:** when the reorder buffer reaches logical_decoding_work_mem, 64MB by default, the walsender writes the largest transaction's changes to files in the slot's directory and reads them back at COMMIT. pg_stat_replication_slots counts it in spill_count and spill_bytes, and PostgreSQL 19 adds mem_exceeded_count. Here the FULL update reaches the limit once and spills 64 MB.
+- **Streaming sends before COMMIT:** with streaming on or parallel the largest transaction is sent to the subscriber instead, before it commits, and the rest follows with a stream commit. With on, the subscriber writes it to a temporary file and applies it after COMMIT; with parallel, a parallel apply worker applies it as it arrives. CREATE SUBSCRIPTION defaults to parallel since PostgreSQL 18.
 
 ## Try it
 
-1. Press play at the defaults. With WAL end record = 12, Consumer confirmed record = 4, the Retained WAL records reading is 8.
-2. Advance consumer confirmation through record twelve. With WAL end record = 12, Consumer confirmed record = 12, the Retained WAL records reading is 0.
-3. Leave confirmation at four while WAL reaches sixteen. With WAL end record = 16, Consumer confirmed record = 4, the Retained WAL records reading is 12.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Production slot retention also depends on restart positions, other slots and server settings. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: DEFAULT with a primary key, 100k rows, streaming off. **Decoded changes** reads 48.8 MB, under the 64MB limit, so **Spilled to disk** reads 0 MB.
+2. Set **Replica identity** to DEFAULT, no primary key. The UPDATE fails on the publisher and nothing is decoded. **Rows changed** reads 0 and **Decoded changes** 0 MB.
+3. Set **Replica identity** to FULL, no primary key. Every change now carries the old row too. **Decoded changes** reads 97.7 MB, **Spilled to disk** 64 MB and **Rows read per change** 500000.
+4. Set **Subscription streaming** to parallel. The 64 MB goes to the subscriber before COMMIT instead of to disk. **Streamed before COMMIT** reads 64 MB, **Spilled to disk** 0 MB and **Received after COMMIT** 33.7 MB.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 47.2. Logical Decoding Concepts](https://www.postgresql.org/docs/17/logicaldecoding-explanation.html)
+- [47.2. Logical Decoding Concepts (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html): logical decoding extracts persistent changes from WAL; a slot's position is persisted only at checkpoint, so changes can be sent again after a crash; slots keep WAL and catalog rows until dropped
+- [47.10. Streaming of Large Transactions for Logical Decoding (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/logicaldecoding-streaming.html): the plugin callbacks run only at commit; decoding may spill to disk; streaming starts when decoded changes exceed logical_decoding_work_mem and picks the largest top-level transaction; changes are still applied in commit order
+- [29.1. Publication (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/logical-replication-publication.html): replica identity is needed to replicate UPDATE and DELETE; FULL may use a btree or hash index on the subscriber and is otherwise very inefficient; without one, UPDATE and DELETE fail on the publisher
+- [ALTER TABLE (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/sql-altertable.html): REPLICA IDENTITY DEFAULT, USING INDEX, FULL and NOTHING and what each records
+- [19.4. Resource Consumption (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-resource.html): logical_decoding_work_mem defaults to 64MB, one buffer per replication connection
+- [CREATE SUBSCRIPTION (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/sql-createsubscription.html): streaming defaults to parallel; on writes to temporary files and applies after commit; off sends each transaction whole after it is decoded
+- [27.2. The Cumulative Statistics System (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/monitoring-stats.html): pg_stat_replication_slots spill_count, spill_bytes, stream_count, stream_bytes and mem_exceeded_count
+- [reorderbuffer.c, execReplication.c and heapam.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/replication/logical/reorderbuffer.c): ReorderBufferCheckMemoryLimit streams or serializes the largest transaction; ReorderBufferChangeSize counts old and new tuple images; CheckCmdReplicaIdentity raises the error; ExtractReplicaIdentity logs the old key only when required

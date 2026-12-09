@@ -1,33 +1,29 @@
 ## Overview
 
-Updates and deletes can leave row versions that are no longer useful to new transactions. VACUUM reclaims versions when no relevant snapshot can need them, updates visibility information and helps prevent transaction-ID wraparound. Autovacuum schedules this maintenance without manual intervention for every table.
+Every PostgreSQL transaction that writes takes a 32-bit transaction ID (XID), and a row version must be frozen by VACUUM before its XID is two billion transactions old. Here an `events` table has never had a vacuum that advanced its `relfrozenxid`. When that age reaches 200 million, autovacuum is forced to scan and freeze the whole table while the application keeps using 5000 XIDs a second. You choose the table size, the autovacuum cost delay and the server version, and watch whether the vacuum finishes before the server stops handing out XIDs. The XID rate, the 200 MB/s disk and the 8 kB pages that all need freezing are this example's.
 
 ## How it works
 
-- **Mechanism:** A dead version is not immediately reclaimable merely because its deleting transaction committed. Old snapshots and replication-related retention can keep it needed. The example uses a conservative oldest-snapshot boundary and reclaims only committed deletion identifiers strictly older than that boundary.
-- **Worked example:** Twelve dead versions have committed deletion identifiers one through twelve. This conservative example reclaims identifiers strictly below the oldest snapshot boundary. Boundary six permits five removals, while boundary fourteen permits all twelve.
-- **Operational decisions:** Inspect dead tuple estimates, autovacuum progress, long-running transactions and retention sources before increasing maintenance frequency. Ordinary VACUUM usually makes space reusable within the relation rather than returning the whole file to the operating system. VACUUM FULL rewrites the table and has a different locking and space profile.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Boundary six permits five removals, while boundary fourteen permits all twelve. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SELECT relname, n_live_tup, n_dead_tup, last_autovacuum FROM pg_stat_user_tables;
-VACUUM (ANALYZE) stock;
-```
+- **Dead rows trigger autovacuum:** an UPDATE or DELETE leaves a dead row version. Autovacuum vacuums a table once its dead rows exceed `autovacuum_vacuum_threshold` + `autovacuum_vacuum_scale_factor` * `reltuples`, 50 + 0.2 * rows by default. Since PostgreSQL 18 that is capped at `autovacuum_vacuum_max_threshold`, 100,000,000. This example's 1000 GB table has about 7.9 billion rows, so without the cap 1.57 billion dead rows would pile up first.
+- **The cost delay throttles vacuum:** a vacuum adds a cost for every page: 1 for a page found in shared buffers, 2 for one read from disk, 20 for one it dirties. When the total reaches `vacuum_cost_limit`, 200, an autovacuum worker sleeps for `autovacuum_vacuum_cost_delay`, 2 ms by default (20 ms up to PostgreSQL 11). Here each page costs 22, so the worker sleeps after every 9 pages and freezes about 30 MB/s; at 20 ms, about 3.5 MB/s. The model adds the disk time to the sleeps and leaves out index vacuuming.
+- **Old XIDs must be frozen:** XIDs are compared modulo 2^32, so every XID has two billion older and two billion newer ones. A row version older than that would suddenly look like it is in the future. VACUUM prevents this by marking old row versions frozen, a flag that makes them visible to everyone, and then advances the table's `relfrozenxid`.
+- **Age 200 million forces a vacuum:** when `age(relfrozenxid)` passes `autovacuum_freeze_max_age`, 200 million by default, the launcher starts a vacuum of that table even with autovacuum turned off. It shows as `(to prevent wraparound)` and is not cancelled by lock conflicts. It must scan every page not already all-frozen: 131 million pages for this 1000 GB table.
+- **The failsafe drops the brakes:** since PostgreSQL 14, once the table's age passes `vacuum_failsafe_age`, 1.6 billion by default, the running VACUUM stops applying any cost delay, skips index vacuuming and may use all of shared buffers. It checks after every 4 GB of pages. At a 20 ms delay it triggers at age 1603 million and the last 4% of the table is done in minutes.
+- **Near wraparound writes stop:** PostgreSQL 19 warns when the oldest XID is 100 million transactions from wraparound and refuses to assign new XIDs when fewer than three million are left: only read-only transactions start, and VACUUM still runs. PostgreSQL 13 warned at eleven million, stopped at one million and needed single-user mode to recover. Here, PostgreSQL 13 at 20 ms refuses writes for 2.5 h.
 
 ## Try it
 
-1. Press play at the defaults. With Oldest snapshot retention boundary = 6, Committed dead-version records = 12, Run vacuum cleanup = On, the Reclaimed versions reading is 5.
-2. Release old snapshots up to boundary fourteen. With Oldest snapshot retention boundary = 14, Committed dead-version records = 12, Run vacuum cleanup = On, the Reclaimed versions reading is 12.
-3. Leave cleanup disabled. With Oldest snapshot retention boundary = 14, Committed dead-version records = 12, Run vacuum cleanup = Off, the Reclaimed versions reading is 0.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Boundary six permits five removals, while boundary fourteen permits all twelve. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: a 1000 GB table, a 2 ms cost delay, PostgreSQL 19. **Freeze vacuum time** reads 9.4 h, **Peak XID age** 370 million and **Writes refused** 0 h.
+2. Set **Autovacuum cost delay** to 20 ms. The vacuum crawls until age 1.6 billion, then the failsafe switches the delay off. **Failsafe** reads on at 1603 million, **Freeze vacuum time** 78 h and **Peak XID age** 1604 million.
+3. Set **Server version** to PostgreSQL 13. There is no failsafe and a page read costs 10, not 2. **Writes refused** reads 2.5 h and **Peak XID age** 2146 million.
+4. Set **Autovacuum cost delay** to 0 ms, still on PostgreSQL 13. With no sleeps the vacuum runs at disk speed. **Freeze vacuum time** reads 1.4 h and **Writes refused** 0 h.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 24.1. Routine Vacuuming](https://www.postgresql.org/docs/17/routine-vacuuming.html)
+- [24.1. Routine Vacuuming (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/routine-vacuuming.html): dead row versions and space reuse; XIDs compared modulo 2^32 and freezing; autovacuum forced past autovacuum_freeze_max_age even when disabled; warnings at 100 million and the stop with fewer than three million XIDs left; recovery without single-user mode; the vacuum threshold with autovacuum_vacuum_max_threshold; wraparound vacuums not interrupted by lock conflicts
+- [19.10. Vacuuming (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-vacuum.html): autovacuum_vacuum_threshold 50, autovacuum_vacuum_scale_factor 0.2, autovacuum_vacuum_max_threshold 100,000,000, autovacuum_freeze_max_age 200 million, autovacuum_vacuum_cost_delay 2 ms, vacuum_cost_limit 200, page costs 1, 2 and 20, vacuum_failsafe_age 1.6 billion and what the failsafe turns off
+- [27.4.5. VACUUM Progress Reporting (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/progress-reporting.html): pg_stat_progress_vacuum heap_blks_scanned, mode (aggressive, failsafe) and started_by (autovacuum_wraparound)
+- [24.1. Routine Vacuuming (PostgreSQL 13 docs)](https://www.postgresql.org/docs/13/routine-vacuuming.html): warnings at eleven million and shutdown at one million transactions left, recovery in single-user mode; PostgreSQL 13 has no vacuum_failsafe_age and its vacuum_cost_page_miss default is 10
+- [varsup.c, vacuumlazy.c and vacuum.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/access/transam/varsup.c): xidStopLimit = xidWrapLimit - 3000000 and xidWarnLimit = xidWrapLimit - 100000000; the failsafe check every 4 GB of scanned pages and VacuumCostActive = false; vacuum_delay_point sleeps vacuum_cost_delay * balance / limit
+- [What We Learned from the Recent Mandrill Outage (Mailchimp)](https://mailchimp.com/what-we-learned-from-the-recent-mandrill-outage/): a hot shard's autovacuum fell behind, the XID limit was hit on February 4, 2019, the vacuum was estimated at up to 40 days, and truncating two large tables ended it
+- [Transaction ID Wraparound in Postgres (Sentry, 2015)](https://blog.sentry.io/transaction-id-wraparound-in-postgres/): an outage of most of a US working day, and the new settings, including autovacuum_vacuum_cost_delay = 0

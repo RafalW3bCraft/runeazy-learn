@@ -207,6 +207,25 @@ import { k8sctlCycle, k8sctlStats, k8sctlConfig } from './scenarios/k8cControl'
 import { k8shostCycle, k8shostStats, k8shostConfig } from './scenarios/k8cHosted'
 import { k8spoolCycle, k8spoolStats, k8spoolConfig } from './scenarios/k8cPools'
 import { k8scapiCycle, k8scapiStats, k8scapiConfig } from './scenarios/k8cCapi'
+import { pgtypesCycle, pgtypesStats, pgtypesConfig } from './scenarios/pguTypes'
+import { pgstatCycle, pgstatStats, pgstatConfig } from './scenarios/pguStatements'
+import { pgbouncerCycle, pgbouncerStats, pgbouncerConfig } from './scenarios/pguBouncer'
+import { pgexplainCycle, pgexplainStats, pgexplainConfig } from './scenarios/pguExplain'
+import { pgreplicaCycle, pgreplicaStats, pgreplicaConfig } from './scenarios/pguReplica'
+import { pgprocCycle, pgprocStats, pgprocConfig } from './scenarios/pgiProcess'
+import { pgpartitionCycle, pgpartitionStats, pgpartitionConfig } from './scenarios/pguPartition'
+import { pgbuffersCycle, pgbuffersStats, pgbuffersConfig } from './scenarios/pgiBuffers'
+import { pgbtreeCycle, pgbtreeStats, pgbtreeConfig } from './scenarios/pgiBtree'
+import { pgtupleCycle, pgtupleStats, pgtupleConfig } from './scenarios/pgiTuple'
+import { pgwalCycle, pgwalStats, pgwalConfig } from './scenarios/pgiWal'
+import { pgvacuumCycle, pgvacuumStats, pgvacuumConfig } from './scenarios/pgiVacuum'
+import { pglocksCycle, pglocksStats, pglocksConfig } from './scenarios/pgiLocks'
+import { pgplannerCycle, pgplannerStats, pgplannerConfig } from './scenarios/pgiPlanner'
+import { pgstatsCycle, pgstatsStats, pgstatsConfig } from './scenarios/pgiStats'
+import { pgexecCycle, pgexecStats, pgexecConfig } from './scenarios/pgiExecutor'
+import { pgstreamCycle, pgstreamStats, pgstreamConfig } from './scenarios/pgiStream'
+import { pglogicalCycle, pglogicalStats, pglogicalConfig } from './scenarios/pgiLogical'
+import { pgrecoveryCycle, pgrecoveryStats, pgrecoveryConfig } from './scenarios/pgiRecovery'
 
 /** scene.json `sim.kind` → scenario. Add a new lesson's behaviour here. */
 const SCENARIOS: Record<string, Scenario<any>> = {
@@ -255,6 +274,25 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   // Rebuilt from PostgreSQL's docs and source: these two override the shared PostgreSQL examples.
   'pg-use-backups-and-point-in-time-recovery': cycledScenario({ cycle: pitrCycle, stats: pitrStats, config: pitrConfig }),
   'pg-inside-mvcc-and-snapshots': cycledScenario({ cycle: mvccCycle, stats: mvccStats, config: mvccConfig }),
+  'pg-inside-crash-recovery': cycledScenario({ cycle: pgrecoveryCycle, stats: pgrecoveryStats, config: pgrecoveryConfig }),
+  'pg-inside-logical-decoding': cycledScenario({ cycle: pglogicalCycle, stats: pglogicalStats, config: pglogicalConfig }),
+  'pg-inside-streaming-replication': cycledScenario({ cycle: pgstreamCycle, stats: pgstreamStats, config: pgstreamConfig }),
+  'pg-inside-the-executor-and-its-nodes': cycledScenario({ cycle: pgexecCycle, stats: pgexecStats, config: pgexecConfig }),
+  'pg-inside-statistics-and-cost-estimates': cycledScenario({ cycle: pgstatsCycle, stats: pgstatsStats, config: pgstatsConfig }),
+  'pg-inside-parser-rewriter-and-planner': cycledScenario({ cycle: pgplannerCycle, stats: pgplannerStats, config: pgplannerConfig }),
+  'pg-inside-locks-and-deadlocks': cycledScenario({ cycle: pglocksCycle, stats: pglocksStats, config: pglocksConfig }),
+  'pg-inside-vacuum-and-autovacuum': cycledScenario({ cycle: pgvacuumCycle, stats: pgvacuumStats, config: pgvacuumConfig }),
+  'pg-inside-wal-and-checkpoints': cycledScenario({ cycle: pgwalCycle, stats: pgwalStats, config: pgwalConfig }),
+  'pg-inside-heap-tuples-and-the-tuple-header': cycledScenario({ cycle: pgtupleCycle, stats: pgtupleStats, config: pgtupleConfig }),
+  'pg-inside-b-tree-indexes': cycledScenario({ cycle: pgbtreeCycle, stats: pgbtreeStats, config: pgbtreeConfig }),
+  'pg-inside-8-kb-pages-and-shared-buffers': cycledScenario({ cycle: pgbuffersCycle, stats: pgbuffersStats, config: pgbuffersConfig }),
+  'pg-use-partitioning-big-tables': cycledScenario({ cycle: pgpartitionCycle, stats: pgpartitionStats, config: pgpartitionConfig }),
+  'pg-inside-process-model': cycledScenario({ cycle: pgprocCycle, stats: pgprocStats, config: pgprocConfig }),
+  'pg-use-read-replicas-in-practice': cycledScenario({ cycle: pgreplicaCycle, stats: pgreplicaStats, config: pgreplicaConfig }),
+  'pg-use-reading-explain': cycledScenario({ cycle: pgexplainCycle, stats: pgexplainStats, config: pgexplainConfig }),
+  'pg-use-connection-pooling-with-pgbouncer': cycledScenario({ cycle: pgbouncerCycle, stats: pgbouncerStats, config: pgbouncerConfig }),
+  'pg-use-watching-it-pg-stat-statements': cycledScenario({ cycle: pgstatCycle, stats: pgstatStats, config: pgstatConfig }),
+  'pg-use-types-constraints-and-jsonb': cycledScenario({ cycle: pgtypesCycle, stats: pgtypesStats, config: pgtypesConfig }),
   'pg-cloud-multi-tenancy': cycledScenario({ cycle: pgtenantCycle, stats: pgtenantStats, config: pgtenantConfig }),
   'pg-cloud-labs-on-demand': cycledScenario({ cycle: pglabCycle, stats: pglabStats, config: pglabConfig }),
   'pg-cloud-metering-and-billing': cycledScenario({ cycle: pgmeterCycle, stats: pgmeterStats, config: pgmeterConfig }),

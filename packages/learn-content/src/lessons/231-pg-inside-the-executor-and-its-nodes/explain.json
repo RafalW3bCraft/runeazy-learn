@@ -1,374 +1,705 @@
 [
   {
     "kind": "sequence",
-    "title": "The executor and its nodes",
+    "idea": "overview",
+    "title": "Who asks whom for rows",
     "setup": {
       "actors": [
         {
-          "id": "s0",
-          "label": "Scan"
+          "id": "a",
+          "label": "Client"
         },
         {
-          "id": "s1",
-          "label": "Join"
-        },
-        {
-          "id": "s2",
+          "id": "s",
           "label": "Sort"
         },
         {
-          "id": "s3",
-          "label": "Output"
+          "id": "j",
+          "label": "Hash Join"
+        },
+        {
+          "id": "h",
+          "label": "Hash"
+        },
+        {
+          "id": "t",
+          "label": "Temp files"
         }
       ]
     },
     "steps": [
       {
-        "say": "The executor runs the chosen plan as cooperating nodes that produce rows."
-      },
-      {
-        "say": "Scan → Join. Produce tuples.",
+        "say": "The client asks the top node, the Sort, for a row. The Sort cannot answer yet: it asks the Hash Join.",
         "msgs": [
           {
-            "from": "s0",
-            "to": "s1",
-            "label": "Produce tuples",
-            "tone": "now"
+            "from": "a",
+            "to": "s",
+            "label": "next row?"
+          },
+          {
+            "from": "s",
+            "to": "j",
+            "label": "next row?"
           }
         ]
       },
       {
-        "say": "Join → Sort. Match rows.",
+        "say": "Before it can join anything, the Hash Join has the Hash read every customer into its table, 8 MB at most.",
         "msgs": [
           {
-            "from": "s1",
-            "to": "s2",
-            "label": "Match rows",
-            "tone": "now"
+            "from": "j",
+            "to": "h",
+            "label": "build from customers"
+          },
+          {
+            "from": "h",
+            "to": "t",
+            "label": "batch 1 rows to file",
+            "tone": "bad"
           }
         ]
       },
       {
-        "say": "Sort → Output. Emit ordered rows.",
+        "say": "It then probes with each order. Orders of batch 0 join at once; the others wait in an outer file.",
         "msgs": [
           {
-            "from": "s2",
-            "to": "s3",
-            "label": "Emit ordered rows",
+            "from": "j",
+            "to": "s",
+            "label": "joined rows",
+            "tone": "ok"
+          },
+          {
+            "from": "j",
+            "to": "t",
+            "label": "batch 1 orders to file",
+            "tone": "bad"
+          }
+        ]
+      },
+      {
+        "say": "Once all rows are in, the Sort merges its runs and returns the first row, in order.",
+        "msgs": [
+          {
+            "from": "s",
+            "to": "t",
+            "label": "sorted runs",
+            "tone": "bad"
+          },
+          {
+            "from": "s",
+            "to": "a",
+            "label": "first row",
             "tone": "ok"
           }
         ]
       }
-    ],
-    "idea": "overview"
+    ]
   },
   {
     "kind": "sequence",
-    "title": "Mechanism",
+    "idea": "nodes-pull-rows-on-demand",
+    "title": "One call, one row",
     "setup": {
       "actors": [
         {
-          "id": "s0",
-          "label": "Scan"
+          "id": "a",
+          "label": "Client"
         },
         {
-          "id": "s1",
-          "label": "Join"
+          "id": "j",
+          "label": "Hash Join"
         },
         {
-          "id": "s2",
-          "label": "Sort"
-        },
-        {
-          "id": "s3",
-          "label": "Output"
+          "id": "o",
+          "label": "Scan orders"
         }
       ]
     },
     "steps": [
       {
-        "say": "Many executor nodes request rows from child nodes as needed, while sorts and hash-building phases may consume substantial input first."
-      },
-      {
-        "say": "A nested loop can execute an inner path many times.",
+        "say": "Without the Sort, each call of the Hash Join returns one joined row as soon as it has one.",
         "msgs": [
           {
-            "from": "s0",
-            "to": "s1",
-            "label": "Produce tuples",
-            "tone": "now"
+            "from": "a",
+            "to": "j",
+            "label": "ExecProcNode"
+          },
+          {
+            "from": "j",
+            "to": "o",
+            "label": "ExecProcNode"
           }
         ]
       },
       {
-        "say": "The example illustrates scan work only; it does not execute joins or claim every node streams a single row immediately.",
+        "say": "The scan returns one order; the join probes the table and hands one joined row up.",
         "msgs": [
           {
-            "from": "s1",
-            "to": "s2",
-            "label": "Match rows",
-            "tone": "now"
-          }
-        ]
-      },
-      {
-        "say": "Sort → Output. Emit ordered rows.",
-        "msgs": [
+            "from": "o",
+            "to": "j",
+            "label": "one order"
+          },
           {
-            "from": "s2",
-            "to": "s3",
-            "label": "Emit ordered rows",
+            "from": "j",
+            "to": "a",
+            "label": "one joined row",
             "tone": "ok"
           }
         ]
+      },
+      {
+        "say": "The next call continues where the last one stopped: nothing is computed before it is asked for.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "j",
+            "label": "next row?"
+          },
+          {
+            "from": "j",
+            "to": "o",
+            "label": "next row?"
+          }
+        ]
+      },
+      {
+        "say": "When the scan returns no row, the join reports that it is done, and so does the plan.",
+        "msgs": [
+          {
+            "from": "o",
+            "to": "j",
+            "label": "empty slot: done"
+          },
+          {
+            "from": "j",
+            "to": "a",
+            "label": "done"
+          }
+        ]
       }
-    ],
-    "idea": "mechanism"
+    ]
   },
   {
-    "kind": "grid",
-    "title": "Compare Actual work units",
+    "kind": "timeline",
+    "idea": "the-hash-is-built-before-the-probe",
+    "title": "Build, probe, then the later batches",
     "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
+      "lanes": [
+        {
+          "id": "h",
+          "label": "Hash"
+        },
+        {
+          "id": "j",
+          "label": "Hash Join"
+        },
+        {
+          "id": "t",
+          "label": "Temp files"
+        }
       ],
-      "rows": [
-        "Actual matches",
-        "Estimated matches",
-        "An index is available",
-        "Actual work units"
-      ],
-      "layout": "comparison"
+      "from": 0,
+      "to": 10,
+      "unit": "step"
     },
     "steps": [
       {
-        "say": "Baseline reads 203 for Actual work units. Settings are Actual matches = 5, Estimated matches = 5, An index is available = On.",
+        "say": "The Sort's first call reaches the Hash Join. Nothing can be joined until the hash table exists, so it builds first.",
+        "events": [
+          {
+            "lane": "j",
+            "at": 0,
+            "label": "first call",
+            "tone": "work"
+          }
+        ],
+        "now": 0
+      },
+      {
+        "say": "Every customer row is read first. Those that hash to batch 0 go into the table; the rest go to the inner file of batch 1.",
+        "events": [
+          {
+            "lane": "h",
+            "at": 0,
+            "to": 3,
+            "label": "build batch 0",
+            "tone": "work"
+          },
+          {
+            "lane": "t",
+            "at": 0,
+            "to": 3,
+            "label": "inner batch 1",
+            "tone": "bad"
+          }
+        ],
+        "now": 3
+      },
+      {
+        "say": "Then the orders are read. Batch 0 orders are joined at once; batch 1 orders go to an outer file.",
+        "events": [
+          {
+            "lane": "j",
+            "at": 3,
+            "to": 7,
+            "label": "probe batch 0",
+            "tone": "ok"
+          },
+          {
+            "lane": "t",
+            "at": 3,
+            "to": 7,
+            "label": "outer batch 1",
+            "tone": "bad"
+          }
+        ],
+        "now": 7
+      },
+      {
+        "say": "Batch 1 is joined last: its customers are reloaded from their file and its orders read back to probe them.",
+        "events": [
+          {
+            "lane": "h",
+            "at": 7,
+            "to": 8,
+            "label": "reload batch 1",
+            "tone": "work"
+          },
+          {
+            "lane": "j",
+            "at": 8,
+            "to": 10,
+            "label": "probe batch 1",
+            "tone": "ok"
+          }
+        ],
+        "now": 10
+      }
+    ]
+  },
+  {
+    "kind": "grid",
+    "idea": "batches-come-in-powers-of-two",
+    "title": "Customers against an 8 MB hash limit",
+    "setup": {
+      "cols": [
+        "Needs",
+        "Room ratio",
+        "Batches"
+      ],
+      "rows": [
+        "100k rows",
+        "200k rows",
+        "300k rows",
+        "400k rows"
+      ],
+      "rowHeading": "hashed"
+    },
+    "steps": [
+      {
+        "say": "With 4MB x 2.0 the table may use 8 MB; about 7.5 MB is left for rows once the bucket array is set aside.",
         "cells": [
           [
-            "5%",
+            "",
             "",
             ""
           ],
           [
-            "5%",
+            "",
             "",
             ""
           ],
           [
-            "On",
+            "",
             "",
             ""
           ],
           [
-            {
-              "t": "203",
-              "tone": "ok"
-            },
+            "",
             "",
             ""
           ]
-        ],
-        "note": "Actual work units · 203"
+        ]
       },
       {
-        "say": "Setup 1 reads 2003 for Actual work units. Settings are Actual matches = 50, Estimated matches = 1, An index is available = On.",
+        "say": "100k customers are 12.8 MB of rows: 1.6 times the room, so 2 batches.",
         "cells": [
           [
-            "5%",
-            "50%",
+            "13.2 MB",
+            "1.6",
+            "2"
+          ],
+          [
+            "",
+            "",
             ""
           ],
           [
-            "5%",
-            "1%",
+            "",
+            "",
             ""
           ],
           [
-            "On",
-            "On",
-            ""
-          ],
-          [
-            "203",
-            {
-              "t": "2003",
-              "tone": "ok"
-            },
+            "",
+            "",
             ""
           ]
-        ],
-        "note": "Actual work units · 2003"
+        ]
       },
       {
-        "say": "Setup 2 reads 1000 for Actual work units. Settings are Actual matches = 50, Estimated matches = 50, An index is available = On.",
+        "say": "200k is 3.3 times the room and 300k 4.9 times: both rounded up to the next power of two.",
         "cells": [
           [
-            "5%",
-            "50%",
-            "50%"
+            "13.2 MB",
+            "1.6",
+            "2"
           ],
           [
-            "5%",
-            "1%",
-            "50%"
+            "26.4 MB",
+            "3.3",
+            "4"
           ],
           [
-            "On",
-            "On",
-            "On"
-          ],
-          [
-            "203",
-            "2003",
+            "40.6 MB",
+            "4.9",
             {
-              "t": "1000",
-              "tone": "ok"
+              "t": "8",
+              "tone": "bad"
+            }
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "400k is 6.5 times the room: still 8. The next doubling to 16 comes past 8 times.",
+        "cells": [
+          [
+            "13.2 MB",
+            "1.6",
+            "2"
+          ],
+          [
+            "26.4 MB",
+            "3.3",
+            "4"
+          ],
+          [
+            "40.6 MB",
+            "4.9",
+            {
+              "t": "8",
+              "tone": "bad"
+            }
+          ],
+          [
+            "52.8 MB",
+            "6.5",
+            {
+              "t": "8",
+              "tone": "bad"
             }
           ]
         ],
-        "note": "Actual work units · 1000"
-      },
-      {
-        "say": "Compare actual work units using the same example. Baseline 203 · Setup 1 2003 · Setup 2 1000.",
-        "cells": [
-          [
-            "5%",
-            "50%",
-            "50%"
-          ],
-          [
-            "5%",
-            "1%",
-            "50%"
-          ],
-          [
-            "On",
-            "On",
-            "On"
-          ],
-          [
-            "203",
-            "2003",
-            "1000"
-          ]
-        ],
-        "note": "Read across the columns to compare actual work units."
+        "note": "At run time a batch that outgrows memory doubles the count"
       }
-    ],
-    "idea": "worked-example"
+    ]
   },
   {
     "kind": "grid",
-    "title": "Operational decisions",
+    "idea": "a-multiplier-lifts-only-the-hash-limit",
+    "title": "400k customers, work_mem 4MB",
     "setup": {
       "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
+        "Hash limit",
+        "Batches",
+        "Sort Method"
       ],
       "rows": [
-        "Actual matches",
-        "Estimated matches",
-        "An index is available",
-        "Actual work units"
+        "multiplier 1",
+        "multiplier 2",
+        "multiplier 4",
+        "multiplier 8"
       ],
-      "layout": "comparison"
+      "rowHeading": "setting"
     },
     "steps": [
       {
-        "say": "Interpret actual rows together with loops, inspect sort and hash memory behavior, and look for unnecessary repeated scans.",
+        "say": "hash_mem_multiplier was 1.0 until PostgreSQL 14: a hash got work_mem, 4 MB, like a sort.",
         "cells": [
           [
-            "5%",
-            "50%",
-            "50%"
+            "4 MB",
+            "16",
+            "external"
           ],
           [
-            "5%",
-            "1%",
-            "50%"
+            "",
+            "",
+            ""
           ],
           [
-            "On",
-            "On",
-            "On"
+            "",
+            "",
+            ""
           ],
           [
-            "203",
-            "2003",
-            "1000"
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "PostgreSQL 15 made 2.0 the default: 8 MB and half the batches.",
+        "cells": [
+          [
+            "4 MB",
+            "16",
+            "external"
+          ],
+          [
+            "8 MB",
+            "8",
+            "external"
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "Each doubling of the multiplier halves the batches here.",
+        "cells": [
+          [
+            "4 MB",
+            "16",
+            "external"
+          ],
+          [
+            "8 MB",
+            "8",
+            "external"
+          ],
+          [
+            "16 MB",
+            "4",
+            "external"
+          ],
+          [
+            "32 MB",
+            "2",
+            "external"
+          ]
+        ]
+      },
+      {
+        "say": "The Sort column never changes: the multiplier applies to hash-based nodes only.",
+        "cells": [
+          [
+            "4 MB",
+            "16",
+            {
+              "t": "external",
+              "tone": "bad"
+            }
+          ],
+          [
+            "8 MB",
+            "8",
+            {
+              "t": "external",
+              "tone": "bad"
+            }
+          ],
+          [
+            "16 MB",
+            "4",
+            {
+              "t": "external",
+              "tone": "bad"
+            }
+          ],
+          [
+            "32 MB",
+            "2",
+            {
+              "t": "external",
+              "tone": "bad"
+            }
           ]
         ],
-        "note": "Read across the columns to compare actual work units."
-      },
-      {
-        "say": "work_mem applies to operations and can multiply across nodes and sessions."
-      },
-      {
-        "say": "Changing the executor workload requires observing actual plans rather than inferring performance from SQL syntax alone."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
+        "note": "Sorts, and merge joins built on them, keep work_mem"
       }
-    ],
-    "idea": "operational-decisions"
+    ]
+  },
+  {
+    "kind": "bars",
+    "idea": "a-large-sort-merges-sorted-runs",
+    "title": "500,000 rows need 61 MB",
+    "setup": {
+      "bars": [
+        {
+          "id": "need",
+          "label": "Sort needs",
+          "max": 70,
+          "unit": " MB"
+        },
+        {
+          "id": "wm",
+          "label": "work_mem",
+          "max": 70,
+          "unit": " MB"
+        },
+        {
+          "id": "disk",
+          "label": "Written to tapes",
+          "max": 70,
+          "unit": " MB"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "The Sort reads all 500,000 joined rows. In memory they would take 61 MB here.",
+        "values": {
+          "need": 61
+        },
+        "tones": {
+          "need": "ok"
+        }
+      },
+      {
+        "say": "With work_mem 4MB it fills memory, quicksorts that much into a run on a tape, and starts again: about 16 runs.",
+        "values": {
+          "need": 61,
+          "wm": 4,
+          "disk": 49.6
+        },
+        "tones": {
+          "disk": "bad"
+        }
+      },
+      {
+        "say": "16MB still means runs, about 4 of them, and the same 49.6 MB written, then merged.",
+        "values": {
+          "need": 61,
+          "wm": 16,
+          "disk": 49.6
+        },
+        "tones": {
+          "disk": "bad"
+        }
+      },
+      {
+        "say": "At 64MB everything fits: one quicksort in memory and nothing written.",
+        "values": {
+          "need": 61,
+          "wm": 64,
+          "disk": 0
+        },
+        "tones": {
+          "wm": "ok"
+        },
+        "note": "EXPLAIN: Sort Method: quicksort  Memory: 62500kB"
+      }
+    ]
   },
   {
     "kind": "grid",
-    "title": "Model boundaries",
+    "idea": "temporary-files-leave-evidence",
+    "title": "Where a spill shows up",
     "setup": {
       "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
+        "Hash Join",
+        "Sort"
       ],
       "rows": [
-        "Actual matches",
-        "Estimated matches",
-        "An index is available",
-        "Actual work units"
+        "EXPLAIN",
+        "log_temp_files",
+        "pg_stat_db"
       ],
-      "layout": "comparison"
+      "rowHeading": "place"
     },
     "steps": [
       {
-        "say": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources.",
+        "say": "EXPLAIN ANALYZE prints a line on each node that used memory.",
         "cells": [
           [
-            "5%",
-            "50%",
-            "50%"
+            "Batches: 8",
+            ""
           ],
           [
-            "5%",
-            "1%",
-            "50%"
+            "",
+            ""
           ],
           [
-            "On",
-            "On",
-            "On"
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "The Sort shows its method and the disk it used; the Hash shows batches but not their disk.",
+        "cells": [
+          [
+            "Batches: 8",
+            "external merge"
           ],
           [
-            "203",
-            "2003",
-            "1000"
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "With log_temp_files = 0 each file is logged with its size when it is deleted: 14 for the join, 1 for the sort.",
+        "cells": [
+          [
+            "Batches: 8",
+            "external merge"
+          ],
+          [
+            "14 files",
+            "1 file"
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "pg_stat_database adds them all up per database, whatever log_temp_files says.",
+        "cells": [
+          [
+            "Batches: 8",
+            "external merge"
+          ],
+          [
+            "14 files",
+            "1 file"
+          ],
+          [
+            "temp_files",
+            "temp_bytes"
           ]
         ],
-        "note": "Read across the columns to compare actual work units."
-      },
-      {
-        "say": "The planner chooses using the estimate while the actual-work counter uses the real match count."
-      },
-      {
-        "say": "Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
+        "note": "temp_file_limit cancels a transaction past its limit"
       }
-    ],
-    "idea": "model-boundaries"
+    ]
   }
 ]

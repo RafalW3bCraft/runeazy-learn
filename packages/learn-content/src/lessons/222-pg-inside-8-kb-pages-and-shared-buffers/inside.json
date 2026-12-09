@@ -1,254 +1,394 @@
 [
   {
-    "id": "operation-state",
-    "part": "control",
-    "title": "Inside the operation state",
-    "summary": "Inspect the local state and the metric as one workload passes through different configurations.",
+    "id": "clock",
+    "part": "pool",
+    "title": "Inside the clock sweep",
+    "summary": "How a backend finds a buffer to reuse, and how pins raise usage_count.",
     "level": "beginner",
     "boxes": [
       {
-        "id": "state",
+        "id": "c",
         "kind": "vars",
-        "label": "Operation and observed value"
+        "label": "The clock hand"
       }
     ],
+    "code": {
+      "title": "clock.py (sketch of StrategyGetBuffer and PinBuffer)",
+      "lang": "python",
+      "text": "def get_victim(pool):\n    while True:\n        buf = pool[pool.hand]\n        pool.hand = (pool.hand + 1) % len(pool)\n        if buf.pins > 0:\n            continue                  # in use: skip\n        if buf.usage_count > 0:\n            buf.usage_count -= 1      # one more lap\n            continue\n        buf.pins += 1                 # victim\n        return buf\ndef pin(buf, ring=None):\n    buf.pins += 1\n    if ring is None:\n        buf.usage_count = min(buf.usage_count + 1, 5)\n    elif buf.usage_count == 0:\n        buf.usage_count = 1           # never above 1"
+    },
+    "real": {
+      "label": "postgres/postgres freelist.c (REL_19_STABLE)",
+      "url": "https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/storage/buffer/freelist.c",
+      "text": "StrategyGetBuffer advances nextVictimBuffer with ClockSweepTick; a pinned buffer is skipped, a nonzero usage_count lowered by one, an unpinned one at 0 taken. PinBuffer in bufmgr.c adds 1 up to BM_MAX_USAGE_COUNT, 5, or only lifts 0 to 1 for a ring."
+    },
     "steps": [
       {
-        "title": "Identify the operation",
-        "text": "PostgreSQL normally stores table and index data in eight-kibibyte pages. Shared buffers cache these pages so backends can reuse them. Row width and access order determine how many pages a scan touches and whether later accesses can reuse them.",
+        "title": "Look at the next buffer",
+        "text": "The hand points at one buffer and moves on for the next caller, round and round the whole pool.",
         "set": {
-          "state": [
+          "c": [
             {
-              "id": "phase",
-              "text": "Identify the operation"
-            },
-            {
-              "id": "value",
-              "text": "8",
-              "sub": "Example page reads"
+              "id": "h",
+              "text": "hand",
+              "sub": "buffer 1000"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "h"
+        ],
+        "line": [
+          1,
+          4
         ]
       },
       {
-        "title": "Inspect the decision rule",
-        "text": "A heap page contains a fixed header, item identifiers, free space and tuple bytes. Line pointers let tuples move within a page while item positions remain addressable.",
+        "title": "Pinned: skip it",
+        "text": "A buffer someone is using right now cannot be reused; the hand goes past it untouched.",
         "set": {
-          "state": [
+          "c": [
             {
-              "id": "phase",
-              "text": "Inspect the decision rule"
-            },
-            {
-              "id": "value",
-              "text": "8",
-              "sub": "Example page reads"
+              "id": "b",
+              "text": "buffer 1000",
+              "sub": "pinned"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "b"
+        ],
+        "line": [
+          5,
+          6
         ]
       },
       {
-        "title": "Trace the bounded workload",
-        "text": "An 8192-byte page reserves 24 bytes for its header and four bytes per line pointer. The simplified 128-byte tuple footprint fits 61 tuples per page, so 200 rows span four pages. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer.",
+        "title": "Above 0: lower and skip",
+        "text": "A buffer with a usage_count above 0 survives this pass, one count lower. A hot page at 5 survives five passes unless read again.",
         "set": {
-          "state": [
+          "c": [
             {
-              "id": "phase",
-              "text": "Trace the bounded workload"
-            },
-            {
-              "id": "value",
-              "text": "8",
-              "sub": "Example page reads"
+              "id": "b",
+              "text": "buffer 1001",
+              "sub": "5 -> 4"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "b"
+        ],
+        "line": [
+          7,
+          9
         ]
       },
       {
-        "title": "Check the operating policy",
-        "text": "Use EXPLAIN with BUFFERS to distinguish shared-buffer hits from reads, then account for the operating-system cache too. PostgreSQL buffer replacement is not the exact LRU policy used here, and a shared read does not prove a physical disk operation.",
+        "title": "At 0: the victim",
+        "text": "The first unpinned buffer at 0 is pinned and returned. If it is dirty it must be written before the new page goes in.",
         "set": {
-          "state": [
+          "c": [
             {
-              "id": "phase",
-              "text": "Check the operating policy"
-            },
-            {
-              "id": "value",
-              "text": "8",
-              "sub": "Example page reads"
+              "id": "b",
+              "text": "buffer 1002",
+              "sub": "victim"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "b"
+        ],
+        "line": [
+          10,
+          11
         ]
       },
       {
-        "title": "Respect the example boundary",
-        "text": "This board isolates the mechanism shown in the trace. The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer.",
+        "title": "A normal pin adds one",
+        "text": "Every normal read of a page pins it and raises its count by one, up to 5, so often-read pages stay out of reach.",
         "set": {
-          "state": [
+          "c": [
             {
-              "id": "phase",
-              "text": "Respect the example boundary"
-            },
-            {
-              "id": "value",
-              "text": "8",
-              "sub": "Example page reads"
+              "id": "u",
+              "text": "usage_count",
+              "sub": "+1, max 5"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "u"
+        ],
+        "line": [
+          12,
+          15
+        ]
+      },
+      {
+        "title": "A ring pin does not",
+        "text": "Through a ring, a pin only lifts 0 to 1, so a big scan's pages never look hot to the clock sweep.",
+        "set": {
+          "c": [
+            {
+              "id": "u",
+              "text": "usage_count",
+              "sub": "at most 1"
+            }
+          ]
+        },
+        "hi": [
+          "u"
+        ],
+        "line": [
+          16,
+          17
         ]
       }
-    ],
-    "real": {
-      "label": "PostgreSQL 17 docs: 65.6. Database Page Layout",
-      "url": "https://www.postgresql.org/docs/17/storage-page-layout.html",
-      "text": "The reference describes the underlying mechanism; this board uses a deliberately small teaching example."
-    }
+    ]
   },
   {
-    "id": "result-state",
-    "part": "result",
-    "title": "Inside the result calculation",
-    "summary": "Inspect the local state and the metric as one workload passes through different configurations.",
+    "id": "ring",
+    "part": "job",
+    "title": "Inside the ring choice",
+    "summary": "When a scan gets a ring, how the ring reuses its buffers, and when it gives one up.",
     "level": "associate",
     "boxes": [
       {
-        "id": "state",
+        "id": "r",
         "kind": "vars",
-        "label": "Operation and observed value"
+        "label": "The job's ring"
       }
     ],
+    "code": {
+      "title": "ring.py (sketch of heapam.c initscan and freelist.c)",
+      "lang": "python",
+      "text": "def start_seqscan(table_pages, nbuffers):\n    if table_pages > nbuffers // 4:\n        return ring('bulkread', 256 + 8 * 16 * 16, nbuffers)\n    return None                       # normal clock sweep\ndef ring(kind, kb, nbuffers):\n    n = kb // 8                       # 8 kB per buffer\n    return Ring(kind, min(n, nbuffers // 8))\ndef next_buffer(ring, pool):\n    buf = ring.slots[ring.current]\n    if buf and buf.pins == 0 and buf.usage_count <= 1:\n        return buf                    # reuse\n    buf = get_victim(pool)            # fill or replace the slot\n    ring.slots[ring.current] = buf\n    return buf\ndef reject(ring, buf, needs_wal_flush):\n    if ring.kind != 'bulkread' or not needs_wal_flush:\n        return False                  # write it, keep it\n    ring.slots[ring.current] = None   # drop from the ring\n    return True"
+    },
+    "real": {
+      "label": "postgres/postgres freelist.c and heapam.c (REL_19_STABLE)",
+      "url": "https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/storage/buffer/freelist.c",
+      "text": "initscan uses BAS_BULKREAD when nblocks > NBuffers / 4. GetAccessStrategy sizes it 256 kB plus BLCKSZ * io_combine_limit * effective_io_concurrency, capped by the pin limit; GetAccessStrategyWithSize caps any ring at NBuffers / 8."
+    },
     "steps": [
       {
-        "title": "Inspect overview",
-        "text": "PostgreSQL normally stores table and index data in eight-kibibyte pages. Shared buffers cache these pages so backends can reuse them. Row width and access order determine how many pages a scan touches and whether later accesses can reuse them.",
+        "title": "The quarter test",
+        "text": "At the start of a sequential scan the table's size is compared with NBuffers / 4: 262144 pages against 131072 here.",
         "set": {
-          "state": [
+          "r": [
             {
-              "id": "phase",
-              "text": "Overview"
-            },
-            {
-              "id": "value",
-              "text": "8.00",
-              "sub": "Example page reads"
+              "id": "t",
+              "text": "262144 > 131072",
+              "sub": "ring"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "t"
+        ],
+        "line": [
+          1,
+          4
         ]
       },
       {
-        "title": "Inspect mechanism",
-        "text": "A heap page contains a fixed header, item identifiers, free space and tuple bytes. Line pointers let tuples move within a page while item positions remain addressable. The example reserves 24 header bytes and four bytes per item, includes the tuple header in the chosen footprint, and uses a small LRU cache to make reuse visible.",
+        "title": "The ring's size",
+        "text": "256 kB plus 8 kB x 16 x 16 for the reads in flight: 2304 kB, 288 buffers, never more than an eighth of the pool.",
         "set": {
-          "state": [
+          "r": [
             {
-              "id": "phase",
-              "text": "Mechanism"
-            },
-            {
-              "id": "value",
-              "text": "4.00",
-              "sub": "Example page reads"
+              "id": "n",
+              "text": "ring",
+              "sub": "288 buffers"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "n"
+        ],
+        "line": [
+          5,
+          7
         ]
       },
       {
-        "title": "Inspect worked example",
-        "text": "An 8192-byte page reserves 24 bytes for its header and four bytes per line pointer. The simplified 128-byte tuple footprint fits 61 tuples per page, so 200 rows span four pages. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer.",
+        "title": "Reuse the next slot",
+        "text": "The ring hands back its next buffer if nobody pins it and its usage_count is 0 or 1, meaning only the ring has used it.",
         "set": {
-          "state": [
+          "r": [
             {
-              "id": "phase",
-              "text": "Worked example"
-            },
-            {
-              "id": "value",
-              "text": "28.00",
-              "sub": "Example page reads"
+              "id": "s",
+              "text": "slot 17",
+              "sub": "reused"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "s"
+        ],
+        "line": [
+          8,
+          11
         ]
       },
       {
-        "title": "Inspect operational decisions",
-        "text": "Use EXPLAIN with BUFFERS to distinguish shared-buffer hits from reads, then account for the operating-system cache too. PostgreSQL buffer replacement is not the exact LRU policy used here, and a shared read does not prove a physical disk operation. Alignment, TOAST, free space and dead tuples also affect real page occupancy.",
+        "title": "Or fill it from the pool",
+        "text": "An empty slot, or one whose buffer another session has touched, is filled through the normal clock sweep.",
         "set": {
-          "state": [
+          "r": [
             {
-              "id": "phase",
-              "text": "Operational decisions"
-            },
-            {
-              "id": "value",
-              "text": "28.00",
-              "sub": "Example page reads"
+              "id": "s",
+              "text": "slot 17",
+              "sub": "new victim"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "s"
+        ],
+        "line": [
+          12,
+          14
         ]
       },
       {
-        "title": "Inspect model boundaries",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer.",
+        "title": "Dirty in a read ring",
+        "text": "A bulkread buffer that needs a WAL flush before it can be written is dropped from the ring; VACUUM's ring keeps it.",
         "set": {
-          "state": [
+          "r": [
             {
-              "id": "phase",
-              "text": "Model boundaries"
-            },
-            {
-              "id": "value",
-              "text": "28.00",
-              "sub": "Example page reads"
+              "id": "d",
+              "text": "slot 17",
+              "sub": "dropped"
             }
           ]
         },
         "hi": [
-          "phase",
-          "value"
+          "d"
+        ],
+        "line": [
+          15,
+          19
         ]
       }
+    ]
+  },
+  {
+    "id": "sql",
+    "part": "pool",
+    "title": "Inside the pool, with SQL",
+    "summary": "Look at what shared buffers hold, their usage counts and which ring each job used.",
+    "level": "professional",
+    "boxes": [
+      {
+        "id": "q",
+        "kind": "vars",
+        "label": "What you see"
+      }
     ],
+    "code": {
+      "title": "psql session",
+      "lang": "sql",
+      "text": "SHOW shared_buffers;            -- 4GB\nSHOW block_size;                -- 8192\nCREATE EXTENSION pg_buffercache;\nSELECT c.relname, count(*) AS buffers\n  FROM pg_buffercache b\n  JOIN pg_class c\n    ON b.relfilenode = pg_relation_filenode(c.oid)\n GROUP BY c.relname ORDER BY 2 DESC LIMIT 5;\nSELECT * FROM pg_buffercache_usage_counts();\nSELECT context, reads, evictions, reuses\n  FROM pg_stat_io\n WHERE backend_type = 'client backend'\n   AND object = 'relation';\nVACUUM (BUFFER_USAGE_LIMIT '2MB') events;"
+    },
     "real": {
-      "label": "PostgreSQL 17 docs: 65.6. Database Page Layout",
-      "url": "https://www.postgresql.org/docs/17/storage-page-layout.html",
-      "text": "The reference describes the underlying mechanism; this board uses a deliberately small teaching example."
-    }
+      "label": "PostgreSQL 19 docs: F.25. pg_buffercache",
+      "url": "https://www.postgresql.org/docs/19/pgbuffercache.html",
+      "text": "pg_buffercache has one row per buffer with relfilenode, relblocknumber, isdirty and usagecount, the clock-sweep access count; pg_buffercache_usage_counts() sums buffers per usage count. Neither takes buffer manager locks."
+    },
+    "steps": [
+      {
+        "title": "The pool and the page",
+        "text": "shared_buffers and block_size give the pool in bytes and the size of each buffer: 524288 buffers of 8192 bytes here.",
+        "set": {
+          "q": [
+            {
+              "id": "p",
+              "text": "pool",
+              "sub": "4GB"
+            }
+          ]
+        },
+        "hi": [
+          "p"
+        ],
+        "line": [
+          1,
+          2
+        ]
+      },
+      {
+        "title": "Buffers per relation",
+        "text": "pg_buffercache joined to pg_class shows which tables and indexes fill the pool, the query from the module's documentation.",
+        "set": {
+          "q": [
+            {
+              "id": "r",
+              "text": "orders",
+              "sub": "most buffers"
+            }
+          ]
+        },
+        "hi": [
+          "r"
+        ],
+        "line": [
+          3,
+          8
+        ]
+      },
+      {
+        "title": "Usage counts",
+        "text": "pg_buffercache_usage_counts() sums buffers by usage count, 0 to 5, a cheap way to see how much of the pool is hot.",
+        "set": {
+          "q": [
+            {
+              "id": "u",
+              "text": "at 5",
+              "sub": "65536"
+            }
+          ]
+        },
+        "hi": [
+          "u"
+        ],
+        "line": 9
+      },
+      {
+        "title": "I/O by context",
+        "text": "pg_stat_io splits reads, evictions and reuses into normal, bulkread, bulkwrite and vacuum: a job outside its ring shows up in normal.",
+        "set": {
+          "q": [
+            {
+              "id": "c",
+              "text": "bulkread",
+              "sub": "reuses"
+            }
+          ]
+        },
+        "hi": [
+          "c"
+        ],
+        "line": [
+          10,
+          13
+        ]
+      },
+      {
+        "title": "A ring for one VACUUM",
+        "text": "BUFFER_USAGE_LIMIT overrides vacuum_buffer_usage_limit for one VACUUM; 0 disables the ring and allows any number of buffers.",
+        "set": {
+          "q": [
+            {
+              "id": "v",
+              "text": "VACUUM ring",
+              "sub": "2MB"
+            }
+          ]
+        },
+        "hi": [
+          "v"
+        ],
+        "line": 14
+      }
+    ]
   }
 ]

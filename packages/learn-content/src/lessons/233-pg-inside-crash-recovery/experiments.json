@@ -1,82 +1,140 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: checkpoint_timeout 5 min, max_wal_size 1 GB and full_page_writes on."
     ],
     "watch": [
-      "Redo records"
+      "WAL to replay, worst case",
+      "Recovery time",
+      "Checkpoint every"
     ],
     "see": [
-      "With Checkpoint redo position = 4, Durable WAL position = 12, the Redo records reading is 8."
+      "**WAL to replay, worst case** reads 855 MB and **Recovery time** 34 s."
     ],
-    "why": "Recovery starts from the checkpoint redo position and processes the relevant durable WAL history. Redo must account for page state and record applicability rather than blindly adding every SQL operation twice. The lab represents this as a finite ordered record range to expose how checkpoint position changes replay work.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "The 5-minute timer starts each checkpoint before the 528 MB size trigger. The power fails just before the next checkpoint completes, so redo starts at the previous redo point: 300 s plus 0.9 of the next 300 s of WAL, 855 MB, replayed at 25 MB/s.",
+    "then": "Now give checkpoints more time.",
+    "wait": 10,
+    "idea": "The worst crash replays almost two intervals",
     "expect": [
       {
-        "stat": "Redo records",
+        "stat": "WAL to replay, worst case",
         "goes": "above",
-        "value": 7.98
+        "value": 854.5
       },
       {
-        "stat": "Redo records",
+        "stat": "WAL to replay, worst case",
         "goes": "below",
-        "value": 8.02
+        "value": 855.5
+      },
+      {
+        "stat": "Recovery time",
+        "goes": "above",
+        "value": 33.5
+      },
+      {
+        "stat": "Recovery time",
+        "goes": "below",
+        "value": 34.5
       }
     ]
   },
   {
     "do": [
-      "Advance the checkpoint position to ten."
+      "Set **checkpoint_timeout** to 30 min."
     ],
     "watch": [
-      "Redo records"
+      "WAL to replay, worst case",
+      "Checkpoint every",
+      "Checkpoints started by"
     ],
     "see": [
-      "With Checkpoint redo position = 10, Durable WAL position = 12, the Redo records reading is 2."
+      "Checkpoints now start by max_wal_size, every 352 s. **WAL to replay, worst case** reads 1003 MB and **Recovery time** 40 s."
     ],
-    "why": "At the baseline, the example has durable WAL through position twelve and a checkpoint redo position of four. Eight logical records remain to replay. Advancing the checkpoint reduces that range; records beyond the durable prefix are outside recovery guarantees.",
-    "then": "Compare this run with the third setup. Track Redo records as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "At 1.5 MB/s the WAL since the redo point reaches 33 segments, 528 MB, after 352 s, long before 30 minutes. The size trigger keeps the worst replay at 1.9 x 528 MB, close to max_wal_size.",
+    "then": "Raise max_wal_size too.",
+    "wait": 10,
+    "idea": "The WAL budget bounds the replay",
     "expect": [
       {
-        "stat": "Redo records",
+        "stat": "WAL to replay, worst case",
         "goes": "above",
-        "value": 1.98
+        "value": 1002.5
       },
       {
-        "stat": "Redo records",
+        "stat": "WAL to replay, worst case",
         "goes": "below",
-        "value": 2.02
+        "value": 1003.5
+      },
+      {
+        "stat": "Checkpoint every",
+        "goes": "above",
+        "value": 351.5
+      },
+      {
+        "stat": "Checkpoint every",
+        "goes": "below",
+        "value": 352.5
       }
     ]
   },
   {
     "do": [
-      "Keep the earlier checkpoint and extend durable WAL to sixteen."
+      "Set **max_wal_size** to 16 GB as well."
     ],
     "watch": [
-      "Redo records"
+      "WAL to replay, worst case",
+      "Recovery time",
+      "Checkpoint every"
     ],
     "see": [
-      "With Checkpoint redo position = 4, Durable WAL position = 16, the Redo records reading is 12."
+      "The timer starts checkpoints again, every 1800 s. **WAL to replay, worst case** reads 5130 MB and **Recovery time** 205 s."
     ],
-    "why": "Exercise crash recovery on disposable systems and verify application invariants after restart. Understand the durability implications of fsync and synchronous_commit settings before changing them. Crash recovery repairs a physical state after interruption; it does not undo an authorized but mistaken DELETE that was already committed.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "16 GB allows 538 segments, 8608 MB, before a size-triggered checkpoint, more than 30 minutes of WAL at 1.5 MB/s. So the timer decides: 1.9 x 1800 s x 1.5 MB/s = 5130 MB, six times the default replay.",
+    "then": "Now look at the pages the crash tore.",
+    "wait": 10,
+    "idea": "The WAL budget bounds the replay",
     "expect": [
       {
-        "stat": "Redo records",
+        "stat": "WAL to replay, worst case",
         "goes": "above",
-        "value": 11.98
+        "value": 5129.5
       },
       {
-        "stat": "Redo records",
+        "stat": "WAL to replay, worst case",
         "goes": "below",
-        "value": 12.02
+        "value": 5130.5
+      },
+      {
+        "stat": "Recovery time",
+        "goes": "above",
+        "value": 204.5
+      },
+      {
+        "stat": "Recovery time",
+        "goes": "below",
+        "value": 205.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Go back to the defaults and switch **full_page_writes** off."
+    ],
+    "watch": [
+      "Torn pages repaired",
+      "After the crash"
+    ],
+    "see": [
+      "The 3 torn pages cannot be rebuilt. **Torn pages repaired** reads 0 and **After the crash** Startup aborted."
+    ],
+    "why": "No full-page image of those pages is in the WAL, so redo reads them from disk. The data checksum fails, the startup process stops with invalid page in block, and the postmaster aborts startup. The server stays down.",
+    "then": "Switch it back on and press play.",
+    "wait": 10,
+    "idea": "Without them a torn page stops recovery",
+    "expect": [
+      {
+        "stat": "Torn pages repaired",
+        "goes": "zero"
       }
     ]
   }

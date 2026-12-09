@@ -1,32 +1,30 @@
 ## Overview
 
-PostgreSQL accepts client connections through a supervising server process and normally assigns a separate backend process to each server connection. Those processes share database memory while retaining local execution state. This structure explains why idle connections still have a cost.
+PostgreSQL runs one operating-system process per connection. A supervisor process, the postmaster, forks a new backend for each client; the backend then serves that client alone, sharing the buffer cache with the others through shared memory and keeping its sort and hash memory to itself. Here a 64 GB Linux host with no swap runs PostgreSQL with `shared_buffers = 16GB`, and at the hour's reporting peak every connected client runs the same report at once. You choose how many clients are connected, `work_mem`, and whether the kernel uses strict overcommit. The host, the report's plan (a Sort that needs 48 MB and a Hash that needs 120 MB) and the 2 GB left for the operating system are this example's.
 
 ## How it works
 
-- **Mechanism:** The listener starts a backend for an accepted connection. Backends attach to shared memory containing buffers and coordination structures, while auxiliary processes perform tasks such as WAL writing and checkpoints. The operating-system process is distinct from an SQL transaction: one backend can execute many transactions over its session lifetime.
-- **Worked example:** Each direct client session requires a server backend in this model. A pool can multiplex clients onto four server sessions when its pooling mode and application semantics permit. Shared memory and auxiliary processes are separate from the counted client backends.
-- **Operational decisions:** Inspect pg_stat_activity together with operating-system process metrics when diagnosing connection pressure. Bound application connection counts and use pooling where the session semantics fit. The experiment counts only client backends, so it does not claim that the entire server has four processes when a four-session pool is enabled.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Shared memory and auxiliary processes are separate from the counted client backends. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SELECT pid, backend_type, state, application_name FROM pg_stat_activity ORDER BY backend_type, pid;
-```
+- **A process for every connection:** the postmaster listens on the port and, for every connection request, starts a new backend process; from then on the client and its backend talk without the postmaster. 300 connected clients are 300 client backends, next to a few processes of the server's own: the checkpointer, background writer, walwriter, autovacuum launcher and, in PostgreSQL 18, three I/O workers by default. `max_connections` is 500 here, so nobody is refused; running out of slots is a different lesson.
+- **Shared buffers and private memory:** `shared_buffers` is allocated once, in shared memory, and every backend maps it. A backend's own memory is small: Andres Freund measured under 2 MiB for an established connection with huge pages, while `ps` shows far more because it counts the shared pages a backend has touched. This model gives each backend 2 MB of its own.
+- **work_mem is a limit per operation:** `work_mem` (default 4MB) caps each sort or hash operation, not a query or a session, and a hash may use `work_mem` times `hash_mem_multiplier` (default 2.0). What does not fit goes to temporary files. At 64MB the report's Sort uses its 48 MB and its Hash its 120 MB: 168 MB a query, times every backend running it. At 16MB both spill and the query uses 48 MB; at 256MB it still uses 168 MB, because the cap is not an allocation.
+- **The OOM killer picks a process:** Linux overcommits memory by default. When memory and swap run out, the kernel's OOM killer terminates a process and logs `Out of Memory: Killed process ... (postgres)`. 100 clients need 34.6 GB; 300 clients need 67.8 GB of a 64 GB host, so a backend is killed. The OOM killer can also pick the postmaster itself; this model leaves that case out.
+- **One killed backend resets them all:** a backend that dies by a signal may have left shared memory half-changed, so the postmaster logs `terminating any other active server processes` and tells every other backend to quit. Each client gets `terminating connection because of crash of another server process`; when all are gone the postmaster reinitializes shared memory and runs crash recovery, because `restart_after_crash` is on by default. One killed report drops all 300 sessions.
+- **Strict overcommit turns a kill into an error:** with `vm.overcommit_memory = 2` the kernel refuses an allocation past its commit limit, swap plus `vm.overcommit_ratio` percent of RAM (50 by default, 90 in this example: 57.6 GB). The backend then gets an error, `ERROR:  out of memory`, which ends that query and nothing else: 63 of 300 reports fail and no session is dropped. The cost is headroom: at 250 clients, 59.5 GB fits in RAM but not under the limit, so 12 reports fail that would have finished.
 
 ## Try it
 
-1. Press play at the defaults. With Client connections = 12, Use a bounded server pool = Off, Pool backend limit = 4, the Client backends reading is 12.
-2. Use a four-backend pool. With Client connections = 12, Use a bounded server pool = On, Pool backend limit = 4, the Client backends reading is 4.
-3. Connect twenty clients directly. With Client connections = 20, Use a bounded server pool = Off, Pool backend limit = 4, the Client backends reading is 20.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Shared memory and auxiliary processes are separate from the counted client backends. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: 100 clients, `work_mem` 64MB, the kernel's default overcommit. **Peak memory needed** reads 34.6 GB, **Client backends** 100 and **Sessions dropped** 0.
+2. Set **Client connections** to 300. The report needs more memory than the host has, and the OOM killer kills one backend. **Sessions dropped** reads 300 and **Server state** reinitializing.
+3. Switch on **Strict overcommit**. The kernel refuses allocations past 57.6 GB instead of killing a process. **Queries failed** reads 63 and **Sessions dropped** 0.
+4. Set **work_mem** to 16MB. Both the Sort and the Hash spill to temporary files, and everything fits. **Peak memory needed** reads 32.6 GB and **Queries failed** 0.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 1.2. Architectural Fundamentals](https://www.postgresql.org/docs/17/tutorial-arch.html)
+- [1.2. Architectural Fundamentals (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/tutorial-arch.html): the server starts ("forks") a new process for each connection, after which client and process talk without the original postgres process
+- [51.2. How Connections Are Established (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/connect-estab.html): the "process per user" model; the postmaster spawns a backend for every connection request; backends coordinate through semaphores and shared memory
+- [19.4. Resource Consumption (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/runtime-config-resource.html): shared_buffers default 128MB, 25% of RAM as a starting value; work_mem default 4MB per sort or hash operation, total use many times work_mem; hash_mem_multiplier default 2.0; io_method worker and io_workers default 3
+- [18.4. Managing Kernel Resources (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/kernel-resources.html): 18.4.4 Linux Memory Overcommit: the OOM killer may terminate a server process or the postmaster; a killed child makes PostgreSQL terminate all remaining connections and recover if restart_after_crash is on; vm.overcommit_memory=2; oom_score_adj and PG_OOM_ADJUST_FILE
+- [19.14. Error Handling (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/runtime-config-error-handling.html): restart_after_crash, on by default, reinitializes after a backend crash
+- [postmaster.c and postgres.c (PostgreSQL REL_18_STABLE)](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/postmaster/postmaster.c): CleanupBackend treats any exit but 0 or 1 as a crash; HandleChildCrash logs terminating any other active server processes and signals every child; all server processes terminated; reinitializing; quickdie's message to each client
+- [Overcommit Accounting (Linux kernel documentation)](https://docs.kernel.org/mm/overcommit-accounting.html): modes 0, 1 and 2; in mode 2 the commit limit is swap plus vm.overcommit_ratio (default 50%) of RAM and allocations fail instead of processes being killed
+- [Measuring the Memory Overhead of a Postgres Connection (Andres Freund, 2020)](https://blog.anarazel.de/2020/10/07/measuring-the-memory-overhead-of-a-postgres-connection/): ps and top overstate a backend's memory; with huge pages a connection costs under 2 MiB

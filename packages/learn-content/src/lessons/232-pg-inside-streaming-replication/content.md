@@ -1,38 +1,29 @@
 ## Overview
 
-Streaming replication carries PostgreSQL WAL from a primary to standbys. A standby receives, persists and replays that history to maintain another physical copy. The stages have separate positions, so connected does not mean fully applied.
+A PostgreSQL primary streams its write-ahead log (WAL) to standbys as it is written. Whether a COMMIT also waits for a standby is set by two settings: `synchronous_commit` says which stage the commit waits for, and `synchronous_standby_names` says which standbys count and how many must answer. Here an app sends 1000 commits a second over 100 connections. s1 is a hot standby in another zone; s2 runs `pg_receivewal --synchronous` in a third zone and keeps WAL without applying it. You choose the two settings and a fault. The workload, the 2 ms and 4 ms round trips, the 1 ms flushes and s1's 2 ms replay are this example's.
 
 ## How it works
 
-- **Mechanism:** The primary WAL sender and standby WAL receiver transport changes, while recovery applies them. Sent, written, flushed and replayed positions answer different questions. The record counter measures the whole gap from primary durability to standby replay. Adjacent WAL positions tell you where it accumulated.
-- **Worked example:** The primary durable position is twelve and the replica applied position is four. The difference is eight logical records. Sending, receiving, flushing and applying WAL are distinct positions in real monitoring; this example compares only durability and replay.
-- **Operational decisions:** Sample the same standby twice. Subtract adjacent positions to locate a growing backlog. If sent, written and flushed move together while replay falls behind, check for paused recovery, conflicts or CPU pressure. A delayed standby status report can distort a single reading.
-- **Model boundaries:** The counter uses logical records. The standby diagnosis exercise uses byte positions from two simulated reports. WAL records vary in size. Converting a byte gap into time requires measured generation and replay rates.
-
-## Inspect the operation
-
-On the primary, sample the same directly connected standby twice in separate transactions. The three differences are in bytes. Check reply_time for the age of its most recent report.
-
-```sql
-SELECT application_name, pid, reply_time,
-       pg_wal_lsn_diff(sent_lsn, write_lsn) AS sent_to_write_bytes,
-       pg_wal_lsn_diff(write_lsn, flush_lsn) AS write_to_flush_bytes,
-       pg_wal_lsn_diff(flush_lsn, replay_lsn) AS flush_to_replay_bytes
-FROM pg_stat_replication;
-```
+- **A walsender streams WAL to each standby:** when s1 connects with `primary_conninfo`, a walsender process starts on the primary and a walreceiver on s1. WAL is sent as it is generated, not a file at a time. The standby replies each time it has written or flushed a new batch, with three positions: written, flushed and applied. `pg_stat_replication` shows them per standby with `sync_state` and the `write_lag`, `flush_lag` and `replay_lag` times. Here `flush_lag` is 3 ms for s1 and 5 ms for s2.
+- **Asynchronous commits can be lost:** with `synchronous_standby_names` empty, the default, a commit returns once its WAL is flushed on the primary: 1 ms here. If the primary's host is lost, commits a standby had not yet received are gone, about 2 of them at this example's rate. With `synchronous_commit = off` the commit does not even wait for the local flush. The WAL writer flushes within three times `wal_writer_delay`, 600 ms at the default 200 ms. So even a crash and restart of the primary can lose up to 600 acknowledged commits, though never leave the data inconsistent.
+- **Each level waits for a later stage:** once standbys are named, `remote_write` waits until the synchronous standby has written the commit record to its operating system (3 ms here). `on`, the default, waits until it is flushed to durable storage (4 ms). `remote_apply` waits until it is replayed and visible to queries on the standby (6 ms). `local` and `off` never wait for a standby. A standby whose operating system crashes can lose a commit acknowledged with `remote_write`, but not one acknowledged with `on`. Any session or transaction can choose its own level, for example `SET LOCAL synchronous_commit TO OFF` for data it can afford to lose.
+- **FIRST waits by priority:** `FIRST 1 (s1, s2)` makes s1, the first connected and streaming name, the synchronous standby; s2 is `potential` and takes over at once if s1 disconnects. The commit waits for s1 even when s1 is slow. With s1's disk taking 40 ms per flush, every commit takes 43 ms, and 42 connections at a time sit in the `SyncRep` wait.
+- **ANY waits for a quorum:** `ANY 1 (s1, s2)` makes both standbys `quorum` candidates. A commit returns as soon as any one of them has flushed it, so with s1 slow, s2's 5 ms reply releases it after 6 ms. The source shows the difference: for FIRST the primary takes the oldest position among the chosen standbys, for ANY the num_sync-th newest among all of them.
+- **Too few standbys stop every commit:** if fewer listed standbys are connected and streaming than the number asked for, no commit is released. With both standbys down all 100 connections wait in COMMIT forever. A cancelled wait warns that the transaction has already committed locally but might not have been replicated. The same happens if `pg_receivewal` becomes the synchronous standby under `remote_apply`, because it never applies WAL. Emptying `synchronous_standby_names` and reloading releases the waiters and gives up the guarantee. A host that vanishes silently keeps commits waiting until `wal_sender_timeout` (60 s) drops its connection; this model counts a down standby as already disconnected.
 
 ## Try it
 
-1. Press play at the defaults. With Primary durable record = 12, Replica applied record = 4, the Replay lag records reading is 8.
-2. Replay through record twelve. Both primary and standby are at record 12. The replay backlog falls to 0 records.
-3. Keep replay at four while the primary reaches sixteen. The primary is at record 16 and the standby is at record 4. The replay backlog rises to 12 records.
-
-## Model limits
-
-The exercises use a single primary, one WAL timeline per report pair and synthetic samples. The record counter and the byte-position reports use different units. An 8 MiB gap gives neither a transaction count nor an estimate of the time to catch up.
+1. Press play at the defaults: `synchronous_commit` on, `FIRST 1 (s1, s2)`, no fault. **Commit latency** reads 4 ms, **Waiting on SyncRep** 3 and **Lost if primary dies** 0.
+2. Set **Fault** to s1 disk slow. s1 is still the synchronous standby, so each commit waits for its 40 ms flush. **Commit latency** reads 43 ms and **Waiting on SyncRep** 42.
+3. Set **synchronous_standby_names** to ANY 1 (s1, s2). The first reply from either standby now releases a commit. **Commit latency** reads 6 ms and **Waiting on SyncRep** 5.
+4. Set **Fault** to s1 and s2 down. No listed standby can answer, so commits stop. **Commits completed / s** reads 0, **Waiting on SyncRep** 100 and **Commit latency** never returns.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 26.2. Log-Shipping Standby Servers](https://www.postgresql.org/docs/17/warm-standby.html)
-- [PostgreSQL 17 · WAL sender statistics](https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW)
-- [PostgreSQL 17 · WAL position arithmetic](https://www.postgresql.org/docs/17/functions-admin.html#FUNCTIONS-ADMIN-BACKUP)
+- [26.2. Log-Shipping Standby Servers (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/warm-standby.html): 26.2.5 streaming replication is asynchronous by default, with a walsender on the primary and a walreceiver on the standby; 26.2.8 what a synchronous commit waits for, FIRST and ANY, remote_write and remote_apply, and that commits may never complete if the synchronous standbys crash
+- [19.5. Write Ahead Log (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-wal.html): synchronous_commit values and Table 19.1; off can delay durability by up to three times wal_writer_delay, 200 ms by default
+- [19.6. Replication (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-replication.html): synchronous_standby_names syntax, FIRST priority and ANY quorum; only connected, streaming standbys count; wal_sender_timeout 60 s; wal_receiver_status_interval 10 s
+- [27.2. The Cumulative Statistics System (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/monitoring-stats.html): pg_stat_replication sync_state (async, potential, sync, quorum), sync_priority, write_lag, flush_lag and replay_lag; the SyncRep wait event
+- [pg_receivewal (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/app-pgreceivewal.html): --synchronous flushes and replies at once; it never applies WAL, so as a synchronous standby under remote_apply it makes commits block
+- [syncrep.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/replication/syncrep.c): SyncRepWaitForLSN, the oldest position for FIRST and the num_sync-th newest for ANY, the warning on a cancelled wait, and waiters released when synchronous_standby_names is emptied
+- [High availability in Azure Database for PostgreSQL flexible server (Microsoft Learn)](https://learn.microsoft.com/en-us/azure/postgresql/high-availability/concepts-high-availability): a standby plus a WAL replica that keeps quorum commit; commits acknowledged once the standby has persisted the WAL

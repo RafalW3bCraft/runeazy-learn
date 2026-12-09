@@ -1,36 +1,30 @@
 ## Overview
 
-PgBouncer sits between application clients and PostgreSQL server sessions. It reduces the number of database backends needed for a large client population, while introducing a lease queue and a pooling mode that the application must understand.
+PgBouncer sits between an application and PostgreSQL. The application opens client connections to PgBouncer, and PgBouncer lends them a small number of real PostgreSQL connections, its server connections. When a server connection goes back to the pool, and so how many clients one server connection can serve, depends on `pool_mode`. Here 20 app processes keep 400 client connections open to one PgBouncer database. In this example's workload each client runs a transaction of 3 prepared statements that holds a server connection for 20 ms, then spends 180 ms in application code: 2,000 transactions a second if nobody waits. You choose `pool_mode`, `default_pool_size` and `max_prepared_statements`, and read what SHOW POOLS and the application would see. Transactions are spread evenly here, with no random bursts.
 
 ## How it works
 
-- **Mechanism:** Session pooling assigns a server session for the client connection lifetime. Transaction pooling returns it after a transaction ends. Features that depend on persistent session state need special care in transaction mode; support also depends on PgBouncer configuration and version. A client socket is not a permanently reserved PostgreSQL backend in that mode.
-- **Worked example:** Twenty clients request a lease from five open server connections, leaving fifteen waiting. Growing the pool to ten reduces the queue to ten. Requesting twenty cannot exceed the ten available server sessions in this snapshot.
-- **Operational decisions:** Budget pools across every application process and every database-user pair. Keep headroom for administration, replication and maintenance. Monitor waiting clients, active servers and transaction duration; growing a pool can merely move the queue into PostgreSQL. Test prepared statements, temporary state and session settings against the selected pooling mode.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Requesting twenty cannot exceed the ten available server sessions in this snapshot. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-; illustrative pgbouncer.ini
-[pgbouncer]
-pool_mode = transaction
-default_pool_size = 5
-max_client_conn = 200
-```
+- **Pool mode sets when a server returns:** in `session` mode, the default, a client keeps its server connection until it disconnects. In `transaction` mode the server connection goes back to the pool when the transaction finishes; PgBouncer sees this in PostgreSQL's ReadyForQuery message, which reports the connection idle again. In `statement` mode it goes back after every query, and a transaction of several statements is refused: PgBouncer closes the server connection with "transaction blocks not allowed in statement pooling mode" and sends that error to the client. Here every transaction has 3 statements, so statement mode fails all 2,000 a second.
+- **Session mode pins a server per client:** an application's driver pool keeps its connections open for hours, so in session mode each of its client connections holds a server connection for good. With `default_pool_size` 40, 40 clients get one and the other 360 wait. A waiting client whose query has not been given a server within `query_wait_timeout`, 120 s by default, is disconnected with the error query_wait_timeout. Here the app reconnects and waits again: 3 errors a second and only 200 transactions a second. Serving all 400 in session mode would take 400 PostgreSQL connections.
+- **A small pool makes clients wait:** in transaction mode 400 clients that each spend 20 ms of every 200 ms in a transaction keep 40 server connections busy. `default_pool_size` is 20 by default, so only 1,000 transactions a second get through and 200 clients sit in `cl_waiting`, each waiting about 0.2 s. SHOW POOLS reports them, and `maxwait`, the wait of the oldest client in the queue; the documentation says a growing maxwait means an overloaded server or too small a pool. At 40 nobody waits.
+- **Every pool counts against max_connections:** `default_pool_size` applies to each user and database pair, and to each PgBouncer instance. PostgreSQL's `max_connections` is typically 100, with 3 kept for superusers by `superuser_reserved_connections`, so a pool of 40 leaves 57 slots for other users, other PgBouncer instances, migrations and replication. `max_client_conn` defaults to 100, so 400 clients need it raised. `reserve_pool_size` (0, disabled, by default) can add extra connections for a client that has waited `reserve_pool_timeout`, 5 s; this model leaves the reserve pool out.
+- **Session features break in transaction mode:** in transaction mode the next transaction may run on a different server connection, and PgBouncer does not run `server_reset_query` there. So anything that lives in the PostgreSQL session breaks: SET and RESET, LISTEN, WITH HOLD cursors, SQL-level PREPARE, temporary tables that outlive a transaction, LOAD and session-level advisory locks, which PostgreSQL holds until they are released or the session ends. Use `SET LOCAL`, `pg_advisory_xact_lock` or a separate session-mode pool for that work.
+- **Prepared statements need tracking:** drivers prepare statements at the protocol level, and a prepared statement lasts only for its PostgreSQL session. Since PgBouncer 1.21.0 a non-zero `max_prepared_statements` makes PgBouncer track them, rename each query to an internal name such as PGBOUNCER_17 and prepare it on whatever server connection the client gets. Since 1.24.0 it is 200 by default. At 0, executes of statements prepared in an earlier transaction may reach a server connection that never saw them: 6,000 executes a second at risk here. The value is the size of an LRU cache per server connection: with this app's 150 statements spread evenly, 100 re-prepares a third of executes, 2,000 parses a second.
 
 ## Try it
 
-1. Press play at the defaults. With Simultaneous clients = 20, Pool server connections = 5, Available server slots = 10, the Queued clients reading is 15.
-2. Open ten server connections. With Simultaneous clients = 20, Pool server connections = 10, Available server slots = 10, the Queued clients reading is 10.
-3. Request twenty with ten server slots. With Simultaneous clients = 20, Pool server connections = 20, Available server slots = 10, the Queued clients reading is 10.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Requesting twenty cannot exceed the ten available server sessions in this snapshot. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: transaction mode, default_pool_size 20, max_prepared_statements 200. **Clients waiting** reads 200 and **Transactions / s** 1000/s.
+2. Set **default_pool_size** to 40. The pool now covers the 40 transactions in flight. **Clients waiting** reads 0 and **Transactions / s** 2000/s.
+3. Set **pool_mode** to session. 40 clients keep a server for good. **Clients waiting** reads 360, **Transactions / s** 200/s and **App errors / s** 3/s.
+4. Set **pool_mode** back to transaction and **max_prepared_statements** to 0. **Executes at risk / s** reads 6000/s: prepared statements are no longer tracked.
 
 ## Sources
 
-- [PgBouncer docs: features](https://www.pgbouncer.org/features.html)
+- [PgBouncer config](https://www.pgbouncer.org/config.html): pool_mode (session by default, transaction, statement); default_pool_size 20 per user/database pair; max_client_conn 100; reserve_pool_size 0 and reserve_pool_timeout 5; query_wait_timeout 120; server_reset_query DISCARD ALL, run only in session pooling unless server_reset_query_always; server_round_robin and LIFO reuse; max_prepared_statements 200, the LRU cache per server connection, PGBOUNCER_ internal names, SQL-level PREPARE not tracked
+- [PgBouncer features](https://www.pgbouncer.org/features.html): the three pooling modes and the SQL feature map for session and transaction pooling
+- [PgBouncer command-line usage](https://www.pgbouncer.org/usage.html): SHOW POOLS (cl_active, cl_waiting, sv_active, sv_idle, maxwait), SHOW STATS (avg_wait_time, total_server_parse_count), PAUSE, RELOAD, RECONNECT and RESUME
+- [PgBouncer FAQ](https://www.pgbouncer.org/faq.html) and [PgBouncer changelog](https://www.pgbouncer.org/changelog.html): prepared statement tracking since 1.21.0, enabled by default with 200 since 1.24.0, DEALLOCATE ALL and DISCARD ALL since 1.22.0; 1.26.1 is the current release
+- [pgbouncer source, stable-1.26 branch](https://github.com/pgbouncer/pgbouncer/blob/stable-1.26/src/server.c): server.c releases a server connection only when ReadyForQuery reports idle, and refuses transaction blocks in statement mode; objects.c launch_new_connection and the reserve pool; janitor.c query_wait_timeout
+- [19.3. Connections and Authentication (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/runtime-config-connection.html): max_connections typically 100; superuser_reserved_connections 3; reserved_connections 0
+- [PREPARE (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/sql-prepare.html) and [13.3. Explicit Locking (PostgreSQL 18 docs)](https://www.postgresql.org/docs/18/explicit-locking.html): prepared statements and session-level advisory locks last for the session
+- [The Great Re-shard: adding Postgres capacity (again) with zero downtime (Notion)](https://www.notion.com/blog/the-great-re-shard): about 100 PgBouncer instances with up to 6 connections each to every shard, and why Notion sharded its PgBouncer fleet

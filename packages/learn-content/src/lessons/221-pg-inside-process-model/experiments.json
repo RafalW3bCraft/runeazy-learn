@@ -1,82 +1,159 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: 100 clients, **work_mem** 64MB, the kernel's default overcommit."
     ],
     "watch": [
-      "Client backends"
+      "Peak memory needed",
+      "Client backends",
+      "Sessions dropped"
     ],
     "see": [
-      "With Client connections = 12, Use a bounded server pool = Off, Pool backend limit = 4, the Client backends reading is 12."
+      "**Peak memory needed** reads 34.6 GB, **Client backends** 100 and **Sessions dropped** 0."
     ],
-    "why": "The listener starts a backend for an accepted connection. Backends attach to shared memory containing buffers and coordination structures, while auxiliary processes perform tasks such as WAL writing and checkpoints. The operating-system process is distinct from an SQL transaction: one backend can execute many transactions over its session lifetime.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "The postmaster forked one backend per connection. Each runs the report with its own 48 MB Sort and 120 MB Hash plus 2 MB of its own: 100 x 170 MB, plus 16 GB of shared_buffers and 2 GB for the OS, is 34.6 GB of a 64 GB host.",
+    "then": "Connect three times as many clients.",
+    "wait": 10,
+    "idea": "A process for every connection",
     "expect": [
+      {
+        "stat": "Peak memory needed",
+        "goes": "above",
+        "value": 34.1
+      },
+      {
+        "stat": "Peak memory needed",
+        "goes": "below",
+        "value": 35.1
+      },
       {
         "stat": "Client backends",
         "goes": "above",
-        "value": 11.98
+        "value": 99.5
       },
       {
         "stat": "Client backends",
         "goes": "below",
-        "value": 12.02
+        "value": 100.5
+      },
+      {
+        "stat": "Sessions dropped",
+        "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Use a four-backend pool."
+      "Set **Client connections** to 300."
     ],
     "watch": [
-      "Client backends"
+      "Sessions dropped",
+      "Peak memory needed",
+      "Server state"
     ],
     "see": [
-      "With Client connections = 12, Use a bounded server pool = On, Pool backend limit = 4, the Client backends reading is 4."
+      "The report needs more memory than the host has, and the OOM killer kills one backend. **Sessions dropped** reads 300 and **Server state** reinitializing."
     ],
-    "why": "At the baseline, each direct client session requires a server backend in this model. A pool can multiplex clients onto four server sessions when its pooling mode and application semantics permit. Shared memory and auxiliary processes are separate from the counted client backends.",
-    "then": "Compare this run with the third setup. Track Client backends as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "300 x 170 MB plus 18 GB is 67.8 GB, more than 64 GB with no swap. The kernel kills one backend with signal 9; the postmaster cannot trust shared memory any more, so it terminates the other 299 and reinitializes.",
+    "then": "Make the kernel refuse instead of kill.",
+    "wait": 10,
+    "idea": "One killed backend resets them all",
     "expect": [
       {
-        "stat": "Client backends",
+        "stat": "Sessions dropped",
         "goes": "above",
-        "value": 3.98
+        "value": 299.5
       },
       {
-        "stat": "Client backends",
+        "stat": "Sessions dropped",
         "goes": "below",
-        "value": 4.02
+        "value": 300.5
+      },
+      {
+        "stat": "Peak memory needed",
+        "goes": "above",
+        "value": 67.3
+      },
+      {
+        "stat": "Peak memory needed",
+        "goes": "below",
+        "value": 68.3
       }
     ]
   },
   {
     "do": [
-      "Connect twenty clients directly."
+      "Switch on **Strict overcommit**."
     ],
     "watch": [
-      "Client backends"
+      "Queries failed",
+      "Sessions dropped",
+      "Memory limit"
     ],
     "see": [
-      "With Client connections = 20, Use a bounded server pool = Off, Pool backend limit = 4, the Client backends reading is 20."
+      "The kernel refuses allocations past 57.6 GB instead of killing a process. **Queries failed** reads 63 and **Sessions dropped** 0."
     ],
-    "why": "Inspect pg_stat_activity together with operating-system process metrics when diagnosing connection pressure. Bound application connection counts and use pooling where the session semantics fit. The experiment counts only client backends, so it does not claim that the entire server has four processes when a four-session pool is enabled.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "With vm.overcommit_memory = 2 and a ratio of 90, no more than 57.6 GB can be committed. 237 reports get their 168 MB; the other 63 get ERROR: out of memory, which ends the query and leaves the session and every other backend alone.",
+    "then": "Now make each query need less.",
+    "wait": 10,
+    "idea": "Strict overcommit turns a kill into an error",
     "expect": [
       {
-        "stat": "Client backends",
+        "stat": "Queries failed",
         "goes": "above",
-        "value": 19.98
+        "value": 62.5
       },
       {
-        "stat": "Client backends",
+        "stat": "Queries failed",
         "goes": "below",
-        "value": 20.02
+        "value": 63.5
+      },
+      {
+        "stat": "Sessions dropped",
+        "goes": "zero"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **work_mem** to 16MB."
+    ],
+    "watch": [
+      "Peak memory needed",
+      "Queries failed",
+      "Nodes spilling to disk"
+    ],
+    "see": [
+      "Both the Sort and the Hash spill to temporary files, and everything fits. **Peak memory needed** reads 32.6 GB and **Queries failed** 0."
+    ],
+    "why": "The Sort is capped at 16 MB and the Hash at 32 MB, so each query uses 48 MB and writes the rest to temporary files. 300 x 50 MB plus 18 GB is 32.6 GB: every report finishes, more slowly.",
+    "then": "Try 256MB and see that nothing changes from 64MB.",
+    "wait": 10,
+    "idea": "work_mem is a limit per operation",
+    "expect": [
+      {
+        "stat": "Peak memory needed",
+        "goes": "above",
+        "value": 32.1
+      },
+      {
+        "stat": "Peak memory needed",
+        "goes": "below",
+        "value": 33.1
+      },
+      {
+        "stat": "Queries failed",
+        "goes": "zero"
+      },
+      {
+        "stat": "Nodes spilling to disk",
+        "goes": "above",
+        "value": 1.5
+      },
+      {
+        "stat": "Nodes spilling to disk",
+        "goes": "below",
+        "value": 2.5
       }
     ]
   }

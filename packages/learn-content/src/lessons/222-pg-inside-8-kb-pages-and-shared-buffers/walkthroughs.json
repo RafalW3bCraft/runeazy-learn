@@ -1,303 +1,228 @@
 [
   {
     "id": "baseline",
-    "title": "The baseline system",
-    "summary": "Press play at the defaults. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 2, the Example page reads reading is 8.",
+    "title": "A nightly SELECT reads through a ring",
+    "summary": "Follow a SELECT count(*) of a 2 GB table through a 4 GB pool and see why the shop's pages stay.",
     "level": "beginner",
     "kind": "normal",
     "overview": {
-      "text": "PostgreSQL normally stores table and index data in eight-kibibyte pages. Shared buffers cache these pages so backends can reuse them. Row width and access order determine how many pages a scan touches and whether later accesses can reuse them. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 2, the Example page reads reading is 8.",
+      "text": "A shop's queries run against a PostgreSQL server with shared_buffers = 4GB. Each night a report runs SELECT count(*) FROM events on a 2 GB table that nothing else reads. Follow which buffers it uses and what the shop finds the next morning.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "shared_buffers",
+          "4 GB, 524288 buffers"
         ],
         [
-          "Metric",
-          "Example page reads"
+          "events",
+          "2 GB, 262144 pages"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Hit ratio",
+          "99.0%"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "PostgreSQL normally stores table and index data in eight-kibibyte pages. Shared buffers cache these pages so backends can reuse them. Row width and access order determine how many pages a scan touches and whether later accesses can reuse them. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 2, the Example page reads reading is 8. The settings for this example are rows=200, width=128, buffers=2.",
+        "title": "The pool before the job",
+        "subtitle": "Hot and warm pages.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "job",
+          "pool",
+          "disk"
         ],
+        "text": "The 4 GB pool holds 524288 buffers of 8 kB. The shop's hot pages, 512 MB of the orders index and recent orders, are read so often that their usage_count sits at 5. The 3584 MB of warm pages, older orders and customers, are read now and then, so their counts are 0 or 1. 90% of the shop's reads go to hot pages, 9% to warm ones, and 1% to pages never cached: 99.0% are found.",
         "callouts": {
-          "result": "Example page reads: 8.00"
+          "pool": "512 + 3584 MB"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "8.00"
+            "usage_count, hot",
+            "5"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation",
-          "text": "SHOW block_size;\nSHOW shared_buffers;\nEXPLAIN (ANALYZE, BUFFERS) SELECT * FROM stock;"
+          "title": "pg_buffercache_usage_counts(), this example",
+          "text": "usage_count | buffers\n          0 |  229376   (warm, not read lately)\n          1 |  229376   (warm)\n          5 |   65536   (hot: 512 MB)"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "read orders index",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Hot page: found."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "pool",
+              "app"
             ],
-            "label": "state returned",
+            "label": "page",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "No read from the kernel."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A heap page contains a fixed header, item identifiers, free space and tuple bytes. Line pointers let tuples move within a page while item positions remain addressable. The example reserves 24 header bytes and four bytes per item, includes the tuple header in the chosen footprint, and uses a small LRU cache to make reuse visible. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 2, the Example page reads reading is 8. The settings for this example are rows=200, width=128, buffers=2.",
-        "show": [],
+        "title": "The scan starts",
+        "subtitle": "More than a quarter of the pool.",
+        "focus": [
+          "job"
+        ],
+        "text": "At the start of the scan, initscan in heapam.c compares the table's size with the pool: 262144 pages is more than NBuffers / 4, 131072. So the scan gets a BAS_BULKREAD access strategy. Its ring is 256 kB plus room for read-ahead, 8 kB times io_combine_limit (16 pages) times effective_io_concurrency (16): 2304 kB, 288 buffers, well under an eighth of the pool.",
         "callouts": {
-          "result": "Example page reads: 8.00"
+          "job": "bulkread ring, 2304 kB"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "8.00"
+            "Ring",
+            "288 buffers"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 128\nbuffers = 2\nFixture page reads = 8.00"
+          "title": "the test in initscan (heapam.c)",
+          "text": "if (nblocks > NBuffers / 4)   /* 262144 > 131072 */\n    strategy = GetAccessStrategy(BAS_BULKREAD);"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "job",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "SELECT count(*)",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "The scan begins."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "job",
+              "pool"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "fill ring: 288 buffers",
+            "kind": "internal",
+            "info": "Taken once through the clock sweep."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "An 8192-byte page reserves 24 bytes for its header and four bytes per line pointer. The simplified 128-byte tuple footprint fits 61 tuples per page, so 200 rows span four pages. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 2, the Example page reads reading is 8. The settings for this example are rows=200, width=128, buffers=2.",
-        "show": [],
+        "title": "Reusing the ring",
+        "subtitle": "262144 pages, 288 buffers.",
+        "focus": [
+          "job",
+          "pool",
+          "disk"
+        ],
+        "text": "Each new page goes into the next buffer of the ring. A ring buffer is reused if nobody has pinned it and its usage_count is 0 or 1; pins through a ring never raise a count above 1, so other sessions see these buffers as cheap victims, not hot pages. The count(*) dirties nothing: the table was vacuumed, so its hint bits are already set.",
         "callouts": {
-          "result": "Example page reads: 8.00"
+          "pool": "ring reused"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "8.00"
+            "Reuses",
+            "about 261856"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 128\nbuffers = 2\nFixture page reads = 8.00"
+          "title": "pg_stat_io, context bulkread",
+          "text": "backend_type   context   reads   evictions  reuses\nclient backend bulkread  262144  288        261856"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "pool",
+              "disk"
             ],
-            "label": "work submitted",
+            "label": "read events page",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Into a ring buffer."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "job",
+              "pool"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "reuse ring buffer",
+            "kind": "internal",
+            "info": "usage_count 1, not pinned."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Use EXPLAIN with BUFFERS to distinguish shared-buffer hits from reads, then account for the operating-system cache too. PostgreSQL buffer replacement is not the exact LRU policy used here, and a shared read does not prove a physical disk operation. Alignment, TOAST, free space and dead tuples also affect real page occupancy. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 2, the Example page reads reading is 8. The settings for this example are rows=200, width=128, buffers=2.",
-        "show": [],
+        "title": "The shop does not notice",
+        "subtitle": "No warm page evicted.",
+        "text": "While the scan runs, the shop keeps reading. Its hot pages are where they were, and so are the warm ones: the clock hand was only moved 288 times, to fill the ring, and those buffers were taken from pages at usage_count 0. The report's 2 GB went through the pool without settling in it.",
         "callouts": {
-          "result": "Example page reads: 8.00"
+          "app": "Hit ratio after job: 99.0%"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "8.00"
+            "Warm pages evicted",
+            "0 MB"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 128\nbuffers = 2\nFixture page reads = 8.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "read old order",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Warm page: still found."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "app",
+              "pool"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "read orders index",
+            "kind": "request",
+            "info": "Hot page: found."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 2, the Example page reads reading is 8. The settings for this example are rows=200, width=128, buffers=2.",
-        "show": [],
+        "title": "Seeing it in the pool",
+        "subtitle": "pg_buffercache and pg_stat_io.",
+        "focus": [
+          "pool"
+        ],
+        "text": "pg_buffercache has one row per buffer with its relation, block, isdirty and usagecount. Grouped by relation after the job, it shows the orders pages as before and only a ring's worth of events. pg_stat_io separates the job's I/O by context: bulkread for the ring, normal for everything else, with evictions and reuses for each.",
         "callouts": {
-          "result": "Example page reads: 8.00"
+          "pool": "events: 288 buffers"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "8.00"
+            "View",
+            "pg_buffercache"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 128\nbuffers = 2\nFixture page reads = 8.00"
+          "title": "pg_buffercache grouped by relation",
+          "text": "relation                     buffers\norders_pkey, orders (hot)    65536\norders, customers (warm)     458752\nevents                       288"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "app",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "SELECT FROM pg_buffercache",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "One row per buffer."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "pool",
+              "app"
             ],
-            "label": "state returned",
+            "label": "buffers by relation",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "events: 288."
           }
         ]
       }
@@ -305,303 +230,228 @@
   },
   {
     "id": "changed-setting",
-    "title": "Change one setting",
-    "summary": "Keep all four example pages in shared buffers. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 4, the Example page reads reading is 4.",
+    "title": "A bulk UPDATE empties the cache",
+    "summary": "The same 2 GB table, updated in full: the ring gives up its dirty buffers and the clock sweep takes the shop's warm pages.",
     "level": "expert",
-    "kind": "tradeoff",
+    "kind": "failure",
     "overview": {
-      "text": "PostgreSQL normally stores table and index data in eight-kibibyte pages. Shared buffers cache these pages so backends can reuse them. Row width and access order determine how many pages a scan touches and whether later accesses can reuse them. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 4, the Example page reads reading is 4.",
+      "text": "A migration adds a processed flag to events and runs UPDATE events SET processed = true over all 2 GB at night. The table was built with fillfactor 50, so each new row version fits on its page. The morning after, the shop's queries are slower and the hit ratio has fallen from 99.0% to 93.9%.",
       "facts": [
         [
-          "Scenario",
-          "Keep all four example pages in shared buffers."
+          "Job",
+          "UPDATE every row"
         ],
         [
-          "Metric",
-          "Example page reads"
+          "events",
+          "262144 pages"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "Hit ratio after",
+          "93.9%"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "PostgreSQL normally stores table and index data in eight-kibibyte pages. Shared buffers cache these pages so backends can reuse them. Row width and access order determine how many pages a scan touches and whether later accesses can reuse them. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 4, the Example page reads reading is 4. The settings for this example are rows=200, width=128, buffers=4.",
+        "title": "The same ring at first",
+        "subtitle": "More than a quarter again.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "job",
+          "pool",
+          "disk"
         ],
+        "text": "The UPDATE reads the table with a sequential scan, and initscan makes the same test: 262144 pages is more than NBuffers / 4, so it starts with the same 288-buffer bulkread ring as the SELECT. The difference is what it does to each page: it writes a new version of every row, and each change is logged in WAL first.",
         "callouts": {
-          "result": "Example page reads: 4.00"
+          "job": "bulkread ring"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "Ring",
+            "2304 kB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation",
-          "text": "SHOW block_size;\nSHOW shared_buffers;\nEXPLAIN (ANALYZE, BUFFERS) SELECT * FROM stock;"
+          "title": "the job",
+          "text": "UPDATE events SET processed = true;\n-- fillfactor 50: each new version fits on its page"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "job",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "UPDATE events",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "A sequential scan with a ring."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "pool",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "read events page",
+            "kind": "request",
+            "info": "Into a ring buffer."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A heap page contains a fixed header, item identifiers, free space and tuple bytes. Line pointers let tuples move within a page while item positions remain addressable. The example reserves 24 header bytes and four bytes per item, includes the tuple header in the chosen footprint, and uses a small LRU cache to make reuse visible. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 4, the Example page reads reading is 4. The settings for this example are rows=200, width=128, buffers=4.",
-        "show": [],
+        "title": "Every ring buffer is dirty",
+        "subtitle": "And its WAL is not yet flushed.",
+        "focus": [
+          "job",
+          "pool"
+        ],
+        "text": "Each page in the ring now carries changes whose WAL may not be on disk yet. A dirty page cannot be written before its WAL is flushed. When the ring comes back to such a buffer, StrategyRejectBuffer, which acts only for bulkread rings, takes it out of the ring rather than flush WAL for every page, and asks the clock sweep for a new victim.",
         "callouts": {
-          "result": "Example page reads: 4.00"
+          "pool": "ring buffer rejected"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "Ring buffers kept",
+            "none"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 128\nbuffers = 4\nFixture page reads = 4.00"
+          "title": "freelist.c, StrategyRejectBuffer",
+          "text": "/* We only do this in bulkread mode */\nif (strategy->btype != BAS_BULKREAD)\n    return false;\n...\nstrategy->buffers[strategy->current] = InvalidBuffer;"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "job",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "reuse buffer 17?",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "It is dirty."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "job",
+              "pool"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "rejected: dirty",
+            "kind": "error",
+            "info": "Dropped from the ring."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "At baseline, an 8192-byte page reserves 24 bytes for its header and four bytes per line pointer. The simplified 128-byte tuple footprint fits 61 tuples per page, so 200 rows span four pages. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 4, the Example page reads reading is 4. The settings for this example are rows=200, width=128, buffers=4.",
-        "show": [],
+        "title": "The sweep takes warm pages",
+        "subtitle": "2048 MB evicted.",
+        "focus": [
+          "pool"
+        ],
+        "text": "The clock sweep finds no unused buffer in the full pool. It skips the hot pages, back at usage_count 5 every time the shop reads them, and takes warm pages that have reached 0. Page by page the UPDATE's 262144 pages replace 2048 MB of older orders and customers, the README's case of a ring that 'effectively degrades to the normal strategy'.",
         "callouts": {
-          "result": "Example page reads: 4.00"
+          "pool": "2048 MB evicted"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "Warm left",
+            "1536 MB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 128\nbuffers = 4\nFixture page reads = 4.00"
+          "title": "pg_stat_io, context normal (approximate)",
+          "text": "backend_type   context  reads   evictions\nclient backend normal   262144  262144"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "job",
+              "pool"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "victim from the sweep",
+            "kind": "internal",
+            "info": "A warm page at 0."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "pool",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "write dirty page",
+            "kind": "request",
+            "info": "Old buffers are written out."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Use EXPLAIN with BUFFERS to distinguish shared-buffer hits from reads, then account for the operating-system cache too. PostgreSQL buffer replacement is not the exact LRU policy used here, and a shared read does not prove a physical disk operation. Alignment, TOAST, free space and dead tuples also affect real page occupancy. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 4, the Example page reads reading is 4. The settings for this example are rows=200, width=128, buffers=4.",
-        "show": [],
+        "title": "The morning after",
+        "subtitle": "93.9% instead of 99.0%.",
+        "text": "The warm share of reads, 9%, now finds only 1536 of its 3584 MB: 90 + 9 x 1536 / 3584 = 93.9%. Misses go from 100 to 614 per 10000 reads. Each one is a read from the kernel, which may still find the page in the OS page cache, or may wait for storage, until the shop has touched the page again.",
         "callouts": {
-          "result": "Example page reads: 4.00"
+          "app": "Hit ratio after job: 93.9%"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "Misses per 10000",
+            "614"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 128\nbuffers = 4\nFixture page reads = 4.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "read old order",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Not in shared buffers."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "pool",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "read from the kernel",
+            "kind": "request",
+            "info": "Page cache or storage."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. With Rows to scan = 200, Tuple footprint bytes = 128, Buffer page slots = 4, the Example page reads reading is 4. The settings for this example are rows=200, width=128, buffers=4.",
-        "show": [],
+        "title": "Smaller is worse too",
+        "subtitle": "A table of exactly a quarter.",
+        "focus": [
+          "job",
+          "disk"
+        ],
+        "text": "The same thing happens to a plain SELECT of a table that is not more than NBuffers / 4: a 1 GB table in a 4 GB pool gets no ring at all and evicts 1024 MB of warm pages, while a 1.5 GB table evicts none. For bulk updates, run them in batches, schedule them when warm pages matter least, or size shared_buffers so the table fits beside the working set.",
         "callouts": {
-          "result": "Example page reads: 4.00"
+          "disk": "131072 pages"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "4.00"
+            "1 GB SELECT evicts",
+            "1024 MB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 128\nbuffers = 4\nFixture page reads = 4.00"
+          "title": "batches instead of one statement",
+          "text": "UPDATE events SET processed = true\n WHERE id >= 1 AND id < 1000001;\n-- then the next million, with pauses"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "job",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "SELECT, no ring",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "131072 pages is not more."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "pool",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "read events page",
+            "kind": "request",
+            "info": "Through the clock sweep."
           }
         ]
       }
@@ -609,303 +459,227 @@
   },
   {
     "id": "comparison",
-    "title": "Compare a second setup",
-    "summary": "Increase tuple footprint to 512 bytes. With Rows to scan = 200, Tuple footprint bytes = 512, Buffer page slots = 2, the Example page reads reading is 28.",
+    "title": "Sizing the pool and the rings",
+    "summary": "A larger shared_buffers, the OS page cache and vacuum_buffer_usage_limit: what each buys and what it costs.",
     "level": "expert",
     "kind": "tradeoff",
     "overview": {
-      "text": "PostgreSQL normally stores table and index data in eight-kibibyte pages. Shared buffers cache these pages so backends can reuse them. Row width and access order determine how many pages a scan touches and whether later accesses can reuse them. With Rows to scan = 200, Tuple footprint bytes = 512, Buffer page slots = 2, the Example page reads reading is 28.",
+      "text": "After the bad morning the team considers three changes: give shared_buffers more of the server's 16 GB, give VACUUM a bigger ring so it finishes sooner, and warm the pool back up after a restart. Each one moves pages between shared buffers, the OS page cache and storage.",
       "facts": [
         [
-          "Scenario",
-          "Increase tuple footprint to 512 bytes."
+          "RAM",
+          "16 GB"
         ],
         [
-          "Metric",
-          "Example page reads"
+          "shared_buffers",
+          "4 GB now"
         ],
         [
-          "Model scope",
-          "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
+          "vacuum ring",
+          "2MB"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "PostgreSQL normally stores table and index data in eight-kibibyte pages. Shared buffers cache these pages so backends can reuse them. Row width and access order determine how many pages a scan touches and whether later accesses can reuse them. With Rows to scan = 200, Tuple footprint bytes = 512, Buffer page slots = 2, the Example page reads reading is 28. The settings for this example are rows=200, width=512, buffers=2.",
+        "title": "A bigger pool absorbs the UPDATE",
+        "subtitle": "6 GB: nothing evicted.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "job",
+          "pool",
+          "disk"
         ],
+        "text": "With shared_buffers = 6GB the pool holds the hot and warm pages with 2048 MB to spare, and the 2 GB UPDATE fills exactly that spare space: no warm page is evicted and the hit ratio stays at 99.0%. A 4 GB table would still evict 2048 MB. And the threshold moves too: NBuffers / 4 is now 196608 pages, so a 1.5 GB SELECT is no longer read through a ring.",
         "callouts": {
-          "result": "Example page reads: 28.00"
+          "pool": "6 GB, 2048 MB spare"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "28.00"
+            "NBuffers / 4",
+            "196608"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation",
-          "text": "SHOW block_size;\nSHOW shared_buffers;\nEXPLAIN (ANALYZE, BUFFERS) SELECT * FROM stock;"
+          "title": "postgresql.conf",
+          "text": "shared_buffers = 6GB        # needs a restart\nmax_wal_size = 4GB         # larger pools usually need more"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "job",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "UPDATE events",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Fills the unused buffers."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "app",
+              "pool"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "read old order",
+            "kind": "request",
+            "info": "Still found."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow mechanism",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A heap page contains a fixed header, item identifiers, free space and tuple bytes. Line pointers let tuples move within a page while item positions remain addressable. The example reserves 24 header bytes and four bytes per item, includes the tuple header in the chosen footprint, and uses a small LRU cache to make reuse visible. With Rows to scan = 200, Tuple footprint bytes = 512, Buffer page slots = 2, the Example page reads reading is 28. The settings for this example are rows=200, width=512, buffers=2.",
-        "show": [],
+        "title": "But not most of the RAM",
+        "subtitle": "The OS cache matters too.",
+        "focus": [
+          "pool",
+          "disk"
+        ],
+        "text": "The docs suggest starting at 25% of RAM and say more than 40% is unlikely to work better, because PostgreSQL also relies on the operating system cache: a page missing shared buffers is often still in the kernel's page cache. A pool too large leaves less room for that cache and for each query's work_mem. This example counts only shared buffers, so it cannot show that cost; measure before going past the docs' range.",
         "callouts": {
-          "result": "Example page reads: 28.00"
+          "disk": "OS page cache"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "28.00"
+            "Docs",
+            "25%, rarely over 40%"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 512\nbuffers = 2\nFixture page reads = 28.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "pool",
+              "disk"
             ],
-            "label": "work submitted",
+            "label": "read from the kernel",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Maybe from its page cache."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "disk",
+              "pool"
             ],
-            "label": "state returned",
+            "label": "8 kB page",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Copied into a buffer."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "At baseline, an 8192-byte page reserves 24 bytes for its header and four bytes per line pointer. The simplified 128-byte tuple footprint fits 61 tuples per page, so 200 rows span four pages. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer. With Rows to scan = 200, Tuple footprint bytes = 512, Buffer page slots = 2, the Example page reads reading is 28. The settings for this example are rows=200, width=512, buffers=2.",
-        "show": [],
+        "title": "A bigger VACUUM ring",
+        "subtitle": "Faster, and less polite.",
+        "focus": [
+          "job"
+        ],
+        "text": "vacuum_buffer_usage_limit sets the ring of VACUUM and ANALYZE, 2MB by default, from 128 kB to 16 GB, and is silently capped at an eighth of shared_buffers. A larger ring means fewer WAL flushes, so VACUUM runs faster; the docs warn that too large a setting may evict too many other useful pages. BUFFER_USAGE_LIMIT 0 lets one VACUUM use any number of buffers.",
         "callouts": {
-          "result": "Example page reads: 28.00"
+          "job": "vacuum ring"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "28.00"
+            "Cap",
+            "1/8 of shared_buffers"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 512\nbuffers = 2\nFixture page reads = 28.00"
+          "title": "one VACUUM with a larger ring",
+          "text": "VACUUM (BUFFER_USAGE_LIMIT '256MB') events;\n-- 0 would mean no ring at all"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "job",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "VACUUM, 256 MB ring",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "32768 buffers instead of 256."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "pool",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "write dirty page",
+            "kind": "request",
+            "info": "After flushing WAL."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Use EXPLAIN with BUFFERS to distinguish shared-buffer hits from reads, then account for the operating-system cache too. PostgreSQL buffer replacement is not the exact LRU policy used here, and a shared read does not prove a physical disk operation. Alignment, TOAST, free space and dead tuples also affect real page occupancy. With Rows to scan = 200, Tuple footprint bytes = 512, Buffer page slots = 2, the Example page reads reading is 28. The settings for this example are rows=200, width=512, buffers=2.",
-        "show": [],
+        "title": "After a restart the pool is cold",
+        "subtitle": "pg_prewarm brings it back.",
+        "focus": [
+          "pool"
+        ],
+        "text": "A restart empties shared buffers, and every hot page must be read again. The pg_prewarm module can load a relation into the pool or the OS cache by hand, and with pg_prewarm in shared_preload_libraries a background worker saves the list of cached blocks to autoprewarm.blocks every 300 seconds by default and reloads them after a restart.",
         "callouts": {
-          "result": "Example page reads: 28.00"
+          "pool": "autoprewarm.blocks"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "28.00"
+            "Dump interval",
+            "300 s"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 512\nbuffers = 2\nFixture page reads = 28.00"
+          "title": "postgresql.conf",
+          "text": "shared_preload_libraries = 'pg_prewarm'\npg_prewarm.autoprewarm = true\npg_prewarm.autoprewarm_interval = 300s"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "pool",
+              "disk"
             ],
-            "label": "work submitted",
+            "label": "reload saved blocks",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "By the autoprewarm workers."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "app",
+              "pool"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "read orders index",
+            "kind": "request",
+            "info": "Found again."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Two sequential scans thrash a two-page LRU buffer but reuse a four-page buffer. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change. With Rows to scan = 200, Tuple footprint bytes = 512, Buffer page slots = 2, the Example page reads reading is 28. The settings for this example are rows=200, width=512, buffers=2.",
-        "show": [],
+        "title": "What to watch",
+        "subtitle": "Hit ratio, contexts, usage counts.",
+        "text": "Track the share of reads found in shared buffers, from blks_hit and blks_read in the statistics views, before and after nightly jobs. pg_stat_io shows whether a job worked in a bulkread or vacuum ring or in the normal context, and pg_buffercache_usage_counts() how many buffers sit at each usage count. A drop the morning after a job points at a job outside its ring.",
         "callouts": {
-          "result": "Example page reads: 28.00"
+          "app": "hit ratio per day"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Example page reads"
-          ],
-          [
-            "Expected after setup",
-            "28.00"
+            "View",
+            "pg_stat_io"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "rows = 200\nwidth = 512\nbuffers = 2\nFixture page reads = 28.00"
+          "title": "SQL",
+          "text": "SELECT context, reads, evictions, reuses\n  FROM pg_stat_io\n WHERE backend_type = 'client backend'\n   AND object = 'relation';"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "app",
+              "pool"
             ],
-            "label": "work submitted",
+            "label": "SELECT FROM pg_stat_io",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "I/O by context."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "pool",
+              "app"
             ],
-            "label": "state returned",
+            "label": "bulkread, normal, vacuum",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Evictions and reuses each."
           }
         ]
       }

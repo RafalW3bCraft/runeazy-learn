@@ -8,6 +8,25 @@ import { POSTGRES_TOPICS, type PostgresTopic } from '@runeazy/learn-engine/sim/s
 import { migrationRun, pageScans, postgresReading, treeLookup, waitCycle } from '@runeazy/learn-engine/sim/scenarios/postgres'
 import { pitrOutcome, walFile } from '@runeazy/learn-engine/sim/scenarios/pitr'
 import { mvccOutcome } from '@runeazy/learn-engine/sim/scenarios/mvcc'
+import { pgrecoveryOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiRecovery'
+import { pglogicalOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiLogical'
+import { pgstreamOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiStream'
+import { pgexecOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiExecutor'
+import { pgstatsOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiStats'
+import { pgplannerOutcome, pgplannerProblems } from '@runeazy/learn-engine/sim/scenarios/pgiPlanner'
+import { pglocksOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiLocks'
+import { pgvacuumOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiVacuum'
+import { pgwalOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiWal'
+import { pgtupleOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiTuple'
+import { pgbtreeOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiBtree'
+import { pgbuffersOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiBuffers'
+import { pgpartitionOutcome } from '@runeazy/learn-engine/sim/scenarios/pguPartition'
+import { pgprocOutcome } from '@runeazy/learn-engine/sim/scenarios/pgiProcess'
+import { pgreplicaOutcome } from '@runeazy/learn-engine/sim/scenarios/pguReplica'
+import { pgexplainOutcome } from '@runeazy/learn-engine/sim/scenarios/pguExplain'
+import { pgbouncerOutcome } from '@runeazy/learn-engine/sim/scenarios/pguBouncer'
+import { pgstatOutcome } from '@runeazy/learn-engine/sim/scenarios/pguStatements'
+import { pgtypesOutcome } from '@runeazy/learn-engine/sim/scenarios/pguTypes'
 import { pgtenantOutcome } from '@runeazy/learn-engine/sim/scenarios/pgcTenancy'
 import { pglabOutcome } from '@runeazy/learn-engine/sim/scenarios/pgcLabs'
 import { pgmeterOutcome } from '@runeazy/learn-engine/sim/scenarios/pgcMetering'
@@ -213,6 +232,240 @@ describe('PostgreSQL execution examples', () => {
     for (const role of ['app', 'owner', 'bypass'] as const) {
       expect(pgtenantOutcome({ iso: 'db', role, force: false })).toMatchObject({ other: 0, forged: 0, pools: 50, needed: 250, refused: 153 })
     }
+  })
+  it('lets a NULL through a CHECK, refuses duplicates and orphans only with UNIQUE and a foreign key, and indexes ? only with jsonb_ops (execMain.c, jsonb_gin.c, 8.14)', () => {
+    const base = { type: 'jsonb', rules: 'check', opclass: 'jsonb_path_ops' } as const
+    expect(pgtypesOutcome(base)).toMatchObject({ stored: 7, rejected: 1, bad: 3, nullAmount: 1, orphans: 1, duplicates: 1, ginKeys: 14, served: 1, failing: 0, pairs: 2 })
+    expect(pgtypesOutcome({ ...base, rules: 'notnull' })).toMatchObject({ stored: 6, bad: 2, nullAmount: 0 })
+    expect(pgtypesOutcome({ ...base, rules: 'all' })).toMatchObject({ stored: 4, rejected: 4, bad: 0, orphans: 0, duplicates: 0, ginKeys: 8 })
+    expect(pgtypesOutcome({ ...base, rules: 'none' })).toMatchObject({ stored: 8, bad: 4 })
+    // jsonb_ops indexes every key and value, so it also serves ?
+    expect(pgtypesOutcome({ ...base, rules: 'all', opclass: 'jsonb_ops' })).toMatchObject({ ginKeys: 16, served: 2 })
+    // json keeps the text with both pairs, has no @> or ? and no GIN operator class
+    expect(pgtypesOutcome({ ...base, rules: 'all', type: 'json' })).toMatchObject({ pairs: 3, channel: 'app', indexBuilt: false, ginKeys: 0, served: 0, failing: 2 })
+  })
+  it('groups statements by queryid and ranks them by total, mean or calls, with nested rows only under track = all (pg_stat_statements.c, F.32)', () => {
+    const base = { rank: 'total', n: 25, track: 'top' } as const
+    expect(pgstatOutcome(base)).toMatchObject({ count: 4, share: 51.5, topS: 175, sumS: 340, realS: 340, nested: null, itemCalls: 500_000 })
+    expect(pgstatOutcome(base).top.name).toBe('order_items lookup')
+    expect(pgstatOutcome({ ...base, rank: 'mean' })).toMatchObject({ share: 14.1, top: { name: 'monthly sales report', mean: 4000, calls: 12 } })
+    expect(pgstatOutcome({ ...base, rank: 'calls' })).toMatchObject({ share: 7.1, top: { name: 'products lookup', calls: 1_200_000 } })
+    // one query per page: the function leads; 10 per page: still the function, 93 of 235 s
+    expect(pgstatOutcome({ ...base, n: 1 })).toMatchObject({ share: 54.1, topS: 93, realS: 172, top: { name: 'apply_discounts()' } })
+    expect(pgstatOutcome({ ...base, n: 10 })).toMatchObject({ share: 39.6, sumS: 235 })
+    expect(pgstatOutcome({ ...base, n: 14 }).top.name).toBe('order_items lookup')
+    // track = all: two nested rows, toplevel false, whose time is also inside the function's row
+    expect(pgstatOutcome({ ...base, n: 1, track: 'all' })).toMatchObject({ count: 6, share: 35.9, sumS: 259, realS: 172, nestedS: 87, nested: { name: 'UPDATE cart_items', toplevel: false, total: 84_000 } })
+    expect(pgstatOutcome({ ...base, n: 50, track: 'all', rank: 'calls' }).top.name).toBe('products lookup')
+  })
+  it('queues clients behind a small pool, pins servers in session mode and tracks prepared statements (PgBouncer 1.26 config, server.c)', () => {
+    const base = { mode: 'transaction', pool: 20, mps: 200 } as const
+    expect(pgbouncerOutcome(base)).toMatchObject({ needed: 40, tps: 1000, waiting: 200, maxwait: 0.2, inUse: 20, errors: 0, atRisk: 0, reparses: 0, slotsLeft: 77 })
+    expect(pgbouncerOutcome({ ...base, pool: 30 })).toMatchObject({ tps: 1500, waiting: 100, maxwait: 0.07 })
+    expect(pgbouncerOutcome({ ...base, pool: 40 })).toMatchObject({ tps: 2000, waiting: 0, maxwait: 0, inUse: 40 })
+    // a pool past the work does not add throughput, only PostgreSQL connections
+    expect(pgbouncerOutcome({ ...base, pool: 80 })).toMatchObject({ tps: 2000, inUse: 40, slotsLeft: 17 })
+    // session mode: each server stays with one client; the rest are cut off by query_wait_timeout (120 s)
+    expect(pgbouncerOutcome({ ...base, mode: 'session', pool: 40 })).toMatchObject({ tps: 200, waiting: 360, maxwait: 120, errors: 3 })
+    expect(pgbouncerOutcome({ ...base, mode: 'statement', pool: 40 })).toMatchObject({ tps: 0, errors: 2000 })
+    expect(pgbouncerOutcome({ ...base, pool: 40, mps: 0 })).toMatchObject({ atRisk: 6000, reparses: 0 })
+    expect(pgbouncerOutcome({ ...base, pool: 40, mps: 100 })).toMatchObject({ atRisk: 0, reparses: 2000 })
+    expect(pgbouncerOutcome({ ...base, mode: 'session', mps: 0 }).atRisk).toBe(0)
+  })
+  it('multiplies per-loop rows by loops, counts buffers as totals and picks the join from the estimate (explain.c, costsize.c)', () => {
+    const base = { pending: 50, analyzed: false, nestloop: true }
+    expect(pgexplainOutcome(base)).toMatchObject({ join: 'Nested Loop', estimate: 50, loops: 50, buffers: 12200, ms: 61, cost: 24900 })
+    expect(pgexplainOutcome({ ...base, pending: 50000 })).toMatchObject({ join: 'Nested Loop', estimate: 50, loops: 50000, rowsPerLoop: 3, innerRows: 150000, buffers: 212000, mb: 1656, ms: 1060, off: 1000 })
+    expect(pgexplainOutcome({ ...base, pending: 50000, nestloop: false })).toMatchObject({ join: 'Hash Join', estimate: 50, loops: 1, buffers: 42000, ms: 210 })
+    expect(pgexplainOutcome({ ...base, pending: 50000, analyzed: true })).toMatchObject({ join: 'Hash Join', estimate: 50000, cost: 92000, ms: 210 })
+    // a 100x error below the break-even of 8437.5 estimated rows does not change the plan
+    expect(pgexplainOutcome({ ...base, pending: 5000 })).toMatchObject({ join: 'Nested Loop', off: 100, ms: 160 })
+    expect(pgexplainOutcome({ ...base, pending: 5000, analyzed: true }).join).toBe('Nested Loop')
+    expect(pgexplainOutcome({ ...base, nestloop: false })).toMatchObject({ join: 'Hash Join', ms: 210 })
+    // the largest backlog stays under the autoanalyze threshold of 50 + 10% of 1,000,000 rows
+    expect(pgexplainOutcome({ ...base, pending: 90000 }).autoanalyze).toBe(false)
+  })
+  it('hides a save until replay, cancels a standby query 30 s after the cleanup record arrives, and trades that for bloat with hot_standby_feedback (standby.c, PostgreSQL 19 docs 26.4)', () => {
+    const base = { route: 'replica', len: 60, rule: 'delay' } as const
+    expect(pgreplicaOutcome(base)).toMatchObject({ paused: 30, cancels: 1, cancelAt: 50, stale: 1450, onPrimary: 0, held: 0 })
+    // max_standby_streaming_delay counts from the record's receipt at 20 s: a 45 s report finishes
+    expect(pgreplicaOutcome({ ...base, len: 45 })).toMatchObject({ paused: 25, cancels: 0, stale: 1200 })
+    expect(pgreplicaOutcome({ ...base, len: 15 })).toMatchObject({ paused: 0, cancels: 0, stale: 0 })
+    expect(pgreplicaOutcome({ ...base, rule: 'forever' })).toMatchObject({ paused: 40, cancels: 0, stale: 1950 })
+    expect(pgreplicaOutcome({ ...base, rule: 'feedback' })).toMatchObject({ paused: 0, cancels: 0, stale: 0, held: 3000 })
+    expect(pgreplicaOutcome({ ...base, route: 'wait' })).toMatchObject({ stale: 0, longestWait: 29, cancels: 1 })
+    expect(pgreplicaOutcome({ ...base, route: 'sticky', rule: 'forever', len: 120 })).toMatchObject({ stale: 0, onPrimary: 4950, paused: 100 })
+  })
+  it('forks a backend per connection, multiplies work_mem by them, and resets every session when the OOM killer kills one (postmaster.c, 18.4.4)', () => {
+    const base = { conns: 100, workMem: 64, strict: false }
+    expect(pgprocOutcome(base)).toMatchObject({ perQuery: 168, perBackend: 170, need: 34.6, spilling: 0, failed: 0, dropped: 0, state: 'running' })
+    expect(pgprocOutcome({ ...base, conns: 300 })).toMatchObject({ need: 67.8, oom: true, failed: 300, dropped: 300, state: 'reinitializing' })
+    // strict overcommit: 90% of 64 GB, the rest get ERROR: out of memory and keep their sessions
+    expect(pgprocOutcome({ ...base, conns: 300, strict: true })).toMatchObject({ limit: 57.6, oom: false, failed: 63, dropped: 0 })
+    expect(pgprocOutcome({ ...base, conns: 250, strict: true }).failed).toBe(12)
+    expect(pgprocOutcome({ ...base, conns: 250 })).toMatchObject({ need: 59.5, failed: 0 })
+    // work_mem is a limit per node, not an allocation
+    expect(pgprocOutcome({ ...base, conns: 300, workMem: 16, strict: true })).toMatchObject({ perQuery: 48, spilling: 2, need: 32.6, failed: 0 })
+    expect(pgprocOutcome({ ...base, workMem: 256 })).toMatchObject({ perQuery: 168, worstPerQuery: 768, need: 34.6 })
+    expect(pgprocOutcome({ ...base, workMem: 4 })).toMatchObject({ perQuery: 12, spilling: 2 })
+  })
+  it('prunes to one month at plan time or executor startup, scans every partition without the key, and refuses a concurrent detach with a default partition (PostgreSQL 18 docs 5.12, tablecmds.c)', () => {
+    const base = { query: 'key', retention: 'delete', deflt: false } as const
+    expect(pgpartitionOutcome(base)).toMatchObject({ partitions: 15, scanned: 1, subplansRemoved: 0, prunedAt: 'plan time', rowsDeleted: 10000000, deadTuples: 10000000, queued: 0, pastRetention: 0 })
+    expect(pgpartitionOutcome({ ...base, query: 'param' })).toMatchObject({ scanned: 1, subplansRemoved: 14, prunedAt: 'executor startup' })
+    expect(pgpartitionOutcome({ ...base, query: 'nokey' })).toMatchObject({ scanned: 15, prunedAt: 'not pruned' })
+    // DROP TABLE waits for ACCESS EXCLUSIVE behind the 30 s report; DETACH CONCURRENTLY blocks nobody
+    expect(pgpartitionOutcome({ ...base, retention: 'drop' })).toMatchObject({ rowsDeleted: 0, deadTuples: 0, parentLock: 'ACCESS EXCLUSIVE', queued: 60000 })
+    expect(pgpartitionOutcome({ ...base, retention: 'detach' })).toMatchObject({ rowsDeleted: 0, parentLock: 'SHARE UPDATE EXCLUSIVE', queued: 0, pastRetention: 0 })
+    // a default partition: one more to scan, scanned on attach, and no concurrent detach
+    expect(pgpartitionOutcome({ query: 'nokey', retention: 'detach', deflt: true })).toMatchObject({ partitions: 16, scanned: 16, refused: true, pastRetention: 1, attachScan: 2000000 })
+    expect(pgpartitionOutcome({ ...base, deflt: true })).toMatchObject({ scanned: 1, refused: false })
+    expect(pgpartitionOutcome({ ...base, query: 'param', deflt: true }).subplansRemoved).toBe(15)
+  })
+  it('reads a table over NBuffers / 4 through a ring, lets dirty pages break the read ring and keeps VACUUM in its own (freelist.c, heapam.c, bufmgr.c)', () => {
+    const base = { job: 'select', table: 2, sb: 4 } as const
+    expect(pgbuffersOutcome(base)).toMatchObject({ strategy: 'bulkread', ringKb: 2304, ringPages: 288, tablePages: 262144, threshold: 131072, evictedMb: 0, before: 99, after: 99 })
+    // exactly a quarter of the pool is not more than NBuffers / 4: no ring
+    expect(pgbuffersOutcome({ ...base, table: 1 })).toMatchObject({ strategy: 'normal', evictedMb: 1024, after: 96.4, missesAfter: 360 })
+    expect(pgbuffersOutcome({ ...base, table: 1.5 })).toMatchObject({ strategy: 'bulkread', evictedMb: 0 })
+    expect(pgbuffersOutcome({ ...base, job: 'update' })).toMatchObject({ strategy: 'normal', degraded: true, evictedMb: 2048, jobMb: 2048, after: 93.9 })
+    expect(pgbuffersOutcome({ ...base, job: 'vacuum' })).toMatchObject({ strategy: 'vacuum', ringKb: 2048, jobMb: 2, evictedMb: 0, after: 99 })
+    // a larger pool absorbs the UPDATE in its unused buffers and moves the threshold
+    expect(pgbuffersOutcome({ ...base, job: 'update', sb: 6 })).toMatchObject({ evictedMb: 0, after: 99, threshold: 196608 })
+    expect(pgbuffersOutcome({ job: 'select', table: 0.5, sb: 3 })).toMatchObject({ strategy: 'normal', evictedMb: 512, after: 95.1 })
+    expect(pgbuffersOutcome({ ...base, sb: 1 })).toMatchObject({ before: 91.3, after: 91.3 })
+  })
+  it('splits the rightmost leaf at fillfactor and other leaves 50:50, so random UUIDs half-fill pages and touch every leaf (nbtsplitloc.c, PostgreSQL 18 docs 65.1.4)', () => {
+    const base = { key: 'bigserial' as const, fillfactor: 90, rebuilt: false }
+    expect(pgbtreeOutcome(base)).toMatchObject({ cap: 407, entry: 20, keepRight: 367, leafPages: 545, fill: 90.2, fpi: 1, nextSplits: 28, lookup: 3 })
+    expect(pgbtreeOutcome({ ...base, fillfactor: 100 })).toMatchObject({ leafPages: 492, keepRight: 407 })
+    // random keys: middle leaves split 50:50, every leaf changes after a checkpoint
+    expect(pgbtreeOutcome({ ...base, key: 'uuidv4' })).toMatchObject({ cap: 291, half: 146, leafPages: 1043, fill: 65.9, fpi: 1043 })
+    // REINDEX packs leaves to fillfactor; at 100 the next inserts split almost every page
+    expect(pgbtreeOutcome({ ...base, key: 'uuidv4', rebuilt: true })).toMatchObject({ leafPages: 767, fill: 89.6, fpi: 767, nextSplits: 0 })
+    expect(pgbtreeOutcome({ key: 'uuidv4', fillfactor: 100, rebuilt: true })).toMatchObject({ leafPages: 688, nextSplits: 687, afterPages: 1375 })
+    // uuidv7() ascends like a sequence, with 28-byte entries
+    expect(pgbtreeOutcome({ ...base, key: 'uuidv7', rebuilt: true })).toMatchObject({ entry: 28, leafPages: 767, fpi: 1, nextSplits: 38 })
+    expect(pgbtreeOutcome({ ...base, rebuilt: true }).leafPages).toBe(547)
+  })
+  it('keeps room for heap-only updates with fillfactor and writes every index otherwise (heapam.c heap_update, hio.c, README.HOT)', () => {
+    const base = { ff: 100, col: 'status', indexes: 3 } as const
+    // 8192-byte page, 24-byte page header, 120-byte versions plus 4-byte line pointers: 65 rows, 104 bytes left
+    expect(pgtupleOutcome(base)).toMatchObject({ rows: 65, freeAfterLoad: 104, hot: 0, moved: 65, indexEntries: 195, tableMb: 120.2 })
+    // inserts keep 8192 * (100 - fillfactor) / 100 bytes free; updates may use them
+    expect(pgtupleOutcome({ ...base, ff: 70 })).toMatchObject({ reserve: 2457, rows: 46, freeAfterLoad: 2460, hot: 19, moved: 27, indexEntries: 81, hotShare: 41 })
+    expect(pgtupleOutcome({ ...base, ff: 50 })).toMatchObject({ rows: 32, hot: 32, moved: 0, indexEntries: 0, tableMb: 244.1 })
+    // an indexed column changed: never HOT, even on the same page, and every index gets an entry
+    expect(pgtupleOutcome({ ff: 50, col: 'driver', indexes: 12 })).toMatchObject({ hot: 0, moved: 0, coldSamePage: 32, indexEntries: 384 })
+    expect(pgtupleOutcome({ ...base, ff: 80, indexes: 6 })).toMatchObject({ rows: 52, hot: 13, indexEntries: 234 })
+  })
+  it('starts checkpoints on checkpoint_timeout or at max_wal_size / 1.9 of WAL, and logs a page image per first change (xlog.c, xloginsert.c, checkpointer.c)', () => {
+    const base = { rate: 300, timeout: 5, maxWal: 1 }
+    expect(pgwalOutcome(base)).toMatchObject({ cause: 'time', perHour: 12, walGbHour: 4.8, fpiShare: 97, pages: 50648, walMb: 409, warning: false })
+    // 1 GB = 64 segments / 1.9 = 33; a checkpoint is requested 32 segments (512 MB) past the redo point
+    expect(pgwalOutcome(base).trigger).toEqual({ segments: 33, bytes: 512 * 1_048_576 })
+    expect(pgwalOutcome({ ...base, rate: 6000 })).toMatchObject({ cause: 'wal', secondsApart: 26, warning: true, walGbHour: 68.5, walMb: 512 })
+    expect(pgwalOutcome({ ...base, rate: 6000, maxWal: 4 })).toMatchObject({ cause: 'time', walGbHour: 9.4, fpiShare: 68, triggerMb: 2128 })
+    expect(pgwalOutcome({ ...base, timeout: 15, maxWal: 3 })).toMatchObject({ cause: 'time', perHour: 4, walGbHour: 2.2, writeMbS: 0.7 })
+    // a longer checkpoint_timeout alone is cut short by the 1 GB trigger
+    expect(pgwalOutcome({ ...base, timeout: 15 })).toMatchObject({ cause: 'wal', secondsApart: 525, perHour: 6.8, warning: false })
+  })
+  it('forces a freeze vacuum at age 200 million, drops the cost delay at the failsafe and refuses XIDs on PostgreSQL 13 (varsup.c, vacuumlazy.c, PostgreSQL 19 docs 24.1.5)', () => {
+    const base = { size: 1000, delay: 2, ver: 'pg19' } as const
+    expect(pgvacuumOutcome(base)).toMatchObject({ pages: 131072000, costPerPage: 22, hours: 9.4, mbPerS: 30.2, peak: 370, failsafe: false, refused: false, trigger: 100 })
+    expect(pgvacuumOutcome({ ...base, delay: 20 })).toMatchObject({ hours: 78, failsafe: true, failsafeAt: 1603, peak: 1604, refused: false })
+    expect(pgvacuumOutcome({ ...base, delay: 20, ver: 'pg13' })).toMatchObject({ costPerPage: 30, hours: 110.6, failsafe: false, refusedHours: 2.5, peak: 2146, left: 1, trigger: 1573 })
+    expect(pgvacuumOutcome({ ...base, delay: 0, ver: 'pg13' })).toMatchObject({ hours: 1.4, refused: false })
+    // with the failsafe no table up to 4000 GB reaches the stop limit, even at 20 ms
+    for (let size = 250; size <= 4000; size += 250) expect(pgvacuumOutcome({ size, delay: 20, ver: 'pg19' }).refused).toBe(false)
+    expect(pgvacuumOutcome({ size: 3000, delay: 0, ver: 'pg19' }).hours).toBe(4.3)
+  })
+  it('sleeps deadlock_timeout before checking the waits-for graph, aborts the first waiter in a cycle and has no cycle in key order (lmgr README, proc.c, PostgreSQL 19 docs 13.3.4)', () => {
+    const base = { order: 'map', syncs: 2, timeout: 1000 } as const
+    expect(pglocksOutcome(base)).toMatchObject({ deadlocks: 10, committed: 30, stuck: 990, checks: 10, needless: 0, logged: 10, firstWaiterVictims: 10 })
+    expect(pglocksOutcome(base).example).toMatchObject({ victim: 0, other: 1, victimRow: 5, otherRow: 8, waitedMs: 1000, stuckMs: 997 })
+    // one lock order: waits in a queue, never a cycle
+    expect(pglocksOutcome({ ...base, order: 'sorted' })).toMatchObject({ deadlocks: 0, committed: 40, longestWait: 435, checks: 0 })
+    expect(pglocksOutcome({ ...base, order: 'sorted', syncs: 4 })).toMatchObject({ deadlocks: 0, longestWait: 1296, needless: 20, logged: 20, slowest: 1731 })
+    for (const timeout of [200, 1000, 3000]) expect(pglocksOutcome({ order: 'sorted', syncs: 4, timeout }).deadlocks).toBe(0)
+    // a shorter deadlock_timeout finds the same deadlocks sooner and checks ordinary waits
+    expect(pglocksOutcome({ ...base, timeout: 200 })).toMatchObject({ deadlocks: 10, stuck: 190, needless: 10, logged: 20 })
+    expect(pglocksOutcome({ ...base, timeout: 3000 }).stuck).toBe(2990)
+    expect(pglocksOutcome({ ...base, syncs: 4 })).toMatchObject({ deadlocks: 42, committed: 38, firstWaiterVictims: 29 })
+    expect(pglocksOutcome({ ...base, syncs: 1 })).toMatchObject({ deadlocks: 0, checks: 0, longestWait: 0 })
+  })
+  it('cuts explicit JOINs at join_collapse_limit and hands problems of geqo_threshold items to GEQO (initsplan.c, allpaths.c, geqo_main.c)', () => {
+    expect(pgplannerProblems(12, 8)).toEqual([8, 5])
+    expect(pgplannerProblems(16, 8)).toEqual([8, 8, 2])
+    expect(pgplannerProblems(12, 1)).toEqual(Array(11).fill(2))
+    expect(pgplannerOutcome({ tables: 12, limit: 8, threshold: 12 })).toMatchObject({ pairs: 480, joinRels: 142, search: 'exhaustive', guaranteed: 'only inside each problem' })
+    expect(pgplannerOutcome({ tables: 12, limit: 12, threshold: 12 })).toMatchObject({ pairs: 5500, geqoOrders: 500, search: 'GEQO' })
+    expect(pgplannerOutcome({ tables: 12, limit: 12, threshold: 20 })).toMatchObject({ pairs: 11264, joinRels: 2047, guaranteed: 'yes: every order searched' })
+    expect(pgplannerOutcome({ tables: 18, limit: 18, threshold: 20 }).pairs).toBe(1114112)
+    expect(pgplannerOutcome({ tables: 10, limit: 8, threshold: 12 }).pairs).toBe(452)
+    expect(pgplannerOutcome({ tables: 12, limit: 1, threshold: 12 })).toMatchObject({ pairs: 11, search: 'written order' })
+  })
+  it('multiplies per-column selectivities, corrects them with a dependency degree and overestimates an incompatible pair (clausesel.c, dependencies.c)', () => {
+    const base = { deps: false, tied: 100, mismatch: false }
+    expect(pgstatsOutcome(base)).toMatchObject({ independent: 500, estimated: 500, actual: 5000, bitmap: true, entries: 105000, heap: 5000, work: 5787.5 })
+    expect(pgstatsOutcome({ ...base, deps: true })).toMatchObject({ estimated: 5000, actual: 5000, bitmap: false, entries: 5000, work: 5037.5, off: 'exact' })
+    // dependencies assume compatible values: account 43 with product 7 is still estimated at 5000
+    expect(pgstatsOutcome({ ...base, deps: true, mismatch: true })).toMatchObject({ estimated: 5000, actual: 0, heap: 5000, better: false })
+    expect(pgstatsOutcome({ ...base, mismatch: true })).toMatchObject({ estimated: 500, actual: 0, bitmap: true, heap: 0 })
+    // P(a,b) = f * Min(P(a), P(b)) + (1-f) * P(a) * P(b)
+    expect(pgstatsOutcome({ ...base, deps: true, tied: 50 })).toMatchObject({ estimated: 2750, actual: 2750, bitmap: true, work: 3537.5 })
+    expect(pgstatsOutcome({ ...base, deps: true, tied: 60 }).estimated).toBe(3200)
+    expect([80, 90].map((tied) => pgstatsOutcome({ ...base, deps: true, tied }).bitmap)).toEqual([true, false])
+  })
+  it('splits a hash join into power-of-two batches past work_mem x hash_mem_multiplier and sorts past work_mem by external merge (nodeHash.c, tuplesort.c)', () => {
+    const base = { workMem: 4, hashMult: 2, rows: 100 }
+    expect(pgexecOutcome(base)).toMatchObject({ batches: 2, buckets: 65536, hashLimit: 8, hashNeed: 13.2, hashTemp: 20.8, sortMethod: 'external merge', sortDisk: 49.6, temp: 70.4, tempFiles: 3, peak: 10.6 })
+    // 4.9 batches' worth rounds up to the next power of two
+    expect(pgexecOutcome({ ...base, rows: 300 }).batches).toBe(8)
+    expect(pgexecOutcome({ ...base, rows: 400 })).toMatchObject({ batches: 8, tempFiles: 15, temp: 115 })
+    // hash_mem_multiplier 1.0, the default before PostgreSQL 15
+    expect(pgexecOutcome({ ...base, hashMult: 1 }).batches).toBe(4)
+    // the multiplier lifts only the hash limit: the sort still spills
+    expect(pgexecOutcome({ ...base, rows: 400, hashMult: 8 })).toMatchObject({ batches: 2, hashLimit: 32, sortMethod: 'external merge', temp: 87 })
+    expect(pgexecOutcome({ ...base, rows: 400, hashMult: 8, workMem: 64 })).toMatchObject({ batches: 1, hashLimit: 512, sortMethod: 'quicksort', temp: 0, tempFiles: 0, peak: 113.9 })
+  })
+  it('waits for the synchronous standby by FIRST priority or ANY quorum, and blocks commits when too few standbys stream (syncrep.c, PostgreSQL 19 docs 26.2.8)', () => {
+    const base = { level: 'on', names: 'first1', fault: 'none' } as const
+    expect(pgstreamOutcome(base)).toMatchObject({ latency: 4, syncRep: 3, lost: 0, completed: 1000, s1State: 'sync', s2State: 'potential' })
+    // FIRST waits for s1 while it streams, however slow; ANY takes the first reply
+    expect(pgstreamOutcome({ ...base, fault: 'slow' })).toMatchObject({ latency: 43, syncRep: 42, s1FlushLag: 42 })
+    expect(pgstreamOutcome({ ...base, fault: 'slow', names: 'any1' })).toMatchObject({ latency: 6, syncRep: 5, s1State: 'quorum' })
+    expect(pgstreamOutcome({ ...base, fault: 'bothdown', names: 'any1' })).toMatchObject({ blocked: true, latency: null, completed: 0, syncRep: 100 })
+    // asynchronous commits are fast and can be lost; off adds up to 3 x wal_writer_delay
+    expect(pgstreamOutcome({ ...base, names: 'none' })).toMatchObject({ latency: 1, lost: 2, s1State: 'async' })
+    expect(pgstreamOutcome({ ...base, level: 'off' })).toMatchObject({ latency: 0, lost: 602, offRisk: 600 })
+    expect((['remote_write', 'on', 'remote_apply'] as const).map((level) => pgstreamOutcome({ ...base, level }).latency)).toEqual([3, 4, 6])
+    // pg_receivewal never applies: remote_apply with only s2 never returns
+    expect(pgstreamOutcome({ ...base, level: 'remote_apply', fault: 's1down' })).toMatchObject({ blocked: true, s2State: 'sync' })
+    expect(pgstreamOutcome({ ...base, level: 'remote_apply', names: 'any1', fault: 'slow' }).latency).toBe(45)
+    expect(pgstreamOutcome({ ...base, names: 'first2', fault: 's1down' }).blocked).toBe(true)
+  })
+  it('decodes at COMMIT, refuses an UPDATE without replica identity and spills or streams past logical_decoding_work_mem (reorderbuffer.c, execReplication.c)', () => {
+    const base = { identity: 'pk', rows: 100, streaming: 'off' } as const
+    expect(pglogicalOutcome(base)).toMatchObject({ ok: true, changes: 100000, decodedMb: 48.8, exceeded: 0, spilledMb: 0, afterCommitMb: 48.8, lookup: 1 })
+    expect(pglogicalOutcome({ ...base, identity: 'nokey' })).toMatchObject({ ok: false, changes: 0, decodedMb: 0, result: 'ERROR: no replica identity' })
+    // FULL carries the old row too: twice the memory, one eviction to disk, a scan per change on the subscriber
+    expect(pglogicalOutcome({ ...base, identity: 'full' })).toMatchObject({ decodedMb: 97.7, exceeded: 1, spilledMb: 64, earlyMb: 0, lookup: 500000 })
+    expect(pglogicalOutcome({ ...base, identity: 'full', streaming: 'parallel' })).toMatchObject({ spilledMb: 0, earlyMb: 64, streamCount: 2, afterCommitMb: 33.7, applied: 'while streaming' })
+    expect(pglogicalOutcome({ ...base, identity: 'full', streaming: 'on' }).applied).toBe('after COMMIT, from files')
+    expect(pglogicalOutcome({ ...base, rows: 300 })).toMatchObject({ decodedMb: 146.5, exceeded: 2, spilledMb: 128 })
+    // under the limit streaming changes nothing
+    expect(pglogicalOutcome({ ...base, streaming: 'parallel' })).toMatchObject({ earlyMb: 0, streamCount: 0, applied: 'after COMMIT' })
+  })
+  it('replays WAL from the last completed redo point, bounded by checkpoint_timeout or max_wal_size, and repairs torn pages only with full_page_writes (xlog.c, xlogutils.c)', () => {
+    const base = { timeout: 5, maxWal: '1GB', fpw: true } as const
+    expect(pgrecoveryOutcome(base)).toMatchObject({ segments: 33, sizeMb: 528, every: 300, trigger: 'checkpoint_timeout', replayMb: 855, recoveryS: 34, repaired: 3, ok: true })
+    // the size trigger fires first at 1.5 MB/s: max_wal_size bounds the worst replay
+    expect(pgrecoveryOutcome({ ...base, timeout: 30 })).toMatchObject({ every: 352, trigger: 'max_wal_size', replayMb: 1003, recoveryS: 40 })
+    expect(pgrecoveryOutcome({ ...base, timeout: 30, maxWal: '4GB' })).toMatchObject({ segments: 134, sizeMb: 2144, every: 1429, replayMb: 4074, recoveryS: 163 })
+    expect(pgrecoveryOutcome({ ...base, timeout: 30, maxWal: '16GB' })).toMatchObject({ segments: 538, every: 1800, trigger: 'checkpoint_timeout', replayMb: 5130, recoveryS: 205 })
+    expect(pgrecoveryOutcome({ ...base, fpw: false })).toMatchObject({ torn: 3, repaired: 0, ok: false, replayMb: 855 })
+    expect(pgrecoveryOutcome(base)).toMatchObject({ redo: '3A/1C000028', redoFile: '000000010000003A0000001C', done: '3A/5171A3D8' })
   })
   it('makes every PostgreSQL product track openable with full lessons', () => {
     const page = SOFTWARE.find((product) => product.id === 'postgresql')!.page

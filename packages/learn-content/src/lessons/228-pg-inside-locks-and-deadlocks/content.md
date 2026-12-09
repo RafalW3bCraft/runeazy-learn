@@ -1,32 +1,30 @@
 ## Overview
 
-Locks protect data and structures while concurrent operations proceed. A wait is normal when a conflicting holder will finish; a deadlock is a cycle of transactions that cannot all move forward. PostgreSQL detects a deadlock and aborts one transaction so another can proceed.
+incident.io's Catalog sync runs as one transaction with a bulk upsert, `INSERT ... ON CONFLICT DO UPDATE`, and several syncs often run at once. Each upsert locks its rows one by one, in the order of its VALUES list, and that order came from a Go map, so it was different every time. Two syncs could each hold a row the other needed. PostgreSQL does not notice at once: a waiting session sleeps for `deadlock_timeout`, 1 s by default, and only then searches for a cycle of waits; if it finds one it cancels its own request with `ERROR: deadlock detected`. Here 8 catalog entries are upserted in 20 rounds. You choose the row order, how many syncs overlap and `deadlock_timeout`. The 5 ms per row, the 400 ms of work before COMMIT and the start times are this example's.
 
 ## How it works
 
-- **Mechanism:** Represent each waiting transaction as an edge toward the transaction blocking it. If A waits for B and B waits for A, the wait-for graph contains a cycle. A common lock acquisition order avoids this particular cycle, while aborting a victim removes its held locks and breaks the illustrated dependency.
-- **Worked example:** A holds the first lock and waits for B, while B holds the second and waits for A. The explicit wait-for graph contains one cycle. A consistent acquisition order or removing one victim breaks that cycle.
-- **Operational decisions:** Keep transactions short, acquire related resources in a consistent order and retry an aborted transaction as a whole when appropriate. Use pg_blocking_pids to investigate blockers rather than assuming every timeout is a deadlock. Statement cancellation, lock timeouts and deadlock errors have different meanings and recovery implications.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SELECT pid, pg_blocking_pids(pid) AS blockers, wait_event_type, wait_event FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;
-```
+- **A row lock lasts until commit:** an `UPDATE`, and an upsert that finds its row already there, locks the row until the transaction ends. Another transaction that wants the same row waits; plain SELECTs do not. In sorted order a second sync waits behind the first for up to 435 ms here, and nothing fails.
+- **A waiter sleeps before it checks:** a session that cannot get a lock goes to sleep without any check, and sets a timer of `deadlock_timeout`. Most waits end before it fires. If it fires, the session runs the check once; with `log_lock_waits`, on by default since PostgreSQL 19, it also logs `still waiting for ShareLock on transaction ... after 1000.000 ms`.
+- **The check walks the waits-for graph:** the check sees each waiting session as an arrow to the session holding what it wants, and follows the arrows from itself. Back at itself means a deadlock. A cycle that does not include it is left to the sessions in it. The check locks the whole shared lock table while it runs, which is why it waits a second first.
+- **The first waiter to check is the victim:** the session that finds the cycle cancels its own request, its transaction aborts with SQLSTATE `40P01` and its locks are released. The first session in the cycle to run its check loses, often the one that started waiting first. Here sync 1 waits for row 5 at 51 ms, sync 2 for row 8 at 54 ms, and sync 1 is aborted at 1051 ms. 10 of 20 rounds deadlock; each time both syncs are stuck for 990 ms on average.
+- **One lock order removes the cycle:** if every transaction locks rows in the same order, the first to lock row 1 gets all of them before the other can hold any, so no cycle can form. incident.io sorted the rows before the upsert. `SELECT ... ORDER BY id FOR UPDATE` does the same for a set of rows, because the sort runs before the locks are taken.
+- **A shorter timeout means more checks:** a lower `deadlock_timeout` frees deadlocked sessions sooner, but every ordinary wait that outlasts it now runs a check that finds nothing and logs a line. The documentation calls 1 s about the smallest useful value and suggests a value above your typical transaction time. This model takes rows in the order of the VALUES list and leaves out PostgreSQL's tuple lock queue and wait-queue rearrangement.
 
 ## Try it
 
-1. Press play at the defaults. With Acquire the same pair in opposite order = On, Abort one victim transaction = Off, the Wait cycles reading is 1.
-2. Acquire resources in a common order. With Acquire the same pair in opposite order = Off, Abort one victim transaction = Off, the Wait cycles reading is 0.
-3. Keep opposite acquisition and abort one victim. With Acquire the same pair in opposite order = On, Abort one victim transaction = On, the Wait cycles reading is 0.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. A consistent acquisition order or removing one victim breaks that cycle. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: rows in Go map order, 2 syncs, deadlock_timeout 1000 ms. Half the rounds deadlock. **Deadlocks** reads 10, **Stuck in a deadlock** 990 ms and **Syncs committed** 30 of 40.
+2. Set **Row order in the batch** to Sorted by key. Both syncs lock 1, 2, 3 and so on, so one waits behind the other. **Deadlocks** reads 0 and **Longest lock wait** 435 ms.
+3. Set **Concurrent syncs** to 4. Each sync waits behind the ones before it, and the last waits past deadlock_timeout. **Deadlocks** stays 0, **Longest lock wait** reads 1296 ms and **Checks with no cycle** 20.
+4. Set **Row order in the batch** to Go map order, **Concurrent syncs** to 2 and **deadlock_timeout** to 200 ms. Deadlocks end sooner, ordinary waits get checked. **Stuck in a deadlock** reads 190 ms and **Checks with no cycle** 10.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 13.3. Explicit Locking](https://www.postgresql.org/docs/17/explicit-locking.html)
+- [Debugging deadlocks in Postgres (incident.io blog, Louis Heath, February 4, 2025)](https://incident.io/blog/debugging-deadlocks-in-postgres): ERROR: deadlock detected (SQLSTATE 40P01); the Catalog sync triggered concurrently; a bulk upsert whose rows came from a Go map in random order; locks taken individually and sequentially; the fix was to sort before upserting; consistent order first, FOR UPDATE or retries with jitter otherwise
+- [13.3. Explicit Locking (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/explicit-locking.html): row-level locks held until transaction end and blocking only writers and lockers; the two-UPDATE deadlock example; PostgreSQL aborts one transaction, and which one is difficult to predict; lock in a consistent order or retry
+- [19.12. Lock Management (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-locks.html): deadlock_timeout, default 1s, the time to wait on a lock before checking for deadlock; the check is relatively expensive; ideally above the typical transaction time; with log_lock_waits it also sets when the wait is logged
+- [19.8. Error Reporting and Logging (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-logging.html): log_lock_waits logs a wait longer than deadlock_timeout, default on
+- [PostgreSQL 19 release notes](https://www.postgresql.org/docs/19/release-19.html): log_lock_waits on by default; the new pg_stat_lock view; max_locks_per_transaction default raised from 64 to 128
+- [SELECT and INSERT (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/sql-select.html): with ORDER BY and FOR UPDATE the rows are sorted before they are locked; ON CONFLICT DO UPDATE locks every conflicting row
+- [27.2. The Cumulative Statistics System (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/monitoring-stats.html): pg_stat_database.deadlocks; pg_stat_lock counts waits longer than deadlock_timeout
+- [src/backend/storage/lmgr/README, proc.c and deadlock.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/storage/lmgr/README): optimistic waiting with a DeadlockTimeout timer; the waits-for graph and its cycle search from the waiting process; the detecting process is aborted, and the first in the cycle to check is the victim; CheckDeadLock locks every lock-table partition; the deadlock detected, still waiting and detected deadlock while waiting messages

@@ -1,33 +1,28 @@
 ## Overview
 
-The planner must estimate row counts before it sees the full result. PostgreSQL uses collected statistics to predict selectivity and compare execution strategies. Outdated or incomplete statistics can turn a locally cheap estimate into unexpectedly expensive execution.
+Before it runs a query, PostgreSQL's planner estimates how many rows each step will produce, and it picks the plan with the lowest estimated cost. The estimates come from statistics that ANALYZE collects for each column, and the planner combines conditions on different columns as if they were unrelated. Here a features table of 1,000,000 rows has 10 accounts and 200 products, and the app counts the features of account 42 and product 7. You choose whether a CREATE STATISTICS object tells the planner how the two columns depend on each other, how many products sit entirely inside one account, and whether the query asks for a pair that does not exist. The table, its sizes and the cost figures are this example's.
 
 ## How it works
 
-- **Mechanism:** ANALYZE samples data to collect information such as common values, distributions and distinct-count estimates. Correlated columns can require extended statistics because independent selectivity assumptions may be wrong. The experiment keeps actual selectivity separate from estimated selectivity so changing an estimate can change the chosen path without changing the data.
-- **Worked example:** The table has 1000 rows. A sequential scan costs 1000 teaching units; the index path costs three setup units plus four per matching row. The planner chooses using the estimate while the actual-work counter uses the real match count.
-- **Operational decisions:** Compare estimated and observed rows at the earliest divergence in a plan. Refresh statistics after substantial changes and consider a targeted statistics configuration for skewed data. More sampling does not repair every modeling error, and the teaching cost formula is intentionally simpler than PostgreSQL cost calculations.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. The planner chooses using the estimate while the actual-work counter uses the real match count. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-ANALYZE stock;
-SELECT attname, n_distinct, most_common_vals FROM pg_stats WHERE tablename = 'stock';
-```
+- **ANALYZE keeps a sample:** ANALYZE reads a random sample of 300 x the statistics target rows: 30,000 at the default `default_statistics_target` of 100. From it, pg_statistic (read through the pg_stats view) gets each column's most common values and their frequencies, a histogram, the fraction of nulls and `n_distinct`. The target also caps the most-common-value list and the histogram at 100 entries. Raising it with `ALTER TABLE ... ALTER COLUMN ... SET STATISTICS` makes ANALYZE slower and the catalog bigger.
+- **Each condition gets a selectivity:** for `account_id = 42` the planner takes the frequency of 42 from the most-common-value list: 0.1. For `product_id = 7`, with 200 products of the same size, it gets 1/200 = 0.005. A value missing from the list gets (1 - the sum of the list's frequencies) / (n_distinct - the number of values in the list). Times the 1,000,000 rows in pg_class, 0.1 is 100,000 rows and 0.005 is 5,000.
+- **Conditions are multiplied as independent:** with no extended statistics, `clauselist_selectivity` multiplies the two: 0.1 x 0.005 = 0.0005, an estimate of 500 rows. But product 7 belongs to account 42, so all 5,000 of its rows match: the estimate is 10 times too low. Per-column statistics cannot see a correlation between columns.
+- **The estimate picks the plan:** the planner compares the estimated cost of each plan. Here, an Index Scan on product_id reads 5,000 index entries and 5,000 rows. A BitmapAnd also reads the 100,000 entries for account 42 but, at the 500-row estimate, seems to save 4,500 row fetches, so the planner picks it. PostgreSQL adds an index to a BitmapAnd only when its estimated cost goes down. In fact it saves nothing and reads 105,000 entries instead of 5,000. This example reduces the cost comparison to 0.0075 per index entry plus 1 per row fetched.
+- **Dependencies correct the product:** `CREATE STATISTICS features_stats (dependencies) ON account_id, product_id FROM features` only records the request. The next ANALYZE measures, in the same sample, how far product_id determines account_id, as a degree from 0 to 1. The planner then uses f x Min(P(a), P(b)) + (1 - f) x P(a) x P(b). At degree 1 that is 0.005, or 5,000 rows, and the Index Scan wins. At degree 0.5 the estimate is 2,750, exactly right in this example, and the BitmapAnd is the better plan.
+- **Dependencies assume compatible values:** dependencies apply only to equality and IN conditions against constants, and they assume the values fit together. Asked for account 43 with product 7, the planner still estimates 5,000 rows where there are none, and the Index Scan fetches 5,000 rows to return 0. An `mcv` statistics object stores real combinations of values and can tell that a pair is rare, at a higher cost in ANALYZE time, space and planning time; `ndistinct` corrects GROUP BY estimates. The lesson models dependencies only.
 
 ## Try it
 
-1. Press play at the defaults. With Actual matches = 5%, Estimated matches = 5%, An index is available = On, the Actual work units reading is 203.
-2. Match half the rows while estimating one percent. With Actual matches = 50%, Estimated matches = 1%, An index is available = On, the Actual work units reading is 2003.
-3. Refresh the estimate to fifty percent. With Actual matches = 50%, Estimated matches = 50%, An index is available = On, the Actual work units reading is 1000.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. The planner chooses using the estimate while the actual-work counter uses the real match count. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: no statistics object, every product inside one account. **Estimated rows** reads 500 against **Actual rows** 5000, and **Plan chosen** BitmapAnd, 2 indexes, with **Index entries read** 105000.
+2. Switch on **CREATE STATISTICS (dependencies)**. ANALYZE measures degree 1.00 and the estimate is corrected. **Estimated rows** reads 5000, **Plan chosen** Index Scan, product_id, and **Index entries read** 5000.
+3. Switch on **Ask for account 43 instead**. The dependency still assumes the pair exists. **Estimated rows** reads 5000, **Actual rows** 0 and **Heap rows fetched** 5000.
+4. Switch **Ask for account 43 instead** off and set **Products tied to one account** to 50%. **Estimated rows** reads 2750, the same as **Actual rows**, and **Plan chosen** is BitmapAnd, 2 indexes again.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 14.2. Statistics Used by the Planner](https://www.postgresql.org/docs/17/planner-stats.html)
+- [14.2. Statistics Used by the Planner (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/planner-stats.html): reltuples and relpages in pg_class; pg_statistic and the pg_stats view; default_statistics_target and ALTER TABLE SET STATISTICS, default 100 entries; the planner assumes conditions are independent; CREATE STATISTICS only records interest and ANALYZE collects; functional dependencies, their limits and the incompatible-values example; ndistinct and MCV lists
+- [69.1. Row Estimation Examples and 69.2. Multivariate Statistics Examples (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/multivariate-statistics-examples.html): eqsel with and without the MCV list; a = 1 AND b = 1 estimated at 1 row instead of 100 until CREATE STATISTICS (dependencies); MCV lists that can tell a = 1 AND b = 10 matches nothing
+- [ANALYZE (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/sql-analyze.html): a random sample for large tables; the largest statistics target among the columns sets the sample size; the target bounds the MCV list and the histogram; n_distinct may be inaccurate
+- [analyze.c, clausesel.c, dependencies.c and indxpath.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/statistics/dependencies.c): std_typanalyze sets minrows = 300 * attstattarget; clauselist_selectivity_ext multiplies the clauses extended statistics did not cover; clauselist_apply_dependencies and its formula; choose_bitmap_and adds an index only if the estimated cost drops
+- [19.7. Query Planning (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-query.html): default_statistics_target 100; cpu_index_tuple_cost 0.005, cpu_operator_cost 0.0025, random_page_cost 4.0
+- [Optimizing with the PostgreSQL deterministic query planner (Aha! engineering blog)](https://www.aha.io/engineering/articles/optimizing-with-the-postgresql-deterministic-query-planner): a count on account_id, product_id and initiative_id planned as a bitmap merge of three indexes until CREATE STATISTICS (dependencies) took one customer's query from 20 seconds to under a millisecond

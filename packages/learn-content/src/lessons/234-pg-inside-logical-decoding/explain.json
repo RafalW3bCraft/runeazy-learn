@@ -1,341 +1,612 @@
 [
   {
     "kind": "sequence",
-    "title": "Logical decoding",
+    "idea": "overview",
+    "title": "One UPDATE, decoded and sent",
     "setup": {
       "actors": [
         {
-          "id": "s0",
-          "label": "Committed…"
+          "id": "j",
+          "label": "Archive job"
         },
         {
-          "id": "s1",
-          "label": "WAL"
+          "id": "p",
+          "label": "Publisher"
         },
         {
-          "id": "s2",
-          "label": "Decoding slot"
+          "id": "w",
+          "label": "walsender"
         },
         {
-          "id": "s3",
-          "label": "Consumer"
+          "id": "s",
+          "label": "Subscriber"
         }
       ]
     },
     "steps": [
       {
-        "say": "Logical decoding turns WAL activity into a stream of logical changes for consumers."
-      },
-      {
-        "say": "Committed write → WAL. Record durable change.",
+        "say": "The job updates 100,000 rows. Each change is written to WAL on the publisher.",
         "msgs": [
           {
-            "from": "s0",
-            "to": "s1",
-            "label": "Record durable change",
-            "tone": "now"
+            "from": "j",
+            "to": "p",
+            "label": "UPDATE orders ..."
           }
         ]
       },
       {
-        "say": "WAL → Decoding slot. Decode logical change.",
+        "say": "The walsender decodes the WAL into its reorder buffer, 48.8 MB for this transaction, and sends nothing yet.",
         "msgs": [
           {
-            "from": "s1",
-            "to": "s2",
-            "label": "Decode logical change",
-            "tone": "now"
+            "from": "p",
+            "to": "w",
+            "label": "WAL records"
           }
         ]
       },
       {
-        "say": "Decoding slot → Consumer. Advance consumed LSN.",
+        "say": "The job commits. When the walsender decodes the COMMIT, pgoutput sends the whole transaction.",
         "msgs": [
           {
-            "from": "s2",
-            "to": "s3",
-            "label": "Advance consumed LSN",
+            "from": "j",
+            "to": "p",
+            "label": "COMMIT"
+          },
+          {
+            "from": "w",
+            "to": "s",
+            "label": "BEGIN, 100000 x UPDATE"
+          }
+        ]
+      },
+      {
+        "say": "The subscriber applies it in one transaction and confirms the position it has flushed.",
+        "msgs": [
+          {
+            "from": "s",
+            "to": "w",
+            "label": "confirmed flush LSN",
             "tone": "ok"
           }
         ]
       }
-    ],
-    "idea": "overview"
+    ]
+  },
+  {
+    "kind": "timeline",
+    "idea": "changes-leave-in-commit-order",
+    "title": "Written interleaved, sent by commit",
+    "setup": {
+      "lanes": [
+        {
+          "id": "a",
+          "label": "Txn A"
+        },
+        {
+          "id": "b",
+          "label": "Txn B"
+        },
+        {
+          "id": "out",
+          "label": "Sent"
+        }
+      ],
+      "from": 0,
+      "to": 10,
+      "unit": "s"
+    },
+    "steps": [
+      {
+        "say": "Transaction A starts updating rows at 1 s; transaction B starts at 2 s. Their WAL records interleave.",
+        "events": [
+          {
+            "lane": "a",
+            "at": 1,
+            "to": 7,
+            "label": "A writes",
+            "tone": "work"
+          },
+          {
+            "lane": "b",
+            "at": 2,
+            "to": 4,
+            "label": "B writes",
+            "tone": "work"
+          }
+        ],
+        "now": 4
+      },
+      {
+        "say": "B commits first, at 4 s. Only now are B's changes handed to the output plugin.",
+        "events": [
+          {
+            "lane": "b",
+            "at": 4,
+            "label": "B commits",
+            "tone": "ok"
+          },
+          {
+            "lane": "out",
+            "at": 4,
+            "label": "B sent",
+            "tone": "ok"
+          }
+        ],
+        "now": 4
+      },
+      {
+        "say": "A commits at 7 s and is sent after B, whole, although it began first.",
+        "events": [
+          {
+            "lane": "a",
+            "at": 7,
+            "label": "A commits",
+            "tone": "ok"
+          },
+          {
+            "lane": "out",
+            "at": 7,
+            "label": "A sent",
+            "tone": "ok"
+          }
+        ],
+        "now": 7
+      },
+      {
+        "say": "A third transaction that rolls back is decoded but discarded: the subscriber never hears of it.",
+        "events": [
+          {
+            "lane": "b",
+            "at": 8,
+            "to": 9,
+            "label": "C rolls back",
+            "tone": "bad"
+          }
+        ],
+        "now": 9,
+        "note": "Changes are passed on only at COMMIT"
+      }
+    ]
+  },
+  {
+    "kind": "grid",
+    "idea": "replica-identity-names-the-old-row",
+    "title": "What the WAL keeps of the old row",
+    "setup": {
+      "cols": [
+        "UPDATE",
+        "DELETE"
+      ],
+      "rows": [
+        "DEFAULT, pk",
+        "USING INDEX",
+        "FULL",
+        "NOTHING"
+      ],
+      "rowHeading": "identity"
+    },
+    "steps": [
+      {
+        "say": "REPLICA IDENTITY decides which old values an UPDATE or DELETE record carries for logical decoding.",
+        "cells": [
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "DEFAULT records the old primary key, but for an UPDATE only if a key column changed or is stored out of line.",
+        "cells": [
+          [
+            "key if changed",
+            "old key"
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "USING INDEX does the same with a unique, non-partial index on NOT NULL columns.",
+        "cells": [
+          [
+            "key if changed",
+            "old key"
+          ],
+          [
+            "key if changed",
+            "old key"
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "FULL records every column of the old row each time; NOTHING records nothing.",
+        "cells": [
+          [
+            "key if changed",
+            "old key"
+          ],
+          [
+            "key if changed",
+            "old key"
+          ],
+          [
+            {
+              "t": "whole row",
+              "tone": "slow"
+            },
+            {
+              "t": "whole row",
+              "tone": "slow"
+            }
+          ],
+          [
+            "nothing",
+            "nothing"
+          ]
+        ],
+        "note": "ALTER TABLE ... REPLICA IDENTITY sets it"
+      }
+    ]
   },
   {
     "kind": "sequence",
-    "title": "Mechanism",
+    "idea": "no-identity-means-no-update",
+    "title": "An UPDATE refused at the source",
     "setup": {
       "actors": [
         {
-          "id": "s0",
-          "label": "Committed…"
+          "id": "j",
+          "label": "Archive job"
         },
         {
-          "id": "s1",
-          "label": "WAL"
+          "id": "p",
+          "label": "Publisher"
         },
         {
-          "id": "s2",
-          "label": "Decoding slot"
-        },
-        {
-          "id": "s3",
-          "label": "Consumer"
+          "id": "s",
+          "label": "Subscriber"
         }
       ]
     },
     "steps": [
       {
-        "say": "A logical slot tracks confirmed consumption and the earlier restart position required to reconstruct changes."
+        "say": "orders has no primary key, so DEFAULT means NOTHING, and shop_pub publishes updates.",
+        "msgs": []
       },
       {
-        "say": "Output plugins and publication settings determine the emitted representation.",
+        "say": "The job's UPDATE is checked before it changes a row, and refused.",
         "msgs": [
           {
-            "from": "s0",
-            "to": "s1",
-            "label": "Record durable change",
+            "from": "j",
+            "to": "p",
+            "label": "UPDATE orders ..."
+          },
+          {
+            "from": "p",
+            "to": "j",
+            "label": "ERROR: no replica identity",
+            "tone": "bad"
+          }
+        ]
+      },
+      {
+        "say": "An INSERT needs no identity and still works, and is replicated.",
+        "msgs": [
+          {
+            "from": "j",
+            "to": "p",
+            "label": "INSERT INTO orders"
+          },
+          {
+            "from": "p",
+            "to": "s",
+            "label": "INSERT",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "say": "The fix is a primary key, a unique index with USING INDEX, or FULL as a fallback.",
+        "msgs": [
+          {
+            "from": "j",
+            "to": "p",
+            "label": "ALTER TABLE ... ADD PK"
+          }
+        ],
+        "note": {
+          "at": "p",
+          "text": "HINT: set REPLICA IDENTITY"
+        }
+      }
+    ]
+  },
+  {
+    "kind": "grid",
+    "idea": "full-costs-memory-and-lookups",
+    "title": "DEFAULT with a key against FULL",
+    "setup": {
+      "cols": [
+        "DEFAULT, pk",
+        "FULL, no key"
+      ],
+      "rows": [
+        "Old row",
+        "Memory/change",
+        "100k rows",
+        "Subscriber"
+      ],
+      "rowHeading": "per UPDATE"
+    },
+    "steps": [
+      {
+        "say": "The same 100,000-row UPDATE under the two identities that can publish it.",
+        "cells": [
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "With the key unchanged, DEFAULT logs no old row; FULL logs all of it.",
+        "cells": [
+          [
+            "none",
+            "all columns"
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "In this example a row image takes 512 bytes, so FULL doubles the memory: 97.7 MB against 48.8 MB.",
+        "cells": [
+          [
+            "none",
+            "all columns"
+          ],
+          [
+            "512 B",
+            "1024 B"
+          ],
+          [
+            "48.8 MB",
+            {
+              "t": "97.7 MB",
+              "tone": "slow"
+            }
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "The subscriber finds a row by its primary key index, or, for FULL with no usable index, by scanning the table.",
+        "cells": [
+          [
+            "none",
+            "all columns"
+          ],
+          [
+            "512 B",
+            "1024 B"
+          ],
+          [
+            "48.8 MB",
+            {
+              "t": "97.7 MB",
+              "tone": "slow"
+            }
+          ],
+          [
+            "index",
+            "seq scan"
+          ]
+        ],
+        "note": "A btree or hash index on a column can serve FULL"
+      }
+    ]
+  },
+  {
+    "kind": "bars",
+    "idea": "big-transactions-spill-to-disk",
+    "title": "Reorder buffer against logical_decoding_work_mem",
+    "setup": {
+      "bars": [
+        {
+          "id": "lim",
+          "label": "Memory limit, 64MB",
+          "max": 400,
+          "unit": " MB"
+        },
+        {
+          "id": "pk",
+          "label": "DEFAULT, 100k rows",
+          "max": 400,
+          "unit": " MB"
+        },
+        {
+          "id": "full",
+          "label": "FULL, 100k rows",
+          "max": 400,
+          "unit": " MB"
+        },
+        {
+          "id": "big",
+          "label": "DEFAULT, 400k rows",
+          "max": 400,
+          "unit": " MB"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "Decoding memory for all transactions in progress is limited to logical_decoding_work_mem, 64MB by default.",
+        "values": {
+          "lim": 64
+        },
+        "tones": {
+          "lim": "ok"
+        }
+      },
+      {
+        "say": "DEFAULT, 100k rows: 48.8 MB stays in memory until COMMIT. Nothing spills.",
+        "values": {
+          "lim": 64,
+          "pk": 48.8
+        },
+        "tones": {
+          "pk": "ok"
+        }
+      },
+      {
+        "say": "FULL, 100k rows: 97.7 MB. At 64 MB the largest transaction is written to disk: spill_bytes grows by 64 MB.",
+        "values": {
+          "lim": 64,
+          "pk": 48.8,
+          "full": 97.7
+        },
+        "tones": {
+          "full": "bad"
+        }
+      },
+      {
+        "say": "DEFAULT, 400k rows: 195.3 MB reaches the limit three times, and 192 MB is written and read back.",
+        "values": {
+          "lim": 64,
+          "pk": 48.8,
+          "full": 97.7,
+          "big": 195.3
+        },
+        "tones": {
+          "big": "bad"
+        },
+        "note": "spill_count and spill_bytes in pg_stat_replication_slots"
+      }
+    ]
+  },
+  {
+    "kind": "sequence",
+    "idea": "streaming-sends-before-commit",
+    "title": "Sent before the job commits",
+    "setup": {
+      "actors": [
+        {
+          "id": "j",
+          "label": "Archive job"
+        },
+        {
+          "id": "w",
+          "label": "walsender"
+        },
+        {
+          "id": "s",
+          "label": "Subscriber"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "The FULL update reaches 64 MB of decoding memory while the job is still running.",
+        "msgs": [
+          {
+            "from": "j",
+            "to": "w",
+            "label": "WAL, 64 MB decoded"
+          }
+        ]
+      },
+      {
+        "say": "With streaming on or parallel, the walsender sends those changes now instead of writing them to disk.",
+        "msgs": [
+          {
+            "from": "w",
+            "to": "s",
+            "label": "Stream Start ... Stop",
             "tone": "now"
           }
         ]
       },
       {
-        "say": "The example uses one consumer boundary as a simplified retention rule; real retained WAL depends on restart_lsn, other slots and server retention configuration.",
-        "msgs": [
-          {
-            "from": "s1",
-            "to": "s2",
-            "label": "Decode logical change",
-            "tone": "now"
-          }
-        ]
+        "say": "With parallel, a parallel apply worker applies them at once; with on, they wait in a temporary file.",
+        "msgs": [],
+        "note": {
+          "at": "s",
+          "text": "parallel: applied now"
+        }
       },
       {
-        "say": "Decoding slot → Consumer. Advance consumed LSN.",
+        "say": "At COMMIT the remaining 33.7 MB follows with a Stream Commit, and the subscriber commits too.",
         "msgs": [
           {
-            "from": "s2",
-            "to": "s3",
-            "label": "Advance consumed LSN",
+            "from": "j",
+            "to": "w",
+            "label": "COMMIT"
+          },
+          {
+            "from": "w",
+            "to": "s",
+            "label": "Stream Commit, 33.7 MB",
             "tone": "ok"
           }
         ]
       }
-    ],
-    "idea": "mechanism"
-  },
-  {
-    "kind": "grid",
-    "title": "Compare Retained WAL records",
-    "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "WAL end record",
-        "Consumer confirmed record",
-        "Retained WAL records"
-      ],
-      "layout": "comparison"
-    },
-    "steps": [
-      {
-        "say": "Baseline reads 8 for Retained WAL records. Settings are WAL end record = 12, Consumer confirmed record = 4.",
-        "cells": [
-          [
-            "12",
-            "",
-            ""
-          ],
-          [
-            "4",
-            "",
-            ""
-          ],
-          [
-            {
-              "t": "8",
-              "tone": "ok"
-            },
-            "",
-            ""
-          ]
-        ],
-        "note": "Retained WAL records · 8"
-      },
-      {
-        "say": "Setup 1 reads 0 for Retained WAL records. Settings are WAL end record = 12, Consumer confirmed record = 12.",
-        "cells": [
-          [
-            "12",
-            "12",
-            ""
-          ],
-          [
-            "4",
-            "12",
-            ""
-          ],
-          [
-            "8",
-            {
-              "t": "0",
-              "tone": "ok"
-            },
-            ""
-          ]
-        ],
-        "note": "Retained WAL records · 0"
-      },
-      {
-        "say": "Setup 2 reads 12 for Retained WAL records. Settings are WAL end record = 16, Consumer confirmed record = 4.",
-        "cells": [
-          [
-            "12",
-            "12",
-            "16"
-          ],
-          [
-            "4",
-            "12",
-            "4"
-          ],
-          [
-            "8",
-            "0",
-            {
-              "t": "12",
-              "tone": "ok"
-            }
-          ]
-        ],
-        "note": "Retained WAL records · 12"
-      },
-      {
-        "say": "Compare retained wal records using the same example. Baseline 8 · Setup 1 0 · Setup 2 12.",
-        "cells": [
-          [
-            "12",
-            "12",
-            "16"
-          ],
-          [
-            "4",
-            "12",
-            "4"
-          ],
-          [
-            "8",
-            "0",
-            "12"
-          ]
-        ],
-        "note": "Read across the columns to compare retained wal records."
-      }
-    ],
-    "idea": "worked-example"
-  },
-  {
-    "kind": "grid",
-    "title": "Operational decisions",
-    "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "WAL end record",
-        "Consumer confirmed record",
-        "Retained WAL records"
-      ],
-      "layout": "comparison"
-    },
-    "steps": [
-      {
-        "say": "Monitor slot activity and retained bytes, set deliberate limits, and plan what happens when a slot becomes unusable.",
-        "cells": [
-          [
-            "12",
-            "12",
-            "16"
-          ],
-          [
-            "4",
-            "12",
-            "4"
-          ],
-          [
-            "8",
-            "0",
-            "12"
-          ]
-        ],
-        "note": "Read across the columns to compare retained wal records."
-      },
-      {
-        "say": "A consumer can receive changes again around a crash boundary, so downstream handling needs idempotency or transactional progress tracking."
-      },
-      {
-        "say": "Replica identity influences how updates and deletes identify affected rows."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
-      }
-    ],
-    "idea": "operational-decisions"
-  },
-  {
-    "kind": "grid",
-    "title": "Model boundaries",
-    "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "WAL end record",
-        "Consumer confirmed record",
-        "Retained WAL records"
-      ],
-      "layout": "comparison"
-    },
-    "steps": [
-      {
-        "say": "The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources.",
-        "cells": [
-          [
-            "12",
-            "12",
-            "16"
-          ],
-          [
-            "4",
-            "12",
-            "4"
-          ],
-          [
-            "8",
-            "0",
-            "12"
-          ]
-        ],
-        "note": "Read across the columns to compare retained wal records."
-      },
-      {
-        "say": "Production slot retention also depends on restart positions, other slots and server settings."
-      },
-      {
-        "say": "Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
-      }
-    ],
-    "idea": "model-boundaries"
+    ]
   }
 ]

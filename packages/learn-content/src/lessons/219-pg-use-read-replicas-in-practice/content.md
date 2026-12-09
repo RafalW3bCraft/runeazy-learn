@@ -1,33 +1,30 @@
 ## Overview
 
-A read replica can absorb eligible reads while the primary handles writes. Its useful consistency is determined by how much committed history it has applied, not just whether the connection succeeds. Route reads according to the freshness the feature requires.
+A web app sends writes to the PostgreSQL primary and most reads to a hot standby, a replica that replays the primary's WAL. Users save an edit 50 times a second and reload the page 1 s later; a report runs one long SELECT on the replica. Replay is normally 0.2 s behind, so reads are fresh, until 20 s into the report a cleanup record arrives for rows the report can still see. You choose where a read after a write goes, how long the report runs and what the replica does about the conflict. The workload, the timings and the 20 s are this example's.
 
 ## How it works
 
-- **Mechanism:** Asynchronous replay allows the primary to acknowledge a commit before a standby applies it. A user reading the standby immediately afterward may miss their own write. A primary read, session routing policy or waiting for a known replay position can address a specific freshness requirement, each with different costs.
-- **Worked example:** The primary has twelve committed records and the replica has replayed four. A read from that replica sees only its applied prefix. Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement.
-- **Operational decisions:** Classify reads before sending them to replicas: historical reports differ from account confirmations. Monitor replay positions and recovery conflicts, and define behavior when lag exceeds the acceptable bound. A replica is not an independent backup against every logical deletion, because it normally replays that deletion too.
-- **Model boundaries:** The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
-
-## Inspect the operation
-
-The following example is illustrative; run SQL only against a database with the stated objects and prerequisites.
-
-```sql
-SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn();
--- Compare replay progress with a recorded primary WAL position.
-```
+- **A standby shows a committed prefix:** a transaction's changes become visible on the standby once its commit record is replayed there, so the standby always shows the primary as it was a moment ago. Replication is asynchronous by default, and even `synchronous_commit = on` with a synchronous standby only waits for its flush; only `remote_apply` waits until the commit is visible to queries on the standby.
+- **Read your writes by LSN:** after the save commits, read the primary's WAL position with `pg_current_wal_insert_lsn()`. In PostgreSQL 19, `WAIT FOR LSN '...'` on the standby blocks until replay passes it, with an optional `TIMEOUT`. GitLab's load balancer instead compares `pg_last_wal_replay_lsn()` with the saved position and sends the read to the primary until the replica has it. This model counts only each user's read of their own save.
+- **Cleanup can conflict with a standby query:** VACUUM on the primary removes dead row versions that no transaction on the primary needs. It cannot see queries on the standby, so replaying that cleanup record would remove rows the report's snapshot still sees. The standby must not skip the record, so it stops replay and waits. Lock and buffer-pin conflicts exist too; this model has one cleanup conflict.
+- **The delay limit cancels the query:** `max_standby_streaming_delay`, 30 s by default, is the most time replay may spend applying WAL after receiving it, not a query time limit. The record arrived at 20 s, so at 50 s the report gets `ERROR: canceling statement due to conflict with recovery` (SQLSTATE 40001) and `confl_snapshot` in `pg_stat_database_conflicts` goes up by one. A report shorter than 50 s finishes. `-1` waits forever.
+- **A paused replay delays every reader:** while replay waits, every later change waits behind it, so every session on the replica reads older data. With the 30 s limit replay stops for 30 s and 1450 reads of a user's own save miss it; with `-1` and a 60 s report it stops for 40 s and 1950 do. The model replays the backlog at once when replay resumes.
+- **Feedback moves the cost to the primary:** with `hot_standby_feedback = on` the standby sends its oldest xmin to the primary, at most once per `wal_receiver_status_interval` (10 s), and VACUUM there keeps the rows, so the conflict never happens. The cost is on the primary: every version updated during the report stays, 3000 here, and the table bloats. The default is off.
 
 ## Try it
 
-1. Press play at the defaults. With Replica applied through record = 4, Read from the replica = On, the Visible committed records reading is 4.
-2. Read from the primary. With Replica applied through record = 4, Read from the replica = Off, the Visible committed records reading is 12.
-3. Apply the replica through record twelve. With Replica applied through record = 12, Read from the replica = On, the Visible committed records reading is 12.
-
-## Model limits
-
-The interactive stage is a bounded teaching example and does not run a PostgreSQL server or allocate cloud resources. Routing to the primary or waiting for the needed replay position can satisfy the illustrated read-after-write requirement. Compare the trace with the documented mechanism and verify real behavior on the intended database version before applying a configuration change.
+1. Press play at the defaults: reads go to the replica, a 60 s report and max_standby_streaming_delay = 30s. **Stale own-write reads** reads 1450, **Reports cancelled** 1 and **Replay paused** 30 s.
+2. Set **On a cleanup conflict** to max_standby_streaming_delay = -1. The report finishes at 60 s: **Reports cancelled** 0, but **Replay paused** 40 s and **Stale own-write reads** 1950.
+3. Set **On a cleanup conflict** to hot_standby_feedback = on. Replay never stops: **Replay paused** 0 s, **Reports cancelled** 0, and **Dead rows held back** 3000 on the primary.
+4. Go back to the 30 s limit and set **Read after a write** to WAIT FOR LSN. **Stale own-write reads** 0, **Longest own-write wait** 29 s, and the report is still cancelled.
 
 ## Sources
 
-- [PostgreSQL 17 docs: 26.2. Log-Shipping Standby Servers](https://www.postgresql.org/docs/17/warm-standby.html)
+- [26.4. Hot Standby (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/hot-standby.html): eventual consistency, commit records and new snapshots, the five query conflict cases, early cleanup, cancellation after max_standby_archive_delay or max_standby_streaming_delay counted from WAL receipt, hot_standby_feedback and bloat, pg_stat_database_conflicts, log_recovery_conflict_waits
+- [19.6. Replication (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-replication.html): hot_standby default on; max_standby_streaming_delay default 30 seconds, -1 waits forever, the total time to apply WAL once received; wal_receiver_status_interval default 10 seconds; hot_standby_feedback default off, sent at most once per wal_receiver_status_interval
+- [26.2. Log-Shipping Standby Servers (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/warm-standby.html#WARM-STANDBY-READ-YOUR-WRITES): 26.2.9 Read-Your-Writes Consistency with pg_current_wal_insert_lsn() and WAIT FOR LSN; remote_apply makes a commit wait until it is visible on the synchronous standbys
+- [WAIT FOR (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/sql-wait.html): MODE standby_replay by default, TIMEOUT, NO_THROW and the statuses success, timeout and not in recovery; WAIT sessions may themselves be interrupted by recovery conflicts
+- [19.5. Write Ahead Log (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/runtime-config-wal.html): synchronous_commit on waits for the synchronous standby's flush, remote_apply for its replay
+- [27.2. The Cumulative Statistics System (PostgreSQL 19 docs)](https://www.postgresql.org/docs/19/monitoring-stats.html): pg_stat_replication replay_lag and backend_xmin, pg_stat_database_conflicts confl_snapshot
+- [standby.c, postgres.c and walreceiver.c (PostgreSQL REL_19_STABLE)](https://github.com/postgres/postgres/blob/REL_19_STABLE/src/backend/storage/ipc/standby.c): GetStandbyLimitTime is the WAL receipt time plus the delay; report_recovery_conflict raises SQLSTATE 40001 with the detail User query might have needed to see row versions that must be removed; XLogWalRcvSendHSFeedback sends at most once per interval
+- [Database load balancing (GitLab Docs)](https://docs.gitlab.com/administration/postgresql/database_load_balancing/) and [Database load balancing, developer guide (GitLab Docs)](https://docs.gitlab.com/development/database/load_balancing/): primary sticking for up to 30 seconds, released when a replica's LSN reaches the write's; max_replication_lag_time 60 s, max_replication_difference 8 MB, replica_check_interval 60 s; reads retried on query conflicts
