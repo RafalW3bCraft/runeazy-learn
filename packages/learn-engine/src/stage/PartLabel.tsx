@@ -127,9 +127,10 @@ function PartNumber({ statKey: key, label, value, tone, watch, named }: { statKe
   const history = useStage((s) => s.history[key])
   const now = useStage((s) => s.historyAt)
   const move = useStage((_, q) => q.lastMove())
+  const paused = useStage((s) => !s.playing)
   const split = splitValue(value)
   // A watched number shows what Watch reads, in the same precision (the mean of its last 5 s): A and B are one number.
-  const mean = watch && !split.words ? watchedNow(history, now, move?.t) : undefined
+  const mean = watch && !split.words ? watchedNow(history, now, move?.t, paused) : undefined
   const { n, rest, words } = mean !== undefined ? { ...split, n: formatWatch(mean, label, value).replace(/%$/, '') } : split
   // The warm-up after a start (rates ramping from 0) is left out of the trace, so it does not read as a change.
   const warm = history ? Math.max(0, Math.min(history.length - 2, Math.ceil((WARM_UP - (now - (history.length - 1) * EVERY)) / EVERY))) : 0

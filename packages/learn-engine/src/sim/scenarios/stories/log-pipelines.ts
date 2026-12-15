@@ -2,9 +2,15 @@ import type { Reading, Story } from '../systemDesignStories'
 
 // OpenTelemetry Collector shipping Kubernetes pod logs to Grafana Loki. For a 60 s burst the checkout pods produce
 // x batches of 1,000 lines a second; Loki takes y a second and answers 429 to the rest, which wait in the otlphttp
-// exporter's sending queue (1,000 batches). Once it is full, new batches are dropped: r.value = max(0, 60 (x - y) - 1000).
-// Loki flushes chunks to object storage and Grafana queries it with LogQL. Same numbers as tools/rollout/log-pipelines.py.
+// exporter's sending queue. The batch processor is deprecated (2026-11-24), so the exporter batches: sending_queue.batch
+// with min_size = max_size = 1000 makes 1,000-line batches. The queue is set to sizer: items, so queue_size counts log
+// records: 1,000,000 lines, which is 1,000 of these batches. (The default sizer, requests, would count whatever requests
+// the pipeline hands the exporter, before batching, not these batches.) Once the queue is full, new lines are dropped:
+// r.value = max(0, 60 (x - y) - 1000) batches. Loki flushes chunks to object storage and Grafana queries it with LogQL.
+// Same numbers as tools/rollout/log-pipelines.py.
+const BATCH = 1000
 const QUEUE = 1000
+const QUEUE_SIZE = QUEUE * BATCH
 const queued = (r: Reading) => Math.min(QUEUE, Math.max(0, 60 * (r.x - r.y)))
 const refused = (r: Reading) => Math.max(0, r.x - r.y)
 
@@ -25,7 +31,7 @@ const story: Story = {
       back: true,
       backColor: 'hit',
       backTag: '204',
-      log: { node: 'agent', line: () => 'otlphttp/loki: exported 1000 log records' },
+      log: { node: 'agent', line: () => `otlphttp/loki: exported ${BATCH} log records` },
     },
     {
       // Over Loki's rate limit: refused with 429, kept in the sending queue and retried with backoff.
@@ -45,7 +51,7 @@ const story: Story = {
       tag: 'batch',
       dropAt: 1,
       dropTag: 'dropped',
-      log: { node: 'agent', line: (r) => `error Dropping data because sending_queue is full (queue_size=${QUEUE}); ${r.value} batches lost`, tone: 'err' },
+      log: { node: 'agent', line: (r) => `error Exporting failed. Rejecting data. {"error": "sending queue is full"} (${QUEUE_SIZE} log records); ${r.value * BATCH} lines lost`, tone: 'err' },
     },
     {
       hops: ['loki', 'store'],
@@ -83,9 +89,13 @@ const story: Story = {
         'exporters:',
         '  otlphttp/loki:',
         '    endpoint: http://loki-gateway/otlp',
-        '    sending_queue: {enabled: true, queue_size: 1000}',
+        '    sending_queue:',
+        '      enabled: true',
+        '      sizer: items            # queue_size counts log records',
+        `      queue_size: ${QUEUE_SIZE}     # ${QUEUE} batches of ${BATCH} lines`,
+        `      batch: {min_size: ${BATCH}, max_size: ${BATCH}}`,
         '    retry_on_failure: {enabled: true, max_elapsed_time: 300s}',
-        `# 60 s at ${r.x}/s in, ${r.y}/s to Loki -> ${queued(r)} queued, ${r.value} dropped`,
+        `# 60 s at ${r.x}/s in, ${r.y}/s to Loki -> ${queued(r)} batches (${queued(r) * BATCH} lines) queued, ${r.value} dropped`,
       ].join('\n'),
   },
 }

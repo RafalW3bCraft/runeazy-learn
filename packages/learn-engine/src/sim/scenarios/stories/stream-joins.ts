@@ -3,9 +3,9 @@ import { streamJoin } from '../systemDesignMath'
 
 // Kafka Streams ad attribution: the ad server writes impressions and the click tracker writes clicks, keyed by ad id,
 // to co-partitioned topics. The attribution app joins them with JoinWindows.ofTimeDifferenceAndGrace(x s, y s),
-// keeping both sides in RocksDB window stores; a click whose delay behind stream time is over x + y is dropped, a click
-// more than x s from its impression finds no match, and joined clicks go to attributed-clicks for billing.
-// Same numbers as tools/rollout/stream-joins.py.
+// keeping both sides in RocksDB window stores for 2x + y s of stream time. The join drops nothing for being late: a
+// click whose impression has already aged out of the impressions store finds no match (ad-3 at 4 s / 2 s), a click
+// more than x s from its impression finds none either, and joined clicks go to attributed-clicks for billing.
 const run = (r: { x: number; y: number }) => streamJoin(r.x, r.y)
 
 const story: Story = {
@@ -45,14 +45,19 @@ const story: Story = {
       log: { node: 'joiner', line: (_r, i) => `produce attributed-clicks key=ad-${[1, 5, 6][i]}` },
     },
     {
-      // A click that arrives after window + grace has passed: dropped by the join.
-      hops: ['kafka', 'joiner'],
+      // A click that arrives after its impression has left the store: the fetch starts after the impression.
+      hops: ['joiner', 'store'],
       color: 'miss',
       times: (r) => run(r).late,
-      tag: 'late ad-3',
-      dropAt: 1,
-      dropTag: 'late',
-      log: { node: 'joiner', line: (r) => `drop clicks key=ad-3 ts=5s streamTime=12s (delay 7s > ${r.x}s + ${r.y}s) dropped-records-total=1`, tone: 'warn' },
+      tag: 'fetch ad-3',
+      back: true,
+      backColor: 'miss',
+      backTag: 'expired',
+      log: {
+        node: 'joiner',
+        line: (r) => `fetch impressions-store key=ad-3 from=${Math.max((5 - r.x) * 1000, (12 - 2 * r.x - r.y) * 1000 + 1)}ms to=${(5 + r.x) * 1000}ms (imp ts=2000 expired) -> 0 matches`,
+        tone: 'warn',
+      },
     },
     {
       // A click too far from its impression: the store fetch finds nothing.
@@ -80,7 +85,7 @@ const story: Story = {
     { node: 'adserver', label: 'Impressions', value: () => 6 },
     { node: 'tracker', label: 'Clicks', value: () => 6 },
     { node: 'kafka', label: 'No match', value: (r) => run(r).unmatched },
-    { node: 'joiner', label: 'Late drops', value: (r) => run(r).late },
+    { node: 'joiner', label: 'Too late', value: (r) => run(r).late },
     { node: 'store', label: 'Retain s', value: (r) => 2 * r.x + r.y },
     { node: 'billing', label: 'Joined', value: (r) => r.value },
   ],

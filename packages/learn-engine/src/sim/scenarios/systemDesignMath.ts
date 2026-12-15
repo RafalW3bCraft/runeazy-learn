@@ -61,24 +61,34 @@ export function paxosConflict(acceptances: number, preserve: number) {
 
 /**
  * Kafka Streams KStream-KStream join of six ad impressions and clicks, keyed by ad id: [side, ad, event second] in
- * arrival order. Stream time is the largest timestamp seen; a record whose delay (stream time minus its timestamp) is
- * more than window + grace is dropped as late. A click joins its impression when they are at most `window` seconds
- * apart. Same events and rule as tools/rollout/stream-joins.py.
+ * arrival order, as Kafka 4.4 runs it. The join processor itself drops nothing for being late
+ * (KStreamKStreamJoin.process only skips null keys or values). Each side has its own RocksDB window store with
+ * retention = 2 x window + grace; a store's stream time is the largest timestamp put into it. A fetch only returns
+ * records newer than stream time - retention (AbstractRocksDBSegmentedBytesStore.getActualFrom), and a put into a
+ * segment that has already expired is skipped (segments are max(retention / 2, 60 s) long). A record joins every
+ * record of the other side still in that store and at most `window` seconds away. `late` counts pairs inside the
+ * window whose earlier record had already left the store.
  */
 const AD_EVENTS: [string, number, number][] = [
-  ['imp', 1, 0], ['clk', 1, 1], ['imp', 2, 2], ['imp', 3, 3], ['imp', 4, 6], ['clk', 2, 7],
+  ['imp', 1, 0], ['clk', 1, 1], ['imp', 2, 2], ['imp', 3, 2], ['imp', 4, 6], ['clk', 2, 7],
   ['imp', 5, 8], ['clk', 5, 11], ['imp', 6, 12], ['clk', 3, 5], ['clk', 4, 12], ['clk', 6, 16],
 ]
 export function streamJoin(window: number, grace: number) {
-  let streamTime = -1
+  const retention = 2 * window + grace
+  const segment = Math.max(retention / 2, 60)
+  const streamTime: Record<string, number> = { imp: -Infinity, clk: -Infinity }
+  const stored: Record<string, [number, number][]> = { imp: [], clk: [] }
   let joined = 0
   let late = 0
-  const stored: [string, number, number][] = []
   for (const [side, ad, ts] of AD_EVENTS) {
-    if (streamTime - ts > window + grace) { late++; continue }
-    streamTime = Math.max(streamTime, ts)
-    joined += stored.filter(([s, a, t]) => a === ad && s !== side && Math.abs(ts - t) <= window).length
-    stored.push([side, ad, ts])
+    const other = side === 'imp' ? 'clk' : 'imp'
+    for (const [a, t] of stored[other]) {
+      if (a !== ad || Math.abs(ts - t) > window) continue
+      if (t > streamTime[other] - retention) joined++
+      else late++
+    }
+    streamTime[side] = Math.max(streamTime[side], ts)
+    if (Math.floor(ts / segment) >= Math.floor((streamTime[side] - retention) / segment)) stored[side].push([ad, ts])
   }
   return { joined, late, unmatched: 6 - joined - late }
 }

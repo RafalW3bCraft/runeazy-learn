@@ -14,14 +14,25 @@ import { COLORS, RateMeter, clock, every, num, p } from '../types'
  * Every few seconds the leader's disk stalls for 0.6 to 1.6 s and it sends nothing: harmless with a long
  * timeout, an election with a short one. The API writes to the node it thinks leads; a follower names its
  * leader, a node with no leader refuses, a stopped node refuses, and no OK within CLIENT_TIMEOUT is a timeout.
- * "Stop the leader" stops whoever leads at that moment; the split cuts the leader and the next node off from
- * the other three. Stage time is slow: etcd's defaults are a 100 ms heartbeat and a 1,000 ms election timeout.
+ * "Stop the leader" stops whoever leads at that moment; the 2 | 3 split cuts the leader and the next node off
+ * from the other three, the 1 | 4 split cuts NODE 5 off alone. Stage time is slow: etcd's defaults are a 100 ms
+ * heartbeat and a 1,000 ms election timeout.
+ *
+ * "etcd safeguards" turns on what etcd's server always sets in its raft config (etcd-io/raft raft.go, etcd
+ * server/etcdserver/bootstrap.go: CheckQuorum true; PreVote from --pre-vote, true by default since 3.5):
+ * - Check Quorum: once every election timeout (the setting, not randomized) the leader counts the members that
+ *   answered it since the last count; with itself, fewer than 3 and it steps down to follower in the same term.
+ *   A node that heard from its leader within the election timeout ignores a (pre-)vote with a higher term.
+ * - Pre-vote: a node whose timer runs out first becomes a pre-candidate and asks, with its term + 1 but without
+ *   changing its own term, whether the others would vote for it. Only with 3 of 5 yes does it raise its term and
+ *   stand. A node cut off alone therefore keeps its term, and does not depose the leader when it comes back.
+ * Off (the default), the stage runs the paper's Raft, and draws the same random numbers as before.
  */
 const NODES = ['n1', 'n2', 'n3', 'n4', 'n5']
 const [MAJORITY, HEARTBEAT, CLIENT_TIMEOUT] = [3, 0.4, 5]
 const [RAFT, CLIENT] = [6, 4]
 
-type Role = 'follower' | 'candidate' | 'leader'
+type Role = 'follower' | 'pre-candidate' | 'candidate' | 'leader'
 interface Node {
   role: Role; term: number; votedFor: string | null; leader: string | null
   /** The term of each entry, the committed index, and when that last moved. */
@@ -31,13 +42,15 @@ interface Node {
   /** Leader only: how far each follower's log matches, and log index → the API's write waiting for it. */
   match: Record<string, number>; waiting: Map<number, number>
   overwritten: number; wasDown: boolean
+  /** When it last heard its leader (for Check Quorum's lease), and, as leader, who answered since the last count and when it counts next. */
+  heardAt: number; active: Set<string>; checkAt: number
 }
 type Meter = 'committed' | 'refused' | 'timedOut'
 interface S {
   nodes: Record<string, Node>; acc: { t: number }; nextWrite: number; meters: Record<Meter, RateMeter>
   /** Writes the API waits on (where each went, and when it gives up), and the node it believes leads. */
   open: Map<number, { to: string; until: number }>; guess: string
-  stopped: string | null; minority: Set<string> | null; stallUntil: number
+  stopped: string | null; minority: Set<string> | null; splitKind: string; stallUntil: number
 }
 type Meta = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -47,10 +60,27 @@ const down = (s: S, ctx: SimContext, id: string) => ctx.failed.has(id) || s.stop
 const cut = (s: S, a: string, b: string) => !!s.minority && s.minority.has(a) !== s.minority.has(b)
 const lastTerm = (n: Node) => n.log[n.log.length - 1] ?? 0
 const timer = (n: Node, ctx: SimContext) => (n.deadline = ctx.time + p(ctx.params, 'timeout', 3) * (1 + ctx.rand()))
+const safeguards = (ctx: SimContext) => p(ctx.params, 'safeguards', false) === true
+/** Check Quorum's lease: a follower that heard its leader within the election timeout, or a leader, ignores higher-term (pre-)votes. */
+const inLease = (n: Node, ctx: SimContext) => safeguards(ctx) && (n.role === 'leader' || (n.leader !== null && ctx.time - n.heardAt < p(ctx.params, 'timeout', 3)))
 function become(n: Node, id: string, role: Role, ctx: SimContext) {
   if (n.role !== role) ctx.log(id, `${clock(ctx.time)} ${id} became ${role} at term ${n.term}`, role === 'leader' ? 'ok' : 'info')
   if (role !== 'leader') n.waiting.clear()
   n.role = role
+}
+/** Stand for election: term + 1, its own vote, and RequestVote to the others. */
+function stand(s: S, n: Node, id: string, ctx: SimContext) {
+  ;[n.term, n.votedFor, n.leader, n.votes] = [n.term + 1, id, null, new Set([id])]
+  become(n, id, 'candidate', ctx)
+  timer(n, ctx)
+  for (const o of NODES) if (o !== id) raft(s, ctx, id, o, COLORS.dns, { kind: 'vote', term: n.term, lastIndex: n.log.length, lastTerm: lastTerm(n) })
+}
+/** etcd's pre-vote: ask with term + 1 whether the others would vote, without changing its own term or vote. */
+function preVote(s: S, n: Node, id: string, ctx: SimContext) {
+  ;[n.leader, n.votes] = [null, new Set([id])]
+  become(n, id, 'pre-candidate', ctx)
+  timer(n, ctx)
+  for (const o of NODES) if (o !== id) raft(s, ctx, id, o, COLORS.dns, { kind: 'prevote', term: n.term + 1, lastIndex: n.log.length, lastTerm: lastTerm(n) })
 }
 /**
  * A message with a higher term makes any node a follower in that term, with a fresh random election timeout (as
@@ -81,8 +111,8 @@ function failed(s: S, ctx: SimContext, w: number, meter: Meter) {
 
 export const consensus: Scenario<S> = {
   init: () => ({
-    nodes: Object.fromEntries(NODES.map((id, i): [string, Node] => [id, { role: i ? 'follower' : 'leader', term: 1, votedFor: 'n1', leader: 'n1', log: [], commit: 0, commitAt: 0, deadline: 3 + i, nextBeat: 0, votes: new Set(), match: {}, waiting: new Map(), overwritten: 0, wasDown: false }])),
-    ...{ acc: { t: 0 }, nextWrite: 1, open: new Map(), guess: 'n1', stopped: null, minority: null, stallUntil: 0 },
+    nodes: Object.fromEntries(NODES.map((id, i): [string, Node] => [id, { role: i ? 'follower' : 'leader', term: 1, votedFor: 'n1', leader: 'n1', log: [], commit: 0, commitAt: 0, deadline: 3 + i, nextBeat: 0, votes: new Set(), match: {}, waiting: new Map(), overwritten: 0, wasDown: false, heardAt: 0, active: new Set(), checkAt: 3 }])),
+    ...{ acc: { t: 0 }, nextWrite: 1, open: new Map(), guess: 'n1', stopped: null, minority: null, splitKind: 'none', stallUntil: 0 },
     meters: { committed: new RateMeter(), refused: new RateMeter(), timedOut: new RateMeter() },
   }),
 
@@ -90,8 +120,10 @@ export const consensus: Scenario<S> = {
     const leaderId = NODES.find((id) => s.nodes[id].role === 'leader' && !down(s, ctx, id))
     if (!p(ctx.params, 'crash', false)) s.stopped = null
     else if (s.stopped === null && leaderId) s.stopped = leaderId
-    if (p(ctx.params, 'split', 'none') === 'none') s.minority = null
-    else if (!s.minority) s.minority = new Set([leaderId ?? 'n1', NODES[(NODES.indexOf(leaderId ?? 'n1') + 1) % 5]])
+    const split = String(p(ctx.params, 'split', 'none'))
+    if (split !== s.splitKind) [s.splitKind, s.minority] = [split, null]
+    if (split === 'none') s.minority = null
+    else if (!s.minority) s.minority = split === 'one' ? new Set(['n5']) : new Set([leaderId ?? 'n1', NODES[(NODES.indexOf(leaderId ?? 'n1') + 1) % 5]])
     cuts.set(ctx.params, NODES.flatMap((a, i) => NODES.slice(i + 1).filter((b) => cut(s, a, b)).map((b): [string, string] => [a, b])))
 
     for (const id of NODES) {
@@ -103,15 +135,25 @@ export const consensus: Scenario<S> = {
         become(n, id, 'follower', ctx)
         timer(n, ctx)
       } else if (n.role === 'leader') {
+        if (safeguards(ctx) && ctx.time >= n.checkAt) {
+          // Check Quorum: with itself, did a majority answer since the last count? If not, step down.
+          const heard = 1 + n.active.size
+          ;[n.active, n.checkAt] = [new Set(), ctx.time + p(ctx.params, 'timeout', 3)]
+          if (heard < MAJORITY) {
+            ctx.log(id, `${clock(ctx.time)} ${id} stepped down: only ${heard} of 5 active`, 'warn')
+            n.leader = null
+            become(n, id, 'follower', ctx)
+            timer(n, ctx)
+            continue
+          }
+        }
         if (ctx.time > s.stallUntil && ctx.rand() < dt * 0.25) s.stallUntil = ctx.time + 0.6 + ctx.rand()
         if (ctx.time < n.nextBeat || ctx.time < s.stallUntil) continue
         n.nextBeat = ctx.time + HEARTBEAT
         for (const o of NODES) if (o !== id) raft(s, ctx, id, o, (n.match[o] ?? 0) < n.log.length ? COLORS.write : COLORS.sync, { kind: 'append', term: n.term, log: n.log.slice(), commit: n.commit })
       } else if (ctx.time > n.deadline) {
-        ;[n.term, n.votedFor, n.leader, n.votes] = [n.term + 1, id, null, new Set([id])]
-        become(n, id, 'candidate', ctx)
-        timer(n, ctx)
-        for (const o of NODES) if (o !== id) raft(s, ctx, id, o, COLORS.dns, { kind: 'vote', term: n.term, lastIndex: n.log.length, lastTerm: lastTerm(n) })
+        if (safeguards(ctx)) preVote(s, n, id, ctx)
+        else stand(s, n, id, ctx)
       }
     }
     every(s.acc, p(ctx.params, 'rps', 3) * ctx.traffic, dt, () => put(s, ctx, s.nextWrite++))
@@ -138,7 +180,7 @@ export const consensus: Scenario<S> = {
       m.reply = n.term
       if (m.term < n.term) return
       newerTerm(n, at, m.term, ctx)
-      n.leader = m.from
+      ;[n.leader, n.heardAt] = [m.from, ctx.time]
       become(n, at, 'follower', ctx)
       timer(n, ctx)
       // Make the log match the leader's: whatever differs after the last entry they share is thrown away.
@@ -146,7 +188,12 @@ export const consensus: Scenario<S> = {
       while (k < n.log.length && k < m.log.length && n.log[k] === m.log[k]) k++
       ;[n.overwritten, n.log, m.ok] = [n.overwritten + n.log.length - k, m.log, true]
       if (m.commit > n.commit) [n.commit, n.commitAt] = [Math.min(m.commit, n.log.length), ctx.time]
+    } else if (!dropped && m.kind === 'prevote') {
+      // A pre-vote changes nothing on the voter: no term, no vote, no timer.
+      const upToDate = m.lastTerm > lastTerm(n) || (m.lastTerm === lastTerm(n) && m.lastIndex >= n.log.length)
+      ;[m.granted, m.reply] = [m.term > n.term && !inLease(n, ctx) && upToDate, n.term]
     } else if (!dropped && m.kind === 'vote') {
+      if (m.term > n.term && inLease(n, ctx)) return void ([m.granted, m.reply] = [false, n.term])
       newerTerm(n, at, m.term, ctx)
       const upToDate = m.lastTerm > lastTerm(n) || (m.lastTerm === lastTerm(n) && m.lastIndex >= n.log.length)
       m.granted = m.term === n.term && (n.votedFor === null || n.votedFor === m.from) && upToDate
@@ -163,10 +210,16 @@ export const consensus: Scenario<S> = {
     const n = s.nodes[m.from]
     if (down(s, ctx, m.from)) return
     if (m.reply > n.term) return newerTerm(n, m.from, m.reply, ctx)
+    if (m.kind === 'prevote') {
+      if (n.role !== 'pre-candidate' || m.term !== n.term + 1 || !m.granted) return
+      if (n.votes.add(m.to).size >= MAJORITY) stand(s, n, m.from, ctx)
+      return
+    }
     if (n.term !== m.term) return
+    if (n.role === 'leader' && m.kind === 'append') n.active.add(m.to)
     if (m.kind === 'vote' && n.role === 'candidate' && m.granted) {
       if (n.votes.add(m.to).size < MAJORITY) return
-      ;[n.leader, n.match, n.nextBeat, s.guess] = [m.from, {}, ctx.time, m.from]
+      ;[n.leader, n.match, n.nextBeat, s.guess, n.active, n.checkAt] = [m.from, {}, ctx.time, m.from, new Set(), ctx.time + p(ctx.params, 'timeout', 3)]
       n.log.push(n.term) // the new leader's empty entry: the first entry of its term, so it can commit
       become(n, m.from, 'leader', ctx)
     } else if (m.kind === 'append' && n.role === 'leader' && m.ok) {

@@ -1,8 +1,9 @@
 import { ArrowRight } from 'lucide-react'
 import type { Lesson } from '@runeazy/learn-engine/types'
 import { cls } from '@runeazy/learn-engine/lib/cls'
-import { formatWatch, nowAfter, settled, wasBefore, windowOf, type Sample } from '@runeazy/learn-engine/lib/loop'
-import { statKey } from '@runeazy/learn-engine/lib/metrics'
+import { formatWatch, settled, wasBefore, watchedNow, windowOf, type Sample } from '@runeazy/learn-engine/lib/loop'
+import { statKey, statNumber } from '@runeazy/learn-engine/lib/metrics'
+import type { Stat } from '@runeazy/learn-engine/sim/types'
 import { plain } from '@runeazy/learn-engine/lib/text'
 import { experimentWatch } from '@runeazy/learn-engine/lib/watch'
 import { useAppStore } from '../../store/useAppStore'
@@ -42,14 +43,29 @@ export function useWatched(lesson: Lesson | undefined, key: string | undefined, 
   const stat = useAppStore((s) => s.stats.find((x) => statKey(x) === key))
   const history = useAppStore((s) => (key ? (s.history[key] ?? NO_HISTORY) : NO_HISTORY))
   const end = useAppStore((s) => s.historyAt)
+  const paused = useAppStore((s) => !s.playing)
+  return readWatched(lesson, key, stat, history, end, move, paused)
+}
+
+/** useWatched worked out from what it reads from the store. */
+export function readWatched(
+  lesson: Lesson | undefined,
+  key: string | undefined,
+  stat: Stat | undefined,
+  history: readonly number[],
+  end: number,
+  move: Move | undefined,
+  paused: boolean,
+): Watched | undefined {
   if (!lesson || !key) return undefined
   const [node, label] = key.split('|')
   const all = windowOf(history, end, 60)
   const last = all[all.length - 1]?.v
   // After a Reset the system starts from empty: "was" is that empty start, not a sample of the old run.
   const at = move ? (move.fromZero ? 0 : wasBefore(all, move.t)) : undefined
-  // The same mean the stage's label shows for a watched number (watchedNow): the last 5 s, after the move.
-  const after = nowAfter(all, move ? move.t : -Infinity, end)
+  // The same number the stage's label shows for a watched number (watchedNow): the mean of the last 5 s after the
+  // move, or, paused with no sample since the move, the live value.
+  const after = watchedNow(history, end, move?.t, paused) ?? (paused && stat ? statNumber(stat) : undefined)
   // The chart starts at the first settled sample: the ramp from 0 after a start is not drawn as a change.
   const calm = settled(all)
   const samples = calm.length >= 2 ? calm : all

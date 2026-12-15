@@ -271,9 +271,11 @@ export function formatWatch(n: number | undefined, label: string, like: string |
 
 /**
  * What Watch reads as a number's "now", and what the stage's label shows for a watched number: the mean of the last
- * AFTER seconds that come after the move (nowAfter), from the same history, so the two never disagree.
+ * AFTER seconds that come after the move (nowAfter), from the same history, so the two never disagree. Paused, with
+ * a move made since the last sample, no sample can come: nothing, so the label shows the live value at once.
  */
-export function watchedNow(history: readonly number[] | undefined, end: number, moveT: number | undefined): number | undefined {
+export function watchedNow(history: readonly number[] | undefined, end: number, moveT: number | undefined, paused = false): number | undefined {
+  if (paused && moveT !== undefined && moveT >= end - 1e-9) return undefined
   const all = windowOf(history, end, 60)
   return nowAfter(all, moveT ?? -Infinity, end)
 }
