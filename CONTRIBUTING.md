@@ -51,6 +51,10 @@ Lessons teach the clouds and may name them freely. The engine, the playground an
 provider's service only in lesson content. CI runs `pnpm run cloud-terms`, which fails when a code file gains a line
 naming Google Cloud. `scripts/check-cloud-terms.baseline.json` holds the lines already there and may only shrink.
 
+The check comes from GitHub Packages, which asks for a token even for public packages. To run it on your own machine,
+add `//npm.pkg.github.com/:_authToken=<token>` to your own `~/.npmrc` (never the repository's), using a GitHub token
+with the `read:packages` scope. Without one, leave the check to CI.
+
 ## Code of conduct
 
 Everyone taking part follows our [Code of Conduct](./CODE_OF_CONDUCT.md).

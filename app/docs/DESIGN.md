@@ -215,4 +215,3 @@ interface Lab<API = any, P = any> {
 
 - Free-form sandbox (drag any parts, connect them, run traffic).
 - Editing config files by hand (v2 shows them live but they follow the controls).
-- Accounts, sync, AI tutor, Python labs.

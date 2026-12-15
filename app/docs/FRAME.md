@@ -1,6 +1,6 @@
 # The frame: the contract every package builds against
 
-The foundation of the redesign (design/final/DESIGN.md) is in place: the app runs in the new frame, in the new tokens,
+The foundation of the redesign is in place: the app runs in the new frame, in the new tokens,
 fonts and type, on the paper sheet by default, with today's panels placed inside the regions. Every later package only
 fills its own screen modules. Everything below is frozen. A package that finds it wrong writes
 "Needs from integrator: ..." in its commit message and works around it inside its own files.
@@ -89,8 +89,8 @@ mock-ups' modifier classes (`strip is-play`, `margin margin-pro`, `stage is-canv
 
 ## 2. CSS
 
-Class names are the mock-ups' (read the screen's `design/final/NN-*.html`). All their rules are already in
-`src/styles/*.css`: `tokens.css` and the thirteen region files, copied unchanged from `design/final/` and loaded by
+Class names are the mock-ups'. All their rules are in
+`src/styles/*.css`: `tokens.css` and the thirteen region files, loaded by
 `src/styles/index.css` in the order of `system.css` (frozen). Use tokens only: colours `--paper-sunk/0/1/2`, `--ink`,
 `--ink-2`, `--ink-3`, `--ink-off`, `--line`, `--line-2`, `--hair`, `--grid`, `--signal`, `--signal-2`, `--signal-wash`,
 `--signal-shadow`, `--on-signal`, `--ask`, `--ok/-ink/-soft`, `--slow/-ink/-soft`, `--bad/-ink/-soft`,

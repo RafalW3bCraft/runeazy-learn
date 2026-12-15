@@ -1,5 +1,5 @@
 /**
- * The drawing rules of DESIGN.md 10 ("what check.py proves"), ported from design/final/_work/check.py to the app:
+ * The redesign's drawing rules, ported to the app:
  * the browser measures its own rectangles on every screen of the design (MEASURE, run in the page), and judge()
  * turns what it measured into problems. judge() is pure, so tests/screen-check.test.ts proves it on made-up pages;
  * the same test runs it over the 18 screens of the design when a built app and the shot tool are given.
@@ -155,7 +155,7 @@ const SANDBOX = `__store.getState().openSandbox(); ${wait(2000)} __store.getStat
 const QUIZ = `const k = (x) => dispatchEvent(new KeyboardEvent('keydown', { key: x, bubbles: true })); k('2'); ${wait(400)} document.querySelector('.tblock .is-next')?.click(); ${wait(600)} k('3'); ${wait(400)} k('2'); ${wait(400)}`
 
 export interface ScreenSpec {
-  /** The mock-up it is drawn after (design/final/<mock>.html). */
+  /** The name of the mock-up it is drawn after. */
   mock: string
   route: string
   sizes: [number, number][]

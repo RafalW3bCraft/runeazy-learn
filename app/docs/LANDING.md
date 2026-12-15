@@ -10,13 +10,6 @@ through every scale of computing until it is closer than the eye can see, on the
 scale is shown as what it is, with its plain name. The page shows that it is all one thing, from the internet
 down to a switch; the app then lets the learner go into any part of it.
 
-The journey first ran the other way, from the transistor out to the planet. It was reversed on request: world
-first, transistor last.
-
-An earlier concept ("the board is a city", a stylised miniature in the app's navy) was turned down: the metaphor,
-the stylised hardware, the words and the colours were all to change. A generated film was also considered and
-dropped in favour of real-time 3D.
-
 ## The journey
 
 | Stop | What is on screen | Words |
