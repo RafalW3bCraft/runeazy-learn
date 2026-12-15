@@ -3,7 +3,7 @@ import type { Story } from '../systemDesignStories'
 // Dropbox-style block sync. Ann's laptop saves plan.key: x blocks of 4 MiB, y of them edited. The client commits the
 // blocklist; the metadata server answers need_blocks with the min(x, y) hashes it lacks (or commits at once when there
 // are none); the client uploads those blocks, commits again and revision 43 is appended to the journal. The phone's
-// long poll returns and it downloads the same blocks. Same numbers as the lesson text (tools/rollout/design-file-sync.py).
+// long poll returns and it downloads the same blocks.
 const MIB = 4
 const ORDER = [2, 7, 11, 4, 9, 1, 12, 5, 10, 3, 8, 6, 13, 14, 15, 16]
 const changed = (r: { x: number; value: number }) => ORDER.filter((k) => k <= r.x).slice(0, r.value).sort((a, b) => a - b)

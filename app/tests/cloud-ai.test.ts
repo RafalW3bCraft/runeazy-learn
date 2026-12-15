@@ -58,7 +58,7 @@ describe('Cloud and AI lessons', () => {
     expect(cellRun('deploy', 3, 10)).toMatchObject({ affected: 30, share: 100 })
     expect(cellRun('poison', 3, 50)).toMatchObject({ affected: 50, share: 33, broken: [2] })
   })
-  it('searches the HNSW graph with the numbers the lesson tables were computed from (tools/rollout/hnsw.py)', () => {
+  it('searches the HNSW graph with the numbers the lesson tables were computed from', () => {
     const table: [number, number, 'none' | 'post' | 'iterative', number, number, number][] = [
       [16, 40, 'none', 100, 150, 10], [4, 10, 'none', 90, 50, 10], [4, 40, 'none', 100, 87, 10], [2, 40, 'none', 35, 55, 9.6],
       [16, 40, 'post', 38, 150, 3.8], [16, 40, 'iterative', 100, 239, 10], [16, 10, 'none', 100, 103, 10], [16, 100, 'post', 90, 228, 9]]

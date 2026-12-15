@@ -4,8 +4,7 @@ import type { Story } from '../systemDesignStories'
 // with 8,000m allocatable: nodes = ceil(96 * x / 8000), y% of them (rounded down) on Spot VMs. Cost index = on-demand
 // nodes * 100 + spot nodes * 30 (an example ratio). Shoppers' requests land on both node groups in proportion,
 // Prometheus scrapes CPU use, the VPA recommender asks it for the p90 and recommends 350m, and when there are spot nodes
-// the provider preempts one and the cluster autoscaler asks for a replacement. Same numbers as the lesson text
-// (tools/rollout/cost-optimisation.py).
+// the provider preempts one and the cluster autoscaler asks for a replacement.
 const PODS = 96
 const USE = 300
 const ALLOC = 8000

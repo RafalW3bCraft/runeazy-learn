@@ -4,8 +4,7 @@ import type { Story } from '../systemDesignStories'
 // client that tops out at TLS 1.2 is refused with a protocol_version alert) to the records API. One data key serves y
 // consecutive records, so the API calls transit/datakey ceil(x / y) times, encrypts each record locally with
 // AES-256-GCM and stores ciphertext plus wrapped key in PostgreSQL. A read unwraps its data key with transit/decrypt;
-// after the rotation to v4 a job rewraps an old v3 key; backups copy ciphertext only. Same numbers as the lesson text
-// (tools/rollout/encryption.py).
+// after the rotation to v4 a job rewraps an old v3 key; backups copy ciphertext only.
 const NEW = 4
 const OLD = 3
 const rec = (i: number) => `rec-${1001 + i}`

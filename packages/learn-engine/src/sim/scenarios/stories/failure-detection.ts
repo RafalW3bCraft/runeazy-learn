@@ -4,7 +4,7 @@ import type { Reading, Story } from '../systemDesignStories'
 // watches its peers' gossip heartbeats, which arrive about once a second. Node 10.0.0.12 is healthy but stops for an
 // x-second JVM pause: phi = (x / 1 s) / ln 10 (r.value), and it is convicted (marked DOWN) when phi passes the
 // threshold y. While DOWN the coordinator stops sending it mutations and keeps hints; before that, its mutations time
-// out. QUORUM is met by 10.0.0.11 and 10.0.0.13 either way. Same numbers as tools/rollout/failure-detection.py.
+// out. QUORUM is met by 10.0.0.11 and 10.0.0.13 either way.
 const COORD = '10.0.0.11'
 const PAUSED = '10.0.0.12'
 const PEER = '10.0.0.13'

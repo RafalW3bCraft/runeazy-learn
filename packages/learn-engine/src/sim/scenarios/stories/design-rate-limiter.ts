@@ -3,8 +3,7 @@ import type { Story } from '../systemDesignStories'
 // Envoy rate limiting for API key k-42, limit 5 a minute, active in x regions with 6 requests through each. Shared
 // budget on (y = 1): every regional Envoy asks the ratelimit service, which INCRBYs one Redis counter for the minute;
 // counts 1 to 5 are OK and forwarded to the API, the other 6x - 5 get OVER_LIMIT and Envoy answers 429. Off: each Envoy
-// has its own local token bucket of 5, so 5x reach the API (5x - 5 over the plan) and x get 429. Same numbers as the
-// lesson text (tools/rollout/design-rate-limiter.py).
+// has its own local token bucket of 5, so 5x reach the API (5x - 5 over the plan) and x get 429.
 const LIMIT = 5
 const PER = 6
 const REGIONS = ['eu-west', 'us-east', 'ap-south', 'us-west', 'eu-north', 'sa-east']

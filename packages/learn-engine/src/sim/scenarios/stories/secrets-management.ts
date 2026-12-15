@@ -5,7 +5,6 @@ import type { Reading, Story } from '../systemDesignStories'
 // per-pod credentials (y = 1) the agent reads database/creds/orders and Vault creates a PostgreSQL role for that pod,
 // with a 1 h lease the agent renews; a leaked one is revoked and only that pod is refused (28P01). With a shared
 // password (y = 0) agents read one kv-v2 secret, and rotating it after the leak locks out all x pods (r.value).
-// Same numbers as tools/rollout/secrets-management.py.
 const perPod = (r: Reading) => r.y === 1
 const user = (i: number) => `v-kubernetes-orders-${['3f92', '0a04', '6025', '5860', '5269', '5a39'][i % 6]}`
 

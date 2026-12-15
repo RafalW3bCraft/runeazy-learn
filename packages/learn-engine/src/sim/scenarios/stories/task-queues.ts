@@ -4,7 +4,7 @@ import type { Story } from '../systemDesignStories'
 // worker claims the job with FOR UPDATE SKIP LOCKED (running, attempt + 1) and calls Stripe with Idempotency-Key
 // refund-5521. Stripe fails x times; after error n the job is retryable for n^4 seconds, unless that attempt was the
 // last of y (max_attempts), when it is discarded and shows in River UI. Otherwise attempt x + 1 completes. A job left
-// running by a killed pod is rescued after an hour. Same numbers as tools/rollout/task-queues.py.
+// running by a killed pod is rescued after an hour.
 const JOB = 8812
 const ORDER = 5521
 const STUCK = 8790

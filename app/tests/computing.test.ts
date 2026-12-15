@@ -37,7 +37,7 @@ describe('completed computing subjects', () => {
     expect(computingReadings('two-phase-commit', { crash: true })).toMatchObject({ value: 3, aux: 'IN DOUBT' })
     expect(computingReadings('two-phase-commit', { crash: true, voteNo: true })).toMatchObject({ value: 0, aux: 'ABORT' })
   })
-  it('schedules pods like NodeResourcesFit, with the numbers the lesson was generated from (tools/rollout/kube_sched.py)', () => {
+  it('schedules pods like NodeResourcesFit, with the numbers the lesson was generated from', () => {
     expect(kubeSchedule(6, 1000, 2, 'LeastAllocated')).toMatchObject({ pending: 0, largest: 1000, freeCpu: 3000 })
     expect(kubeSchedule(6, 1000, 2, 'LeastAllocated').pods.map((pod) => pod.node)).toEqual([1, 0, 1, 0, 1, 2])
     expect(kubeSchedule(6, 1000, 2, 'MostAllocated')).toMatchObject({ pending: 0, largest: 3000 })
@@ -52,7 +52,7 @@ describe('completed computing subjects', () => {
     expect(twoPhase(false, 'after', 30)).toMatchObject({ commit: true, inDoubt: 2 })
     expect(twoPhase(true, 'before', 60).inDoubt).toBe(2)
   })
-  it('replays a seeded simulation and catches the early-ack bug only with faults (tools/rollout/dst_sim.py)', () => {
+  it('replays a seeded simulation and catches the early-ack bug only with faults', () => {
     expect(dstRun(true, 'crash', 8)).toEqual(dstRun(true, 'crash', 8))
     expect(dstRun(true, 'crash', 8)).toMatchObject({ faultAt: 5, reached: false, violations: 1 })
     expect(dstRun(true, 'crash', 7).violations).toBe(0)
@@ -78,7 +78,7 @@ describe('completed computing subjects', () => {
       }
     }
   })
-  it('gossips like memberlist: log n rounds, a retransmit limit, and dies out only under heavy loss (tools/rollout/gossip_sim.py)', () => {
+  it('gossips like memberlist: log n rounds, a retransmit limit, and dies out only under heavy loss', () => {
     expect(gossipLimit(5)).toBe(4)
     expect(gossipLimit(50)).toBe(8)
     expect(gossipLimit(500)).toBe(12)

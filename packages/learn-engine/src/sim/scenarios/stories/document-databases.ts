@@ -3,8 +3,7 @@ import type { Story } from '../systemDesignStories'
 // MongoDB holding shop.orders: one document per order, a 2 KiB header and x embedded line items of y KiB each.
 // The order page reads the whole document by _id (2 + x * y KiB back); the history list projects the items away
 // (2 KiB back); a checkout change is one updateOne on one document, so one oplog entry reaches the secondary; the
-// catalogue changes a referenced product without touching any order. Same numbers as the lesson text
-// (tools/rollout/document-databases.py).
+// catalogue changes a referenced product without touching any order.
 const HEADER = 2
 const order = (i: number) => 1042 + i
 

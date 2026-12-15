@@ -5,7 +5,7 @@ import type { Story } from '../systemDesignStories'
 // range is a Raft group of y replicas. One range commits in one phase (1PC); several use parallel commits: an intent on
 // every range plus a STAGING record on range 1, replicated in one round, then intents resolved asynchronously.
 // Raft appends on the commit path = x * y; quorum = y // 2 + 1. One conflicting order per round is told to retry
-// with SQLSTATE 40001. Same numbers as the lesson text (tools/rollout/distributed-sql.py).
+// with SQLSTATE 40001.
 const SKUS = [7, 1042, 2210, 3301]
 const skus = (x: number) => SKUS.slice(0, x).join(', ')
 const quorum = (y: number) => Math.floor(y / 2) + 1

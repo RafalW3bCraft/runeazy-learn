@@ -4,7 +4,6 @@ import type { Story } from '../systemDesignStories'
 // keyed by customer id. The log cleaner recopies the closed segments keeping each key's latest offset, so x * (y - 1)
 // records are removed and x remain; a tombstone (null value) for c-2 deletes that key. The Kafka Streams state store
 // restores by reading the topic from offset 0 (x records) and answers the shipping service.
-// Same numbers as tools/rollout/log-compaction.py.
 const TOPIC = 'customer-addresses'
 const TOWNS = ['Leeds', 'York', 'Hull', 'Bath', 'Ely', 'Wells']
 

@@ -3,8 +3,7 @@ import type { Story } from '../systemDesignStories'
 // PeerTube with remote runners. x creators upload 1080p originals through the resumable endpoint; the instance has y
 // resolutions enabled (1080p down to 144p), so the server creates x * y HLS jobs. A runner runs 2 at a time and posts
 // each fragmented MP4 back; the server moves it to object storage. Viewers read byte ranges through an edge cache:
-// the first request for a range misses and goes to the bucket, the next 3 hit. Same numbers as the lesson text
-// (tools/rollout/design-video-platform.py).
+// the first request for a range misses and goes to the bucket, the next 3 hit.
 const RES = [1080, 720, 480, 360, 240, 144]
 const CONC = 2
 const VIEWS = 4

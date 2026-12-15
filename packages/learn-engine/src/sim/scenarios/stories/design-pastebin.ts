@@ -3,7 +3,6 @@ import type { Story } from '../systemDesignStories'
 // Pastes are written as a body object plus a row; readers open x pastes made one a minute, read 30 seconds after the
 // newest. Pastes younger than the expiry come from the cache; older ones get 404 from the expiry check, and the
 // sweeper deletes their rows and bodies afterwards.
-// The same ids as the lesson text (tools/rollout/design-pastebin.py).
 const IDS = ['QWRIlPaH', 'dILXX0SK', '0l8UHWIF', 'Grc7fzNs', 'kMXMQcZj', 'U3x6Oh4t', 'p3mjWV0a', 'thogM6HR', '1TBQjA9X', 'IYwJig0A', '3i5UHsuX', 'AUbpK83y']
 const id = (i: number) => IDS[i % IDS.length]
 const served = (r: { x: number; value: number }) => r.x - r.value

@@ -4,7 +4,7 @@ import type { Story } from '../systemDesignStories'
 // scrape_interval), so each of the x selected series gains one sample per minute in its open head chunk. The panel
 // asks for rate(...[y m]): samples scanned = x * y, all from the head (one open chunk per series, up to 120 samples).
 // A second panel reads the same window yesterday (offset 1d) from a 2-hour block on disk; a misspelt job matches no
-// series; every 2 hours the head is compacted into a block. Same numbers as the lesson text (tools/rollout/time-series.py).
+// series; every 2 hours the head is compacted into a block.
 const pod = (i: number) => `checkout-${i + 1}`
 
 const story: Story = {

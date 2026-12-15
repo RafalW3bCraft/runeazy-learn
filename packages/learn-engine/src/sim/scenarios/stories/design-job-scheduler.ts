@@ -4,7 +4,7 @@ import type { Story } from '../systemDesignStories'
 // run key on (y = 1), each loop selects due rows FOR UPDATE SKIP LOCKED: one replica gets the 3 rows, the others get
 // 0 rows, and 3 runs are created, keyed by (dag_id, run_id). With it off, every replica creates its own run for each
 // DAG: 3 * x runs, 3 * x - 3 of them duplicates, and every one is queued to Redis and run by a Celery worker, which
-// reports back through the API server. Same numbers as the lesson text (tools/rollout/design-job-scheduler.py).
+// reports back through the API server.
 const DUE = 3
 const DAGS = ['nightly_report', 'billing_export', 'cleanup_tmp']
 const RUN_ID = 'scheduled__2026-11-23T02:00:00+00:00'

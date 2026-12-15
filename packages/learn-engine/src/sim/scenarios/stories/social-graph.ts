@@ -4,7 +4,7 @@ import type { Story } from '../systemDesignStories'
 // reads the followers through the follows.target_account_id index, adds the status ID to the Redis home feed of each of
 // the x recently active local followers and the author's own (x + 1 writes), and sends one signed ActivityPub POST to
 // each of the y other servers' shared inboxes. A follower reads Home with one ZREVRANGE; a user back after months has no
-// feed, gets 206 and a regeneration job. Fan-out writes = x + 1 + y. Same numbers as tools/rollout/social-graph.py.
+// feed, gets 206 and a regeneration job. Fan-out writes = x + 1 + y.
 const AUTHOR = 109
 const STATUS = '113508412345678901'
 const CAP = 800

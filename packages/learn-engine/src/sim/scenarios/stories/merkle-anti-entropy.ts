@@ -4,7 +4,6 @@ import type { Reading, Story } from '../systemDesignStories'
 // session: each replica builds a Merkle tree of depth y (2^y leaves) over a token range of 1,024 partitions and sends
 // it back; the coordinator walks the trees from the root (r.value = merkleComparisons(x, y) comparisons) and the
 // replicas stream 10.0.0.22, which missed writes in the first x leaves, every partition of each differing leaf.
-// Same numbers as tools/rollout/merkle-anti-entropy.py.
 const COORD = '10.0.0.21'
 const STALE = '10.0.0.22'
 const PEER = '10.0.0.23'

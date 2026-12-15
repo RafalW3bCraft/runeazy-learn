@@ -4,7 +4,6 @@ import type { Story } from '../systemDesignStories'
 // x days. Flink job v1 keeps revenue_v1 current from the head; Flink job v2 replays from the earliest offset at y times
 // live speed into revenue_v2. It starts x * 24 hours behind and gains y - 1 hours per hour, so it catches up after
 // ceil(x * 24 / (y - 1)) hours; until then the dashboard keeps reading v1 and a switch is refused.
-// Same numbers as tools/rollout/lambda-kappa.py.
 const story: Story = {
   flows: [
     {

@@ -7,7 +7,6 @@ import type { Reading, Story } from '../systemDesignStories'
 // records: 1,000,000 lines, which is 1,000 of these batches. (The default sizer, requests, would count whatever requests
 // the pipeline hands the exporter, before batching, not these batches.) Once the queue is full, new lines are dropped:
 // r.value = max(0, 60 (x - y) - 1000) batches. Loki flushes chunks to object storage and Grafana queries it with LogQL.
-// Same numbers as tools/rollout/log-pipelines.py.
 const BATCH = 1000
 const QUEUE = 1000
 const QUEUE_SIZE = QUEUE * BATCH

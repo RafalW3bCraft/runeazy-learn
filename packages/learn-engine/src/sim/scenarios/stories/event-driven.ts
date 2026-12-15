@@ -4,7 +4,7 @@ import type { Story } from '../systemDesignStories'
 // sequence (PubAck). One publish retried with the same Nats-Msg-Id is answered as a duplicate and not stored. The first
 // y of billing, shipping, search and analytics each pull every event through their own durable consumer and ack it;
 // analytics, when present, was created later with DeliverPolicy all and replays from the first retained message.
-// Deliveries = x * y. Same numbers as tools/rollout/event-driven.py.
+// Deliveries = x * y.
 const SEQ0 = 4800
 const FIRST = 4701
 const ORDER = 5521

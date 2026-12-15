@@ -3,8 +3,7 @@ import type { Story } from '../systemDesignStories'
 // LMAX-style exchange: a buy limit order for x ACME at $y arrives through the FIX gateway, is journalled and
 // replicated to the hot standby, then the single-threaded matching engine takes the asks (2 at $10, 3 at $11, 4 at
 // $12) cheapest first while they are within the limit. Each level touched is one trade, reported to the client and
-// published on market data; what does not fill rests as a bid at $y. Same numbers as the lesson text
-// (tools/rollout/design-stock-exchange.py).
+// published on market data; what does not fill rests as a bid at $y.
 const ASKS: [number, number, string][] = [[10, 2, 'o-17'], [11, 3, 'o-21'], [12, 4, 'o-24']]
 
 function fills(r: { x: number; y: number }) {

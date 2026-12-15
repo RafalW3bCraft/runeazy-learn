@@ -3,7 +3,7 @@ import type { Story } from '../systemDesignStories'
 // The on-sale burst. x fans load the cached event page ("y left"), then all press Buy. Each Buy takes a PostgreSQL
 // advisory lock on the quota, counts what is left and inserts a cart position held for 30 minutes; the first
 // min(x, y) succeed and pay, the other max(0, x - y) count 0 and are refused at once. A periodic task deletes
-// expired cart positions. The same numbers as the lesson text (tools/rollout/design-ticket-booking.py).
+// expired cart positions.
 const HOLD_MIN = 30
 const held = (r: { x: number; y: number }) => Math.min(r.x, r.y)
 const time = (i: number) => `20:00:0${Math.min(9, Math.floor(i / 3))}.${String((i * 137) % 1000).padStart(3, '0')}`

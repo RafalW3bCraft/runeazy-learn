@@ -4,7 +4,6 @@ import type { Story, StoryFlow } from '../systemDesignStories'
 // QUORUM = 2, ALL = 3): the coordinator sends the mutation to all three replicas and answers after y acks, so replicas
 // 1..y hold 12 and the rest still hold 7. Three reads at read level x each ask x consecutive replicas (starting at a
 // different one) and get the newest version among them; max(0, 4 - x - y) of them are stale.
-// Same numbers as tools/rollout/consistency-models.py.
 const LEVEL = ['', 'ONE', 'QUORUM', 'ALL']
 const REPLICAS = ['ra', 'rb', 'rc']
 const has = (k: number, w: number) => k < w

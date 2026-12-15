@@ -4,7 +4,6 @@ import type { Story } from '../systemDesignStories'
 // WebSocket on 7880 and uploads her tracks once (camera as simulcast layers). The SFU forwards every published track to
 // the x - 1 others, picking a layer per viewer, and they answer with RTCP. The office laptop's UDP is dropped by its
 // firewall, so its copies go through the embedded TURN relay over TLS on 443. Tracks forwarded = (x + min(x, y)) * (x - 1).
-// Same numbers as tools/rollout/realtime-media.py.
 const SHOWN = 6
 const PEOPLE = ['bob', 'carol', 'dan', 'erin', 'femi', 'gita', 'hugo', 'ines', 'jon', 'kai']
 const cams = (r: { x: number; y: number }) => Math.min(r.x, r.y)

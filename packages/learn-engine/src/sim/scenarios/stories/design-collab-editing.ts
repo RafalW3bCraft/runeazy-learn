@@ -4,7 +4,7 @@ import type { Story } from '../systemDesignStories'
 // clocks 0 to 4). Ann (client 1874, on server 1) types x letters after ":"; Bo (client 3021) types y letters at the
 // same place while offline, then reconnects to server 2: his state vector gets one SyncStep2 with Ann's x items, and
 // his y items travel back through Redis to Ann. Lower client ID first, runs never interleave, so every copy reads
-// "Plan:" + Ann's run + Bo's run, 5 + x + y characters. Same numbers as tools/rollout/design-collab-editing.py.
+// "Plan:" + Ann's run + Bo's run, 5 + x + y characters.
 const START = 'Plan:'
 const ANN = 1874
 const BO = 3021

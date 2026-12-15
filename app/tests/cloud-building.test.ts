@@ -64,7 +64,7 @@ describe('cloud construction', () => {
     expect(run(2, 2).tags.size).toBe(0)
     expect(run(4, 1).tags).toEqual(new Set(['via Spine 2', 'via Spine 3', 'via Spine 4']))
   })
-  it('shares host CPU per thread, per cgroup weight, by cap or by pinning (tools/rollout/tenant_cpu.py)', () => {
+  it('shares host CPU per thread, per cgroup weight, by cap or by pinning', () => {
     expect(tenantRun('none', 8, 150)).toMatchObject({ capA: 0.44, overloaded: true, served: 89, timeouts: 61 })
     expect(tenantRun('none', 2, 150)).toMatchObject({ latency: 20, timeouts: 0 })
     expect(tenantRun('weight', 8, 150)).toMatchObject({ latency: 20, usedB: 3.25, idle: 0 })

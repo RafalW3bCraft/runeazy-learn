@@ -5,7 +5,6 @@ import { sketchUpdates } from '../systemDesignMath'
 // pages in a row, so x views come from ceil(x / 3) visitors. The sketch has y registers (Valkey's own keys have 16,384)
 // and uses sketchOccupancy's hash: a view whose register grows answers 1, any other answers 0. The dashboard's
 // PFCOUNT is linear counting, round(y ln(y / empty)); every night PFMERGE folds the day into the week.
-// Same numbers as the lesson text (tools/rollout/approximate-counting.py, tools/rollout/sketch.py).
 const DAY = 'visits:2026-11-24'
 const estimate = (r: { y: number; value: number }) => Math.round(r.y * Math.log(r.y / (r.y - r.value)))
 const grew = (r: { x: number; y: number }) => sketchUpdates(r.x, r.y).filter((u) => u.changed)

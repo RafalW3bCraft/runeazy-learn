@@ -3,7 +3,6 @@ import type { Story } from '../systemDesignStories'
 // The user types the first x letters of "cache". One- and two-letter prefixes are answered from the prefix cache;
 // longer ones go to the completion index, which returns the matching terms by weight, at most y of them. A prefix no
 // term starts with gets nothing. Searches are logged, counted daily and reindexed as new weights.
-// The same terms and weights as the lesson (tools/rollout/design-autocomplete.py).
 const TERMS: [string, number][] = [
   ['chrome', 900], ['cat', 800], ['css', 700], ['car', 650], ['cache', 600], ['card', 500], ['cassandra', 450],
   ['caching', 380], ['cargo', 300], ['cache invalidation', 220], ['cactus', 120],

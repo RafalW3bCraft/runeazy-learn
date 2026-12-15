@@ -4,7 +4,7 @@ import type { Story } from '../systemDesignStories'
 // user.erased to Kafka, and the PostgreSQL consumer deletes the customer row and anonymises 14 orders kept for tax law,
 // then confirms. With a per-user key (y = 1) the service deletes user-48213 in Vault Transit and a restore test finds
 // only ciphertext in the x daily backups; without one (y = 0) the restore test finds the rows readable in every
-// backup. Readable backups = y ? 0 : x. Same numbers as the lesson text (tools/rollout/privacy-compliance.py).
+// backup. Readable backups = y ? 0 : x.
 const USER = 48213
 const ORDERS = 14
 

@@ -4,7 +4,7 @@ import type { Story, StoryFlow } from '../systemDesignStories'
 // coordinator A's ballot 4 (alice) was accepted by replicas 1 and 2, so alice is chosen but not committed. Coordinator
 // B prepares ballot 5 at replicas 2 and 3; replica 2's promise reports 4:A. With "adopt prior value" on (y = 1) B
 // proposes A, otherwise B; replicas 1..x accept ballot 5. Two or more accepts of B choose a second value. A late accept
-// at ballot 4 to replica 3, which promised 5, is rejected. Same numbers as tools/rollout/paxos.py.
+// at ballot 4 to replica 3, which promised 5, is rejected.
 const REPLICAS = ['r1', 'r2', 'r3']
 const value = (r: { y: number }) => (r.y ? 'A' : 'B')
 

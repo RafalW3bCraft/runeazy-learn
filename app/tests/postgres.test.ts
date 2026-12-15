@@ -72,7 +72,7 @@ describe('PostgreSQL execution examples', () => {
     expect(postgresReading(topic('vacuum'), { oldest: 14 }).value).toBe(12)
     expect(postgresReading(topic('vacuum'), { oldest: 14, run: false }).value).toBe(0)
   })
-  it('queues queries behind a waiting ALTER and bounds it with lock_timeout (tools/rollout/pg_migration.py)', () => {
+  it('queues queries behind a waiting ALTER and bounds it with lock_timeout', () => {
     expect(migrationRun('alter', 30, 0)).toMatchObject({ stalled: 250, worst: 25, attempts: 1, done: 30 })
     expect(migrationRun('alter', 30, 2)).toMatchObject({ stalled: 80, worst: 2, attempts: 5, done: 33 })
     expect(migrationRun('alter', 30, 5)).toMatchObject({ stalled: 150, attempts: 3 })

@@ -5,7 +5,7 @@ import type { Story } from '../systemDesignStories'
 // rows per partition = x * y. The coordinator sends each write to the 3 replicas of the partition's Murmur3 token
 // (nodes 3, 4 and 5 for ('s-17', '2026-11-24T08') on a 6-node ring) and answers after 2. The dashboard reads one
 // bucket (one data request plus one digest at QUORUM) and a 24-hour panel of ceil(24 / y) partitions; a query on
-// value alone names no partition and is refused. Same numbers as the lesson text (tools/rollout/wide-column.py).
+// value alone names no partition and is refused.
 const bucket = (y: number) => `2026-11-24T${String(Math.floor(10 / y) * y).padStart(2, '0')}`
 const perDay = (y: number) => Math.ceil(24 / y)
 

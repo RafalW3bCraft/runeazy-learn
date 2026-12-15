@@ -4,7 +4,6 @@ import type { Story } from '../systemDesignStories'
 // ledger-2 (murmur2 of the key mod 6). x of the acks are lost and the batches retried. With idempotence on (y = 1) the
 // broker sees producer id 4071 and a sequence it already has and answers OK without appending; off, each retry is
 // appended again. The ledger consumer inserts with ON CONFLICT (event_id) DO NOTHING, so copies are skipped.
-// Same numbers as tools/rollout/ordering-dedup.py.
 type R = { x: number; y: number; value: number }
 const N = 6
 const on = (r: R) => Number(r.y) === 1

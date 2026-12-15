@@ -3,7 +3,6 @@ import type { Story } from '../systemDesignStories'
 // The phone backs up x new photos (4032 x 3024 HEIC). Each original is stored untouched and gets a row; one more
 // upload is a re-send of an old photo, refused by the unique (owner, checksum) index. Each new photo gets a metadata
 // job, then a thumbnail job that writes y sizes (360p WebP, 1440p JPEG, full-size JPEG). Workers run 3 jobs at once.
-// The same names as the lesson text (tools/rollout/design-photo-sharing.py).
 const SIZES = ['360p webp', '1440p jpeg', '3024p jpeg']
 const DIMS = ['480x360', '1920x1440', '4032x3024']
 const CONCURRENCY = 3

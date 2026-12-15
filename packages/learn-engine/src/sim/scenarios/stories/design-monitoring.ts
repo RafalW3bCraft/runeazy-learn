@@ -3,8 +3,7 @@ import type { Story } from '../systemDesignStories'
 // Prometheus watching x checkout pods found through the Kubernetes API, each exposing http_requests_total for y routes.
 // Every 15 s it scrapes each pod; the last pod has stopped answering, so its scrape times out and up reads 0. Active
 // series = x * (y + 5): the route counters plus the 5 series Prometheus adds per target. Grafana's panel sums the
-// instance away (y lines). TargetDown (up == 0 for 1m) fires and Alertmanager sends one grouped page. Same numbers as
-// the lesson text (tools/rollout/design-monitoring.py).
+// instance away (y lines). TargetDown (up == 0 for 1m) fires and Alertmanager sends one grouped page.
 const AUTO = 5
 const pod = (i: number) => `checkout-${i + 1}`
 const ip = (i: number) => `10.0.1.${i + 11}`

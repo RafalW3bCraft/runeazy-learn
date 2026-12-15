@@ -4,7 +4,6 @@ import type { Story } from '../systemDesignStories'
 // hosts take turns. The generator walks the ranking, skips a URL whose host already has y in the list and stops at x
 // (min(x, 3 * min(y, 4)) chosen); the rest go back as left for later. The fetcher reads robots.txt on each host, then
 // fetches through one queue per host, 5 seconds between requests to the same host, and updatedb writes results back.
-// The same hosts and paths as the lesson text (tools/rollout/design-web-crawler.py).
 const DELAY = 5
 const HOSTS = [
   { node: 'news', name: 'news.example.com', paths: ['/world', '/tech', '/sport', '/arts'] },

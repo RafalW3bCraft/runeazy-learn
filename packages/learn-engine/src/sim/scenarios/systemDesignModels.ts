@@ -107,7 +107,7 @@ export const SYSTEM_DESIGN_MODELS = {
   "paxos": {
     x: 2, y: 1, xLabel: "Phase 2 accepts", yLabel: "Adopt prior value",
     // Cassandra LWT race: ballot 4 (alice) accepted by replicas 1 and 2; ballot 5 proposes alice when y is on, bob when
-    // off, and x replicas accept it. Two or more accepts of bob choose a second value (tools/rollout/paxos.py).
+    // off, and x replicas accept it. Two or more accepts of bob choose a second value.
     metric: "Conflicts",
     calculate: (x: number, y: number) => paxosConflict(x, y),
   },

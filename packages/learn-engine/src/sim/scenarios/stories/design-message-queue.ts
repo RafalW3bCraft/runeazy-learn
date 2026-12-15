@@ -3,8 +3,7 @@ import type { Story } from '../systemDesignStories'
 // Kafka partition orders-0 with replication factor 3: x replicas in sync (the leader counts), min.insync.replicas y,
 // producer acks=all sending 5 records a round. When x >= y the leader appends, every in-sync follower fetches, the
 // high watermark advances and all 5 are acknowledged (each on x brokers); consumers read them. When x < y the leader
-// refuses each request with NOT_ENOUGH_REPLICAS and nothing is appended. Same numbers as the lesson text
-// (tools/rollout/design-message-queue.py).
+// refuses each request with NOT_ENOUGH_REPLICAS and nothing is appended.
 const M = 5
 const ok = (r: { x: number; y: number }) => r.x >= r.y
 const isr = (r: { x: number }) => Array.from({ length: r.x }, (_, i) => i + 1).join(',')

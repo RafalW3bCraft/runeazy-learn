@@ -4,7 +4,7 @@ import type { Story } from '../systemDesignStories'
 // minutes ahead; the queue replicates and confirms it at once and makes it available only when due. x orders placed in
 // the same second fall due together; y expiry workers with prefetch 1 take 2 s each, so message k starts
 // floor(k / y) * 2 s late. A worker that hits a locked row rejects; delayed retry (type failed) holds the message
-// min(1000 * delivery-count, 30000) ms. Same numbers as tools/rollout/delayed-messages.py.
+// min(1000 * delivery-count, 30000) ms.
 type R = { x: number; y: number; value: number }
 const ORDER = 5521
 const HANDLE = 2

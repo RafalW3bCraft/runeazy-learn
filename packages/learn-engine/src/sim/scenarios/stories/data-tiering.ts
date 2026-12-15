@@ -3,8 +3,7 @@ import type { Story } from '../systemDesignStories'
 // ClickHouse with a two-volume storage policy: hot (local NVMe) and cold (an S3 disk on a Ceph Object Gateway).
 // Log shippers insert 10 GiB a day into a MergeTree partitioned by day; the TTL moves a day's parts to cold at y days and
 // deletes them at x days. Hot holds 10 * min(x, y) GiB, cold (archived) 10 * max(0, x - y) GiB. Dashboards read the
-// last day from hot, older days from cold, and nothing past the retention. Same numbers as the lesson text
-// (tools/rollout/data-tiering.py).
+// last day from hot, older days from cold, and nothing past the retention.
 const GIB = 10
 const TODAY = Date.UTC(2026, 10, 23)
 const day = (age: number) => new Date(TODAY - age * 86400000).toISOString().slice(0, 10).replace(/-/g, '')

@@ -3,8 +3,7 @@ import type { Story } from '../systemDesignStories'
 // Uber-style ad click aggregation: 10 people tap ad-42 in the 10:01 minute; x of those events are resent by the app
 // after a timeout, with the same event ID, so Kafka holds 10 + x events. With deduplication on (y = 1) the Flink job
 // drops the x repeated IDs with keyed state; off, it counts them. The 10:01 window emits one aggregate (r.value
-// clicks) to Pinot (upsert) and the ad budget service (charged at an example $0.50 a click). Same numbers as the
-// lesson text (tools/rollout/design-ad-clicks.py).
+// clicks) to Pinot (upsert) and the ad budget service (charged at an example $0.50 a click).
 const CLICKS = 10
 const PRICE = 0.5
 const dedup = (r: { y: number }) => r.y === 1

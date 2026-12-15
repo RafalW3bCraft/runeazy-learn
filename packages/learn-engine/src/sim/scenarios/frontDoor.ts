@@ -221,7 +221,7 @@ function drainCycle(_k: number, ctx: SimContext) {
   return end
 }
 
-/** MurmurHash3 (x86, 32-bit) of a string's UTF-8 bytes. tools/rollout/murmur.py is the same code. */
+/** MurmurHash3 (x86, 32-bit) of a string's UTF-8 bytes. */
 export function murmur3(key: string, seed = 0) {
   const data = new TextEncoder().encode(key)
   const c1 = 0xcc9e2d51, c2 = 0x1b873593, n = data.length & ~3

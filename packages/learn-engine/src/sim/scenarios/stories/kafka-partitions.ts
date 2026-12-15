@@ -4,7 +4,6 @@ import type { Story } from '../systemDesignStories'
 // partitions. Group fulfilment has y members; the RangeAssignor gives member i x // y partitions, plus one if
 // i < x % y, and members past x get none (idle, heartbeating). Each member processes 500 records/s, writes a pick list
 // row to PostgreSQL and commits offsets to the group coordinator. The lag monitor reads log end minus committed.
-// Same numbers as tools/rollout/kafka-partitions.py.
 type R = { x: number; y: number; value: number }
 const RATE = 1800
 const CAP = 500

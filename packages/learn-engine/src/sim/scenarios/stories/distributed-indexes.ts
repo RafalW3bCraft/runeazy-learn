@@ -5,7 +5,6 @@ import type { Story } from '../systemDesignStories'
 // shard of customer 4217 (keyspace_id 551de109551cfcdb, key range 40-60 at 8 shards) returns the row and the other
 // x - 1 return nothing, drawn on the first and last shards. With a consistent_lookup_unique vindex on (y = 1) VTGate
 // reads the lookup row first and asks the home shard only; every insert then writes the lookup row as well.
-// Same numbers as the lesson text (tools/rollout/distributed-indexes.py).
 const KSID_BYTE = 0x55
 const shardName = (x: number) => {
   if (x === 1) return '-'

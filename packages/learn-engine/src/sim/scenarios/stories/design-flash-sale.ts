@@ -3,7 +3,7 @@ import type { Story } from '../systemDesignStories'
 // 8 units go on sale at 12:00. x buyers arrive at once; the waiting room at the edge admits min(x, y) and answers the
 // rest with a queue page. Each admitted buyer runs the reserve script on the Redis stock counter (check above zero and
 // decrement, atomically): the first min(8, x, y) get a unit and an order row, admitted buyers after that get -1, sold
-// out. The same numbers as the lesson text (tools/rollout/design-flash-sale.py).
+// out.
 const STOCK = 8
 const admitted = (r: { x: number; y: number }) => Math.min(r.x, r.y)
 
