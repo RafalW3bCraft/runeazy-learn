@@ -1,70 +1,141 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: no stall, release with DELIFEQ and no primary failure."
     ],
     "watch": [
-      "Successor leases retained"
+      "Time with two holders",
+      "Holders at once",
+      "Worker B held"
     ],
     "see": [
-      "With Compare owner token before release = On, B acquired after A expired = On, the Successor leases retained reading is 1."
+      "**Time with two holders** reads 0 s and **Worker B held** 45 to 90 s."
     ],
-    "why": "Acquire with an operation-specific token and an expiry, then release only when the stored token still matches. A stale unconditional delete can remove a lease acquired by a successor after expiry. A token comparison prevents that release error, but does not by itself stop an expired holder from later writing to another system.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "A's SET NX PX wins at t = 0 and B and C get (nil). A finishes its 45 s job well inside the 60 s TTL and DELIFEQ deletes its own key; B's next SET wins at 45 s, then C's at 90 s. One worker at a time.",
+    "then": "Now make worker A stall in the middle of its job.",
+    "wait": 10,
+    "idea": "SET NX PX takes the lock",
     "expect": [
       {
-        "stat": "Successor leases retained",
-        "goes": "above",
-        "value": 0.98
+        "stat": "Time with two holders",
+        "goes": "zero"
       },
       {
-        "stat": "Successor leases retained",
+        "stat": "Holders at once",
+        "goes": "above",
+        "value": 0.5
+      },
+      {
+        "stat": "Holders at once",
         "goes": "below",
-        "value": 1.02
+        "value": 1.5
       }
     ]
   },
   {
     "do": [
-      "Let stale A release with unconditional DEL."
+      "Set **Worker A stall** to 30 s."
     ],
     "watch": [
-      "Successor leases retained"
+      "Time with two holders",
+      "Release by worker A",
+      "Worker B held"
     ],
     "see": [
-      "With Compare owner token before release = Off, B acquired after A expired = On, the Successor leases retained reading is 0."
+      "A's key expires at 60 s while A still works, and B takes it. **Time with two holders** reads 15 s, and A's DELIFEQ returns 0."
     ],
-    "why": "At the baseline, a lease expires and B obtains the key with token-B. A stale release comparing token-A cannot delete B lease; an unconditional DEL can. The owner token protects release, while fencing or resource-side validation is still needed against stale work after lease expiry.",
-    "then": "Compare this run with the third setup. Track Successor leases retained as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "Valkey cannot see that A is paused: the key simply expires at 60 s and B's SET NX wins. A works on until 75 s, believing it holds the lock. Its DELIFEQ then finds token-B, replies 0 and deletes nothing, so B keeps its lock, but the 15 s of overlap already happened.",
+    "then": "Release with a plain DEL instead.",
+    "wait": 10,
+    "idea": "The TTL is the only deadline",
     "expect": [
       {
-        "stat": "Successor leases retained",
-        "goes": "zero"
+        "stat": "Time with two holders",
+        "goes": "above",
+        "value": 14.5
+      },
+      {
+        "stat": "Time with two holders",
+        "goes": "below",
+        "value": 15.5
+      },
+      {
+        "stat": "Holders at once",
+        "goes": "above",
+        "value": 1.5
+      },
+      {
+        "stat": "Holders at once",
+        "goes": "below",
+        "value": 2.5
       }
     ]
   },
   {
     "do": [
-      "Use safe release when no successor acquired."
+      "Turn off **Release with DELIFEQ**, so the workers release with DEL."
     ],
     "watch": [
-      "Successor leases retained"
+      "Locks deleted by non-owner",
+      "Time with two holders",
+      "Worker C held"
     ],
     "see": [
-      "With Compare owner token before release = On, B acquired after A expired = Off, the Successor leases retained reading is 0."
+      "**Locks deleted by non-owner** reads 2 and **Time with two holders** 45 s."
     ],
-    "why": "Define clock, failure and pause assumptions before choosing a locking design. Use fencing tokens or resource-side version checks where stale writers can damage state. A single-instance lease, replicated failover and multi-node algorithms have different guarantees; do not present SET NX PX as a general linearizable lock across every failure.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "At 75 s A's DEL deletes B's key. C's SET wins at once and C runs from 75 to 120 s, while B still works. At 105 s B's DEL deletes C's key in turn. B never has the lock to itself: two workers are inside for the whole 45 s from 60 to 105 s.",
+    "then": "Remove the stall and crash the primary instead.",
+    "wait": 10,
+    "idea": "A plain DEL frees a successor lock",
     "expect": [
       {
-        "stat": "Successor leases retained",
-        "goes": "zero"
+        "stat": "Locks deleted by non-owner",
+        "goes": "above",
+        "value": 1.5
+      },
+      {
+        "stat": "Locks deleted by non-owner",
+        "goes": "below",
+        "value": 2.5
+      },
+      {
+        "stat": "Time with two holders",
+        "goes": "above",
+        "value": 44.5
+      },
+      {
+        "stat": "Time with two holders",
+        "goes": "below",
+        "value": 45.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set the stall to 0 s, DELIFEQ on, and **Primary failure** to a crash before the SET is replicated."
+    ],
+    "watch": [
+      "Time with two holders",
+      "Lock key on the replica",
+      "Replica promoted at"
+    ],
+    "see": [
+      "**Time with two holders** reads 14 s."
+    ],
+    "why": "The primary answered OK to A and crashed before the SET reached the replica. Sentinel promotes the replica at 31 s, and it has no lock:cleanup key, so B's SET NX wins at once while A works until 45 s. Choose Crash after WAIT 1 returned 1: the replica has the key with the same deadline and the overlap is 0 s.",
+    "then": "Try Crash after WAIT 1 returned 1.",
+    "wait": 10,
+    "idea": "A failover can forget the lock",
+    "expect": [
+      {
+        "stat": "Time with two holders",
+        "goes": "above",
+        "value": 13.5
+      },
+      {
+        "stat": "Time with two holders",
+        "goes": "below",
+        "value": 14.5
       }
     ]
   }

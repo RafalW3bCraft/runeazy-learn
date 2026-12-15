@@ -1,35 +1,30 @@
 ## Overview
 
-Strings store byte sequences and also support commands that interpret suitable contents as integers. A counter should use an atomic increment rather than a client-side read followed by a write. Expiry, numeric validity and concurrent updates are part of the key contract.
+An app lets each user send at most 10 invitations per 60 s window. It counts them in one Valkey string key, rate:user42, that the window's first request creates. User 42 sends a burst of 30 requests in a minute, handled by several app servers at once, and 10 more in the next minute. You choose how the app counts (GET then SET in the app, INCR then EXPIRE, or the single INCREX command added in Valkey 9.2), how many app servers handle the burst at once, and whether a server dies right after its first command. The limit, the window and the request counts are this example's.
 
 ## How it works
 
-- **Atomic increments:** INCR performs the read, integer conversion and increment as one server command. A GET followed later by SET creates an interleaving window in which two clients can compute the same next value. A successful SET only confirms that store, not that the entire read-modify-write sequence was isolated.
-- **Worked example:** Two clients increment a zero counter. Two serialized INCR commands produce two. Two overlapping GET-and-SET pairs can both read zero and store one, losing one update even though both stores succeed.
-- **Operational decisions:** Name counter keys by the entity and interval they measure. Plan expiry deliberately: replacing a value with SET does not generally preserve an earlier TTL unless an appropriate option is used. Validate range and error handling, and use a transaction or script when creating the counter and assigning its initial expiry must follow one coordinated rule.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-INCR page:42:views
-GET page:42:views
-SET greeting "hello" EX 30
-TTL greeting
-```
+- **A GET then SET loses increments:** GET returns the value, the app adds 1 and SET writes it back. Each command is fine on its own, but between them another server can read the same value. This example takes the worst case, every server in a round reading before any of them writes: with 3 servers the 30 requests leave the counter at 10, 20 increments are lost, and because each server compares what it read with the limit, all 30 requests get through. Every SET still replied OK.
+- **INCR runs whole on one thread:** INCR parses the string as an integer, adds one and stores the result inside one command, and Valkey runs commands one at a time. The Valkey strings page says it never happens that two clients both read 10 and both store 11: the result is always 12. I/O threads (`io-threads`, off by default in valkey.conf) only take socket reads, writes and parsing off the main thread. INCRBY, DECR and DECRBY are the same command inside. 30 INCRs from any number of servers leave 30, and the app admits the replies 1 to 10.
+- **A counter is a string holding an integer:** Valkey has no integer type. INCR reads the string as a base-10 64 bit signed integer and a missing key as 0. A value that is not an integer gets `ERR value is not an integer or out of range`, and a result past the 64 bit range `ERR increment or decrement would overflow`. Integers are stored in their integer form, so a counter costs nothing extra for its digits. INCRBYFLOAT does the same for floating-point numbers. The counter also counts the requests it rejects: 30 here, a side effect Figma's post describes for its own counters.
+- **SET discards the TTL:** SET replaces the value and discards any TTL the key had, unless it is given `KEEPTTL` (since 6.0.0). INCR leaves the TTL untouched, as the EXPIRE page says. This example's GET then SET client writes the first value with `SET rate:user42 1 EX 60` and later ones with `KEEPTTL`; without it, the second SET would remove the window's expiry and the counter would never reset.
+- **A skipped EXPIRE never resets:** the INCR page's second rate limiter pattern runs INCR and, when the reply is 1, EXPIRE. If the client sends the INCR but not the EXPIRE, the key is leaked. Here the server that got reply 1 dies in between: rate:user42 has TTL -1, the count of 30 never resets, and in minute 2 every request is refused until someone deletes the key. MULTI and EXEC around the pair, or a Lua script that calls both, closes the gap; the MULTI, EXEC and WATCH lesson covers transactions.
+- **INCREX counts and expires at once:** INCREX, new in Valkey 9.2.0, increments and sets the expiry in the same atomic operation. `INCREX rate:user42 EX 60 ENX BYINT 1 UBOUND 10` sets the TTL only when the key has none (ENX), so later requests do not move the window, and refuses an increment past 10 with the reply `[10, 0]`, changing neither the value nor the TTL. The counter stops at 10, and there is no second command to skip. Servers older than 9.2 do not have it, so check the version before relying on it.
 
 ## Try it
 
-1. Press play at the defaults. With Use atomic INCR commands = On, Overlap client read/write pairs = On, the Final counter reading is 2.
-2. Replace INCR with overlapping read/write pairs. With Use atomic INCR commands = Off, Overlap client read/write pairs = On, the Final counter reading is 1.
-3. Serialize the read/write pairs. With Use atomic INCR commands = Off, Overlap client read/write pairs = Off, the Final counter reading is 2.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: INCR then EXPIRE, 3 app servers at once, no crash. **Lost increments** reads 0 and **Final counter** 30.
+2. Set **Counter update** to GET then SET. The three servers read the same value in every round. **Lost increments** reads 20 and **Let through over limit** 20.
+3. Set **Counter update** back to INCR then EXPIRE and turn on **Server dies after first command**. **Counter TTL** reads -1 and **Allowed in minute 2** 0.
+4. Set **Counter update** to INCREX, one command. The expiry is set by the first increment. **Counter TTL** reads 60 and **Final counter** 10.
 
 ## Sources
 
-- [Valkey command: INCR](https://valkey.io/commands/incr/)
+- [Strings (Valkey documentation)](https://valkey.io/topics/strings/): GET, SET and atomic INCR; INCR parses the value, increments and stores it while no other client runs a command; INCRBY, DECR and DECRBY are the same command; INCREX listed under managing counters; 512 MB limit
+- [INCR (Valkey command reference)](https://valkey.io/commands/incr/): a missing key is set to 0; 64 bit signed integers; integers stored in integer representation; the counter pattern; rate limiter pattern 1 with MULTI and EXEC; pattern 2 with INCR then EXPIRE when the reply is 1, the leaked key, and the Lua fix
+- [SET (Valkey command reference)](https://valkey.io/commands/set/): any previous time to live is discarded on a successful SET; EX, NX and KEEPTTL; KEEPTTL added in 6.0.0
+- [EXPIRE (Valkey command reference)](https://valkey.io/commands/expire/): the timeout is cleared by DEL, SET, GETSET and the *STORE commands and left untouched by INCR; TTL -1 for a key without expiry
+- [INCREX (Valkey command reference)](https://valkey.io/commands/increx/): since 9.2.0; increments and sets the expiration in one atomic operation; EX, ENX, BYINT, UBOUND, SATURATE; a rejected call replies [current_value, 0] and never changes the TTL; the fixed-window rate limiter pattern
+- [src/t_string.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/t_string.c): incrDecrCommand, incrbyCommand, increxCommand; the overflow error text
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): the server is mostly single threaded; I/O threads for socket reads, writes and parsing, disabled by default
+- [An alternative approach to rate limiting (Figma blog, April 2017)](https://www.figma.com/blog/an-alternative-approach-to-rate-limiting/): Figma's Redis-backed rate limiter, the token bucket race, fixed window counters and sliding window counters

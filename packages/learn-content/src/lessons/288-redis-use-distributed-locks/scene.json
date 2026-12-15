@@ -1,142 +1,162 @@
 {
   "nodes": [
     {
-      "id": "client",
-      "type": "client",
-      "pos": [
-        -9,
-        0,
-        0
-      ],
-      "label": "LEASE USERS",
-      "info": "Request: A distributed lock implemented with an expiring key is a lease with a time boundary. Ownership can change while a former holder pauses. The release operation must recognize its owner, and the protected resource may need a separate defense against stale work.",
-      "failable": false
-    },
-    {
-      "id": "control",
-      "type": "service",
-      "pos": [
-        -5,
-        0,
-        0
-      ],
-      "label": "OWNER CHECK",
-      "info": "Controller: Acquire with an operation-specific token and an expiry, then release only when the stored token still matches. A stale unconditional delete can remove a lease acquired by a successor after expiry. A token comparison prevents that release error, but does not by itself stop an expired holder from later writing to another system.",
-      "failable": false
-    },
-    {
       "id": "a",
       "type": "worker",
       "pos": [
+        -6,
         0,
-        0,
-        -4
+        -3
       ],
-      "label": "OLD OWNER A",
-      "info": "Input state: A lease expires and B obtains the key with token-B. A stale release comparing token-A cannot delete B lease; an unconditional DEL can. The owner token protects release, while fencing or resource-side validation is still needed against stale work after lease expiry.",
-      "failable": false
+      "label": "WORKER A",
+      "info": "Wins the lock at t = 0 with token-A and runs the 45 s cleanup job. The stall slider pauses it in the middle of the job; it never checks the lock while it works."
     },
     {
       "id": "b",
       "type": "worker",
       "pos": [
+        -6,
         0,
-        0,
-        0
+        1
       ],
-      "label": "SUCCESSOR B",
-      "info": "Policy: Define clock, failure and pause assumptions before choosing a locking design. Use fencing tokens or resource-side version checks where stale writers can damage state. A single-instance lease, replicated failover and multi-node algorithms have different guarantees; do not present SET NX PX as a general linearizable lock across every failure.",
-      "failable": false
+      "label": "WORKER B",
+      "info": "Wants the same job. Its SET NX gets (nil) while the key exists, so it tries again every second, and runs the job with token-B once it wins."
     },
     {
       "id": "c",
       "type": "worker",
       "pos": [
+        -3,
         0,
-        0,
-        4
+        5
       ],
-      "label": "LEASE KEY",
-      "info": "Resource state: The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.",
-      "failable": false
+      "label": "WORKER C",
+      "info": "The third worker, with token-C. It tries after B in the same second, so it gets the key only when B already holds or has finished the job."
     },
     {
-      "id": "result",
-      "type": "service",
+      "id": "vk",
+      "type": "cache",
+      "tech": "redis",
+      "pos": [
+        1,
+        0,
+        -1
+      ],
+      "label": "VALKEY PRIMARY",
+      "info": "Holds the key lock:cleanup with the holder's token and a 60 s TTL. It answers SET NX, DELIFEQ and DEL, and streams every write to the replica."
+    },
+    {
+      "id": "rep",
+      "type": "cache",
+      "tech": "redis",
       "pos": [
         6,
         0,
-        0
+        2
       ],
-      "label": "RELEASE RESULT",
-      "info": "Result: The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.",
-      "failable": false
+      "label": "REPLICA",
+      "info": "Receives the primary's writes asynchronously, a SET with PX as SET ... PXAT. If the primary crashes, Sentinel promotes it 31 s later in this example."
     }
   ],
   "edges": [
     [
-      "client",
-      "control"
-    ],
-    [
-      "control",
-      "a"
-    ],
-    [
-      "control",
-      "b"
-    ],
-    [
-      "control",
-      "c"
-    ],
-    [
       "a",
-      "result"
+      "vk"
     ],
     [
       "b",
-      "result"
+      "vk"
     ],
     [
       "c",
-      "result"
+      "vk"
+    ],
+    [
+      "vk",
+      "rep"
+    ],
+    [
+      "a",
+      "rep"
+    ],
+    [
+      "b",
+      "rep"
+    ],
+    [
+      "c",
+      "rep"
     ]
   ],
   "sim": {
     "kind": "redis-use-distributed-locks",
     "controls": [
       {
-        "type": "toggle",
-        "key": "safe",
-        "label": "Compare owner token before release",
-        "default": true,
+        "type": "slider",
+        "key": "stall",
+        "label": "Worker A stall",
+        "min": 0,
+        "max": 60,
+        "step": 5,
+        "default": 0,
+        "unit": "s",
         "target": [
-          "control"
+          "a"
         ]
       },
       {
         "type": "toggle",
-        "key": "successor",
-        "label": "B acquired after A expired",
+        "key": "delifeq",
+        "label": "Release with DELIFEQ",
         "default": true,
         "target": [
-          "control"
+          "vk"
+        ]
+      },
+      {
+        "type": "select",
+        "key": "fault",
+        "label": "Primary failure",
+        "options": [
+          [
+            "none",
+            "None"
+          ],
+          [
+            "lost",
+            "Crash before the SET is replicated"
+          ],
+          [
+            "waited",
+            "Crash after WAIT 1 returned 1"
+          ]
+        ],
+        "default": "none",
+        "target": [
+          "rep"
         ]
       }
     ],
     "legend": [
       {
         "color": "#ffc53d",
-        "label": "Work or request"
+        "label": "SET NX, DELIFEQ, DEL"
       },
       {
         "color": "#34d399",
-        "label": "Successful result"
+        "label": "OK, deleted its own lock"
+      },
+      {
+        "color": "#fb923c",
+        "label": "(nil) or 0: not taken"
       },
       {
         "color": "#60a5fa",
-        "label": "Peer update"
+        "label": "Replication, WAIT"
+      },
+      {
+        "color": "#ef4444",
+        "label": "Deleted another's lock, lost"
       }
     ]
   }

@@ -1,37 +1,31 @@
 ## Overview
 
-Choose a collection according to the behavior required by the application. Hashes model named fields, lists preserve positions and duplicates, and sets represent unique members. They are distinct contracts rather than interchangeable containers with different command names.
+A photo service keeps 1,000,000 photos in Valkey, and each photo has a few short fields: its owner, its like count and so on. The same data can take very different amounts of memory depending on its shape: one string key per field, one hash per photo, or hash buckets that hold 100 or 1000 photos each. Instagram faced exactly this with about 300 million photo IDs in 2011. You choose the shape, the number of fields per photo, and `hash-max-listpack-entries`. The memory figures are this model's estimates from the Valkey 9.2.2 data layouts, with every value an 8-byte string and a 5-byte field name; a real server's `MEMORY USAGE` and `INFO memory` will differ by some bytes.
 
 ## How it works
 
-- **Duplicate semantics:** Writing an existing hash field replaces its associated value. Pushing a repeated list value creates another list position, while adding an existing set member does not create a duplicate member. The example feeds the same a, b, a sequence into each structure so the duplicate behavior is visible.
-- **Worked example:** The input sequence is a, b, a. A list keeps all three positions, a set has two unique members, and a hash has two field names because writing a again replaces its field value.
-- **Operational decisions:** Match read and update patterns to a structure before optimizing storage. Lists can support simple queues but a pop alone is not an acknowledgment protocol. Sets do not preserve insertion order, and a large hash is still a large value that can make some operations expensive. Keep collection sizes and whole-value operations observable.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-HSET user:7 name Ada role learner
-RPUSH jobs a b a
-SADD active-users a b a
-HLEN user:7
-LLEN jobs
-SCARD active-users
-```
+- **Each type has its own rules:** choose the type for what it promises before you think about memory. A hash maps field names to values, and `HSET` on an existing field replaces its value. A list keeps every element in order, duplicates too: `RPUSH jobs a b a` holds 3 elements. A set is an unordered collection of unique members: `SADD seen a b a` holds 2. A hash can hold up to 4,294,967,295 field-value pairs. Most hash and set commands are O(1), and pushing or popping at either end of a list is O(1) too.
+- **Every key has a fixed cost:** every top-level key is an object in the keyspace, plus a slot in the main hash table. Since Valkey 8.1 that table is made of 64-byte buckets with 7 slots each, the key is embedded in its object, and a short string value is embedded with it. In this example a string key costs a 48-byte allocation plus its share of the table: 64.8 bytes a photo, 64.8 MB for 1,000,000 photos with one field, and 259.1 MB with four fields as 4,000,000 keys. A hash for each one-field photo is worse, 80.8 MB: it adds a second allocation for a single field.
+- **Small collections stay compact:** small hashes, sets and sorted sets are stored as a listpack, one block of memory, and Valkey's memory guide says this uses up to 10 times less memory, 5 times less on average. In `valkey.conf` (9.2.2) a hash stays a listpack up to `hash-max-listpack-entries 512` fields with no field or value over `hash-max-listpack-value 64` bytes. A set of integers stays an intset up to `set-max-intset-entries 512`; other sets stay a listpack up to `set-max-listpack-entries 128` members of up to 64 bytes. A small list is one listpack; a longer one is a quicklist of listpack nodes of up to 8 Kb each (`list-max-listpack-size -2`). `OBJECT ENCODING` shows which one a key uses.
+- **Buckets put many small values in one hash:** the trick in Valkey's memory guide: split a numbered key in two, and store photo 1234567 as field `67:owner` of the hash `photo:12345`. 1,000,000 photos become 10,000 buckets of 100 fields, all listpacks: 20.9 MB instead of 64.8, 68% less. A bucket has costs too: read one photo with `HGET` or `HMGET`, never `HGETALL`, which returns the whole bucket; `EXPIRE` now applies to 100 photos at once, and a TTL for one photo needs per-field expiry (`HEXPIRE`, Valkey 9.0 and later).
+- **One field too many converts the hash:** when a hash gets one field more than `hash-max-listpack-entries`, or one field or value longer than `hash-max-listpack-value`, Valkey converts the whole hash into a hashtable, and it never converts it back, even if fields are deleted. Instagram used buckets of 1000. On a Valkey default of 512 each such bucket is a hashtable: 48.5 MB instead of 24.6 MB with the limit raised to 1024. Four fields per photo in buckets of 1000 make 4000 fields a hash, past any sensible limit. This example does not model the value-length limit.
+- **Whole collection reads grow with size:** a listpack is searched from one end, so a lookup in a 1000-field bucket walks up to 1000 fields; `valkey.conf` warns that larger listpacks make some updates and lookups more expensive, and Instagram found HSET used noticeable CPU above about 1000. Commands that return a whole collection cost O(N) at any encoding: `HGETALL`, `HKEYS`, `SMEMBERS` and `LRANGE key 0 -1`. `LINDEX` is O(N) to the index. For big collections use `HSCAN` or `SSCAN`, which return a few elements per call.
 
 ## Try it
 
-1. Press play at the defaults. With Collection structure = List, the Stored entries reading is 3.
-2. Store the inputs as set members. With Collection structure = Set, the Stored entries reading is 2.
-3. Store them as hash field names. With Collection structure = Hash fields, the Stored entries reading is 2.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: one string key per field, 1 field per photo, hash-max-listpack-entries 512. **Estimated memory** reads 64.8 MB and **Top-level keys** 1000000.
+2. Set **Data shape** to hash buckets of 100 photos. **Top-level keys** drops to 10000, **Encoding** is listpack and **Estimated memory** 20.9 MB.
+3. Set **Data shape** to hash buckets of 1000 photos, as Instagram did. **Fields per hash** is 1000, so **Encoding** becomes hashtable and **Estimated memory** 48.5 MB.
+4. Set **hash-max-listpack-entries** to 1024. **Encoding** is listpack again and **Estimated memory** 24.6 MB, but **Lookup scans up to** reads 1000 fields.
 
 ## Sources
 
-- [Valkey docs: Data types](https://valkey.io/topics/data-types/)
+- [Memory optimization (Valkey docs)](https://valkey.io/topics/memory-optimization/): special encoding of small aggregate data types, up to 10 times less memory and 5 times on average; automatic conversion into the normal encoding once a value overflows; use hashes when possible; using hashes to abstract a very memory efficient plain key-value store, object:1234 split into key object:12 and field 34, about 100 fields a hash, the saving lost once a hash is converted
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): ADVANCED CONFIG: hash-max-listpack-entries 512, hash-max-listpack-value 64, list-max-listpack-size -2 (8 Kb), set-max-intset-entries 512, set-max-listpack-entries 128, set-max-listpack-value 64, zset-max-listpack-entries 128; larger listpacks can make some updates or lookups more expensive
+- [src/t_hash.c and src/t_list.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/t_hash.c): hashTypeTryConversion and hashTypeSet convert a listpack hash to OBJ_ENCODING_HASHTABLE when it has more than hash_max_listpack_entries fields or a field or value longer than hash_max_listpack_value, with no conversion back; a quicklist becomes a listpack again only below half the node limit
+- [src/hashtable.c and src/object.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/hashtable.c): ENTRIES_PER_BUCKET 7 in 64-byte buckets, a power-of-two bucket count, expansion past 100% fill; keys embedded in their object, string values embedded up to 128 bytes in total
+- [A new hash table (Valkey blog, 2025-03-28)](https://valkey.io/blog/new-hash-table/): the Valkey 8.1 hash table, 64-byte buckets of seven elements, key and value embedded in the object, roughly 20 bytes less per key-value pair and 10 to 20 bytes less per element in hashes, sets and sorted sets
+- [Hashes](https://valkey.io/topics/hashes/), [Sets](https://valkey.io/topics/sets/) and [Lists](https://valkey.io/topics/lists/) (Valkey docs): HSET, HGET, HMGET, field expiration added in Valkey 9.0, most hash commands O(1), HGETALL, HKEYS and HVALS O(n), up to 4,294,967,295 field-value pairs; a set is an unordered collection of unique strings, SMEMBERS is O(n), use SSCAN; lists are linked lists of strings, LRANGE
+- [OBJECT ENCODING](https://valkey.io/commands/object-encoding/), [MEMORY USAGE](https://valkey.io/commands/memory-usage/) and [HEXPIRE](https://valkey.io/commands/hexpire/) (Valkey docs): the encodings embstr, listpack, quicklist, intset and hashtable; the memory a key and its value need, sampled for nested types; HEXPIRE since 9.0.0
+- [jemalloc(3) manual](https://jemalloc.net/jemalloc.3.html): size classes, 16-byte spacing up to 128 bytes and four classes per doubling above
+- [Storing hundreds of millions of simple key-value pairs in Redis (Instagram Engineering, 2011)](https://instagram-engineering.tumblr.com/post/12202313862/storing-hundreds-of-millions-of-simple-key-value): about 300 million photo IDs mapped to user IDs; about 70 MB per 1,000,000 string keys, 21 GB for 300 million; buckets of 1000 with hash-zipmap-max-entries around 1000; 16 MB per 1,000,000, just under 5 GB in all

@@ -1,76 +1,135 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: PUBLISH to a channel, consumer away 10 s, no crash."
     ],
     "watch": [
-      "Messages received later"
+      "Messages lost",
+      "Output buffer peak",
+      "Delivered after return"
     ],
     "see": [
-      "With Use a stored list queue = Off, Subscriber online at publish = Off, the Messages received later reading is 0."
+      "**Output buffer peak** reads 9.8 MB and **Messages lost** 0."
     ],
-    "why": "An offline Pub/Sub subscriber does not receive a later replay of messages it missed. RPUSH and a corresponding pop can retain a list entry for later consumption, but the entry can be lost to the application after it is popped and before processing finishes. Streams and other queue designs add explicit delivery state for different needs.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "The subscriber is still connected, so Valkey keeps writing its messages to the output buffer: 10000 of 1 KiB is 9.8 MB. That is above the 8mb soft limit for 1.8 s, far from the 60 s it allows, and under the 32mb hard limit, so the subscriber reads all 10000 when it returns.",
+    "then": "Make the pause longer.",
+    "wait": 10,
+    "idea": "A slow subscriber fills its output buffer",
     "expect": [
       {
-        "stat": "Messages received later",
+        "stat": "Messages lost",
         "goes": "zero"
+      },
+      {
+        "stat": "Output buffer peak",
+        "goes": "above",
+        "value": 9.3
+      },
+      {
+        "stat": "Output buffer peak",
+        "goes": "below",
+        "value": 10.3
       }
     ]
   },
   {
     "do": [
-      "Keep the message in a list queue until a later pop."
+      "Set **Consumer away** to 40 s."
     ],
     "watch": [
-      "Messages received later"
+      "Messages lost",
+      "Subscriber connection",
+      "Output buffer peak"
     ],
     "see": [
-      "With Use a stored list queue = On, Subscriber online at publish = Off, the Messages received later reading is 1."
+      "The buffer reaches 32 mb at 32.8 s and Valkey closes the subscriber. **Messages lost** reads 40000."
     ],
-    "why": "At the baseline, the example publishes one message while its subscriber is offline, so Pub/Sub delivers none to it later. A list queue retains the entry until it is popped. An online Pub/Sub subscriber receives the message immediately; neither case alone implements acknowledged redelivery.",
-    "then": "Compare this run with the third setup. Track Messages received later as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "At 32.8 s the buffer reaches the hard limit and Valkey closes the client. The 32 MB it held are thrown away, and the messages of the last 7.2 s reach no subscriber at all. When the consumer subscribes again it gets only new messages: all 40000 of the pause are gone.",
+    "then": "Use a list instead, and let the worker crash.",
+    "wait": 10,
+    "idea": "The hard limit closes the connection",
     "expect": [
       {
-        "stat": "Messages received later",
+        "stat": "Messages lost",
         "goes": "above",
-        "value": 0.98
+        "value": 39999.5
       },
       {
-        "stat": "Messages received later",
+        "stat": "Messages lost",
         "goes": "below",
-        "value": 1.02
+        "value": 40000.5
       }
     ]
   },
   {
     "do": [
-      "Use Pub/Sub with an online subscriber."
+      "Set **Transport** to List with BRPOP and turn on **Consumer crashes**."
     ],
     "watch": [
-      "Messages received later"
+      "Messages lost",
+      "Jobs waiting, peak",
+      "Jobs recovered"
     ],
     "see": [
-      "With Use a stored list queue = Off, Subscriber online at publish = On, the Messages received later reading is 1."
+      "**Jobs waiting, peak** reads 40000 and **Messages lost** 5."
     ],
-    "why": "Choose immediate notifications for events that may be missed and a retained work protocol for jobs that must survive disconnects. Bound queues and subscriber output buffers, handle reconnects, and make side effects repeatable. Separate transport delivery from a durable record of completed business work.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "The list keeps every job that arrives while the worker is gone: 40000 wait for it. But the 5 jobs BRPOP had already handed to the worker were removed from Valkey, and the crash takes them with it. Nothing anywhere says they existed.",
+    "then": "Take jobs with BLMOVE instead.",
+    "wait": 10,
+    "idea": "BRPOP loses the jobs a crashed worker held",
     "expect": [
       {
-        "stat": "Messages received later",
+        "stat": "Messages lost",
         "goes": "above",
-        "value": 0.98
+        "value": 4.5
       },
       {
-        "stat": "Messages received later",
+        "stat": "Messages lost",
         "goes": "below",
-        "value": 1.02
+        "value": 5.5
+      },
+      {
+        "stat": "Jobs waiting, peak",
+        "goes": "above",
+        "value": 39999.5
+      },
+      {
+        "stat": "Jobs waiting, peak",
+        "goes": "below",
+        "value": 40000.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Transport** to List with BLMOVE."
+    ],
+    "watch": [
+      "Messages lost",
+      "Jobs recovered",
+      "Processing list"
+    ],
+    "see": [
+      "The 5 jobs wait in the processing list. **Messages lost** reads 0 and **Jobs recovered** 5."
+    ],
+    "why": "BLMOVE moved each job into the worker's processing list in the same command that handed it out. The crash leaves those 5 copies there, and the restarted worker moves them back to the queue before it takes new work. If any of them had already finished its work before the crash, it now runs a second time.",
+    "then": "Try the channel again with a crash.",
+    "wait": 10,
+    "idea": "BLMOVE keeps a copy in a processing list",
+    "expect": [
+      {
+        "stat": "Messages lost",
+        "goes": "zero"
+      },
+      {
+        "stat": "Jobs recovered",
+        "goes": "above",
+        "value": 4.5
+      },
+      {
+        "stat": "Jobs recovered",
+        "goes": "below",
+        "value": 5.5
       }
     ]
   }

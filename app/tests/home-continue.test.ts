@@ -103,11 +103,11 @@ describe('home: the words of the doors and By company', () => {
     expect(plainText('Drag **Cache size** to 40 items.')).toBe('Drag Cache size to 40 items.')
   })
 
-  it('packs 112 companies: those with two systems or more in three columns, then one system each', () => {
+  it('packs 120 companies: those with two systems or more in three columns, then one system each', () => {
     const all = companies().map((c) => ({ name: c.name, ids: c.topics }))
     const { columns, singles } = companyColumns(all)
     expect(columns.length).toBe(3)
-    expect(columns.flat().length + singles.length).toBe(112)
+    expect(columns.flat().length + singles.length).toBe(120)
     expect(singles.every((c) => c.ids.length === 1)).toBe(true)
     expect(columns.flat().every((c) => c.ids.length >= 2)).toBe(true)
     expect(columns.flat().concat(singles).reduce((n, c) => n + c.ids.length, 0)).toBe(371)

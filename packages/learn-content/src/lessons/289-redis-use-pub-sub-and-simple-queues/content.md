@@ -1,36 +1,30 @@
 ## Overview
 
-Pub/Sub sends messages to connected subscribers, while a stored list can keep work until a consumer removes it. These are different delivery contracts. Choosing a command that looks like messaging does not establish persistence, acknowledgment or exactly-once processing.
+Valkey offers two ways to hand work from one program to another, and they promise different things. `PUBLISH` sends a message to whoever is subscribed to a channel at that moment and keeps nothing. A list used as a queue (`LPUSH` on one side, `BRPOP` or `BLMOVE` on the other) keeps every job in a key until a worker takes it. Here a producer sends 1000 messages or jobs a second and the consumer stops reading for a while: a pause, or a crash and a restart. You choose the transport, how long the consumer is away and whether it crashes. The rate, the 1 KiB per message and the 5 messages or jobs the consumer holds when it stops are this example's; the limits are Valkey's defaults.
 
 ## How it works
 
-- **Delivery and retained work:** An offline Pub/Sub subscriber does not receive a later replay of messages it missed. RPUSH and a corresponding pop can retain a list entry for later consumption, but the entry can be lost to the application after it is popped and before processing finishes. Streams and other queue designs add explicit delivery state for different needs.
-- **Worked example:** The example publishes one message while its subscriber is offline, so Pub/Sub delivers none to it later. A list queue retains the entry until it is popped. An online Pub/Sub subscriber receives the message immediately; neither case alone implements acknowledged redelivery.
-- **Operational decisions:** Choose immediate notifications for events that may be missed and a retained work protocol for jobs that must survive disconnects. Bound queues and subscriber output buffers, handle reconnects, and make side effects repeatable. Separate transport delivery from a durable record of completed business work.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-SUBSCRIBE updates
-# Another connection:
-PUBLISH updates changed
-RPUSH jobs resize:42
-BLPOP jobs 5
-```
+- **A channel keeps nothing:** `PUBLISH jobs resize:42` hands the message to every client subscribed to `jobs` right now and replies with how many got it. Nothing is stored. Valkey's documentation calls this at-most-once delivery: a message sent to a subscriber that then errors or disconnects is lost for good, and a channel with no subscriber drops it. A subscriber that comes back and runs `SUBSCRIBE` again gets only new messages. In this model a crashed subscriber loses everything published while it is gone plus the 5 it was handling: 10005 after 10 s.
+- **A slow subscriber fills its output buffer:** a subscriber that is still connected but has stopped reading is not dropped at once. Valkey appends each message to that client's output buffer and sends it when the socket takes it. At 1000 messages of 1 KiB a second the buffer grows by about 1 MB a second, so a 10 s pause leaves 9.8 MB, delivered when the subscriber reads again: nothing lost. `CLIENT LIST` shows it as `omem` on a client with flag `P`. The model ignores the kernel's socket buffers, which take the first part of a backlog in a real system.
+- **The hard limit closes the connection:** valkey.conf sets `client-output-buffer-limit pubsub 32mb 8mb 60`, where mb is 1024 x 1024 bytes. A subscriber is closed at once when its output buffer reaches 32 mb, or when it stays above 8 mb for more than 60 s. Here the buffer passes 8 mb at 8.2 s and 32 mb at 32.8 s, so a 40 s pause gets the connection closed: the buffered messages are thrown away, later messages reach nobody, and 40000 are lost. Valkey logs `scheduled to be closed ASAP for overcoming of output buffer limits` and counts `client_output_buffer_limit_disconnections` in `INFO stats`. Normal clients have no limit (`0 0 0`), because they only get replies they asked for. At this rate the hard limit always comes first; at 100 messages a second the buffer would pass 8 mb after about 82 s and the soft limit would close it 60 s later.
+- **A list keeps jobs until a worker takes them:** `LPUSH queue:default job` adds a job at one end of a list and `BRPOP queue:default 2` takes the oldest from the other end, waiting up to 2 s for one to arrive. The list is an ordinary key, so a 40 s pause costs only a backlog: 40000 jobs wait, and the worker works through them when it is back. No client buffer grows; the list is part of the dataset, saved with it and limited by `maxmemory`, which this model does not set.
+- **BRPOP loses the jobs a crashed worker held:** `BRPOP` removes the job from Valkey before the worker has done it. The `LMOVE` documentation calls such a queue not reliable: if the consumer crashes after the job is received but before it is processed, the job is gone. Here the worker holds 5 jobs, Sidekiq's default concurrency, when it is killed: 5 jobs lost, while the 40000 that arrived meanwhile are safe in the list. Sidekiq fetches this way and says a job is then lost forever; on a clean shutdown it pushes unfinished jobs back, which a crash does not allow.
+- **BLMOVE keeps a copy in a processing list:** `BLMOVE queue:default processing RIGHT LEFT 2` takes a job and pushes it onto a processing list in one atomic command (`LMOVE` is available since 6.2.0 and replaces the now deprecated `RPOPLPUSH`). When the job is done, `LREM processing 1 job` removes the copy. If the worker crashes, its 5 jobs are still in the processing list; here the restarted worker moves them back with `LMOVE` first, so nothing is lost. The documentation also suggests a client that watches the processing list and requeues jobs left there too long. The price: a crash after the work but before `LREM` runs the job twice, so jobs must be safe to repeat, and someone must check the processing lists.
 
 ## Try it
 
-1. Press play at the defaults. With Use a stored list queue = Off, Subscriber online at publish = Off, the Messages received later reading is 0.
-2. Keep the message in a list queue until a later pop. With Use a stored list queue = On, Subscriber online at publish = Off, the Messages received later reading is 1.
-3. Use Pub/Sub with an online subscriber. With Use a stored list queue = Off, Subscriber online at publish = On, the Messages received later reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: PUBLISH to a channel, consumer away 10 s, no crash. **Output buffer peak** reads 9.8 MB and **Messages lost** 0.
+2. Set **Consumer away** to 40 s. The buffer reaches 32 mb at 32.8 s and Valkey closes the subscriber. **Messages lost** reads 40000.
+3. Set **Transport** to List with BRPOP and turn on **Consumer crashes**. **Jobs waiting, peak** reads 40000 and **Messages lost** 5.
+4. Set **Transport** to List with BLMOVE. The 5 jobs wait in the processing list. **Messages lost** reads 0 and **Jobs recovered** 5.
 
 ## Sources
 
-- [Valkey docs: Pub/Sub](https://valkey.io/topics/pubsub/)
+- [Valkey docs: Pub/Sub](https://valkey.io/topics/pubsub/): channels are not persisted, a message with no subscriber is lost; Delivery semantics, at-most-once, a message the subscriber cannot handle (error or network disconnect) is forever lost; Streams for stronger guarantees
+- [Valkey docs: Client handling](https://valkey.io/topics/clients/): Output Buffer Limits, hard and soft limits, Pub/Sub clients 32 megabytes hard and 8 megabytes per 60 seconds soft, replicas 256 and 64, normal clients unlimited, the connection is closed and the event logged; client eviction with maxmemory-clients
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): client-output-buffer-limit normal 0 0 0, replica 256mb 64mb 60, pubsub 32mb 8mb 60; a client is disconnected at once at the hard limit, or when the soft limit stays reached for the seconds given; maxmemory-clients 0
+- [src/networking.c, src/server.h and src/util.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/networking.c): checkClientOutputBufferLimits (hard at used_mem >= hard limit, soft only after soft_limit_seconds), closeClientOnOutputBufferLimitReached and its log line, the client_output_buffer_limit_disconnections counter; getClientType puts a client in the Pub/Sub class once SUBSCRIBE sets its flag, RESP2 or RESP3; memtoull mb = 1024 * 1024
+- [Valkey docs: LMOVE](https://valkey.io/commands/lmove/), [BLMOVE](https://valkey.io/commands/blmove/), [BRPOP](https://valkey.io/commands/brpop/), [LREM](https://valkey.io/commands/lrem/) and [PUBLISH](https://valkey.io/commands/publish/): Pattern: Reliable queue (a BRPOP queue is not reliable, LMOVE pushes into a processing list, LREM removes the job when processed, a client may requeue items left too long); LMOVE since 6.2.0 replacing RPOPLPUSH; PUBLISH replies with the number of clients that received the message
+- [Valkey docs: CLIENT LIST](https://valkey.io/commands/client-list/): the flags P (Pub/Sub subscriber) and b (blocked), and the fields sub, obl, oll and omem
+- [Sidekiq wiki: Reliability](https://github.com/sidekiq/sidekiq/wiki/Reliability) and [Pro Reliability Server](https://github.com/sidekiq/sidekiq/wiki/Pro-Reliability-Server): Sidekiq fetches with BRPOP and a job is lost forever if Sidekiq crashes while processing it; super_fetch uses LMOVE into a private queue; orphan recovery after the 60 s heartbeat expires and a minute since the last check; poison pills after three recoveries in 72 hours; super_fetch polls
+- [lib/sidekiq/fetch.rb](https://github.com/sidekiq/sidekiq/blob/main/lib/sidekiq/fetch.rb), [lib/sidekiq/client.rb](https://github.com/sidekiq/sidekiq/blob/main/lib/sidekiq/client.rb), [Sidekiq wiki: Signals](https://github.com/sidekiq/sidekiq/wiki/Signals), [Advanced Options](https://github.com/sidekiq/sidekiq/wiki/Advanced-Options), [Job Format](https://github.com/sidekiq/sidekiq/wiki/Job-Format) and [README](https://github.com/sidekiq/sidekiq/blob/main/README.md): BRPOP with a 2 s timeout, LPUSH to queue:name, TERM with a 25 s default timeout then jobs pushed back to Redis, 5 threads per process by default, Valkey 7.2+ supported; jobs are JSON hashes with class, jid, args, created_at and enqueued_at

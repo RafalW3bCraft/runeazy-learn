@@ -1,419 +1,656 @@
 [
   {
-    "kind": "grid",
-    "title": "Big keys and slow commands",
+    "kind": "sequence",
+    "idea": "overview",
+    "title": "A synchronous DEL in the queue",
     "setup": {
-      "cols": [
-        "State"
-      ],
-      "rows": [
-        "Large value",
-        "Following GET",
-        "Small replies",
-        "Check"
+      "actors": [
+        {
+          "id": "job",
+          "label": "Cleanup job"
+        },
+        {
+          "id": "main",
+          "label": "Main thread"
+        },
+        {
+          "id": "oth",
+          "label": "Other client"
+        }
       ]
     },
     "steps": [
       {
-        "say": "A large key or an expensive command can create latency for clients that never access that data. The relevant cost is the work and memory behavior of an operation, not only the count of keys. One key containing a huge collection can dominate a command queue.",
-        "cells": [
-          [
-            {
-              "t": "Long decode",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ]
-        ],
-        "note": "Large value · Long decode"
+        "say": "The cleanup job sends DEL big:hash, a hash of a million fields. Lazy freeing is off.",
+        "msgs": [
+          {
+            "from": "job",
+            "to": "main",
+            "label": "DEL big:hash"
+          }
+        ]
       },
       {
-        "say": "Following GET — Waits in queue.",
-        "cells": [
-          [
-            "Long decode"
-          ],
-          [
-            {
-              "t": "Waits in queue",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ]
+        "say": "A GET for a small, unrelated key arrives a moment later. It is read, but cannot run yet.",
+        "msgs": [
+          {
+            "from": "oth",
+            "to": "main",
+            "label": "GET session:7"
+          }
         ],
-        "note": "Following GET · Waits in queue"
+        "note": {
+          "at": "main",
+          "text": "freeing 1000000 fields"
+        }
       },
       {
-        "say": "Small replies — Tail grows.",
-        "cells": [
-          [
-            "Long decode"
-          ],
-          [
-            "Waits in queue"
-          ],
-          [
-            {
-              "t": "Tail grows",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ]
-        ],
-        "note": "Small replies · Tail grows"
+        "say": "The main thread frees field after field for 1000 ms, then replies to the job.",
+        "msgs": [
+          {
+            "from": "main",
+            "to": "job",
+            "label": "(integer) 1",
+            "tone": "bad"
+          }
+        ]
       },
       {
-        "say": "Check — Command size.",
-        "cells": [
-          [
-            "Long decode"
-          ],
-          [
-            "Waits in queue"
-          ],
-          [
-            "Tail grows"
-          ],
-          [
-            {
-              "t": "Command size",
-              "tone": "ok"
-            }
-          ]
-        ],
-        "note": "Check · Command size"
+        "say": "Only then does the GET run. It took microseconds to serve and a second to answer.",
+        "msgs": [
+          {
+            "from": "main",
+            "to": "oth",
+            "label": "value, 1000 ms late",
+            "tone": "bad"
+          }
+        ]
       }
-    ],
-    "idea": "overview"
+    ]
   },
   {
-    "kind": "grid",
-    "title": "Command service time",
+    "kind": "timeline",
+    "idea": "one-command-runs-at-a-time",
+    "title": "One main thread, one command at a time",
     "setup": {
-      "cols": [
-        "State"
+      "lanes": [
+        {
+          "id": "m",
+          "label": "Main thread"
+        },
+        {
+          "id": "g",
+          "label": "Other GETs"
+        }
       ],
-      "rows": [
-        "Large value",
-        "Following GET",
-        "Small replies",
-        "Check"
+      "from": 0,
+      "to": 1200,
+      "unit": "ms"
+    },
+    "steps": [
+      {
+        "say": "Normally the main thread runs GETs one after another, each in a few microseconds.",
+        "events": [
+          {
+            "lane": "m",
+            "at": 0,
+            "to": 100,
+            "label": "GET, GET, GET",
+            "tone": "ok"
+          }
+        ],
+        "now": 100
+      },
+      {
+        "say": "At 100 ms a slow command starts. Other clients' requests arrive and are read, but wait.",
+        "events": [
+          {
+            "lane": "m",
+            "at": 100,
+            "to": 1100,
+            "label": "one slow command",
+            "tone": "bad"
+          },
+          {
+            "lane": "g",
+            "at": 100,
+            "to": 1100,
+            "label": "waiting",
+            "tone": "slow"
+          }
+        ],
+        "now": 400
+      },
+      {
+        "say": "At 10000 GETs a second, every millisecond of the slow command holds up 10 more of them.",
+        "events": [
+          {
+            "lane": "g",
+            "at": 600,
+            "label": "5000 held",
+            "tone": "bad"
+          }
+        ],
+        "now": 600
+      },
+      {
+        "say": "When it ends, the queued GETs run in a burst. Their latency includes the whole slow command.",
+        "events": [
+          {
+            "lane": "m",
+            "at": 1100,
+            "to": 1200,
+            "label": "burst of GETs",
+            "tone": "work"
+          },
+          {
+            "lane": "g",
+            "at": 1100,
+            "label": "10000 late",
+            "tone": "bad"
+          }
+        ],
+        "now": 1150
+      }
+    ]
+  },
+  {
+    "kind": "bars",
+    "idea": "deleting-a-big-value-frees-every-field",
+    "title": "Synchronous DEL by hash size",
+    "setup": {
+      "bars": [
+        {
+          "id": "a",
+          "label": "100 thousand fields",
+          "max": 4000,
+          "unit": " ms"
+        },
+        {
+          "id": "b",
+          "label": "1 million fields",
+          "max": 4000,
+          "unit": " ms"
+        },
+        {
+          "id": "c",
+          "label": "2 million fields",
+          "max": 4000,
+          "unit": " ms"
+        },
+        {
+          "id": "d",
+          "label": "4 million fields",
+          "max": 4000,
+          "unit": " ms"
+        }
       ]
     },
     "steps": [
       {
-        "say": "Commands that visit many elements can hold the execution path longer than small constant-time operations.",
-        "cells": [
-          [
-            {
-              "t": "Long decode",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ]
-        ],
-        "note": "Large value · Long decode"
+        "say": "DEL is O(M) for a hash of M fields: each field is a separate allocation to free. Here 1 microsecond each.",
+        "values": {
+          "a": 100
+        },
+        "tones": {
+          "a": "ok"
+        }
       },
       {
-        "say": "The example walks a bounded collection at an invented per-element cost and observes the next request waiting.",
-        "cells": [
-          [
-            "Long decode"
-          ],
-          [
-            {
-              "t": "Waits in queue",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ]
-        ],
-        "note": "Following GET · Waits in queue"
+        "say": "A million fields: 1000 ms on the main thread, already past the slow log threshold 100 times over.",
+        "values": {
+          "a": 100,
+          "b": 1000
+        },
+        "tones": {
+          "b": "bad"
+        }
       },
       {
-        "say": "Socket I/O helpers do not automatically remove this command-level dependency.",
-        "cells": [
-          [
-            "Long decode"
-          ],
-          [
-            "Waits in queue"
-          ],
-          [
-            {
-              "t": "Tail grows",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ]
-        ],
-        "note": "Small replies · Tail grows"
+        "say": "Twice the fields, twice the time. The key count did not change at all: it is still one key.",
+        "values": {
+          "a": 100,
+          "b": 1000,
+          "c": 2000
+        },
+        "tones": {
+          "c": "bad"
+        }
       },
       {
-        "say": "Check — Command size.",
-        "cells": [
-          [
-            "Long decode"
-          ],
-          [
-            "Waits in queue"
-          ],
-          [
-            "Tail grows"
-          ],
-          [
-            {
-              "t": "Command size",
-              "tone": "ok"
-            }
-          ]
-        ],
-        "note": "Check · Command size"
+        "say": "4 million fields: 4 s. valkey.conf warns that such a free can block the server even for seconds.",
+        "values": {
+          "a": 100,
+          "b": 1000,
+          "c": 2000,
+          "d": 4000
+        },
+        "tones": {
+          "d": "bad"
+        },
+        "note": "Counting keys hides this: measure elements per key"
       }
-    ],
-    "idea": "command-service-time"
+    ]
   },
   {
-    "kind": "grid",
-    "title": "Compare Queued command wait ms",
+    "kind": "sequence",
+    "idea": "unlink-frees-in-a-background-thread",
+    "title": "UNLINK hands the value over",
     "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Elements visited by the command",
-        "Illustrative visit cost",
-        "Queued command wait ms"
-      ],
-      "layout": "comparison"
+      "actors": [
+        {
+          "id": "job",
+          "label": "Cleanup job"
+        },
+        {
+          "id": "main",
+          "label": "Main thread"
+        },
+        {
+          "id": "bio",
+          "label": "Lazyfree"
+        },
+        {
+          "id": "oth",
+          "label": "Other client"
+        }
+      ]
     },
     "steps": [
       {
-        "say": "Baseline reads 20 for Queued command wait ms. Settings are Elements visited by the command = 10, Illustrative visit cost = 2.",
+        "say": "UNLINK takes the key out of the keyspace: from now on big:hash does not exist for any client.",
+        "msgs": [
+          {
+            "from": "job",
+            "to": "main",
+            "label": "UNLINK big:hash"
+          }
+        ]
+      },
+      {
+        "say": "Its free effort is a million fields, far above 64, so the value goes to the lazyfree thread.",
+        "msgs": [
+          {
+            "from": "main",
+            "to": "bio",
+            "label": "free 1000000 fields"
+          }
+        ],
+        "note": {
+          "at": "bio",
+          "text": "above LAZYFREE_THRESHOLD"
+        }
+      },
+      {
+        "say": "The job gets its reply at once, and the next GET runs without waiting.",
+        "msgs": [
+          {
+            "from": "main",
+            "to": "job",
+            "label": "(integer) 1",
+            "tone": "ok"
+          },
+          {
+            "from": "oth",
+            "to": "main",
+            "label": "GET session:7"
+          },
+          {
+            "from": "main",
+            "to": "oth",
+            "label": "value",
+            "tone": "ok"
+          }
+        ]
+      },
+      {
+        "say": "In the background the thread frees the fields, 1000 ms of work that no client waits for.",
+        "msgs": [
+          {
+            "from": "bio",
+            "to": "main",
+            "label": "lazyfreed_objects + 1"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "kind": "grid",
+    "idea": "lazy-freeing-is-the-default-since-valkey-8",
+    "title": "Which path does a delete take?",
+    "setup": {
+      "cols": [
+        "Valkey 8+",
+        "Redis 6, 7",
+        "Redis 5"
+      ],
+      "rows": [
+        "DEL",
+        "UNLINK",
+        "SET overwrite"
+      ],
+      "rowHeading": "command"
+    },
+    "steps": [
+      {
+        "say": "Compare the default path of three kinds of delete, for a big value, in Valkey and in the Redis versions before it.",
         "cells": [
           [
-            "10",
+            "",
             "",
             ""
           ],
           [
-            "2 ms",
+            "",
             "",
             ""
           ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "DEL follows lazyfree-lazy-user-del: yes by default in Valkey 8.0 and later, no in Redis 6 and 7, absent in Redis 5.",
+        "cells": [
           [
             {
-              "t": "20",
+              "t": "lazy",
               "tone": "ok"
             },
+            {
+              "t": "blocks",
+              "tone": "bad"
+            },
+            {
+              "t": "always blocks",
+              "tone": "bad"
+            }
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
             "",
             ""
           ]
-        ],
-        "note": "Queued command wait ms · 20"
+        ]
       },
       {
-        "say": "Setup 1 reads 4 for Queued command wait ms. Settings are Elements visited by the command = 2, Illustrative visit cost = 2.",
+        "say": "UNLINK has always been lazy, since it was added in Redis 4.0.",
         "cells": [
           [
-            "10",
-            "2",
-            ""
-          ],
-          [
-            "2 ms",
-            "2 ms",
-            ""
-          ],
-          [
-            "20",
             {
-              "t": "4",
+              "t": "lazy",
               "tone": "ok"
             },
+            {
+              "t": "blocks",
+              "tone": "bad"
+            },
+            {
+              "t": "always blocks",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "lazy",
+              "tone": "ok"
+            },
+            {
+              "t": "lazy",
+              "tone": "ok"
+            },
+            {
+              "t": "lazy",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            "",
             ""
           ]
-        ],
-        "note": "Queued command wait ms · 4"
+        ]
       },
       {
-        "say": "Setup 2 reads 40 for Queued command wait ms. Settings are Elements visited by the command = 20, Illustrative visit cost = 2.",
+        "say": "An implicit delete, such as a SET over the key, follows lazyfree-lazy-server-del, a different setting.",
         "cells": [
           [
-            "10",
-            "2",
-            "20"
-          ],
-          [
-            "2 ms",
-            "2 ms",
-            "2 ms"
-          ],
-          [
-            "20",
-            "4",
             {
-              "t": "40",
+              "t": "lazy",
+              "tone": "ok"
+            },
+            {
+              "t": "blocks",
+              "tone": "bad"
+            },
+            {
+              "t": "always blocks",
+              "tone": "bad"
+            }
+          ],
+          [
+            {
+              "t": "lazy",
+              "tone": "ok"
+            },
+            {
+              "t": "lazy",
+              "tone": "ok"
+            },
+            {
+              "t": "lazy",
+              "tone": "ok"
+            }
+          ],
+          [
+            {
+              "t": "lazy",
+              "tone": "ok"
+            },
+            "server-del",
+            "server-del"
+          ]
+        ],
+        "note": "Defaults shown; every lazyfree setting can be changed at run time"
+      }
+    ]
+  },
+  {
+    "kind": "grid",
+    "idea": "the-slow-log-times-execution-only",
+    "title": "What the slow log records",
+    "setup": {
+      "cols": [
+        "Runs",
+        "Logged"
+      ],
+      "rows": [
+        "DEL, sync",
+        "UNLINK",
+        "HGETALL",
+        "GET"
+      ],
+      "rowHeading": "command"
+    },
+    "steps": [
+      {
+        "say": "The slow log adds an entry when a command's execution time is at or above 10000 microseconds, the default.",
+        "cells": [
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "A synchronous DEL of a million fields runs 1000000 microseconds: logged, with its arguments and client.",
+        "cells": [
+          [
+            "1000000 us",
+            {
+              "t": "yes",
+              "tone": "bad"
+            }
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "UNLINK of the same key runs 10 microseconds on the main thread. The background work is not timed.",
+        "cells": [
+          [
+            "1000000 us",
+            {
+              "t": "yes",
+              "tone": "bad"
+            }
+          ],
+          [
+            "10 us",
+            {
+              "t": "no",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "HGETALL runs 500000 microseconds and is logged. The GETs that waited behind it are not: each ran in microseconds.",
+        "cells": [
+          [
+            "1000000 us",
+            {
+              "t": "yes",
+              "tone": "bad"
+            }
+          ],
+          [
+            "10 us",
+            {
+              "t": "no",
+              "tone": "ok"
+            }
+          ],
+          [
+            "500000 us",
+            {
+              "t": "yes",
+              "tone": "bad"
+            }
+          ],
+          [
+            "a few us",
+            {
+              "t": "no",
               "tone": "ok"
             }
           ]
         ],
-        "note": "Queued command wait ms · 40"
-      },
-      {
-        "say": "Compare queued command wait ms using the same example. Baseline 20 · Setup 1 4 · Setup 2 40.",
-        "cells": [
-          [
-            "10",
-            "2",
-            "20"
-          ],
-          [
-            "2 ms",
-            "2 ms",
-            "2 ms"
-          ],
-          [
-            "20",
-            "4",
-            "40"
-          ]
-        ],
-        "note": "Read across the columns to compare queued command wait ms."
+        "note": "Time spent waiting in the queue never appears in the slow log"
       }
-    ],
-    "idea": "worked-example"
+    ]
   },
   {
-    "kind": "grid",
-    "title": "Operational decisions",
+    "kind": "bars",
+    "idea": "reading-a-big-key-still-blocks",
+    "title": "HGETALL by hash size",
     "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Elements visited by the command",
-        "Illustrative visit cost",
-        "Queued command wait ms"
-      ],
-      "layout": "comparison"
+      "bars": [
+        {
+          "id": "t",
+          "label": "Main thread, ms",
+          "max": 2000,
+          "unit": " ms"
+        },
+        {
+          "id": "r",
+          "label": "Reply size, MB",
+          "max": 2000,
+          "unit": " MB"
+        }
+      ]
     },
     "steps": [
       {
-        "say": "Inspect SLOWLOG and latency signals together with value sizes, collection lengths and command mix.",
-        "cells": [
-          [
-            "10",
-            "2",
-            "20"
-          ],
-          [
-            "2 ms",
-            "2 ms",
-            "2 ms"
-          ],
-          [
-            "20",
-            "4",
-            "40"
-          ]
-        ],
-        "note": "Read across the columns to compare queued command wait ms."
+        "say": "HGETALL is O(N) in the size of the hash. 100 thousand fields: 50 ms and a 4 MB reply here.",
+        "values": {
+          "t": 50,
+          "r": 4
+        }
       },
       {
-        "say": "SLOWLOG measures server execution rather than the whole client network trip."
+        "say": "A million fields: 500 ms on the main thread and a 40 MB reply, both logged by the command log.",
+        "values": {
+          "t": 500,
+          "r": 40
+        },
+        "tones": {
+          "t": "bad"
+        }
       },
       {
-        "say": "Prefer bounded access patterns, consider asynchronous deletion where appropriate, and test memory and copy-on-write effects of unusually large values."
+        "say": "4 million fields: 2000 ms. Lazy freeing does nothing for it, because nothing is freed.",
+        "values": {
+          "t": 2000,
+          "r": 160
+        },
+        "tones": {
+          "t": "bad",
+          "r": "bad"
+        }
       },
       {
-        "say": "Use the worked example to compare the inputs and measured result."
+        "say": "HSCAN returns the hash a few fields per call, so other commands run between the calls.",
+        "values": {
+          "t": 0.1,
+          "r": 0.1
+        },
+        "tones": {
+          "t": "ok",
+          "r": "ok"
+        },
+        "note": "Or split the key so no single value grows this big"
       }
-    ],
-    "idea": "operational-decisions"
-  },
-  {
-    "kind": "grid",
-    "title": "Model boundaries",
-    "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Elements visited by the command",
-        "Illustrative visit cost",
-        "Queued command wait ms"
-      ],
-      "layout": "comparison"
-    },
-    "steps": [
-      {
-        "say": "The stage runs a bounded teaching example without allocating infrastructure.",
-        "cells": [
-          [
-            "10",
-            "2",
-            "20"
-          ],
-          [
-            "2 ms",
-            "2 ms",
-            "2 ms"
-          ],
-          [
-            "20",
-            "4",
-            "40"
-          ]
-        ],
-        "note": "Read across the columns to compare queued command wait ms."
-      },
-      {
-        "say": "Its result follows only the stated inputs and assumptions."
-      },
-      {
-        "say": "Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
-      }
-    ],
-    "idea": "model-boundaries"
+    ]
   }
 ]

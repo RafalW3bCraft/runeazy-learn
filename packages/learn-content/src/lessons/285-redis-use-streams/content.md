@@ -1,37 +1,33 @@
 ## Overview
 
-Streams retain ordered entries and can track delivery through consumer groups. An entry being delivered does not mean its work completed. Group pending state records responsibility until acknowledgment, enabling recovery policies for stalled consumers.
+A Valkey stream is an append-only log of entries kept under one key, and a consumer group shares its entries out among several consumers, so each entry is processed by one of them. Here a producer adds order events to the stream `orders` with `XADD orders MAXLEN ~ 10000 * ...`, 100 a second, and the group `billing` has two consumers, c1 and c2. At t = 0 c2 reads a batch of 10 entries. Then c2 crashes, or is merely slow, and c1 runs `XAUTOCLAIM` to pick up what c2 left. You choose what happens to c2, the `min-idle-time` c1 claims with, and the stream's MAXLEN. The rate, the batch of 10 and c2's 45 s are this example's values.
 
 ## How it works
 
-- **Delivery and pending state:** XADD appends an entry, XREADGROUP delivers it through a group and XACK clears its pending reference. A claim can transfer an eligible pending entry to another consumer without acknowledging it or deleting its history. A consumer crash therefore requires explicit decisions about idle time, ownership and replay.
-- **Worked example:** A consumer group delivers entry 1-0 to A and records it as pending. XACK removes the pending reference, without deleting the stream entry. After A stalls, an eligible claim transfers responsibility to B but does not acknowledge the entry.
-- **Operational decisions:** Create groups at the intended initial position and monitor pending age as well as stream length. Make processing idempotent because an entry may be delivered again around failures. Set retention so trimming does not silently remove data that a slow consumer still expects, and distinguish group acknowledgment from business transaction completion.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-XADD jobs * kind resize file photo-42
-XGROUP CREATE jobs workers 0 MKSTREAM
-XREADGROUP GROUP workers a COUNT 1 STREAMS jobs >
-XPENDING jobs workers
-XACK jobs workers 1-0
-# Use the actual returned entry ID, not the illustrative 1-0.
-```
+- **A group gives each entry to one consumer:** `XREADGROUP GROUP billing c2 COUNT 10 STREAMS orders >` asks for entries never delivered to any consumer of the group. The group remembers the last ID it delivered, so c1 and c2 get different entries, served to whichever consumer asks. A consumer is just a name, created the first time the group sees it. Several groups can read the same stream, each getting every entry once.
+- **An entry stays pending until XACK:** every entry the group delivers goes into its pending entries list (PEL) with its owner, the time it was last delivered and a delivery count. `XACK orders billing <ID>` removes it; XACK names the group, not the consumer, and replies with how many IDs it really removed. Until then the entry stays pending, and nothing is redelivered by itself: after a restart, c2 can read its own pending entries again with the ID 0 instead of >. `XPENDING` shows the PEL.
+- **XAUTOCLAIM takes entries idle too long:** `XAUTOCLAIM orders billing c1 60000 0-0 COUNT 100` gives c1 every pending entry idle for 60000 ms or more, scanning at most 10 times COUNT, which defaults to 100. Claiming resets the idle time and adds 1 to the delivery count, unless JUSTID is given, so after the claim c2's entries show a delivery count of 2. The docs suggest moving an entry with a high count to another stream: a dead letter. Here c2 crashes at 0 s and c1 gets its 10 entries 60 s later.
+- **MAXLEN trims entries nobody acknowledged:** trimming ignores the PEL: an entry can be trimmed while it is pending, and the PEL keeps only its ID. When XAUTOCLAIM meets such an ID it deletes it from the PEL and returns it in the third part of its reply. At 100 entries a second, `MAXLEN ~ 5000` keeps c2's batch for only 50 s, so a claim at 60 s finds 10 deleted IDs: read once, never processed. The ~ trims only whole nodes of the stream, so at least MAXLEN entries stay, a few tens more at most. A node holds up to `stream-node-max-entries 100` entries or `stream-node-max-bytes 4096` bytes; this example ignores the extra entries.
+- **A short min-idle-time steals live work:** XAUTOCLAIM cannot tell a dead consumer from a slow one. If c2 needs 45 s for its batch and min-idle-time is 30 s, c1 claims the 10 entries at 30 s and processes them, and c2 finishes them too: its XACK at 45 s replies 0 because c1 already acknowledged them. A long min-idle-time avoids that, but the entries of a consumer that really crashed wait longer, and the stream must keep them longer.
+- **Claiming your own entries resets idle time:** a consumer that is still working can reset the idle time of the entries it holds with `XCLAIM orders billing c2 0 <IDs> JUSTID`: claiming entries it already owns changes no owner, and JUSTID leaves the delivery count alone. Doing that every half min-idle-time means only a consumer that stopped is ever claimed from. This is what Dapr's Redis Streams component added in 2026.
 
 ## Try it
 
-1. Press play at the defaults. With Owner acknowledges the entry = Off, B claims after the idle threshold = Off, the Pending group entries reading is 1.
-2. Acknowledge the delivered entry. With Owner acknowledges the entry = On, B claims after the idle threshold = Off, the Pending group entries reading is 0.
-3. Claim an unacknowledged entry for consumer B. With Owner acknowledges the entry = Off, B claims after the idle threshold = On, the Pending group entries reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: c2 crashes, min-idle-time 60 s, MAXLEN ~ 10000. **Redelivered entries** reads 10 and **Wait before redelivery** 60 s.
+2. Set **MAXLEN ~** to 5000. The stream keeps c2's batch for 50 s, less than the 60 s c1 waits. **Entries lost to trimming** reads 10.
+3. Set **min-idle-time** to 30 s. c1 claims the batch before it is trimmed. **Redelivered entries** reads 10 and **Entries lost to trimming** 0.
+4. Set **Consumer c2** to slow. c2 is still working at 30 s when c1 claims its batch. **Processed twice** reads 10.
 
 ## Sources
 
-- [Valkey docs: Streams](https://valkey.io/topics/streams-intro/)
+- [Valkey Streams introduction](https://valkey.io/topics/streams-intro/): consumer groups, last delivered ID, the pending entries list, recovering from permanent failures with XPENDING and XCLAIM, automatic claiming, the delivery counter as a dead letter signal, capped streams with MAXLEN ~ and whole macro nodes, persistence and replication of the group state
+- [XREADGROUP (Valkey docs)](https://valkey.io/commands/xreadgroup/): the > ID, the PEL, NOACK, reading one's own history with ID 0, and pending entries whose payload was deleted by trimming or XDEL
+- [XACK (Valkey docs)](https://valkey.io/commands/xack/): removes IDs from a group's PEL; the reply counts only IDs it actually removed
+- [XAUTOCLAIM (Valkey docs)](https://valkey.io/commands/xautoclaim/): min-idle-time, COUNT 100 by default, at most COUNT x 10 PEL entries scanned, the cursor 0-0, deleted IDs returned in the third reply element since 7.0.0, delivery count incremented unless JUSTID
+- [XCLAIM (Valkey docs)](https://valkey.io/commands/xclaim/): claiming resets the idle time; JUSTID does not increment the retry counter; an ID no longer in the stream is deleted from the PEL
+- [XADD and XTRIM (Valkey docs)](https://valkey.io/commands/xtrim/): MAXLEN and MINID, = and ~, LIMIT defaulting to 100 times the entries in a macro node; ~ may leave a few tens of extra entries
+- [XINFO GROUPS (Valkey docs)](https://valkey.io/commands/xinfo-groups/): pending, last-delivered-id, entries-read and lag; lag is NULL after entries between the group's position and the end were trimmed
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): stream-node-max-bytes 4096, stream-node-max-entries 100
+- [src/t_stream.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/t_stream.c): xautoclaimCommand (count 100, attempts_factor 10, idle check, deleted_ids), streamTrim (approx removes whole nodes only), streamTrimByLength (limit 100 * stream_node_max_entries)
+- [Redis Streams pub/sub component (Dapr docs)](https://docs.dapr.io/reference/components-reference/supported-pubsub/setup-redis-pubsub/): processingTimeout 60s, redeliverInterval 15s, entryKeepAliveInterval half of processingTimeout, queueDepth 100, concurrency 10, maxLenApprox
+- [Buffered messages age in the PEL and are redelivered while still being handled (Dapr issue 4599)](https://github.com/dapr/components-contrib/issues/4599) and [pull request 4601](https://github.com/dapr/components-contrib/pull/4601): the duplicate deliveries and the XCLAIM JUSTID keep-alive

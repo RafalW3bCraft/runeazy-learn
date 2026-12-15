@@ -1,82 +1,153 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: batch size 1, same data centre at 0.5 ms, no client memory limit."
     ],
     "watch": [
-      "Batch completion ms"
+      "Job time",
+      "Round trips",
+      "Waiting on the network",
+      "Server busy"
     ],
     "see": [
-      "With Send four commands as one pipeline = Off, Network round-trip time = 10 ms, the Batch completion ms reading is 44."
+      "**Job time** reads 510 s and **Round trips** 1000000."
     ],
-    "why": "A sequential client repeatedly pays request-response latency. A pipelined client can send a batch and consume the ordered replies afterward, reducing round-trip overhead. The bounded example uses four sequential server operations in both cases, so the difference comes from waiting for the network rather than invented parallel command execution.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "Each GET waits for its reply before the next is sent, so the job pays 0.5 ms a million times: 500 s on the network. The server is busy for only 10 s of the 510, one GET and one read() and write() each time.",
+    "then": "Now send the GETs in batches.",
+    "wait": 10,
+    "idea": "Every reply costs a round trip",
     "expect": [
       {
-        "stat": "Batch completion ms",
+        "stat": "Job time",
         "goes": "above",
-        "value": 43.98
+        "value": 509.5
       },
       {
-        "stat": "Batch completion ms",
+        "stat": "Job time",
         "goes": "below",
-        "value": 44.02
+        "value": 510.5
+      },
+      {
+        "stat": "Round trips",
+        "goes": "above",
+        "value": 999999.5
+      },
+      {
+        "stat": "Round trips",
+        "goes": "below",
+        "value": 1000000.5
       }
     ]
   },
   {
     "do": [
-      "Pipeline the four commands."
+      "Set **Batch size** to 10000."
     ],
     "watch": [
-      "Batch completion ms"
+      "Job time",
+      "Round trips",
+      "Replies queued, peak"
     ],
     "see": [
-      "With Send four commands as one pipeline = On, Network round-trip time = 10 ms, the Batch completion ms reading is 14."
+      "**Round trips** falls to 100 and **Job time** to 1.05 s; **Replies queued, peak** is 1.0 MB."
     ],
-    "why": "At the baseline, four commands each require one millisecond of server work. With a ten-millisecond round trip, sequential request-response takes forty-four milliseconds, while a pipeline takes one round trip plus four milliseconds, or fourteen. Server execution remains sequential in this bounded model.",
-    "then": "Compare this run with the third setup. Track Batch completion ms as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "The job writes 10000 GETs, then reads 10000 replies, 100 times. The network now costs 100 x 0.5 ms, 0.05 s, and the server's system calls drop from 9 s to under a millisecond; what is left is 1 s of GETs. Only one batch of replies, 1.0 MB, waits at a time.",
+    "then": "What if one batch holds everything?",
+    "wait": 10,
+    "idea": "A pipeline pays one round trip per batch",
     "expect": [
       {
-        "stat": "Batch completion ms",
+        "stat": "Job time",
         "goes": "above",
-        "value": 13.98
+        "value": 1.0
       },
       {
-        "stat": "Batch completion ms",
+        "stat": "Job time",
         "goes": "below",
-        "value": 14.02
+        "value": 1.1
+      },
+      {
+        "stat": "Round trips",
+        "goes": "above",
+        "value": 99.5
+      },
+      {
+        "stat": "Round trips",
+        "goes": "below",
+        "value": 100.5
       }
     ]
   },
   {
     "do": [
-      "Pipeline with a twenty-millisecond round trip."
+      "Set **Batch size** to all 1000000 at once."
     ],
     "watch": [
-      "Batch completion ms"
+      "Replies queued, peak",
+      "Over maxmemory by",
+      "Their writes",
+      "Job time"
     ],
     "see": [
-      "With Send four commands as one pipeline = On, Network round-trip time = 20 ms, the Batch completion ms reading is 24."
+      "**Job time** is 1.00 s, but **Replies queued, peak** reads 103.0 MB and **Over maxmemory by** 39 MB."
     ],
-    "why": "Use bounded batch sizes so reply buffers and latency do not grow without limit. Track errors per command and understand client behavior if the connection fails after some commands execute. Dependent commands that require a previous reply may need a script or a redesigned operation rather than blind batching.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "The job saves 99 round trips, 0.05 s, but now writes every GET before it reads a single reply. The server queues up to a million replies of 108 bytes in the job's output buffer, which has no limit, and that memory counts toward maxmemory: 960 + 103 MB. With noeviction the other clients' SETs are refused with OOM.",
+    "then": "Put a limit on client memory.",
+    "wait": 10,
+    "idea": "Replies wait in server memory",
     "expect": [
       {
-        "stat": "Batch completion ms",
+        "stat": "Replies queued, peak",
         "goes": "above",
-        "value": 23.98
+        "value": 102.5
       },
       {
-        "stat": "Batch completion ms",
+        "stat": "Replies queued, peak",
         "goes": "below",
-        "value": 24.02
+        "value": 103.5
+      },
+      {
+        "stat": "Over maxmemory by",
+        "goes": "above",
+        "value": 38.5
+      },
+      {
+        "stat": "Over maxmemory by",
+        "goes": "below",
+        "value": 39.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Turn on **maxmemory-clients 5%**."
+    ],
+    "watch": [
+      "Clients evicted",
+      "Over maxmemory by",
+      "Job"
+    ],
+    "see": [
+      "The job's connection is evicted at 51.2 MB: **Clients evicted** reads 1 and **Job** failed."
+    ],
+    "why": "5% of maxmemory 1gb is 51.2 MB. When the job's buffer passes it, the server closes the biggest client, logs Evicting client, and frees its replies, so the others keep writing. The job gets a connection error. Set the batch size back to 10000 and it finishes in 1.05 s, far under the limit.",
+    "then": "Set Batch size back to 10000.",
+    "wait": 10,
+    "idea": "Batches of about ten thousand",
+    "expect": [
+      {
+        "stat": "Clients evicted",
+        "goes": "above",
+        "value": 0.5
+      },
+      {
+        "stat": "Clients evicted",
+        "goes": "below",
+        "value": 1.5
+      },
+      {
+        "stat": "Over maxmemory by",
+        "goes": "zero"
       }
     ]
   }

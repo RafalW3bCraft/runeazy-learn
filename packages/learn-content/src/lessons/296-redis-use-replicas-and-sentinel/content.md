@@ -1,35 +1,30 @@
 ## Overview
 
-Replication maintains a copy of a primary dataset, and Sentinel adds monitoring, discovery and failover coordination outside cluster mode. A working replica connection does not guarantee every acknowledged write is present there. Promotion and client reconnection need a complete operational policy.
+Three machines each run a Valkey instance and a Sentinel: Valkey 1 is the primary, Valkey 2 and Valkey 3 are its replicas, and the Sentinels monitor them under the name `gitlab-redis` with a quorum of 2. This is the smallest replicated setup GitLab documents for its Linux package, and Example 2 of the Valkey Sentinel documentation. Two app servers each send 100 writes a second for 90 s. At t = 0 a network partition leaves Valkey 1, Sentinel 1 and app server 1 on one side, and everything else on the other, for 60 s. You choose the fault, `min-replicas-to-write` on the three instances, and whether the app servers ask Sentinel for the primary or keep a fixed address. This lesson is about what the clients see and which acknowledged writes survive; lesson 315 follows the Sentinel election itself. The write rate, the 60 s partition and the 1 s for the promotion are this example's.
 
 ## How it works
 
-- **Detection and election:** Sentinel objective-down detection uses its configured quorum, while failover leadership requires majority authorization. With five Sentinels, a quorum of two can detect a problem without providing the three votes needed to authorize failover. An eligible replica must also exist; this example does not model all ranking and timeout conditions.
-- **Worked example:** Five Sentinels use a down-detection quorum of two. A failover still needs majority authorization, so two can agree that a primary is down without electing an authorized failover leader. Three reachable agreeing Sentinels plus an eligible replica permit promotion in this simplified example.
-- **Operational decisions:** Place monitors and replicas across intended failure domains and rehearse partitions, reconnects and returning former primaries. Decide the acceptable exposure to asynchronous replication loss. Monitor replication offsets and backlog coverage, and make clients use supported discovery rather than pinning a primary address forever.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-INFO replication
-# Against a Sentinel endpoint:
-SENTINEL GET-MASTER-ADDR-BY-NAME cache-main
-SENTINEL CKQUORUM cache-main
-```
+- **Clients ask Sentinel for the primary:** a client that supports Sentinel is given a list of Sentinels and a service name, not a primary address. GitLab lists three Sentinels on port 26379 and the name `gitlab-redis`. The client asks one Sentinel `SENTINEL get-master-addr-by-name gitlab-redis` (Valkey 8.0 added the name `SENTINEL GET-PRIMARY-ADDR-BY-NAME`; the old one is still accepted), connects to the address it gets, and checks with `ROLE` that it really is a primary. The client guidelines say to ask again on every reconnection, and Sentinel helps: after it reconfigures an instance it sends `CLIENT KILL TYPE normal`, so every client there reconnects and asks again. Here app server 2 asks at 31 s and writes to Valkey 2.
+- **A cut off primary keeps saying OK:** replication is asynchronous and a primary is never told that it was replaced. Cut off with app server 1, Valkey 1 answers OK to every write. Sentinel 1 is alone on its side: it cannot fail over, because that needs the votes of a majority of Sentinels, and it still names Valkey 1 as the primary. On the other side Sentinels 2 and 3 see Valkey 1 down for `down-after-milliseconds` (30000 in sentinel.conf) and promote Valkey 2; in this example that is done at 31 s. From then on two instances act as primary, and app server 2 has timed out for 31 s: 3100 writes.
+- **The last failover wins:** when the partition heals, Sentinel 1 learns the newer configuration and Valkey 1 is reconfigured as a replica of Valkey 2. It resynchronises from Valkey 2 and discards its own data set. The documentation calls the result an eventually consistent system whose merge function is "last failover wins". Every write app server 1 sent during the 60 s got OK, and all 6000 are gone; 8900 of the 18000 writes are kept. Without `min-replicas-to-write` nothing limits how long the old side keeps taking writes.
+- **min-replicas-to-write fences the old primary:** with `min-replicas-to-write 1` and `min-replicas-max-lag 10`, a primary accepts a write only while at least 1 replica is online and has pinged it within the last 10 s; replicas ping every second. Otherwise it replies `-NOREPLICAS Not enough good replicas to write.` valkey.conf ships with `min-replicas-to-write 0`, disabled, and `min-replicas-max-lag 10`. Cut off, Valkey 1 refuses writes from 10 s on: 1000 writes are lost instead of 6000, and 5000 are refused. A refused write is an error the application sees and can retry or report; a lost write had an OK. The window shrinks to the max lag, it does not close.
+- **Too strict a setting refuses every write:** the check does not know why replicas are missing. With `min-replicas-to-write 2` and Valkey 3 down for 60 s, with no partition at all, Valkey 1 still has one good replica and refuses every write from 10 s to 60 s: 10000 refused. With 1 nothing is refused. In the partition, 2 also stops the promoted Valkey 2, which has only Valkey 3 until Valkey 1 rejoins: 2900 more writes refused. The Sentinel documentation says it plainly: with this setting, if the replicas are down, the primary stops accepting writes; it is a trade off.
+- **A pinned address ends on a replica:** a client given the address 10.0.0.1:6379 never learns of the failover. During the partition app server 2 keeps timing out on Valkey 1 after the promotion: 6000 timeouts instead of 3100. After the heal both app servers write to Valkey 1, now a replica with `replica-read-only yes`, and every write gets `-READONLY You can't write against a read only replica.`: 6000 errors, and not one write of the 90 s is kept. valkey-py's Sentinel client treats a READONLY reply on a primary connection as a demotion: it disconnects and asks Sentinel again.
 
 ## Try it
 
-1. Press play at the defaults. With Sentinels agreeing and reachable = 3, An eligible replica is available = On, the Promoted replicas reading is 1.
-2. Leave only two of five Sentinels reachable. With Sentinels agreeing and reachable = 2, An eligible replica is available = On, the Promoted replicas reading is 0.
-3. Restore three Sentinels but remove the eligible replica. With Sentinels agreeing and reachable = 3, An eligible replica is available = Off, the Promoted replicas reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: a 60 s partition, min-replicas-to-write 0, clients ask Sentinel. **Writes lost** reads 6000 and **Writes kept** 8900.
+2. Set **min-replicas-to-write** to 1. **Writes lost** drops to 1000 and **Refused with NOREPLICAS** reads 5000.
+3. Turn off **Client asks Sentinel**, so both app servers keep Valkey 1's address. **READONLY errors** reads 6000 and **Writes kept** 0.
+4. Turn **Client asks Sentinel** back on, set **Fault** to Valkey 3 down and min-replicas-to-write to 2. **Refused with NOREPLICAS** reads 10000.
 
 ## Sources
 
-- [Valkey docs: High availability with Valkey Sentinel](https://valkey.io/topics/sentinel/)
+- [High availability with Valkey Sentinel (Valkey docs)](https://valkey.io/topics/sentinel/): the quorum and the majority needed to authorize a failover; Example 2: basic setup with three boxes (quorum 2, a client partitioned with the old primary, writes lost when it is reconfigured as a replica, min-replicas-to-write 1 and min-replicas-max-lag 10, unavailable after 10 seconds, the trade off when replicas are down); Consistency under partitions (last failover wins); SENTINEL GET-PRIMARY-ADDR-BY-NAME since 8.0 and the deprecated names; Coordinated failover (READONLY errors for clients that rely only on Pub/Sub messages)
+- [Sentinel client guidelines (Valkey docs)](https://valkey.io/topics/sentinel-clients/): Steps 1 to 3 (a list of Sentinels, SENTINEL get-master-addr-by-name, ROLE), resolving again on every reconnection, CLIENT KILL type normal after a reconfiguration, connection pools
+- [Replication (Valkey docs)](https://valkey.io/topics/replication/): asynchronous replication; Allow writes only with N attached replicas (replicas ping every second, an error when the condition is not met); read-only replicas
+- [ROLE (Valkey docs)](https://valkey.io/commands/role/): the primary and replica output of ROLE
+- [valkey.conf and sentinel.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): min-replicas-to-write 0 (disabled) and min-replicas-max-lag 10 by default, lag counted from the last ping; replica-read-only yes; sentinel monitor mymaster 127.0.0.1 6379 2, sentinel down-after-milliseconds mymaster 30000
+- [src/replication.c, src/server.c and src/sentinel.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/replication.c): refreshGoodReplicasCount and checkGoodReplicasStatus; processCommand rejects writes with -NOREPLICAS Not enough good replicas to write.; sentinelSendReplicaOf sends REPLICAOF, CONFIG REWRITE and CLIENT KILL TYPE normal in one MULTI
+- [valkey/sentinel.py (valkey-py 6.2.0 on GitHub)](https://github.com/valkey-io/valkey-py/blob/v6.2.0/valkey/sentinel.py): discover_master, master_for, get_master_address disconnecting idle connections on a new address, ReadOnlyError on a primary connection treated as a demotion
+- [Redis replication and failover with the Linux package (GitLab Docs)](https://docs.gitlab.com/administration/redis/replication_and_failover/): at least 3 independent machines, Redis and Sentinel on each, quorum 2, master_name gitlab-redis, gitlab_rails redis_sentinels, the application's responsibility to reconnect by querying a Sentinel, Use Valkey instead of Redis (beta in 18.9, generally available in 19.0)

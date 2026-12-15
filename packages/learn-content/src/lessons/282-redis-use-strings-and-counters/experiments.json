@@ -1,82 +1,175 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: INCR then EXPIRE, 3 app servers at once, no crash."
     ],
     "watch": [
-      "Final counter"
+      "Lost increments",
+      "Final counter",
+      "Admitted, minute 1"
     ],
     "see": [
-      "With Use atomic INCR commands = On, Overlap client read/write pairs = On, the Final counter reading is 2."
+      "**Lost increments** reads 0 and **Final counter** 30."
     ],
-    "why": "INCR performs the read, integer conversion and increment as one server command. A GET followed later by SET creates an interleaving window in which two clients can compute the same next value. A successful SET only confirms that store, not that the entire read-modify-write sequence was isolated.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "Valkey runs the 30 INCRs one after another, whatever server sent them, and replies 1 to 30. The app admits the replies 1 to 10 and refuses the rest; the server that got reply 1 also set the 60 s expiry.",
+    "then": "Now count in the app instead.",
+    "wait": 10,
+    "idea": "INCR runs whole on one thread",
     "expect": [
+      {
+        "stat": "Lost increments",
+        "goes": "zero"
+      },
       {
         "stat": "Final counter",
         "goes": "above",
-        "value": 1.98
+        "value": 29.5
       },
       {
         "stat": "Final counter",
         "goes": "below",
-        "value": 2.02
+        "value": 30.5
+      },
+      {
+        "stat": "Admitted, minute 1",
+        "goes": "above",
+        "value": 9.5
+      },
+      {
+        "stat": "Admitted, minute 1",
+        "goes": "below",
+        "value": 10.5
       }
     ]
   },
   {
     "do": [
-      "Replace INCR with overlapping read/write pairs."
+      "Set **Counter update** to GET then SET."
     ],
     "watch": [
+      "Lost increments",
+      "Let through over limit",
       "Final counter"
     ],
     "see": [
-      "With Use atomic INCR commands = Off, Overlap client read/write pairs = On, the Final counter reading is 1."
+      "The three servers read the same value in every round. **Lost increments** reads 20 and **Let through over limit** 20."
     ],
-    "why": "At the baseline, two clients increment a zero counter. Two serialized INCR commands produce two. Two overlapping GET-and-SET pairs can both read zero and store one, losing one update even though both stores succeed.",
-    "then": "Compare this run with the third setup. Track Final counter as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "In each round the 3 servers read n, each decides n is within the limit and each stores n + 1. 30 requests make 10 rounds, so the counter reaches only 10, and every read was 9 or less: all 30 are admitted. Try 1 server: nothing is lost.",
+    "then": "Go back to INCR, and crash a server.",
+    "wait": 10,
+    "idea": "A GET then SET loses increments",
     "expect": [
+      {
+        "stat": "Lost increments",
+        "goes": "above",
+        "value": 19.5
+      },
+      {
+        "stat": "Lost increments",
+        "goes": "below",
+        "value": 20.5
+      },
+      {
+        "stat": "Let through over limit",
+        "goes": "above",
+        "value": 19.5
+      },
+      {
+        "stat": "Let through over limit",
+        "goes": "below",
+        "value": 20.5
+      },
       {
         "stat": "Final counter",
         "goes": "above",
-        "value": 0.98
+        "value": 9.5
       },
       {
         "stat": "Final counter",
         "goes": "below",
-        "value": 1.02
+        "value": 10.5
       }
     ]
   },
   {
     "do": [
-      "Serialize the read/write pairs."
+      "Set **Counter update** back to INCR then EXPIRE and turn on **Server dies after first command**."
     ],
     "watch": [
+      "Counter TTL",
+      "Allowed in minute 2",
       "Final counter"
     ],
     "see": [
-      "With Use atomic INCR commands = Off, Overlap client read/write pairs = Off, the Final counter reading is 2."
+      "**Counter TTL** reads -1 and **Allowed in minute 2** 0."
     ],
-    "why": "Name counter keys by the entity and interval they measure. Plan expiry deliberately: replacing a value with SET does not generally preserve an earlier TTL unless an appropriate option is used. Validate range and error handling, and use a transaction or script when creating the counter and assigning its initial expiry must follow one coordinated rule.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "The server that got reply 1 dies before it sends EXPIRE, and no other server sends one: they only do it on reply 1. rate:user42 never expires, so in minute 2 the replies are 31 to 40 and every request is refused.",
+    "then": "Make the increment and the expiry one command.",
+    "wait": 10,
+    "idea": "A skipped EXPIRE never resets",
     "expect": [
+      {
+        "stat": "Counter TTL",
+        "goes": "above",
+        "value": -1.5
+      },
+      {
+        "stat": "Counter TTL",
+        "goes": "below",
+        "value": -0.5
+      },
+      {
+        "stat": "Allowed in minute 2",
+        "goes": "zero"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Counter update** to INCREX, one command."
+    ],
+    "watch": [
+      "Counter TTL",
+      "Final counter",
+      "Allowed in minute 2"
+    ],
+    "see": [
+      "The expiry is set by the first increment. **Counter TTL** reads 60 and **Final counter** 10."
+    ],
+    "why": "INCREX rate:user42 EX 60 ENX UBOUND 10 sets the TTL in the same command as the first increment, so a crash cannot split them. The 11th to 30th calls reply [10, 0] and change nothing, so the counter stops at 10, and minute 2 starts a new window.",
+    "then": "Try GET then SET with 1 server.",
+    "wait": 10,
+    "idea": "INCREX counts and expires at once",
+    "expect": [
+      {
+        "stat": "Counter TTL",
+        "goes": "above",
+        "value": 59.5
+      },
+      {
+        "stat": "Counter TTL",
+        "goes": "below",
+        "value": 60.5
+      },
       {
         "stat": "Final counter",
         "goes": "above",
-        "value": 1.98
+        "value": 9.5
       },
       {
         "stat": "Final counter",
         "goes": "below",
-        "value": 2.02
+        "value": 10.5
+      },
+      {
+        "stat": "Allowed in minute 2",
+        "goes": "above",
+        "value": 9.5
+      },
+      {
+        "stat": "Allowed in minute 2",
+        "goes": "below",
+        "value": 10.5
       }
     ]
   }

@@ -1,35 +1,27 @@
 ## Overview
 
-A maxmemory policy decides what happens when memory-growing work needs space. Some policies choose among all keys, some only among expiring keys, and noeviction rejects relevant writes. Choosing a policy changes the service contract experienced by callers.
+A shop app keeps two kinds of keys in one Valkey node: page cache entries, written with `SET page:<path> ... EX 3600`, and shopping carts, written with `HSET cart:<user> ...` and no TTL, because a cart must last until checkout. The node is full: used memory sits at `maxmemory` with 100000 keys, and the app keeps writing new keys, 1000 a second. What happens next depends on `maxmemory-policy`. You choose the policy, the share of keys that have a TTL and the rate of new keys, and the stage counts one minute. The key count, the rate and the equal key sizes are this example's values.
 
 ## How it works
 
-- **Victim eligibility:** Victim eligibility comes before victim ranking. A volatile policy cannot reclaim a key without the required expiration metadata, even if another resident looks expendable to the application. The example admits one new entry only if its selected policy has an eligible victim; its allkeys example uses exact example recency rather than the server sampling algorithm.
-- **Worked example:** A two-entry cache contains a and b when c needs space. The allkeys example can evict an old resident. volatile-ttl has no candidate when neither key expires, but can remove b once it has an expiry. noeviction rejects a memory-growing write instead of selecting a victim.
-- **Operational decisions:** Align eviction with whether stored values are rebuildable, monitor eviction and write-error rates, and reserve process headroom beyond the memory setting. Do not use an eviction policy as a substitute for durability planning. Expiration selects time-based validity, while eviction responds to resource pressure.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-CONFIG GET maxmemory
-CONFIG GET maxmemory-policy
-# Policy examples: allkeys-lru, volatile-ttl, noeviction.
-# Configuration changes require the intended operator permissions.
-```
+- **noeviction refuses writes that need memory:** `noeviction` is the default in valkey.conf. At the limit it evicts nothing: a command flagged DENYOOM, such as SET, HSET or LPUSH, gets `-OOM command not allowed when used memory > 'maxmemory'.` Reads such as GET still work, and so do DEL and EXPIRE, which are not DENYOOM. Here every one of the minute's 60000 writes fails, from the first second. Nothing is lost, but nothing new is stored either.
+- **Volatile policies only see keys with a TTL:** volatile-lru, volatile-lfu, volatile-random and volatile-ttl remove only keys with a TTL set. In src/evict.c (9.2.2) an allkeys policy samples the keys from the main table and a volatile policy from the table of keys with an expire. The docs suggest a volatile policy for one instance that holds a cache and a set of persistent keys: here the carts are safe, and only page entries are evicted.
+- **An empty pool acts like noeviction:** the docs say the volatile policies "behave like noeviction" when no key matches. A new page key evicts an old page key, so the pool stays the same size; a new cart takes a page key's place, so the pool shrinks. With 20% of keys having a TTL, the 20000 page keys last 20000 / 800 = 25 s at 1000 writes a second, then every write fails: 35000 OOM errors in the minute. The node accepts 20000 / 0.8 = 25000 writes whatever the rate; a faster rate only fails sooner.
+- **allkeys policies can evict anything:** allkeys-lru, allkeys-lfu and allkeys-random may remove any key. Writes never fail while there are keys, but carts are keys too. In this example old pages and carts are equally cold, so allkeys-lru takes them in proportion: 80% of the 60000 victims, 48000, are carts. That is right for a pure cache and wrong for data that cannot be rebuilt.
+- **The victim order does not change the pool:** within the eligible keys, volatile-lru takes the least recently used, volatile-ttl the one closest to expiring and volatile-random any. All of them sample `maxmemory-samples 5` keys at a time and keep a pool of 16 candidates, so the order is approximate. The order changes which page goes, not how many keys may go, so here volatile-ttl fails at the same 25 s. This example models eligibility only, not the sampling.
+- **Count the keys with a TTL first:** `INFO keyspace` prints `db0:keys=100000,expires=20000,...`: the expires count is the volatile policies' whole supply. Check it before you pick one, and watch `evicted_keys` in INFO stats and `errorstat_OOM` in INFO errorstats. Amazon ElastiCache's default parameter groups set volatile-lru, not Valkey's noeviction, so an app that writes no TTLs gets OOM errors there. Giving the cache keys a TTL fixes it; the docs add that two instances, a cache and a store, are usually better.
 
 ## Try it
 
-1. Press play at the defaults. With Memory policy = allkeys-lru, Resident b has an expiry = Off, the Admitted new values reading is 1.
-2. Use volatile-ttl without expiring residents. With Memory policy = volatile-ttl, Resident b has an expiry = Off, the Admitted new values reading is 0.
-3. Give b an expiry with volatile-ttl. With Memory policy = volatile-ttl, Resident b has an expiry = On, the Admitted new values reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: volatile-lru, 20% of keys with a TTL, 1000 new keys a second. **OOM errors** reads 35000 and **First OOM error at** 25 s.
+2. Set **maxmemory-policy** to noeviction. Nothing is evicted and every write fails. **OOM errors** reads 60000 and **Keys evicted** 0.
+3. Set **maxmemory-policy** to allkeys-lru. No write fails, but carts go too. **OOM errors** reads 0 and **Carts evicted** 48000.
+4. Set **maxmemory-policy** to volatile-lru and **Share of keys with a TTL** to 50%. **OOM errors** reads 0 and **Carts evicted** 0.
 
 ## Sources
 
-- [Valkey docs: Key eviction](https://valkey.io/topics/lru-cache/)
+- [Key eviction (Valkey docs)](https://valkey.io/topics/lru-cache/): maxmemory 0 means no limit on 64 bit systems; the eight policies; volatile-lru, volatile-lfu, volatile-random and volatile-ttl behave like noeviction with no matching keys; volatile policies for one instance with a cache and persistent keys, though two instances are usually better; approximated LRU with maxmemory-samples 5; used_memory and mem_not_counted_for_evict
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): maxmemory-policy noeviction is the default; with no suitable keys, errors on writes that require more memory (SET, INCR, HSET, LPUSH, SUNIONSTORE, SORT with STORE, EXEC) and read-only commands like GET still served; maxmemory-samples 5, at most 64; maxmemory-eviction-tenacity 10
+- [src/evict.c and src/server.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/evict.c): performEvictions fails at once under noeviction; db->keys for allkeys policies and db->expires for the others; EVPOOL_SIZE 16; processCommand rejects DENYOOM commands with the OOM error; src/commands/set.json, hset.json, get.json, del.json and expire.json give the flags
+- [INFO (Valkey docs)](https://valkey.io/commands/info/): evicted_keys, total_eviction_exceeded_time, keyspace_hits and keyspace_misses; errorstat_XXX by error prefix; dbXXX: keys=XXX,expires=XXX
+- [How do I resolve the OOM command not allowed error for an ElastiCache for Redis self-designed cluster node? (AWS re:Post Knowledge Center)](https://repost.aws/knowledge-center/oom-command-not-allowed-redis) and [Engine specific parameters (Amazon ElastiCache)](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html): the default volatile-lru, the OOM error when no key has a TTL, and the fixes AWS lists

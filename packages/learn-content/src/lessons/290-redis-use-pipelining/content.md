@@ -1,37 +1,30 @@
 ## Overview
 
-Pipelining sends several commands without waiting for each response before sending the next. It amortizes network round trips while preserving command execution semantics. It does not turn an arbitrary set of commands into a transaction or eliminate server work.
+A nightly job reads 1000000 product keys from Valkey with `GET`, each value 100 bytes, over one connection. Without pipelining it sends one command, waits for the reply, then sends the next, so it pays the network round trip a million times. With pipelining it writes a batch of commands, then reads the batch's replies in order. You choose the batch size, the round-trip time between the job and the server, and whether `maxmemory-clients` is set. The server holds 960 MB of data under `maxmemory 1gb` with the default `maxmemory-policy noeviction`, and other clients write to it meanwhile. The workload, the three round-trip times and the server's costs are this example's.
 
 ## How it works
 
-- **Round-trip amortisation:** A sequential client repeatedly pays request-response latency. A pipelined client can send a batch and consume the ordered replies afterward, reducing round-trip overhead. The bounded example uses four sequential server operations in both cases, so the difference comes from waiting for the network rather than invented parallel command execution.
-- **Worked example:** Four commands each require one millisecond of server work. With a ten-millisecond round trip, sequential request-response takes forty-four milliseconds, while a pipeline takes one round trip plus four milliseconds, or fourteen. Server execution remains sequential in this bounded model.
-- **Operational decisions:** Use bounded batch sizes so reply buffers and latency do not grow without limit. Track errors per command and understand client behavior if the connection fails after some commands execute. Dependent commands that require a previous reply may need a script or a redesigned operation rather than blind batching.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-# Client pseudocode, one pipelined batch:
-pipe.incr("counter:a")
-pipe.incr("counter:b")
-pipe.get("counter:a")
-pipe.get("counter:b")
-replies = pipe.execute()
-```
+- **Every reply costs a round trip:** Valkey uses a request and response protocol: a client usually sends a command and blocks until the reply arrives. The time for the request to travel to the server and the reply to travel back is the round-trip time (RTT). The Valkey docs' example: at an RTT of 250 ms, even a server that can do 100000 requests a second serves this client at most four a second. Here, at 0.5 ms, a million GETs one at a time take 510 s, and 500 s of that is waiting on the network.
+- **A pipeline pays one round trip per batch:** a server can read new commands before the client has read the old replies. So the client writes many commands at once and reads all the replies afterwards, in the same order, and pays the RTT once per batch: 1000000 GETs in batches of 10000 make 100 round trips instead of 1000000, and the job takes 1.05 s. Every command still runs one after another on the server; only the waiting goes.
+- **Fewer system calls per command:** pipelining also saves work on the server. Serving a small command is cheap, but each `read()` and `write()` system call is a costly switch into the kernel. With a pipeline, one read brings in many commands and one write sends back many replies. The docs say throughput rises almost linearly with longer pipelines and levels off at about 10 times the rate without them. This example gives the server 1 µs per GET plus 9 µs of system calls per batch: 100000 GETs a second one at a time, 10 times that in long batches. `valkey-benchmark` sends no pipeline unless you pass `-P`.
+- **Replies wait in server memory:** while a client sends a pipeline, the server has to queue the replies in that client's output buffer. Normal clients have no output buffer limit, `client-output-buffer-limit normal 0 0 0`, and that memory counts toward `maxmemory`: evict.c leaves out only replica, AOF and slot export buffers. One batch of all 1000000 GETs queues 103 MB of replies, used memory peaks at 1063 MB, 39 MB over maxmemory, and with `noeviction` other clients' writes get `-OOM command not allowed`. This example counts every reply of a batch as queued until the batch is sent, and ignores kernel socket buffers.
+- **Batches of about ten thousand:** the docs advise batches of a reasonable size, for instance 10k commands: the speed is nearly the same and the extra memory is only one batch of replies, here 1.0 MB. Past that size the round trips no longer matter: 1.05 s at 10000, 1.00 s in one batch. As a guard, `maxmemory-clients` (0, off by default; the docs suggest 5% to start) closes the clients using the most memory when all clients together pass it, and the server logs `Evicting client`. At 5% of 1gb, 51.2 MB, the one-batch job is evicted and fails; batches of 10000 never come close.
+- **A pipeline is not a transaction:** a pipeline only changes when replies are read. Each command gets its own reply, an error fails only that command, and another client's command may run between two commands of the batch, which `MULTI` and `EXEC` rule out (next lesson). Note that valkey-py's `pipeline()` wraps the batch in `MULTI` and `EXEC` unless you pass `transaction=False`. A command that needs an earlier reply, such as read, compute, write, cannot go in the same batch; a Lua script can do it on the server.
 
 ## Try it
 
-1. Press play at the defaults. With Send four commands as one pipeline = Off, Network round-trip time = 10 ms, the Batch completion ms reading is 44.
-2. Pipeline the four commands. With Send four commands as one pipeline = On, Network round-trip time = 10 ms, the Batch completion ms reading is 14.
-3. Pipeline with a twenty-millisecond round trip. With Send four commands as one pipeline = On, Network round-trip time = 20 ms, the Batch completion ms reading is 24.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: batch size 1, same data centre at 0.5 ms, no client memory limit. **Job time** reads 510 s and **Round trips** 1000000.
+2. Set **Batch size** to 10000. **Round trips** falls to 100 and **Job time** to 1.05 s; **Replies queued, peak** is 1.0 MB.
+3. Set **Batch size** to all 1000000 at once. **Job time** is 1.00 s, but **Replies queued, peak** reads 103.0 MB and **Over maxmemory by** 39 MB.
+4. Turn on **maxmemory-clients 5%**. The job's connection is evicted at 51.2 MB: **Clients evicted** reads 1 and **Job** failed.
 
 ## Sources
 
-- [Valkey docs: Pipelining](https://valkey.io/topics/pipelining/)
+- [Pipelining (Valkey docs)](https://valkey.io/topics/pipelining/): request and response protocols and RTT, the 250 ms and 100k requests a second example, loopback RTT sub-millisecond; replies are queued using memory, batches of for instance 10k commands; it is not just RTT: read() and write() system calls, throughput up to 10 times the baseline; pipelining versus scripting for read, compute, write
+- [Client handling (Valkey docs)](https://valkey.io/topics/clients/): output buffer limits, normal clients have no limit by default; the 1 GB query buffer limit; client eviction with maxmemory-clients, default 0, 5% suggested, largest clients first, CLIENT NO-EVICT
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): client-output-buffer-limit normal 0 0 0; maxmemory-clients 0 and percentages of maxmemory; maxmemory-policy noeviction returns errors on writes that need memory and keeps serving reads such as GET
+- [src/evict.c and src/networking.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/evict.c): freeMemoryGetNotCountedMemory subtracts only replica buffers, the AOF buffer and slot export buffers from used memory; getClientEvictionLimit, a 128 KB floor, and evictClients logging Evicting client
+- [The Valkey benchmarking tool (Valkey docs)](https://valkey.io/topics/benchmark/): -P numreq, default 1 (no pipeline); valkey-benchmark -n 1000000 -t set,get -P 16 -q
+- [Transactions (Valkey docs)](https://valkey.io/topics/transactions/): a request sent by another client is never served in the middle of a transaction
+- [valkey/client.py (valkey-py 6.2.0)](https://github.com/valkey-io/valkey-py/blob/v6.2.0/valkey/client.py): pipeline(transaction=True) by default; _execute_pipeline packs all commands, sends them, then reads each reply and keeps per-command errors
+- [How we cut LiteLLM's Redis round trips per request by 64% (LiteLLM blog, 2026)](https://docs.litellm.ai/blog/redis-request-pipelines): 22 to 8 round trips per request, 5 that carried information a decision depended on, one pipeline per Redis backend, per-command replies, no pipelines in Redis Cluster mode

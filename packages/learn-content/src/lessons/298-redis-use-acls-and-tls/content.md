@@ -1,35 +1,29 @@
 ## Overview
 
-TLS protects the connection under its certificate-validation assumptions, while ACLs authorize commands and key access for authenticated users. These controls answer different questions. A successful encrypted connection does not automatically make its user a writer.
+One Valkey 9.2 node, reached only over TLS, holds the keys of two services: 30000 `cache:*` keys of a product cache service and 20000 `session:*` keys of a login service. Each service logs in as its own ACL user. The cache service, user `cache-svc`, sends 2000 commands a second (GET, SET and EXPIRE on `cache:*` keys) over 20 pooled connections, and each connection sends a health check PING every second. A nightly cleanup job reuses the cache service's credentials, and tonight it makes one mistake. You choose cache-svc's ACL rules, the mistake, and whether the job gets a user of its own. All the key counts and traffic are this example's; the readouts cover one minute.
 
 ## How it works
 
-- **Transport and command permissions:** The listener accepts the intended transport and authentication establishes a user; ACL rules then restrict the requested operation. The example has a read-only user, a write permission switch and a TLS-only endpoint policy. It evaluates those decisions without performing cryptographic verification or representing the complete ACL language.
-- **Worked example:** A read-only user can issue GET through the configured TLS endpoint, but cannot issue SET. A connection using the wrong transport is also rejected. Listener policy and ACL authorization are separate decisions, and this example does not perform cryptography or validate a real certificate.
-- **Operational decisions:** Test both permitted and forbidden commands with the actual client identity, including access to administrative commands and other tenant keys. Require appropriate server identity verification, rotate credentials and protect replica and management paths. Avoid copying a broad allcommands example into a narrowly scoped application role.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-ACL WHOAMI
-ACL GETUSER app-reader
-# A role policy can permit GET and intended key patterns while denying SET.
-# Connect with TLS and verify the server certificate separately.
-```
+- **Each application gets its own user:** every new connection starts as the user `default`, which Valkey creates as `on nopass ~* &* +@all`: with nopass, a client that never sends AUTH can run every command on every key. Here the default user is turned off with `user default off resetpass -@all`, and each service logs in with `AUTH <user> <password>` (or HELLO with AUTH). A user made with ACL SETUSER starts off, with no commands, no key patterns and no channels, so it can do only what its rules add. Valkey stores passwords as SHA-256 hashes, and ACL GENPASS makes a 64-character random one.
+- **Key patterns check only named keys:** `~cache:*` adds a glob pattern of keys that may be named in commands. Valkey checks each key argument of a command against it: GET or UNLINK of `session:7f3a` gets `-NOPERM No permissions to access a key`. But FLUSHALL, KEYS and SCAN take no key arguments, so in the 9.2.2 source the pattern is never checked for them: with `+@read +@write ~cache:*` the job's FLUSHALL still deletes all 50000 keys, and KEYS or SCAN still lists all 20000 session key names.
+- **Categories decide which commands run:** rules are applied left to right, and a category adds or removes many commands at once. FLUSHALL is in @write (and @keyspace and @dangerous), KEYS is in @read, so `+@read +@write` grants both. `-@dangerous` after them takes away FLUSHALL, KEYS, INFO, CONFIG and the other commands Valkey tags as dangerous: the job's FLUSHALL then gets `-NOPERM User cache-svc has no permissions to run the 'flushall' command`. Categories other than @all never include module commands.
+- **Tight rules can break the app:** PING is only in @connection and @fast, not in @read or @write. So the same rules that stop FLUSHALL also deny the pool's health checks: 20 PING denials a second, 1200 a minute. Adding `+@connection` before `-@dangerous` fixes it. AUTH, HELLO and RESET need no permission at all and cannot be removed. Test a user before giving it to an app: `ACL DRYRUN cache-svc PING` answers OK or the reason it would be denied, without running anything.
+- **ACL LOG folds repeats and keeps 128:** every denial is added to the ACL LOG, in memory. A new entry is folded into one of the 10 newest when the reason, context, object and user are the same and it is within 60 seconds: a minute of PING denials is one entry with count 1200. For a key denial the object is the key's own name, so 20000 UNLINKs of 20000 different keys make 20000 entries, and the log keeps only the newest `acllog-max-len 128`. The INFO counters `acl_access_denied_cmd` and `acl_access_denied_key` count every denial.
+- **A client certificate can pick the user:** with `port 0` and `tls-port 6379` the node accepts TLS only, and `tls-auth-clients yes`, the default, requires a client certificate signed by the CA in `tls-ca-cert-file`. That certificate decides whether a client may connect, not which user it is: it still sends AUTH. Since Valkey 9.0, `tls-auth-clients-user CN` (or URI) logs a client in as the user its certificate names; if no enabled user matches, it stays the default user and the ACL LOG gets a `tls-cert` entry. Another reason to turn the default user off. The TLS handshake is not modelled here.
 
 ## Try it
 
-1. Press play at the defaults. With Client uses the TLS-only endpoint correctly = On, Request SET instead of GET = Off, User ACL permits writes = Off, the Allowed commands reading is 1.
-2. Request a write without writer permission. With Client uses the TLS-only endpoint correctly = On, Request SET instead of GET = On, User ACL permits writes = Off, the Allowed commands reading is 0.
-3. Use the wrong transport for the TLS-only endpoint. With Client uses the TLS-only endpoint correctly = Off, Request SET instead of GET = Off, User ACL permits writes = Off, the Allowed commands reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: cache-svc has `+@all ~*` and the job sends FLUSHALL. **Keys lost** reads 50000 and **ACL LOG entries** 0.
+2. Set **cache-svc rules** to `+@read +@write ~cache:*`. **Keys cache-svc may name** reads 30000, but **Keys lost** still reads 50000 and **Health checks denied/s** 20.
+3. Set **cache-svc rules** to `+@read +@write +@connection -@dangerous ~cache:*`. **Keys lost** reads 0, **Health checks denied/s** 0 and **ACL LOG entries** 1.
+4. Set **Cleanup job sends** to UNLINK of the session keys. **Denied in one minute** reads 20000 and **ACL LOG entries** 128.
 
 ## Sources
 
-- [Valkey docs: ACL](https://valkey.io/topics/acl/)
+- [ACL (Valkey documentation)](https://valkey.io/topics/acl/): the default user `on nopass ~* &* +@all`; new users start off with -@all; rules left to right; key patterns, %R~ and %W~; the categories admin, connection, dangerous, keyspace, read and write and their examples; commands that need no authentication cannot be removed; roles since Valkey 9.2; SHA-256 password hashes and ACL GENPASS; the external ACL file
+- [ACL LOG (Valkey documentation)](https://valkey.io/commands/acl-log/): what is logged; the fields count (events within a 60 second period), reason (command, key, channel, database, auth, tls-cert), context, object, username, entry-id
+- [ACL DRYRUN (Valkey documentation)](https://valkey.io/commands/acl-dryrun/): simulates a command as a user, with no side effects
+- [TLS (Valkey documentation)](https://valkey.io/topics/tls/): tls-port, port 0, mutual TLS by default with tls-auth-clients, and tls-auth-clients-user logging a client in as the user named in its certificate, or leaving it the default user
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): tls-auth-clients yes by default (no and optional), tls-auth-clients-user CN, URI or off (default), acllog-max-len 128, aclfile, requirepass as a password for the default user, acl-pubsub-default resetchannels
+- [src/acl.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/acl.c): ACLSelectorCheckCmd checks the command bit, then only key arguments; addACLLogEntry folds entries within ACL_LOG_GROUPING_MAX_TIME_DELTA 60000 ms among the 10 newest and trims to acllog-max-len; the NOPERM messages
+- [src/commands.def (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/commands.def): the ACL categories of PING, FLUSHALL, KEYS, SCAN, UNLINK and INFO, and that FLUSHALL and KEYS have no key specs

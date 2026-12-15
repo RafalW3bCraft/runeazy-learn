@@ -1,35 +1,31 @@
 ## Overview
 
-A shared session store lets several application servers resolve the same session identifier. It reduces dependence on one application process, but it does not supply the application authentication policy automatically. Session expiry and credential validation must both be correct.
+A web app keeps each signed-in user's session in Valkey: a key `sess:<id>` that every app server can read, refreshed on every request so that it expires only after a stretch without activity. Here 1000 users sign in a minute and each session takes 4 KB. The app also caches pages in Valkey: 500 MB of entries, each written with a TTL. Then a deploy warms the cache with a burst of 400 MB of new entries. You choose whether sessions share the cache's instance (`maxmemory 1000mb`) or get their own (the same 1000 MB split into a 760mb cache instance and a 240mb sessions instance), the `maxmemory-policy` of the instance that holds the sessions, and the session TTL. The split's cache instance always runs allkeys-lru. All the workload numbers are this example's.
 
 ## How it works
 
-- **Expiry and authentication:** An authenticated, unpredictable identifier resolves to stored session state with an expiry. After the key expires, every application server must treat that lookup as missing rather than reconstructing an authenticated session from a stale local assumption. Sliding expiration is an explicit policy, not an unavoidable effect of GET.
-- **Worked example:** The trusted session identifier points to a key expiring at time thirty. A lookup at time ten can use it, while a lookup at forty cannot. An identifier failing authentication is rejected even when the stored key is still live.
-- **Operational decisions:** Use secure cookie settings, rotate identifiers when privilege changes, and define logout and revocation behavior. Keep secrets and sensitive session data scoped appropriately. Decide how cache eviction, restart and failover affect users: a cache used for authentication state needs stronger operational planning than a disposable derived-value cache.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-SET session:opaque-id "user=7;role=learner" EX 30
-GET session:opaque-id
-DEL session:opaque-id
-# The application validates the identifier and cookie policy separately.
-```
+- **A session is a key with a sliding TTL:** at sign-in the app writes `SET sess:<id> <data> EX 1800`, and on every request it reads the session with `GETEX sess:<id> EX 1800`, which returns the value and sets a new TTL in one command (GETEX exists since 6.2.0). Calling EXPIRE again on a key works too; the docs call it refreshing an expire. A user who makes no request for 30 minutes finds the key gone. Visits here are short next to the TTL, so about logins a minute x TTL sessions are alive: 1000 x 30 = 30000 keys, 120 MB at 4 KB each. Double the TTL and the memory doubles.
+- **Writing the session back clears the TTL:** the timeout is cleared by commands that delete or overwrite the value, SET and GETSET included. An app that saves a changed session with a plain `SET sess:<id> <data>` turns it into a key that never expires, and TTL then answers -1. Use `SET ... EX 1800` or `SET ... KEEPTTL`, or keep the session in a hash, because HSET leaves the timeout untouched. Keys leaked like this also never expire, and no volatile policy will ever evict them.
+- **LRU evicts the idle sessions first:** with one instance at `maxmemory 1000mb` and `maxmemory-policy allkeys-lru`, the burst needs 500 + 400 + 120 = 1020 MB. Valkey evicts the least recently used keys until it is back under the limit. Here every cache entry was read in the last 10 minutes, so the oldest keys are the sessions of users who paused: 20 MB, 5000 sessions, everyone idle for more than 25 minutes. They come back to the sign-in page. Valkey approximates LRU by sampling `maxmemory-samples 5` keys at a time; this example evicts in exact LRU order. INFO counts the victims in evicted_keys.
+- **A volatile policy does not protect sessions:** volatile-lru evicts only keys with a TTL, and the docs suggest it for one instance that holds both a cache and a set of persistent keys. Sessions are not persistent keys: they need a TTL to expire. Cache entries should have one too; GitLab's guide asks for a TTL on every cache key. Here every key has a TTL, so volatile-lru chooses from the same keys and logs out the same 5000 users. The same docs add that it is usually a better idea to run two instances.
+- **With noeviction the write is refused:** noeviction, the default in valkey.conf, evicts nothing. When memory is over the limit, a command flagged DENYOOM, such as SET, gets `-OOM command not allowed when used memory > 'maxmemory'.`, while reads such as GET still work. GETEX and EXPIRE are not DENYOOM, so signed-in users keep refreshing their sessions and nobody is logged out. But 20 MB of writes fail, cache entries and new logins alike, so the app must handle an OOM error on SET.
+- **Give sessions their own instance:** split the same 1000 MB into a cache instance (`maxmemory 760mb`, allkeys-lru) and a sessions instance (`maxmemory 240mb`, noeviction). The burst now evicts 140 MB of cache entries, which are rebuilt from the database on the next miss, and touches no session. GitLab works this way: its docs allow LRU only on the cache, rate-limiting and repository cache instances. Size the sessions instance for logins x TTL x size: at a 120 minute TTL sessions need 480 MB, and with noeviction 240 MB of logins, 60000, are refused. Give it more memory or a shorter TTL, and replicas or persistence so a restart does not sign everyone out.
 
 ## Try it
 
-1. Press play at the defaults. With Lookup time = 10 s, Identifier passes authentication checks = On, the Usable sessions reading is 1.
-2. Read after the thirty-second expiry. With Lookup time = 40 s, Identifier passes authentication checks = On, the Usable sessions reading is 0.
-3. Use an unauthenticated identifier before expiry. With Lookup time = 10 s, Identifier passes authentication checks = Off, the Usable sessions reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: sessions share the cache's instance, allkeys-lru, a 30 min TTL. **Users logged out** reads 5000.
+2. Set **maxmemory-policy** to noeviction. Nobody is logged out, but writes fail instead: **Writes refused, OOM** reads 20 MB.
+3. Set **Where sessions live** to their own instance. **Writes refused, OOM** reads 0 MB and **Cache entries evicted** 140 MB.
+4. Set **Session TTL** to 120 min. Sessions now need 480 MB of a 240 MB instance: **Writes refused, OOM** reads 240 MB.
 
 ## Sources
 
-- [Valkey command: SET](https://valkey.io/commands/set/)
+- [Key eviction (Valkey docs)](https://valkey.io/topics/lru-cache/): maxmemory 0 means no limit on 64 bit systems; the policies noeviction, allkeys-lru, volatile-lru and the others; volatile policies behave like noeviction with no matching keys; volatile-lru for one instance with a cache and persistent keys, but usually better to run two instances; approximated LRU with maxmemory-samples 5; evicted_keys
+- [EXPIRE (Valkey docs)](https://valkey.io/commands/expire/): the timeout is cleared by DEL, SET, GETSET and the STORE commands and left by INCR, LPUSH and HSET; refreshing expires; the navigation session pattern
+- [GETEX (Valkey docs)](https://valkey.io/commands/getex/): get the value and set EX, PX, EXAT, PXAT or PERSIST, since 6.2.0
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): maxmemory-policy noeviction is the default; at the limit, errors for commands that use more memory such as SET, reads such as GET still served; maxmemory-samples 5; appendonly no
+- [src/server.c and src/evict.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/server.c): processCommand rejects DENYOOM commands with the OOM error when performEvictions fails; performEvictions frees memory key by key and fails at once under noeviction; src/commands/set.json, getex.json and expire.json give the command flags
+- [Redis development guidelines (GitLab Docs)](https://docs.gitlab.com/development/redis/): the eight uses of Redis, sessions among them; one instance in most environments, separate instances on GitLab.com; cache keys need a TTL, 8 hours suggested; SharedState has no eviction policy
+- [Configuring Redis (GitLab Docs)](https://docs.gitlab.com/omnibus/settings/redis/): LRU only for the cache, rate-limiting and repository cache instances; maxmemory 32gb, allkeys-lru, maxmemory_samples 5
+- [Redis replication and failover with the Linux package (GitLab Docs)](https://docs.gitlab.com/administration/redis/replication_and_failover/): running multiple Redis clusters, one per class: cache, queues, shared_state, actioncable, trace_chunks, concurrency_limit, rate_limiting, sessions, repository_cache
+- [Reference architecture: Up to 200 RPS or 10,000 users (GitLab Docs)](https://docs.gitlab.com/administration/reference_architectures/10k_users/): a Redis Cache cluster and a Redis Persistent cluster of 3 nodes each; maxmemory 13500mb and allkeys-lru on the cache nodes

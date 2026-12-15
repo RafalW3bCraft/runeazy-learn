@@ -1,419 +1,770 @@
 [
   {
-    "kind": "grid",
-    "title": "Sorted sets",
+    "kind": "sequence",
+    "idea": "overview",
+    "title": "One limiter check",
     "setup": {
-      "cols": [
-        "State"
-      ],
-      "rows": [
-        "Before",
-        "Update",
-        "Sorted set",
-        "Query"
+      "actors": [
+        {
+          "id": "u",
+          "label": "User"
+        },
+        {
+          "id": "a",
+          "label": "API server"
+        },
+        {
+          "id": "v",
+          "label": "Valkey"
+        },
+        {
+          "id": "p",
+          "label": "Push sender"
+        }
       ]
     },
     "steps": [
       {
-        "say": "A sorted set associates each unique member with a numeric score and supports ordered access. It is useful for leaderboards, schedules and ranked windows. Updating a member score moves the member rather than adding a second copy of it.",
-        "cells": [
-          [
-            {
-              "t": "Score 10",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ]
-        ],
-        "note": "Before · Score 10"
+        "say": "The user's app asks for a push. The API server must check the limit first: 100 in any 60 s.",
+        "msgs": [
+          {
+            "from": "u",
+            "to": "a",
+            "label": "POST /notify"
+          }
+        ]
       },
       {
-        "say": "Update — Score 20.",
-        "cells": [
-          [
-            "Score 10"
-          ],
-          [
-            {
-              "t": "Score 20",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ]
-        ],
-        "note": "Update · Score 20"
+        "say": "It sends one MULTI: trim attempts older than 60 s, add this one, read the window, refresh the expiry.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "v",
+            "label": "MULTI ... EXEC"
+          }
+        ]
       },
       {
-        "say": "Sorted set — Reorders member.",
-        "cells": [
-          [
-            "Score 10"
-          ],
-          [
-            "Score 20"
-          ],
-          [
-            {
-              "t": "Reorders…",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ]
+        "say": "Valkey runs all four as one isolated operation and returns the window: 60 members at the defaults.",
+        "msgs": [
+          {
+            "from": "v",
+            "to": "a",
+            "label": "60 members",
+            "tone": "ok"
+          }
         ],
-        "note": "Sorted set · Reorders member"
+        "note": {
+          "at": "v",
+          "text": "no other client in between"
+        }
       },
       {
-        "say": "Query — New rank.",
-        "cells": [
-          [
-            "Score 10"
-          ],
-          [
-            "Score 20"
-          ],
-          [
-            "Reorders…"
-          ],
-          [
-            {
-              "t": "New rank",
-              "tone": "ok"
-            }
-          ]
-        ],
-        "note": "Query · New rank"
+        "say": "60 is not more than 100, so the push goes out. Over 100, the API server answers 429 instead.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "p",
+            "label": "send push",
+            "tone": "ok"
+          }
+        ]
       }
-    ],
-    "idea": "overview"
+    ]
+  },
+  {
+    "kind": "timeline",
+    "idea": "one-member-per-request",
+    "title": "The window moves with each request",
+    "setup": {
+      "lanes": [
+        {
+          "id": "r",
+          "label": "Requests"
+        },
+        {
+          "id": "w",
+          "label": "In the window"
+        }
+      ],
+      "from": 0,
+      "to": 90,
+      "unit": "s"
+    },
+    "steps": [
+      {
+        "say": "Each request adds one member, scored by its time, with a fresh UUID as the member so no two collide.",
+        "events": [
+          {
+            "lane": "r",
+            "at": 0,
+            "label": "ZADD t=0"
+          },
+          {
+            "lane": "r",
+            "at": 20,
+            "label": "ZADD t=20"
+          }
+        ],
+        "now": 20
+      },
+      {
+        "say": "More requests arrive. At t = 50 the window, the last 60 s, holds all three.",
+        "events": [
+          {
+            "lane": "r",
+            "at": 50,
+            "label": "ZADD t=50"
+          },
+          {
+            "lane": "w",
+            "at": 0,
+            "to": 50,
+            "label": "3 members",
+            "tone": "work"
+          }
+        ],
+        "now": 50
+      },
+      {
+        "say": "At t = 70 the window is t = 10 to 70. The member from t = 0 has left it and is trimmed.",
+        "events": [
+          {
+            "lane": "r",
+            "at": 70,
+            "label": "ZADD t=70"
+          },
+          {
+            "lane": "w",
+            "at": 0,
+            "label": "t=0 trimmed",
+            "tone": "slow"
+          }
+        ],
+        "now": 70
+      },
+      {
+        "say": "No minute boundary resets anything: at every moment the count is exactly the last 60 s.",
+        "events": [
+          {
+            "lane": "w",
+            "at": 20,
+            "to": 70,
+            "label": "3 members",
+            "tone": "ok"
+          }
+        ],
+        "now": 72
+      }
+    ]
   },
   {
     "kind": "grid",
-    "title": "Score and member ordering",
+    "idea": "trim-the-old-then-count",
+    "title": "Four commands, one check",
     "setup": {
       "cols": [
-        "State"
+        "Members",
+        "Reply",
+        "Cost"
       ],
       "rows": [
-        "Before",
-        "Update",
-        "Sorted set",
-        "Query"
+        "trim",
+        "add",
+        "count",
+        "expire"
+      ],
+      "rowHeading": "command"
+    },
+    "steps": [
+      {
+        "say": "At 60 requests a minute the window key holds 60 members when a new request arrives.",
+        "cells": [
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "ZREMRANGEBYSCORE removes the members older than 60 s, here one, and replies with how many.",
+        "cells": [
+          [
+            "59",
+            "1",
+            "O(log N + M)"
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "ZADD adds this request. A new member, so O(log N).",
+        "cells": [
+          [
+            "59",
+            "1",
+            "O(log N + M)"
+          ],
+          [
+            "60",
+            "1",
+            "O(log N)"
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "ZCARD returns the count in O(1): 60, not more than 100, allowed.",
+        "cells": [
+          [
+            "59",
+            "1",
+            "O(log N + M)"
+          ],
+          [
+            "60",
+            "1",
+            "O(log N)"
+          ],
+          [
+            {
+              "t": "60",
+              "tone": "ok"
+            },
+            "60",
+            "O(1)"
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "EXPIRE resets the key's timeout to 60 s, so a user who stops sending leaves nothing behind.",
+        "cells": [
+          [
+            "59",
+            "1",
+            "O(log N + M)"
+          ],
+          [
+            "60",
+            "1",
+            "O(log N)"
+          ],
+          [
+            {
+              "t": "60",
+              "tone": "ok"
+            },
+            "60",
+            "O(1)"
+          ],
+          [
+            "60",
+            "1",
+            "O(1)"
+          ]
+        ],
+        "note": "A key that ZREMRANGEBYSCORE empties is deleted at once"
+      }
+    ]
+  },
+  {
+    "kind": "grid",
+    "idea": "blocked-requests-still-count",
+    "title": "Every attempt recorded",
+    "setup": {
+      "cols": [
+        "Kept",
+        "Allowed",
+        "Blocked"
+      ],
+      "rows": [
+        "60 a minute",
+        "100 a minute",
+        "120 a minute",
+        "300 a minute"
+      ],
+      "rowHeading": "user sends"
+    },
+    "steps": [
+      {
+        "say": "The MULTI adds every attempt and the API server decides after EXEC: blocked when more than 100 came back.",
+        "cells": [
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "At 60 or 100 a minute the window never holds more than 100: everything is allowed.",
+        "cells": [
+          [
+            "60",
+            {
+              "t": "60",
+              "tone": "ok"
+            },
+            "0"
+          ],
+          [
+            "100",
+            {
+              "t": "100",
+              "tone": "ok"
+            },
+            "0"
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "At 120 a minute the window holds 120, blocked attempts included. It never falls back to 100.",
+        "cells": [
+          [
+            "60",
+            {
+              "t": "60",
+              "tone": "ok"
+            },
+            "0"
+          ],
+          [
+            "100",
+            {
+              "t": "100",
+              "tone": "ok"
+            },
+            "0"
+          ],
+          [
+            "120",
+            {
+              "t": "0",
+              "tone": "bad"
+            },
+            "120"
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "At 300 the same: after the first minute nothing gets through until the user pauses or slows down.",
+        "cells": [
+          [
+            "60",
+            {
+              "t": "60",
+              "tone": "ok"
+            },
+            "0"
+          ],
+          [
+            "100",
+            {
+              "t": "100",
+              "tone": "ok"
+            },
+            "0"
+          ],
+          [
+            "120",
+            {
+              "t": "0",
+              "tone": "bad"
+            },
+            "120"
+          ],
+          [
+            "300",
+            {
+              "t": "0",
+              "tone": "bad"
+            },
+            "300"
+          ]
+        ],
+        "note": "ClassDojo accepted this; it extends the block on an abuser"
+      }
+    ]
+  },
+  {
+    "kind": "sequence",
+    "idea": "a-script-adds-only-allowed-requests",
+    "title": "Check first, then add",
+    "setup": {
+      "actors": [
+        {
+          "id": "a",
+          "label": "API server"
+        },
+        {
+          "id": "v",
+          "label": "Valkey"
+        },
+        {
+          "id": "k",
+          "label": "Window key"
+        }
       ]
     },
     "steps": [
       {
-        "say": "Ordering is by score and then by member bytes when scores tie.",
-        "cells": [
-          [
-            {
-              "t": "Score 10",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ]
-        ],
-        "note": "Before · Score 10"
+        "say": "The API server sends one EVAL with the key, the time, the window and the limit.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "v",
+            "label": "EVAL limiter 1 rl:42"
+          }
+        ]
       },
       {
-        "say": "Reversed ranges reverse that ordering too.",
-        "cells": [
-          [
-            "Score 10"
-          ],
-          [
-            {
-              "t": "Score 20",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ],
-          [
-            ""
-          ]
+        "say": "Inside the script: trim the old members, then ZCARD. The window holds 100, the limit.",
+        "msgs": [
+          {
+            "from": "v",
+            "to": "k",
+            "label": "ZREMRANGEBYSCORE, ZCARD"
+          },
+          {
+            "from": "k",
+            "to": "v",
+            "label": "(integer) 100"
+          }
         ],
-        "note": "Update · Score 20"
+        "note": {
+          "at": "v",
+          "text": "no other command runs meanwhile"
+        }
       },
       {
-        "say": "Rank-based ranges and score-based ranges answer different questions, while offset and limit affect the returned window.",
-        "cells": [
-          [
-            "Score 10"
-          ],
-          [
-            "Score 20"
-          ],
-          [
-            {
-              "t": "Reorders…",
-              "tone": "now"
-            }
-          ],
-          [
-            ""
-          ]
-        ],
-        "note": "Sorted set · Reorders member"
+        "say": "Full: the script returns blocked and does not add the attempt. The window stays at 100.",
+        "msgs": [
+          {
+            "from": "v",
+            "to": "a",
+            "label": "blocked, count 100",
+            "tone": "bad"
+          }
+        ]
       },
       {
-        "say": "The three-member example uses one-based displayed leaderboard positions; native rank commands use zero-based ranks.",
-        "cells": [
-          [
-            "Score 10"
-          ],
-          [
-            "Score 20"
-          ],
-          [
-            "Reorders…"
-          ],
-          [
-            {
-              "t": "New rank",
-              "tone": "ok"
-            }
-          ]
-        ],
-        "note": "Query · New rank"
+        "say": "When the oldest member ages out, the next attempt finds 99, is added, and is allowed: 100 a minute get through.",
+        "msgs": [
+          {
+            "from": "a",
+            "to": "v",
+            "label": "EVAL limiter 1 rl:42"
+          },
+          {
+            "from": "v",
+            "to": "a",
+            "label": "allowed, count 100",
+            "tone": "ok"
+          }
+        ]
       }
-    ],
-    "idea": "score-and-member-ordering"
+    ]
   },
   {
-    "kind": "grid",
-    "title": "Compare Ben leaderboard rank",
+    "kind": "bars",
+    "idea": "a-full-zrange-returns-every-member",
+    "title": "Members sent back per minute",
     "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Ben score",
-        "Use ascending order",
-        "Ben leaderboard rank"
-      ],
-      "layout": "comparison"
+      "bars": [
+        {
+          "id": "d",
+          "label": "ZRANGE 0 -1, 60 / min",
+          "max": 90000,
+          "unit": ""
+        },
+        {
+          "id": "b",
+          "label": "ZRANGE 0 -1, 300 / min",
+          "max": 90000,
+          "unit": ""
+        },
+        {
+          "id": "s",
+          "label": "Script, ZRANGE, 300",
+          "max": 90000,
+          "unit": ""
+        },
+        {
+          "id": "c",
+          "label": "Script, ZCARD, 300",
+          "max": 90000,
+          "unit": ""
+        }
+      ]
     },
     "steps": [
       {
-        "say": "Baseline reads 3 for Ben leaderboard rank. Settings are Ben score = 10, Use ascending order = Off.",
+        "say": "ZRANGE key 0 -1 returns every member of the window. At 60 a minute that is 60 members per check, 3600 a minute.",
+        "values": {
+          "d": 3600
+        }
+      },
+      {
+        "say": "At 300 a minute with every attempt recorded, 300 members per check, 300 times a minute: 90000.",
+        "values": {
+          "d": 3600,
+          "b": 90000
+        },
+        "tones": {
+          "b": "bad"
+        }
+      },
+      {
+        "say": "The script keeps the window at 100, but ZRANGE still returns all 100 each time: 30000.",
+        "values": {
+          "d": 3600,
+          "b": 90000,
+          "s": 30000
+        }
+      },
+      {
+        "say": "ZCARD returns one integer per check: 300 a minute. The window is the same; only the reply changed.",
+        "values": {
+          "d": 3600,
+          "b": 90000,
+          "s": 30000,
+          "c": 300
+        },
+        "tones": {
+          "c": "ok"
+        },
+        "note": "ZRANGE rl:42 -1 -1 WITHSCORES returns just the newest member"
+      }
+    ]
+  },
+  {
+    "kind": "grid",
+    "idea": "past-128-members-the-encoding-changes",
+    "title": "Listpack or B+ tree",
+    "setup": {
+      "cols": [
+        "Members",
+        "Encoding"
+      ],
+      "rows": [
+        "60 a minute",
+        "128 members",
+        "129th ZADD",
+        "back to 60"
+      ],
+      "rowHeading": "window"
+    },
+    "steps": [
+      {
+        "say": "zset-max-listpack-entries 128 and zset-max-listpack-value 64 are the valkey.conf defaults.",
         "cells": [
           [
-            "10",
             "",
             ""
           ],
           [
-            "Off",
             "",
             ""
           ],
           [
-            {
-              "t": "3",
-              "tone": "ok"
-            },
+            "",
+            ""
+          ],
+          [
             "",
             ""
           ]
-        ],
-        "note": "Ben leaderboard rank · 3"
+        ]
       },
       {
-        "say": "Setup 1 reads 1 for Ben leaderboard rank. Settings are Ben score = 30, Use ascending order = Off.",
+        "say": "At 60 a minute the window holds 60 short members: one compact listpack.",
         "cells": [
           [
-            "10",
-            "30",
-            ""
-          ],
-          [
-            "Off",
-            "Off",
-            ""
-          ],
-          [
-            "3",
+            "60",
             {
-              "t": "1",
+              "t": "listpack",
               "tone": "ok"
-            },
+            }
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
             ""
           ]
-        ],
-        "note": "Ben leaderboard rank · 1"
+        ]
       },
       {
-        "say": "Setup 2 reads 3 for Ben leaderboard rank. Settings are Ben score = 30, Use ascending order = On.",
+        "say": "Up to 128 members it is still a listpack, searched from end to end on each command.",
         "cells": [
           [
-            "10",
-            "30",
-            "30"
-          ],
-          [
-            "Off",
-            "Off",
-            "On"
-          ],
-          [
-            "3",
-            "1",
+            "60",
             {
-              "t": "3",
+              "t": "listpack",
               "tone": "ok"
+            }
+          ],
+          [
+            "128",
+            {
+              "t": "listpack",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "The ZADD that would make it 129 converts it to a B+ tree and a hash table: btree in Valkey 9.2.",
+        "cells": [
+          [
+            "60",
+            {
+              "t": "listpack",
+              "tone": "ok"
+            }
+          ],
+          [
+            "128",
+            {
+              "t": "listpack",
+              "tone": "ok"
+            }
+          ],
+          [
+            "129",
+            {
+              "t": "btree",
+              "tone": "bad"
+            }
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "Trimming back to 60 does not convert it back. It stays btree until it empties or expires.",
+        "cells": [
+          [
+            "60",
+            {
+              "t": "listpack",
+              "tone": "ok"
+            }
+          ],
+          [
+            "128",
+            {
+              "t": "listpack",
+              "tone": "ok"
+            }
+          ],
+          [
+            "129",
+            {
+              "t": "btree",
+              "tone": "bad"
+            }
+          ],
+          [
+            "60",
+            {
+              "t": "btree",
+              "tone": "bad"
             }
           ]
         ],
-        "note": "Ben leaderboard rank · 3"
-      },
-      {
-        "say": "Compare ben leaderboard rank using the same example. Baseline 3 · Setup 1 1 · Setup 2 3.",
-        "cells": [
-          [
-            "10",
-            "30",
-            "30"
-          ],
-          [
-            "Off",
-            "Off",
-            "On"
-          ],
-          [
-            "3",
-            "1",
-            "3"
-          ]
-        ],
-        "note": "Read across the columns to compare ben leaderboard rank."
+        "note": "skiplist was the name in Valkey 9.1 and earlier"
       }
-    ],
-    "idea": "worked-example"
-  },
-  {
-    "kind": "grid",
-    "title": "Operational decisions",
-    "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Ben score",
-        "Use ascending order",
-        "Ben leaderboard rank"
-      ],
-      "layout": "comparison"
-    },
-    "steps": [
-      {
-        "say": "Choose whether a larger or smaller score is better and document tie behavior.",
-        "cells": [
-          [
-            "10",
-            "30",
-            "30"
-          ],
-          [
-            "Off",
-            "Off",
-            "On"
-          ],
-          [
-            "3",
-            "1",
-            "3"
-          ]
-        ],
-        "note": "Read across the columns to compare ben leaderboard rank."
-      },
-      {
-        "say": "Limit result sizes, consider how scores are updated atomically, and keep rank calculations separate from business rules such as shared places for equal scores."
-      },
-      {
-        "say": "Do not assume insertion order breaks a tie."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
-      }
-    ],
-    "idea": "operational-decisions"
-  },
-  {
-    "kind": "grid",
-    "title": "Model boundaries",
-    "setup": {
-      "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
-      ],
-      "rows": [
-        "Ben score",
-        "Use ascending order",
-        "Ben leaderboard rank"
-      ],
-      "layout": "comparison"
-    },
-    "steps": [
-      {
-        "say": "The stage runs a bounded teaching example without allocating infrastructure.",
-        "cells": [
-          [
-            "10",
-            "30",
-            "30"
-          ],
-          [
-            "Off",
-            "Off",
-            "On"
-          ],
-          [
-            "3",
-            "1",
-            "3"
-          ]
-        ],
-        "note": "Read across the columns to compare ben leaderboard rank."
-      },
-      {
-        "say": "Its result follows only the stated inputs and assumptions."
-      },
-      {
-        "say": "Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
-      }
-    ],
-    "idea": "model-boundaries"
+    ]
   }
 ]

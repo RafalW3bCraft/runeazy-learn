@@ -1,36 +1,31 @@
 ## Overview
 
-A large key or an expensive command can create latency for clients that never access that data. The relevant cost is the work and memory behavior of an operation, not only the count of keys. One key containing a huge collection can dominate a command queue.
+A cleanup job removes `big:hash`, a hash that grew to a million fields, while other clients keep sending GETs at 10000 a second. Valkey runs commands one at a time on its main thread, so the cost of that one command lands on everyone. You choose the command (DEL, UNLINK or HGETALL), how many fields the hash has, and `lazyfree-lazy-user-del`. Freeing a field costs 1 microsecond and reading one into a reply 0.5 microseconds in this example; the real cost depends on the machine and the values, but it grows with the number of fields in the same way.
 
 ## How it works
 
-- **Command service time:** Commands that visit many elements can hold the execution path longer than small constant-time operations. The example walks a bounded collection at an invented per-element cost and observes the next request waiting. Socket I/O helpers do not automatically remove this command-level dependency.
-- **Worked example:** One command walks ten elements at an assumed two milliseconds per visit. The next queued command waits twenty milliseconds. Visiting two or twenty elements gives four or forty milliseconds in the same example; these costs are teaching constants, not a server benchmark.
-- **Operational decisions:** Inspect SLOWLOG and latency signals together with value sizes, collection lengths and command mix. SLOWLOG measures server execution rather than the whole client network trip. Prefer bounded access patterns, consider asynchronous deletion where appropriate, and test memory and copy-on-write effects of unusually large values.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-SLOWLOG GET 10
-LATENCY DOCTOR
-MEMORY USAGE large:collection
-LLEN large:collection
-# Inspect incrementally rather than fetching a huge value just to count it.
-```
+- **One command runs at a time:** Valkey executes client commands sequentially on its main thread. I/O can be handled by other threads, but only one command executes at any moment, so while one is slow every other client waits for it. GET and SET take constant, very small time; commands that touch many elements do not. The GETs held up here are those that arrive during the slow command, 10000 a second in this example.
+- **Deleting a big value frees every field:** DEL is O(M) for a key holding a list, set, sorted set or hash of M elements, because each element is a separate allocation to free. valkey.conf warns that freeing an aggregate value with millions of elements synchronously can block the server "for a long time (even seconds)". Here, with lazy freeing off, DEL of a million-field hash frees every field on the main thread: 1000 ms of nothing else. At 2 million fields it is 2000 ms.
+- **UNLINK frees in a background thread:** UNLINK removes the key from the keyspace in constant time and hands the value to a background lazyfree thread, which frees it while the main thread goes on serving. `src/lazyfree.c` counts a hashtable-encoded hash's free effort as its number of fields and sends a value to the background only above 64 (`LAZYFREE_THRESHOLD`); smaller values, and a small hash in the compact listpack encoding (up to `hash-max-listpack-entries 512` fields), are freed at once because that is faster. The model always has more than 64 fields.
+- **Lazy freeing is the default since Valkey 8:** DEL calls the same code as UNLINK with `lazy` set to `lazyfree-lazy-user-del`, and since Valkey 8.0 that setting, and the other lazyfree settings for eviction, expiry, server-side deletes and flushes, default to `yes`. So in Valkey DEL of a big key is already non-blocking unless someone set it to `no`, as Redis defaults it. `lazyfree-lazy-server-del` covers implicit deletes such as a SET or RENAME that overwrites a key, not DEL: in Redis 5.0.7, before the user setting existed, DEL was always synchronous, which GitLab found out in production.
+- **The slow log times execution only:** the slow log records a command whose execution time is at or above `slowlog-log-slower-than`, now called `commandlog-execution-slower-than` (Valkey 8.1 made the slow log one type of the new command log), 10000 microseconds by default, and keeps the latest 128. The time excludes I/O such as reading the request and sending the reply. The 1000 ms DEL is logged as 1000000 microseconds; an UNLINK of the same key takes 10 microseconds here and is not logged, though the same work runs in the background.
+- **Reading a big key still blocks:** lazy freeing helps only deletion. HGETALL is O(N) in the size of the hash: it walks all million fields on the main thread, 500 ms here, and builds a 40 MB reply, which the command log also records as a large reply (`commandlog-reply-larger-than`, 1048576 bytes by default). Find big keys with `valkey-cli --bigkeys` (most elements) or `--memkeys` (most memory), which walk the keyspace with SCAN, or `MEMORY USAGE`, which samples 5 nested values by default. Then read with HSCAN, or split the key.
 
 ## Try it
 
-1. Press play at the defaults. With Elements visited by the command = 10, Illustrative visit cost = 2 ms, the Queued command wait ms reading is 20.
-2. Visit only two elements. With Elements visited by the command = 2, Illustrative visit cost = 2 ms, the Queued command wait ms reading is 4.
-3. Visit twenty elements. With Elements visited by the command = 20, Illustrative visit cost = 2 ms, the Queued command wait ms reading is 40.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: DEL of a million-field hash with lazyfree-lazy-user-del yes. **Main thread blocked** reads 0.01 ms and **Slow log entries** 0.
+2. Turn off **lazyfree-lazy-user-del**. DEL now frees every field itself. **Main thread blocked** reads 1000 ms and **GETs held up** 10000.
+3. Set **Command** to UNLINK, still with the setting off. UNLINK ignores it. **Main thread blocked** is back to 0.01 ms and **Freed in background** reads 1000000.
+4. Set **Command** to HGETALL. Nothing is freed, but the read walks every field. **Main thread blocked** reads 500 ms and **Large-reply entries** 1.
 
 ## Sources
 
-- [Valkey docs: Diagnosing latency issues](https://valkey.io/topics/latency/)
+- [Diagnosing latency issues (Valkey docs)](https://valkey.io/topics/latency/): sequential command execution on a mostly single threaded design; latency generated by slow commands; use the Slow Log; deleting, expiring or evicting large objects blocks
+- [DEL (Valkey docs)](https://valkey.io/commands/del/) and [UNLINK (Valkey docs)](https://valkey.io/commands/unlink/): O(M) per non-string key for DEL; O(1) per key for UNLINK, then O(N) work in a different thread to reclaim memory
+- [SLOWLOG GET](https://valkey.io/commands/slowlog-get/) and [COMMANDLOG GET (Valkey docs)](https://valkey.io/commands/commandlog-get/): execution time excludes I/O; entries with id, timestamp, time in microseconds, arguments, client address and name; COMMANDLOG since 8.1 with slow, large-request and large-reply types
+- [HGETALL](https://valkey.io/commands/hgetall/) and [MEMORY USAGE (Valkey docs)](https://valkey.io/commands/memory-usage/): HGETALL is O(N) in the size of the hash; MEMORY USAGE samples 5 nested values by default, SAMPLES 0 for all
+- [valkey-cli (Valkey docs)](https://valkey.io/topics/cli/): --bigkeys and --memkeys scan the keyspace with SCAN, so they can run against a busy server
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): LAZY FREEING section, lazy freeing enabled by default since Valkey 8.0, lazyfree-lazy-user-del yes and UNLINK always lazy; COMMAND LOG section, commandlog-execution-slower-than 10000, commandlog-slow-execution-max-len 128, commandlog-reply-larger-than 1048576; hash-max-listpack-entries 512
+- [src/lazyfree.c](https://github.com/valkey-io/valkey/blob/9.2.2/src/lazyfree.c), [src/db.c](https://github.com/valkey-io/valkey/blob/9.2.2/src/db.c) and [src/commandlog.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/commandlog.c): lazyfreeGetFreeEffort, LAZYFREE_THRESHOLD 64 and freeObjAsync; delCommand and unlinkCommand; an entry is added when the value is at or above the threshold
+- [src/db.c (Redis 5.0.7)](https://github.com/redis/redis/blob/5.0.7/src/db.c) and [redis.conf (Redis 6.0.0)](https://github.com/redis/redis/blob/6.0.0/redis.conf): before Valkey forked, DEL always called the synchronous path in 5.0.7; 6.0 added lazyfree-lazy-user-del, default no
+- [Investigate slow DELs in redis (GitLab infrastructure issue 11018)](https://gitlab.com/gitlab-com/gl-infra/infrastructure/-/issues/11018), [Swap to UNLINK for Redis set cache (GitLab merge request 27116)](https://gitlab.com/gitlab-org/gitlab/-/merge_requests/27116) and [A survival guide for SREs to working with Redis at GitLab](https://runbooks.gitlab.com/redis/redis-survival-guide-for-sres/): a 227 ms DEL on redis-cache despite lazyfree-lazy-server-del yes; UNLINK for the set cache; slowlog at 10 ms with 128 entries

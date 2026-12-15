@@ -1,34 +1,29 @@
 ## Overview
 
-Server-side logic can combine several cache operations without interleaving from another client on the command execution path. This can avoid client round trips and protect a small local invariant. Atomic visibility is not permission to run an unbounded computation.
+A Lua script sent with `EVAL` or `EVALSHA`, or a function called with `FCALL`, runs inside Valkey as one atomic step: no other client's command runs until it ends. That is why scripts exist, and also their danger. Here a Valkey primary with one replica serves other clients sending 1000 commands a second, while a job runs one script: a rate-limit check that takes 0.2 ms, a long loop over many keys that takes 8 s, or a runaway loop that never ends. You choose the script, `busy-reply-threshold` and whether the script writes keys. An operator acts 30 s after the first BUSY error. The rates, run times and the 30 s are this example's.
 
 ## How it works
 
-- **Atomic execution:** An atomic script occupies its execution boundary while it runs, so other work can wait behind it. A runtime error does not mean every earlier effect is automatically rolled back. Declare key access through the supported API and respect cluster slot constraints; scripts and persisted function libraries also have different deployment lifecycles.
-- **Worked example:** Four illustrative operations each consume two milliseconds on one command execution queue. A client arriving immediately behind the script waits eight milliseconds. Atomic execution prevents interleaving, but it does not make an arbitrarily long script cheap or provide rollback of all prior side effects.
-- **Operational decisions:** Keep scripts short, deterministic where required, and compatible with the target version. Bound the amount of data scanned, test failure paths and use SCRIPT LOAD or function deployment deliberately. Model a slow script as a potential shared bottleneck, and do not derive a safe timeout from the illustrative cost constants.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-EVAL "return redis.call("INCR", KEYS[1])" 1 counter
-# KEYS holds declared key arguments; ARGV holds non-key arguments.
-# This tiny example does not validate every scripting restriction.
-```
+- **A script blocks every other client:** the documentation says a script's execution blocks all server activities during its entire time. Valkey does not even read other clients' commands: they wait with no reply. A normal script takes well under a millisecond, so nobody notices. The 8 s loop leaves everyone waiting, and in this example nobody gives up. Read-only scripts (`EVAL_RO`, `FCALL_RO` or the `no-writes` flag) are no exception: they block the server too.
+- **Past the threshold others get BUSY:** the script is not stopped at the limit. `busy-reply-threshold`, 5000 ms by default in valkey.conf (`lua-time-limit` is its old name), is when Valkey logs "Slow script detected" and starts reading commands again between script steps, answering most of them with `-BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.` The check runs every 100000 Lua instructions; this example starts the errors exactly at the threshold. At the defaults, others wait 5 s in silence, then get 3000 BUSY errors until the loop ends at 8 s.
+- **SCRIPT KILL stops a script that only read:** in busy mode a few commands are still allowed, among them `SCRIPT KILL`, `FUNCTION KILL`, `SHUTDOWN NOSAVE`, `AUTH` and `HELLO`. `SCRIPT KILL` stops an EVAL script and `FUNCTION KILL` a function, each refusing the other kind, and only if the script has not written: stopping a script that only read breaks nothing. The killed script's caller gets "Script killed by user with SCRIPT KILL." The runaway loop here is killed 30 s after the first BUSY error, at 35 s, after 30000 BUSY errors.
+- **After one write only SHUTDOWN NOSAVE is left:** once a script has run even one write, `SCRIPT KILL` answers `-UNKILLABLE Sorry the script already executed write commands against the dataset`, because stopping it would leave half its changes in place. The only way out is to wait, or `SHUTDOWN NOSAVE`: the process exits without saving. The script's writes are lost with it: they reach the replica and the AOF only as one `MULTI`/`EXEC` when a script finishes. The restart, and what it loses, is not modelled here.
+- **A zero threshold never lets anyone in:** `busy-reply-threshold 0` turns the mechanism off: the script is never interrupted. A long script then makes others wait for all of it, 8 s here, with no BUSY error at all, and a runaway loop is never stopped by any command, since `SCRIPT KILL` is never read. Only killing the process from the host is left. The documentation calls the 5 s default enormous and says the limit is there for accidental infinite loops.
+- **The script cache is not part of the data:** `SCRIPT LOAD` or a first `EVAL` puts a script in the script cache, under its SHA1, for `EVALSHA`. The cache is not data: a restart, a failover to a replica or `SCRIPT FLUSH` empties it, and `EVALSHA` then answers `NOSCRIPT No matching script` until the client loads the script again. Since Valkey 8.0 at most 500 scripts cached by `EVAL` are kept, least recently used first out. Functions, loaded with `FUNCTION LOAD`, are part of the database: persisted to the AOF and replicated.
 
 ## Try it
 
-1. Press play at the defaults. With Script operations = 4, Illustrative operation time = 2 ms, the Other-client wait ms reading is 8.
-2. Use one operation at the same cost. With Script operations = 1, Illustrative operation time = 2 ms, the Other-client wait ms reading is 2.
-3. Use four five-millisecond operations. With Script operations = 4, Illustrative operation time = 5 ms, the Other-client wait ms reading is 20.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: the 8 s loop, busy-reply-threshold 5 s, no writes. **BUSY errors** reads 3000 and **Silent wait for others** 5 s.
+2. Set **Script** to the runaway loop. The operator's SCRIPT KILL works: **BUSY errors** reads 30000, **Others served again at** 35 s.
+3. Turn on **Script writes keys**. SCRIPT KILL answers UNKILLABLE, and **Server restarts** reads 1 after SHUTDOWN NOSAVE.
+4. Set **busy-reply-threshold** to 0 s. **BUSY errors** reads 0, but no command is read and **Recovery path** says none.
 
 ## Sources
 
-- [Valkey command: EVAL](https://valkey.io/commands/eval/)
+- [Scripting with Lua: programmability (Valkey docs)](https://valkey.io/topics/programmability/): atomic execution blocks all server activities; maximum execution time, five seconds by default, busy-reply-threshold; BUSY replies, the commands allowed in busy mode, SCRIPT KILL and FUNCTION KILL for scripts that did not write, SHUTDOWN NOSAVE after a write; read-only scripts and no-writes
+- [Introduction to Eval Scripts (Valkey docs)](https://valkey.io/topics/eval-intro/): SCRIPT LOAD and EVALSHA, the volatile script cache lost on restart, failover or SCRIPT FLUSH, NOSCRIPT No matching script, the 500-script LRU limit since Valkey 8.0; effects replication wraps a script's writes in MULTI/EXEC when it finishes
+- [Introduction to Valkey Functions (Valkey docs)](https://valkey.io/topics/functions-intro/): functions are part of the database, persisted to the AOF and replicated; FUNCTION LOAD on every primary of a cluster
+- [SCRIPT KILL (Valkey docs)](https://valkey.io/commands/script-kill/) and [FUNCTION KILL (Valkey docs)](https://valkey.io/commands/function-kill/): kill a script or function that has not written; otherwise only SHUTDOWN NOSAVE
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): busy-reply-threshold 5000, lua-time-limit as its alias, 0 disables the mechanism
+- [src/script.c, src/server.c and src/modules/lua/script_lua.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/script.c): scriptInterrupt and its Slow script detected log, scriptKill and the UNKILLABLE reply, the BUSY error text, the hook every 100000 Lua instructions
+- [How we scaled the GitHub API with a sharded, replicated rate limiter in Redis (GitHub Blog)](https://github.blog/engineering/infrastructure/how-we-scaled-github-api-sharded-replicated-rate-limiter-redis/): GitHub's rate limiter, its Lua scripts and its primary and replicas

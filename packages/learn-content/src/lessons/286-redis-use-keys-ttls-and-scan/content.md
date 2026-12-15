@@ -1,35 +1,31 @@
 ## Overview
 
-Key names, expiration and iteration belong to the application data model. A cursor scan can inspect a large keyspace incrementally, but it is not a stable snapshot. Keys can appear more than once and a returned key can disappear before its value is read.
+A Drupal site keeps its cache in Valkey: 1.5 million keys, and each cache bin is a key prefix such as `menu:`. Clearing one bin means deleting every key with that prefix, here 600000 of them. Valkey runs one command at a time on its main thread, so how you find those keys decides how long every other client waits. You choose the way the bin is cleared, how many keys the instance holds and the SCAN `COUNT`. The 40% share of matching keys, a cost of 10 microseconds to delete a key and a 0.2 ms round trip are this example's figures.
 
 ## How it works
 
-- **Cursor iteration:** Continue SCAN with the returned cursor until it returns zero. COUNT is a work hint rather than an exact page-size guarantee, and an empty intermediate page does not establish completion. Deduplicate or make processing repeatable when duplicates matter, and handle nil values after expiration or concurrent deletion.
-- **Worked example:** Three fixed cursor pages return a,b then b,c then no keys with cursor zero. The repeated b is processed twice without deduplication. If c expires before GET, only two live unique entries remain; SCAN is not a frozen snapshot of values.
-- **Operational decisions:** Use scoped key naming and bounded iteration instead of a production-wide blocking KEYS call. Avoid treating a scan as a transactionally complete export during arbitrary concurrent mutation. Test the behavior at TTL boundaries and remember that a missing key and a key with no expiry have different TTL return values.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-SCAN 0 MATCH tenant:7:* COUNT 100
-# Repeat with the returned cursor; stop only at cursor 0.
-GET tenant:7:session
-TTL tenant:7:session
-```
+- **KEYS walks every key in one command:** `KEYS pattern` is O(N) in the number of keys in the database. The Valkey documentation says an entry level laptop walks 1 million keys in 40 ms, and warns that KEYS "may ruin performance when it is executed against large databases": it is for debugging, not application code. While it runs no other command is served. Here the walk of 1.5 million keys takes 60 ms, but the Drupal 7 module also deletes every match in the same script, 600000 DELs, so the instance is blocked for 6060 ms. KEYS is in the `@dangerous` ACL category, so `+@all -@dangerous` takes it away from an application user.
+- **A script is one long command too:** an `EVAL` script runs to the end before the server serves anyone else, so a SCAN loop inside one script blocks exactly as long as KEYS: 6060 ms again. After `busy-reply-threshold`, 5000 ms in valkey.conf (the old name `lua-time-limit` is an alias), the server stops making other clients wait and answers most commands with a `BUSY` error instead: reads wait 5 s and then fail for 1060 ms. The loop has to run in the app, one command per page.
+- **SCAN walks the keyspace in pages:** `SCAN cursor MATCH menu:* COUNT 100` returns a new cursor and a page of keys; call it again with that cursor until it returns 0. Each call is O(1). In the Valkey 9.2.2 source a call keeps going until it has visited `COUNT` keys, counting keys MATCH then throws away, and gives up after `COUNT` x 10 buckets so a sparse table cannot hold it for long. Here a page visits 100 keys, 40 of them match, and the app sends one DEL for them: the longest pause is 0.404 ms.
+- **A full SCAN is not a snapshot:** SCAN keeps no state on the server, only the cursor. A full iteration returns every key that was there from start to end, possibly more than once, and never returns a key that was absent the whole time; a key added or removed during the walk may or may not appear. A keyspace that keeps growing may never finish. Expired keys are skipped, and SCAN deletes the ones it meets, while KEYS only leaves them out of its reply. So make each page's work safe to repeat, as a DEL is.
+- **COUNT trades round trips for pauses:** the default `COUNT` is 10. A small COUNT gives short pauses but many round trips: at COUNT 10 the app makes 300000 calls and needs 66.06 s, with pauses of 0.04 ms. At COUNT 1000 it is 3000 calls, 6.66 s and 4.04 ms pauses; at 10000, 300 calls and 40.4 ms pauses. COUNT is a hint, so a page can hold a few more keys, or none at all.
+- **A TTL lets old keys leave by themselves:** `EXPIRE key 3600` gives a key a time to live; `TTL` returns the seconds left, -1 when the key has no TTL and -2 when it does not exist (`PTTL` in milliseconds). A plain `SET` discards the old TTL unless you add `KEEPTTL`, and `PERSIST` removes it. The Drupal 8 module clears a bin without any walk: it SETs one timestamp key and treats older entries as missing. The 600000 old entries stay in memory, but each has a TTL, one year by default for permanent items, so they leave by expiry or are evicted first under a volatile `maxmemory-policy`.
 
 ## Try it
 
-1. Press play at the defaults. With Deduplicate the returned keys = On, Key c is expired when read = Off, the Processed live entries reading is 3.
-2. Process cursor pages without deduplication. With Deduplicate the returned keys = Off, Key c is expired when read = Off, the Processed live entries reading is 4.
-3. Deduplicate while c expires before its value read. With Deduplicate the returned keys = On, Key c is expired when read = On, the Processed live entries reading is 2.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: KEYS and DEL in one Lua script, 1.5 million keys. **Longest block** reads 6060 ms and **Busy error window** 1060 ms.
+2. Set **How the bin is cleared** to a SCAN loop in a Lua script. **Longest block** still reads 6060 ms and **Calls to Valkey** 1.
+3. Set **How the bin is cleared** to a SCAN loop in the app. **Longest block** drops to 0.404 ms; **Calls to Valkey** reads 30000.
+4. Set **How the bin is cleared** to a delete-all timestamp. Nothing is walked: **Stale entries left** reads 600000, each with a TTL.
 
 ## Sources
 
-- [Valkey command: SCAN](https://valkey.io/commands/scan/)
+- [Valkey command: KEYS](https://valkey.io/commands/keys/): O(N) with N the number of keys; 1 million keys in 40 ms on an entry level laptop; the production warning; ACL categories @dangerous, @keyspace, @read, @slow; single slot patterns in cluster mode
+- [Valkey command: SCAN](https://valkey.io/commands/scan/): cursor iteration ending at 0; O(1) per call; scan guarantees; elements may be returned more than once; default COUNT 10; MATCH and TYPE filter after retrieval; guarantee of termination
+- [Valkey command: TTL](https://valkey.io/commands/ttl/), [EXPIRE](https://valkey.io/commands/expire/) and [SET](https://valkey.io/commands/set/): -2 for a missing key, -1 for a key without expire; the timeout is cleared by DEL, SET and the STORE commands; NX, XX, GT and LT; KEEPTTL; PERSIST
+- [src/db.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/db.c): keysCommand, DEFAULT_SCAN_COMMAND_COUNT 10, scanGenericCommandWithOptions (maxiterations = count * 10, sampled < count) and keysScanCallback (sampled before MATCH, expired keys deleted)
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): busy-reply-threshold 5000 and its alias lua-time-limit; lazyfree-lazy-user-del yes; rename-command and the advice to use ACLs instead
+- [Valkey ACL documentation](https://valkey.io/topics/acl/): +@all -@dangerous
+- [Drupal Redis module issue #2851625: use SCAN instead of KEYS on cache wildcard deletions](https://git.drupalcode.org/project/redis/-/work_items/2851625): 1.5M key instance, flushes of 500K to 800K keys, freezes of 20 to 40 s, a SCAN loop with COUNT 100 inside the Lua script, the lua-time-limit warning
+- [Drupal Redis module 7.x-3.x, lib/Redis/Cache/Base.php](https://git.drupalcode.org/project/redis/-/blob/7.x-3.x/lib/Redis/Cache/Base.php) and [8.x-1.11, src/Cache/CacheBase.php](https://git.drupalcode.org/project/redis/-/blob/8.x-1.11/src/Cache/CacheBase.php): the KEYS and DEL Lua scripts; deleteAll() as a timestamp key; LIFETIME_PERM_DEFAULT 31536000
+- [Drupal Redis module README](https://git.drupalcode.org/project/redis/-/blob/8.x-1.x/README.md): one year TTL for permanent items; every cache item gets an expiration; volatile-lfu recommended

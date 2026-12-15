@@ -1,76 +1,151 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: c2 crashes, min-idle-time 60 s, MAXLEN ~ 10000."
     ],
     "watch": [
-      "Pending group entries"
+      "Redelivered entries",
+      "Wait before redelivery",
+      "Entries lost to trimming",
+      "Delivery count"
     ],
     "see": [
-      "With Owner acknowledges the entry = Off, B claims after the idle threshold = Off, the Pending group entries reading is 1."
+      "**Redelivered entries** reads 10 and **Wait before redelivery** 60 s."
     ],
-    "why": "XADD appends an entry, XREADGROUP delivers it through a group and XACK clears its pending reference. A claim can transfer an eligible pending entry to another consumer without acknowledging it or deleting its history. A consumer crash therefore requires explicit decisions about idle time, ownership and replay.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "c2's 10 entries stay pending for c2 after the crash: nothing moves them by itself. When they have been idle for 60000 ms, c1's XAUTOCLAIM takes them, and their delivery count goes to 2. The stream keeps 10000 entries, 100 s of orders, so they are still there.",
+    "then": "Now shrink the stream.",
+    "wait": 10,
+    "idea": "XAUTOCLAIM takes entries idle too long",
     "expect": [
       {
-        "stat": "Pending group entries",
+        "stat": "Redelivered entries",
         "goes": "above",
-        "value": 0.98
+        "value": 9.5
       },
       {
-        "stat": "Pending group entries",
+        "stat": "Redelivered entries",
         "goes": "below",
-        "value": 1.02
-      }
-    ]
-  },
-  {
-    "do": [
-      "Acknowledge the delivered entry."
-    ],
-    "watch": [
-      "Pending group entries"
-    ],
-    "see": [
-      "With Owner acknowledges the entry = On, B claims after the idle threshold = Off, the Pending group entries reading is 0."
-    ],
-    "why": "At the baseline, a consumer group delivers entry 1-0 to A and records it as pending. XACK removes the pending reference, without deleting the stream entry. After A stalls, an eligible claim transfers responsibility to B but does not acknowledge the entry.",
-    "then": "Compare this run with the third setup. Track Pending group entries as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
-    "expect": [
+        "value": 10.5
+      },
       {
-        "stat": "Pending group entries",
+        "stat": "Entries lost to trimming",
         "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Claim an unacknowledged entry for consumer B."
+      "Set **MAXLEN ~** to 5000."
     ],
     "watch": [
-      "Pending group entries"
+      "Entries lost to trimming",
+      "XAUTOCLAIM deleted IDs",
+      "Retention window",
+      "Redelivered entries"
     ],
     "see": [
-      "With Owner acknowledges the entry = Off, B claims after the idle threshold = On, the Pending group entries reading is 1."
+      "The stream keeps c2's batch for 50 s, less than the 60 s c1 waits. **Entries lost to trimming** reads 10."
     ],
-    "why": "Create groups at the intended initial position and monitor pending age as well as stream length. Make processing idempotent because an entry may be delivered again around failures. Set retention so trimming does not silently remove data that a slow consumer still expects, and distinguish group acknowledgment from business transaction completion.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "At 100 XADDs a second, 5000 newer entries arrive after 50 s and the node holding c2's batch is trimmed. Trimming does not look at the PEL. At 60 s XAUTOCLAIM finds 10 IDs with no entry, deletes them from the PEL and returns them as deleted. c2 read them once and no one ever processed them.",
+    "then": "Claim sooner.",
+    "wait": 10,
+    "idea": "MAXLEN trims entries nobody acknowledged",
     "expect": [
       {
-        "stat": "Pending group entries",
+        "stat": "Entries lost to trimming",
         "goes": "above",
-        "value": 0.98
+        "value": 9.5
       },
       {
-        "stat": "Pending group entries",
+        "stat": "Entries lost to trimming",
         "goes": "below",
-        "value": 1.02
+        "value": 10.5
+      },
+      {
+        "stat": "Redelivered entries",
+        "goes": "zero"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **min-idle-time** to 30 s."
+    ],
+    "watch": [
+      "Redelivered entries",
+      "Entries lost to trimming",
+      "Wait before redelivery"
+    ],
+    "see": [
+      "c1 claims the batch before it is trimmed. **Redelivered entries** reads 10 and **Entries lost to trimming** 0."
+    ],
+    "why": "The claim now comes at 30 s and the batch is trimmed at 50 s, so c1 gets the payloads. The rule: the stream must hold more than min-idle-time of traffic, here more than 30 s x 100 = 3000 entries, plus whatever c1 needs to catch up.",
+    "then": "Now make c2 slow instead of dead.",
+    "wait": 10,
+    "idea": "MAXLEN trims entries nobody acknowledged",
+    "expect": [
+      {
+        "stat": "Redelivered entries",
+        "goes": "above",
+        "value": 9.5
+      },
+      {
+        "stat": "Redelivered entries",
+        "goes": "below",
+        "value": 10.5
+      },
+      {
+        "stat": "Entries lost to trimming",
+        "goes": "zero"
+      },
+      {
+        "stat": "Wait before redelivery",
+        "goes": "above",
+        "value": 29.5
+      },
+      {
+        "stat": "Wait before redelivery",
+        "goes": "below",
+        "value": 30.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Consumer c2** to slow."
+    ],
+    "watch": [
+      "Processed twice",
+      "XACK reply from c2",
+      "Redelivered entries"
+    ],
+    "see": [
+      "c2 is still working at 30 s when c1 claims its batch. **Processed twice** reads 10."
+    ],
+    "why": "XAUTOCLAIM only sees idle time. c2 is alive but needs 45 s, so at 30 s its entries look abandoned and c1 processes and acknowledges them. At 45 s c2 finishes the same 10 and its XACK replies 0. Try Slow, with keep-alive: c2 resets the idle time every 15 s and nothing is claimed.",
+    "then": "Set Consumer c2 to Slow, with keep-alive.",
+    "wait": 10,
+    "idea": "A short min-idle-time steals live work",
+    "expect": [
+      {
+        "stat": "Processed twice",
+        "goes": "above",
+        "value": 9.5
+      },
+      {
+        "stat": "Processed twice",
+        "goes": "below",
+        "value": 10.5
+      },
+      {
+        "stat": "XACK reply from c2",
+        "goes": "above",
+        "value": -0.5
+      },
+      {
+        "stat": "XACK reply from c2",
+        "goes": "below",
+        "value": 0.5
       }
     ]
   }

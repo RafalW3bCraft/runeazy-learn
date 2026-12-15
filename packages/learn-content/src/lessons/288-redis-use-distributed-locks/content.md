@@ -1,34 +1,34 @@
 ## Overview
 
-A distributed lock implemented with an expiring key is a lease with a time boundary. Ownership can change while a former holder pauses. The release operation must recognize its owner, and the protected resource may need a separate defense against stale work.
+Three workers, A, B and C, each want to run the same 45 s cleanup job, and only one may run it at a time. They agree on one Valkey key, `lock:cleanup`. Whoever sets it first holds the lock; the key expires after 60 s so that a crashed holder cannot block the others for ever. This is the single-instance lock the Valkey documentation describes, and the one GitLab uses for its exclusive leases. You choose how long worker A stalls in the middle of its job, whether the workers release with `DELIFEQ` or a plain `DEL`, and whether the primary crashes right after it answered A. The job length, the one-second retries and the failover timing are this example's.
 
 ## How it works
 
-- **Ownership and release:** Acquire with an operation-specific token and an expiry, then release only when the stored token still matches. A stale unconditional delete can remove a lease acquired by a successor after expiry. A token comparison prevents that release error, but does not by itself stop an expired holder from later writing to another system.
-- **Worked example:** A lease expires and B obtains the key with token-B. A stale release comparing token-A cannot delete B lease; an unconditional DEL can. The owner token protects release, while fencing or resource-side validation is still needed against stale work after lease expiry.
-- **Operational decisions:** Define clock, failure and pause assumptions before choosing a locking design. Use fencing tokens or resource-side version checks where stale writers can damage state. A single-instance lease, replicated failover and multi-node algorithms have different guarantees; do not present SET NX PX as a general linearizable lock across every failure.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-SET resource:lease token-A NX PX 30000
-# Release atomically: compare GET with token-A, then DEL only on match.
-# The downstream resource must also reject stale ownership when needed.
-```
+- **SET NX PX takes the lock:** `SET lock:cleanup token-A NX PX 60000` sets the key only if it does not exist (`NX`) and makes it expire after 60000 ms (`PX`). The reply is `OK` for the winner and `(nil)` for everyone else, in one atomic command. The value is a token unique to this worker and this request: the documentation suggests 20 random bytes, and GitLab uses a random UUID. Here B and C get `(nil)` and try again every second.
+- **The TTL is the only deadline:** Valkey does not know whether the holder is still working. The TTL is the lock validity time: the time the holder has to finish before another worker may take the key. If worker A stalls, in a garbage collection pause or a slow call, for 30 s in its 45 s job, the key expires at 60 s and B takes it while A still works until 75 s: 15 s with two holders. Expiry also follows the wall clock, not a monotonic one, so a clock jump can end a lock early. A holder can extend its lock while it still owns it, with a script or, since Valkey 8.1, `SET lock:cleanup token-A IFEQ token-A PX 60000`.
+- **DELIFEQ deletes only its own token:** `DELIFEQ lock:cleanup token-A`, new in Valkey 9.0, deletes the key only if it still holds `token-A`, and replies 1; otherwise it replies 0 and leaves the key alone. Before 9.0 the same check is a Lua script that runs `GET` and then `DEL` only on a match; 9.2 adds `DELEX key IFEQ value`. When the stalled A finally releases at 75 s, its `DELIFEQ` returns 0 and B keeps its lock. It cannot undo the 15 s in which both worked.
+- **A plain DEL frees a successor lock:** a plain `DEL lock:cleanup` deletes whatever is there. The stalled A deletes B's lock at 75 s, C takes the free key at once, and when B finishes at 105 s its `DEL` deletes C's lock. Two locks are deleted by a worker that did not own them, and from 60 s to 105 s there are always two workers inside: 45 s instead of 15 s. The documentation says it plainly: using just DEL is not safe.
+- **A failover can forget the lock:** replication is asynchronous. If the primary crashes after it answered OK to A but before the SET reached the replica, Sentinel promotes a replica that never had the key: after `down-after-milliseconds` (30000 by default in sentinel.conf) plus, in this example, 1 s for the vote. B's next SET at 31 s succeeds while A works until 45 s: 14 s with two holders, without any stall, and `DELIFEQ` cannot help, because A's token is not there to compare.
+- **WAIT narrows the gap but does not close it:** after its SET, A can run `WAIT 1 100`: it blocks until one replica has acknowledged A's writes or 100 ms pass, and returns how many did. If it returns 1, the promoted replica has the key with the same deadline, because the SET reaches replicas as `SET ... PXAT` with an absolute time. The documentation calls this a best effort, not strong consistency. Redlock, a majority of 5 independent primaries, narrows the gap further; when correctness matters, the documentation says to add fencing tokens that the storage checks, with any lock.
 
 ## Try it
 
-1. Press play at the defaults. With Compare owner token before release = On, B acquired after A expired = On, the Successor leases retained reading is 1.
-2. Let stale A release with unconditional DEL. With Compare owner token before release = Off, B acquired after A expired = On, the Successor leases retained reading is 0.
-3. Use safe release when no successor acquired. With Compare owner token before release = On, B acquired after A expired = Off, the Successor leases retained reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: no stall, release with DELIFEQ and no primary failure. **Time with two holders** reads 0 s and **Worker B held** 45 to 90 s.
+2. Set **Worker A stall** to 30 s. A's key expires at 60 s while A still works, and B takes it. **Time with two holders** reads 15 s, and A's DELIFEQ returns 0.
+3. Turn off **Release with DELIFEQ**, so the workers release with DEL. **Locks deleted by non-owner** reads 2 and **Time with two holders** 45 s.
+4. Set the stall to 0 s, DELIFEQ on, and **Primary failure** to a crash before the SET is replicated. **Time with two holders** reads 14 s.
 
 ## Sources
 
-- [Valkey command: SET](https://valkey.io/commands/set/)
+- [Distributed Locks (Valkey docs)](https://valkey.io/topics/distlock/): Correct Implementation with a Single Instance (SET resource_name my_random_value NX PX 30000, a value unique across all clients and requests, DELIFEQ in Valkey 9.0.0 and later or the Lua compare-and-delete script, using just DEL is not safe, the lock validity time); Why Failover-based Implementations Are Not Enough (asynchronous replication, the promoted replica without the key); the Redlock algorithm with N=5; Performance, Crash Recovery and fsync (fsync every second by default); Disclaimer about consistency (fencing tokens, no monotonic clock for TTL expiry)
+- [SET (Valkey docs)](https://valkey.io/commands/set/): NX, PX milliseconds, IFEQ comparison-value; the reply Null when NX aborts; history: IFEQ added in 8.1.0, IFNE in 9.2.0
+- [DELIFEQ (Valkey docs)](https://valkey.io/commands/delifeq/): since 9.0.0, deletes the key if its value matches, replies 1, or 0 when the key does not exist or holds another value; replaces the EVAL compare-and-delete script
+- [DELEX (Valkey docs)](https://valkey.io/commands/delex/): since 9.2.0, DELEX key IFEQ value or IFNE value
+- [WAIT (Valkey docs)](https://valkey.io/commands/wait/): blocks until the previous writes of the connection are acknowledged by numreplicas replicas or the timeout passes, returns the number reached; Consistency and WAIT: not strongly consistent, a best-effort improvement with Sentinel or Cluster failover
+- [High availability with Valkey Sentinel (Valkey docs)](https://valkey.io/topics/sentinel/): down-after-milliseconds; acknowledged writes are not guaranteed to survive failures because replication is asynchronous; replica selection by priority, then replication offset
+- [Replication (Valkey docs)](https://valkey.io/topics/replication/): asynchronous replication; replicas do not expire keys, the primary sends a DEL; a promoted replica expires keys independently
+- [sentinel.conf and valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/sentinel.conf): sentinel down-after-milliseconds mymaster 30000; sentinel failover-timeout mymaster 180000; valkey.conf appendonly no, appendfsync everysec
+- [src/t_string.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/t_string.c): setGenericCommand aborts with a null reply on NX when the key exists and propagates SET with an expire as SET key value PXAT millisecond-timestamp; delifeqCommand calls delexGenericCommand, which compares the stored string, deletes and propagates a DEL
+- [How to do distributed locking (Martin Kleppmann, 2016)](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html): locks for efficiency or for correctness; a single instance with asynchronous replication is enough for efficiency; a process pause past the lease; fencing tokens 33 and 34
+- [lib/gitlab/exclusive_lease.rb (GitLab source)](https://gitlab.com/gitlab-org/gitlab/-/blob/master/lib/gitlab/exclusive_lease.rb): SET with nx and ex, SecureRandom.uuid, the Lua cancel and renew scripts, the gitlab:exclusive_lease prefix, no lease inside a database transaction
+- [lib/gitlab/exclusive_lease_helpers.rb (GitLab source)](https://gitlab.com/gitlab-org/gitlab/-/blob/master/lib/gitlab/exclusive_lease_helpers.rb): in_lock with ttl 1 minute, retries 10, sleep 0.01 s; SleepingLock MAX_ATTEMPTS 65

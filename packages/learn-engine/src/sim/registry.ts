@@ -185,6 +185,23 @@ import { vknoisyCycle, vknoisyStats, vknoisyConfig } from './scenarios/vkcNoisy'
 import { vkfailCycle, vkfailStats, vkfailConfig } from './scenarios/vkcFailover'
 import { vksettingsCycle, vksettingsStats, vksettingsConfig } from './scenarios/vkcSettings'
 import { vkreshardCycle, vkreshardStats, vkreshardConfig } from './scenarios/vkcReshard'
+import { vkaclCycle, vkaclStats, vkaclConfig } from './scenarios/vkuAcl'
+import { vkclusCycle, vkclusStats, vkclusConfig } from './scenarios/vkuCluster'
+import { vksentCycle, vksentStats, vksentConfig } from './scenarios/vkuSentinel'
+import { vkpersistCycle, vkpersistStats, vkpersistConfig } from './scenarios/vkuPersistence'
+import { vkevictCycle, vkevictStats, vkevictConfig } from './scenarios/vkuEviction'
+import { vkscanCycle, vkscanStats, vkscanConfig } from './scenarios/vkuScan'
+import { vkbigCycle, vkbigStats, vkbigConfig } from './scenarios/vkuBigKeys'
+import { vkluaCycle, vkluaStats, vkluaConfig } from './scenarios/vkuLua'
+import { vkwatchCycle, vkwatchStats, vkwatchConfig } from './scenarios/vkuWatch'
+import { vkpipeCycle, vkpipeStats, vkpipeConfig } from './scenarios/vkuPipeline'
+import { vklockCycle, vklockStats, vklockConfig } from './scenarios/vkuLocks'
+import { vksessCycle, vksessStats, vksessConfig } from './scenarios/vkuSessions'
+import { vkmsgCycle, vkmsgStats, vkmsgConfig } from './scenarios/vkuMessaging'
+import { vkcollCycle, vkcollStats, vkcollConfig } from './scenarios/vkuCollections'
+import { vkstrCycle, vkstrStats, vkstrConfig } from './scenarios/vkuStrings'
+import { vkstreamCycle, vkstreamStats, vkstreamConfig } from './scenarios/vkuStreams'
+import { vkzsetCycle, vkzsetStats, vkzsetConfig } from './scenarios/vkuSorted'
 import { cbregionCycle, cbregionStats, cbregionConfig } from './scenarios/cbdRegions'
 import { cbbuyCycle, cbbuyStats, cbbuyConfig } from './scenarios/cbdBuy'
 import { cbcoloCycle, cbcoloStats, cbcoloConfig } from './scenarios/cbdColo'
@@ -244,6 +261,23 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   'redis-cloud-memory-limits-that-hold': cycledScenario({ cycle: vkmemoryCycle, stats: vkmemoryStats, config: vkmemoryConfig }),
   'redis-cloud-backups-and-restore': cycledScenario({ cycle: vkbackupCycle, stats: vkbackupStats, config: vkbackupConfig }),
   'redis-cloud-labs-on-demand': cycledScenario({ cycle: vklabCycle, stats: vklabStats, config: vklabConfig }),
+  'redis-use-acls-and-tls': cycledScenario({ cycle: vkaclCycle, stats: vkaclStats, config: vkaclConfig }),
+  'redis-use-cluster-mode-for-clients': cycledScenario({ cycle: vkclusCycle, stats: vkclusStats, config: vkclusConfig }),
+  'redis-use-replicas-and-sentinel': cycledScenario({ cycle: vksentCycle, stats: vksentStats, config: vksentConfig }),
+  'redis-use-choosing-rdb-aof-or-both': cycledScenario({ cycle: vkpersistCycle, stats: vkpersistStats, config: vkpersistConfig }),
+  'redis-use-maxmemory-and-eviction-policies': cycledScenario({ cycle: vkevictCycle, stats: vkevictStats, config: vkevictConfig }),
+  'redis-use-keys-ttls-and-scan': cycledScenario({ cycle: vkscanCycle, stats: vkscanStats, config: vkscanConfig }),
+  'redis-use-big-keys-and-slow-commands': cycledScenario({ cycle: vkbigCycle, stats: vkbigStats, config: vkbigConfig }),
+  'redis-use-lua-scripts-and-functions': cycledScenario({ cycle: vkluaCycle, stats: vkluaStats, config: vkluaConfig }),
+  'redis-use-multi-exec-and-watch': cycledScenario({ cycle: vkwatchCycle, stats: vkwatchStats, config: vkwatchConfig }),
+  'redis-use-pipelining': cycledScenario({ cycle: vkpipeCycle, stats: vkpipeStats, config: vkpipeConfig }),
+  'redis-use-distributed-locks': cycledScenario({ cycle: vklockCycle, stats: vklockStats, config: vklockConfig }),
+  'redis-use-sessions-in-redis': cycledScenario({ cycle: vksessCycle, stats: vksessStats, config: vksessConfig }),
+  'redis-use-pub-sub-and-simple-queues': cycledScenario({ cycle: vkmsgCycle, stats: vkmsgStats, config: vkmsgConfig }),
+  'redis-use-hashes-lists-and-sets': cycledScenario({ cycle: vkcollCycle, stats: vkcollStats, config: vkcollConfig }),
+  'redis-use-strings-and-counters': cycledScenario({ cycle: vkstrCycle, stats: vkstrStats, config: vkstrConfig }),
+  'redis-use-streams': cycledScenario({ cycle: vkstreamCycle, stats: vkstreamStats, config: vkstreamConfig }),
+  'redis-use-sorted-sets': cycledScenario({ cycle: vkzsetCycle, stats: vkzsetStats, config: vkzsetConfig }),
   ...Object.fromEntries((Object.keys(CLOUD_BUILD_TOPICS) as (keyof typeof CLOUD_BUILD_TOPICS)[]).map((id) => [id, cloudBuildingScenario(id)])),
   // Rebuilt from their sources: these two override the shared cloud-building model.
   'cloud-build-erasure-coding': cycledScenario({ cycle: ecCycle, stats: ecStats, config: ecConfig }),

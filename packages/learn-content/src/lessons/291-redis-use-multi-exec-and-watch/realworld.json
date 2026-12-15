@@ -1,28 +1,46 @@
 {
   "parts": [
-    "client"
+    "server1",
+    "limiter",
+    "cache"
   ],
-  "where": "This mechanism sits between incoming work and its execution, shaping how parts communicate, share state and complete requests.",
-  "company": "Valkey",
-  "system": "MULTI, EXEC and WATCH",
-  "headline": "MULTI, EXEC and WATCH: a documented Valkey mechanism with an illustrative workload.",
-  "story": "The linked reference explains an infrastructure mechanism used in this lesson. Read a watched key, compute a result and attempt EXEC. The example uses a small invented workload to make the state transitions visible; it is not a report of a production deployment or a provider performance claim.",
+  "where": "Zulip's servers record every API call per user, IP address or endpoint in Redis and check those records on each request, in zerver/lib/rate_limiter.py.",
+  "company": "Zulip",
+  "system": "Zulip's Redis rate limiter",
+  "headline": "Zulip's rate limiter recorded each call under WATCH with bounded retries; contention could reject requests, so in 2026 one Lua script replaced it.",
+  "story": "Zulip uses Redis for a few short-term stores, mainly its rate limiter. For each user, IP or endpoint it kept a list and a sorted set of recent call times. Recording a call read the oldest list entry, then in MULTI pushed the new one, trimmed the list and fixed the sorted set, all under WATCH on the list. On a WatchError it retried, and after 12 failed attempts it rejected the request. In March 2026 Zulip replaced this with one Lua script.",
   "facts": [
     [
-      "Project",
-      "Valkey"
+      "Guarded key",
+      "the call list, by WATCH"
     ],
     [
-      "Example",
-      "Bounded teaching example"
+      "Retry bound",
+      "count > 10, then reject"
     ],
     [
-      "Version scope",
-      "Linked primary reference"
+      "Round trips",
+      "three or more per call"
+    ],
+    [
+      "After",
+      "one EVALSHA per call"
     ]
   ],
-  "takeaway": "Use the documented mechanism to explain the result, and measure your own workload before extrapolating the model.",
+  "takeaway": "WATCH is cheap while clients touch different keys. When many requests hit one key, the retry loop becomes the bottleneck; a script that decides on the server removes it.",
   "sources": [
+    {
+      "label": "Zulip commit: Update Redis rate limiter to use in-server GCRA",
+      "url": "https://github.com/zulip/zulip/commit/fc9b09a9e78a41048d8fc768fa3819e5df14b243"
+    },
+    {
+      "label": "Zulip: zerver/lib/rate_limiter.py before the change",
+      "url": "https://github.com/zulip/zulip/blob/b956bdf6cc90/zerver/lib/rate_limiter.py"
+    },
+    {
+      "label": "Zulip architectural overview",
+      "url": "https://zulip.readthedocs.io/en/latest/overview/architecture-overview.html"
+    },
     {
       "label": "Valkey docs: Transactions",
       "url": "https://valkey.io/topics/transactions/"
@@ -32,385 +50,281 @@
   "scene": {
     "nodes": [
       {
-        "id": "client",
-        "type": "client",
-        "pos": [
-          -9,
-          0,
-          0
-        ],
-        "label": "CLIENT A",
-        "info": "Request: MULTI queues commands for execution together, EXEC runs the queued sequence, and WATCH detects relevant changes before execution. This can protect an application read-modify-write operation. It differs from SQL transactions with automatic rollback of every earlier command after a runtime error.",
-        "failable": false
-      },
-      {
-        "id": "control",
+        "id": "web",
         "type": "service",
+        "tech": "python",
         "pos": [
-          -5,
+          -6,
           0,
-          0
+          2
         ],
-        "label": "WATCH AND EXEC",
-        "info": "Controller: Read a watched key, compute a result and attempt EXEC. A change to the watched state can abort EXEC so the client retries from the read. Without that check, a queued stale SET can overwrite another client update. Some errors are detected while queuing and others during execution, so inspect every response.",
-        "failable": false
+        "label": "ZULIP SERVER",
+        "info": "Zulip's Django application. Every rate-limited request checks the caller's recent calls and, if allowed, records one more."
       },
       {
-        "id": "a",
+        "id": "rl",
         "type": "worker",
+        "tech": "python",
         "pos": [
+          -1,
           0,
-          0,
-          -4
+          -3
         ],
-        "label": "READ VERSION",
-        "info": "Input state: A reads value zero and prepares to store one. If B changes the watched key before EXEC, the watched transaction aborts. Without WATCH the stale store can execute and lose B update; no abort is not the same as a correct application-level result.",
-        "failable": false
+        "label": "RATE LIMITER",
+        "info": "RedisRateLimiterBackend in zerver/lib/rate_limiter.py: is_ratelimited reads the records, incr_ratelimit writes them in a WATCH and MULTI loop."
       },
       {
-        "id": "b",
-        "type": "worker",
+        "id": "redis",
+        "type": "cache",
+        "tech": "redis",
         "pos": [
+          4,
           0,
-          0,
-          0
+          3
         ],
-        "label": "CLIENT B WRITE",
-        "info": "Policy: Retry the complete logical operation with a bounded policy, not just the last EXEC. Keep the watched interval short and understand expiration and connection-scoped watch state. Use the real engine and version to verify edge cases, and avoid promising rollback behavior that the command transaction mechanism does not provide.",
-        "failable": false
+        "label": "REDIS",
+        "info": "Zulip's Redis, used for a few very short-term stores, primarily rate limiting; the packaged configuration turns persistence off."
       },
       {
-        "id": "c",
-        "type": "worker",
-        "pos": [
-          0,
-          0,
-          4
-        ],
-        "label": "QUEUED STORE",
-        "info": "Resource state: The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.",
-        "failable": false
-      },
-      {
-        "id": "result",
+        "id": "lua",
         "type": "service",
+        "tech": "redis",
         "pos": [
           6,
           0,
-          0
+          -3
         ],
-        "label": "EXEC RESULT",
-        "info": "Result: The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.",
-        "failable": false
+        "label": "GCRA SCRIPT",
+        "info": "rate_limiter.lua, added in March 2026: one script that checks every rule and stores one timestamp per rule, run atomically inside Redis."
       }
     ],
     "edges": [
       [
-        "client",
-        "control"
+        "web",
+        "rl"
       ],
       [
-        "control",
-        "a"
+        "rl",
+        "redis"
       ],
       [
-        "control",
-        "b"
+        "redis",
+        "lua"
       ],
       [
-        "control",
-        "c"
-      ],
-      [
-        "a",
-        "result"
-      ],
-      [
-        "b",
-        "result"
-      ],
-      [
-        "c",
-        "result"
+        "rl",
+        "lua"
       ]
-    ],
-    "sim": {
-      "kind": "redis-use-multi-exec-and-watch",
-      "controls": [
-        {
-          "type": "toggle",
-          "key": "watch",
-          "label": "Watch the read version",
-          "default": true,
-          "target": [
-            "control"
-          ]
-        },
-        {
-          "type": "toggle",
-          "key": "concurrent",
-          "label": "B modifies the key before EXEC",
-          "default": true,
-          "target": [
-            "control"
-          ]
-        }
-      ],
-      "legend": [
-        {
-          "color": "#ffc53d",
-          "label": "Work or request"
-        },
-        {
-          "color": "#34d399",
-          "label": "Successful result"
-        },
-        {
-          "color": "#60a5fa",
-          "label": "Peer update"
-        }
-      ]
-    }
+    ]
   },
   "walk": {
     "id": "real",
-    "title": "The mechanism in a real system",
-    "summary": "MULTI, EXEC and WATCH: a simplified view of the mechanism described in the primary reference.",
+    "title": "Zulip's rate limiter",
+    "summary": "How Zulip recorded API calls under WATCH, what its retry bound did under contention, and why it moved to a script.",
     "level": "beginner",
     "kind": "normal",
     "overview": {
-      "text": "Valkey: MULTI, EXEC and WATCH. MULTI queues commands for execution together, EXEC runs the queued sequence, and WATCH detects relevant changes before execution. This can protect an application read-modify-write operation. It differs from SQL transactions with automatic rollback of every earlier command after a runtime error.",
+      "text": "Zulip's open source server limits how fast each user, IP address or endpoint may call its API. Its Redis backend used WATCH, MULTI and EXEC with a retry loop; a March 2026 commit explains why it was replaced and with what.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "Source",
+          "Zulip code and commit"
         ],
         [
-          "Metric",
-          "Aborted EXEC operations"
+          "Store",
+          "Redis, no persistence"
         ],
         [
-          "Model scope",
-          "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference."
+          "Changed",
+          "March 2026"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "MULTI queues commands for execution together, EXEC runs the queued sequence, and WATCH detects relevant changes before execution. This can protect an application read-modify-write operation. It differs from SQL transactions with automatic rollback of every earlier command after a runtime error. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
+        "title": "Three keys per caller",
+        "subtitle": "A list, a sorted set, a block.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "web",
+          "rl",
+          "redis",
+          "lua"
         ],
+        "text": "For every rate-limited entity, such as a user or an IP address, the backend kept three keys under ratelimit: a list of recent call times, a sorted set of the same times and a block key for manual blocks. Before a request, is_ratelimited sent one pipeline that read, for each rule, the entry at that rule's limit with LINDEX, plus GET and TTL of the block key.",
         "callouts": {
-          "result": "Cloud infrastructure"
+          "redis": "list, zset, block"
         },
         "facts": [
           [
-            "Context",
-            "Cloud infrastructure"
+            "Keys per entity",
+            "3"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "web",
+              "rl"
             ],
-            "label": "work submitted",
+            "label": "rate_limit_entity",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Each request asks first."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "rl",
+              "redis"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "LINDEX, GET, TTL",
+            "kind": "request",
+            "info": "One pipeline of reads."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow optimistic version checks",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Read a watched key, compute a result and attempt EXEC. A change to the watched state can abort EXEC so the client retries from the read. Without that check, a queued stale SET can overwrite another client update. Some errors are detected while queuing and others during execution, so inspect every response. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "WATCH, read, MULTI",
+        "subtitle": "Keeping two keys in step.",
+        "focus": [
+          "rl",
+          "redis"
+        ],
+        "text": "To record the call, incr_ratelimit sent WATCH on the list, then read with LINDEX the oldest entry it was about to trim. After MULTI it queued LPUSH of the new time, LTRIM to the limit, ZADD of the time, ZREM of the trimmed entry and an EXPIRE on both keys, then EXEC. The code's comment says why: if another request changed the list in between, the entry removed from the sorted set would not match the one trimmed.",
         "callouts": {
-          "result": "Small explicit example"
+          "rl": "WATCH the list"
         },
         "facts": [
           [
-            "Workload",
-            "Small explicit example"
+            "Queued",
+            "LPUSH, LTRIM, ZADD, ZREM"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "rl",
+              "redis"
             ],
-            "label": "work submitted",
+            "label": "WATCH list, LINDEX",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Read the entry it will trim."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "rl",
+              "redis"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "MULTI ... EXEC",
+            "kind": "request",
+            "info": "Push, trim and fix the zset."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A reads value zero and prepares to store one. If B changes the watched key before EXEC, the watched transaction aborts. Without WATCH the stale store can execute and lose B update; no abort is not the same as a correct application-level result. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Retries with a bound",
+        "subtitle": "count > 10 raises.",
+        "focus": [
+          "rl"
+        ],
+        "text": "If another request for the same entity touched the list, EXEC returned a Null reply, which redis-py raises as WatchError. The loop then retried from WATCH. Each failure first checked if count > 10, raising RateLimiterLockingError if so, and then added one; so the 12th failed attempt gave up. The except branch carried the note that ideally there would be a test for it.",
         "callouts": {
-          "result": "Illustrative, not a benchmark"
+          "rl": "WatchError: retry"
         },
         "facts": [
           [
-            "Numbers",
-            "Illustrative, not a benchmark"
+            "Attempts",
+            "up to 12"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "redis",
+              "rl"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "(nil)",
+            "kind": "retry",
+            "info": "Raised as WatchError."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "rl",
+              "redis"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "WATCH list, LINDEX",
+            "kind": "request",
+            "info": "The next attempt starts over."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Retry the complete logical operation with a bounded policy, not just the last EXEC. Keep the watched interval short and understand expiration and connection-scoped watch state. Use the real engine and version to verify edge cases, and avoid promising rollback behavior that the command transaction mechanism does not provide. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Rejected for bookkeeping",
+        "subtitle": "Not over any limit.",
+        "focus": [
+          "web",
+          "rl"
+        ],
+        "text": "rate_limit_entity caught the error, logged a warning and rate-limited the request anyway. The 2026 commit describes the cost: three or more round trips per request, and under high concurrency the locking contention could make the rate limiter itself a bottleneck, rejecting requests not because they exceeded any rate limit but because the bookkeeping could not keep up.",
         "callouts": {
-          "result": "Cloud infrastructure"
+          "web": "rate-limited anyway"
         },
         "facts": [
           [
-            "Context",
-            "Cloud infrastructure"
+            "Round trips",
+            "3 or more"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "rl",
+              "web"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "RateLimiterLockingError",
+            "kind": "error",
+            "info": "Caught and logged."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "web",
+              "rl"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "rate_limit_entity",
+            "kind": "request",
+            "info": "The next request from the entity."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "One script instead",
+        "subtitle": "GCRA inside Redis.",
+        "text": "The replacement keeps one timestamp per rule in a hash and runs a Lua script for the whole decision, which Redis executes atomically: no WATCH, no retry loop and no RateLimiterLockingError path. The script checks every rule before writing anything. One EVALSHA replaced the round trips, and the commit reports median latency per call falling from 1192 to 280 microseconds in a localhost benchmark.",
         "callouts": {
-          "result": "Small explicit example"
+          "lua": "one EVALSHA"
         },
         "facts": [
           [
-            "Workload",
-            "Small explicit example"
+            "Median, benchmark",
+            "1192 to 280 us"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "rl",
+              "lua"
             ],
-            "label": "work submitted",
+            "label": "EVALSHA gcra",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Keys and rules in one call."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "lua",
+              "redis"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "HSET timestamps",
+            "kind": "internal",
+            "info": "Only if every rule allows it."
           }
         ]
       }

@@ -1,416 +1,354 @@
 {
   "parts": [
-    "client"
+    "workers",
+    "cache",
+    "replicas"
   ],
-  "where": "This mechanism sits between incoming work and its execution, shaping how parts communicate, share state and complete requests.",
-  "company": "Valkey",
-  "system": "Distributed locks",
-  "headline": "Distributed locks: a documented Valkey mechanism with an illustrative workload.",
-  "story": "The linked reference explains an infrastructure mechanism used in this lesson. Acquire with an operation-specific token and an expiry, then release only when the stored token still matches. The example uses a small invented workload to make the state transitions visible; it is not a report of a production deployment or a provider performance claim.",
+  "where": "GitLab's Rails code and Sidekiq jobs take named leases in the shared_state Redis through Gitlab::ExclusiveLease, so one process at a time runs a given piece of work.",
+  "company": "GitLab",
+  "system": "Gitlab::ExclusiveLease on the shared_state Redis",
+  "headline": "GitLab guards background work with one Redis key per lease: SET NX EX with a random UUID, and Lua scripts that cancel or renew only on a match.",
+  "story": "GitLab's source calls it an exclusive lease: a key with a set expiry that only one caller may hold, across processes and servers, as a cheap alternative to SQL. try_obtain sends SET with NX and EX and a SecureRandom.uuid value. cancel runs a Lua script that deletes the key only if it still holds that UUID; renew resets the expiry the same way. The keys live in the shared_state instance, which GitLab configures without key eviction.",
   "facts": [
     [
-      "Project",
-      "Valkey"
+      "Acquire",
+      "SET NX EX, value a random UUID"
     ],
     [
-      "Example",
-      "Bounded teaching example"
+      "Release",
+      "Lua: GET, compare, DEL"
     ],
     [
-      "Version scope",
-      "Linked primary reference"
+      "in_lock defaults",
+      "ttl 1 minute, 10 retries"
+    ],
+    [
+      "shared_state eviction",
+      "none"
     ]
   ],
-  "takeaway": "Use the documented mechanism to explain the result, and measure your own workload before extrapolating the model.",
+  "takeaway": "GitLab's lease is the documented single-instance pattern: a unique token, a TTL and a release that checks the token. Nothing in it extends a lease by itself.",
   "sources": [
     {
-      "label": "Valkey command: SET",
-      "url": "https://valkey.io/commands/set/"
+      "label": "GitLab source: lib/gitlab/exclusive_lease.rb",
+      "url": "https://gitlab.com/gitlab-org/gitlab/-/blob/master/lib/gitlab/exclusive_lease.rb"
+    },
+    {
+      "label": "GitLab source: lib/gitlab/exclusive_lease_helpers.rb",
+      "url": "https://gitlab.com/gitlab-org/gitlab/-/blob/master/lib/gitlab/exclusive_lease_helpers.rb"
+    },
+    {
+      "label": "GitLab Docs: Redis development guidelines",
+      "url": "https://docs.gitlab.com/development/redis/"
+    },
+    {
+      "label": "GitLab Docs: Redis replication and failover with the Linux package",
+      "url": "https://docs.gitlab.com/administration/redis/replication_and_failover/"
     }
   ],
   "asOf": "2026",
   "scene": {
     "nodes": [
       {
-        "id": "client",
-        "type": "client",
+        "id": "jobs",
+        "type": "worker",
+        "tech": "rails",
         "pos": [
-          -9,
+          -6,
           0,
-          0
+          2
         ],
-        "label": "LEASE USERS",
-        "info": "Request: A distributed lock implemented with an expiring key is a lease with a time boundary. Ownership can change while a former holder pauses. The release operation must recognize its owner, and the protected resource may need a separate defense against stale work.",
-        "failable": false
+        "label": "SIDEKIQ JOBS",
+        "info": "GitLab's background jobs and Rails code. A job that includes ExclusiveLeaseGuard runs its block only if try_obtain_lease got the lease; otherwise it logs and skips."
       },
       {
-        "id": "control",
+        "id": "lease",
+        "type": "service",
+        "tech": "rails",
+        "pos": [
+          -2,
+          0,
+          -3
+        ],
+        "label": "EXCLUSIVE LEASE",
+        "info": "Gitlab::ExclusiveLease. Keys are prefixed gitlab:exclusive_lease, values are SecureRandom.uuid; try_obtain, cancel and renew each send one command or script."
+      },
+      {
+        "id": "redis",
+        "type": "cache",
+        "tech": "redis",
+        "pos": [
+          2,
+          0,
+          2
+        ],
+        "label": "SHARED STATE REDIS",
+        "info": "The shared_state Redis instance, for data that cannot be regenerated. GitLab sets no key eviction policy on it, so a lease disappears only by expiry or release."
+      },
+      {
+        "id": "reps",
+        "type": "cache",
+        "tech": "redis",
+        "pos": [
+          7,
+          0,
+          -1
+        ],
+        "label": "REPLICAS",
+        "info": "In a self-managed high-availability setup, replicas of the primary on separate machines, at least 3 machines in all. Any replica can be promoted to primary."
+      },
+      {
+        "id": "sent",
         "type": "service",
         "pos": [
-          -5,
+          3,
           0,
-          0
+          -5
         ],
-        "label": "OWNER CHECK",
-        "info": "Controller: Acquire with an operation-specific token and an expiry, then release only when the stored token still matches. A stale unconditional delete can remove a lease acquired by a successor after expiry. A token comparison prevents that release error, but does not by itself stop an expired holder from later writing to another system.",
-        "failable": false
-      },
-      {
-        "id": "a",
-        "type": "worker",
-        "pos": [
-          0,
-          0,
-          -4
-        ],
-        "label": "OLD OWNER A",
-        "info": "Input state: A lease expires and B obtains the key with token-B. A stale release comparing token-A cannot delete B lease; an unconditional DEL can. The owner token protects release, while fencing or resource-side validation is still needed against stale work after lease expiry.",
-        "failable": false
-      },
-      {
-        "id": "b",
-        "type": "worker",
-        "pos": [
-          0,
-          0,
-          0
-        ],
-        "label": "SUCCESSOR B",
-        "info": "Policy: Define clock, failure and pause assumptions before choosing a locking design. Use fencing tokens or resource-side version checks where stale writers can damage state. A single-instance lease, replicated failover and multi-node algorithms have different guarantees; do not present SET NX PX as a general linearizable lock across every failure.",
-        "failable": false
-      },
-      {
-        "id": "c",
-        "type": "worker",
-        "pos": [
-          0,
-          0,
-          4
-        ],
-        "label": "LEASE KEY",
-        "info": "Resource state: The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.",
-        "failable": false
-      },
-      {
-        "id": "result",
-        "type": "service",
-        "pos": [
-          6,
-          0,
-          0
-        ],
-        "label": "RELEASE RESULT",
-        "info": "Result: The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.",
-        "failable": false
+        "label": "SENTINELS",
+        "info": "Redis Sentinel watches the primary and replicas and promotes a replica when the primary fails. GitLab asks a Sentinel for the current primary and reconnects."
       }
     ],
     "edges": [
       [
-        "client",
-        "control"
+        "jobs",
+        "lease"
       ],
       [
-        "control",
-        "a"
+        "lease",
+        "redis"
       ],
       [
-        "control",
-        "b"
+        "redis",
+        "reps"
       ],
       [
-        "control",
-        "c"
+        "sent",
+        "redis"
       ],
       [
-        "a",
-        "result"
+        "sent",
+        "reps"
       ],
       [
-        "b",
-        "result"
-      ],
-      [
-        "c",
-        "result"
+        "lease",
+        "sent"
       ]
-    ],
-    "sim": {
-      "kind": "redis-use-distributed-locks",
-      "controls": [
-        {
-          "type": "toggle",
-          "key": "safe",
-          "label": "Compare owner token before release",
-          "default": true,
-          "target": [
-            "control"
-          ]
-        },
-        {
-          "type": "toggle",
-          "key": "successor",
-          "label": "B acquired after A expired",
-          "default": true,
-          "target": [
-            "control"
-          ]
-        }
-      ],
-      "legend": [
-        {
-          "color": "#ffc53d",
-          "label": "Work or request"
-        },
-        {
-          "color": "#34d399",
-          "label": "Successful result"
-        },
-        {
-          "color": "#60a5fa",
-          "label": "Peer update"
-        }
-      ]
-    }
+    ]
   },
   "walk": {
     "id": "real",
-    "title": "The mechanism in a real system",
-    "summary": "Distributed locks: a simplified view of the mechanism described in the primary reference.",
+    "title": "GitLab's exclusive leases",
+    "summary": "How GitLab takes, releases and renews a lease in Redis, from its own source code and documentation.",
     "level": "beginner",
     "kind": "normal",
     "overview": {
-      "text": "Valkey: Distributed locks. A distributed lock implemented with an expiring key is a lease with a time boundary. Ownership can change while a former holder pauses. The release operation must recognize its owner, and the protected resource may need a separate defense against stale work.",
+      "text": "GitLab, the Rails application behind gitlab.com and self-managed GitLab installations, uses one small Ruby class for most of its one-at-a-time work: Gitlab::ExclusiveLease. Its source and GitLab's Redis documentation show how it is built.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "Class",
+          "Gitlab::ExclusiveLease"
         ],
         [
-          "Metric",
-          "Successor leases retained"
+          "Instance",
+          "shared_state"
         ],
         [
-          "Model scope",
-          "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference."
+          "Token",
+          "SecureRandom.uuid"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A distributed lock implemented with an expiring key is a lease with a time boundary. Ownership can change while a former holder pauses. The release operation must recognize its owner, and the protected resource may need a separate defense against stale work. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
+        "title": "A lease, not a lock",
+        "subtitle": "One caller per key.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "jobs",
+          "lease",
+          "redis",
+          "reps",
+          "sent"
         ],
+        "focus": [
+          "jobs",
+          "lease"
+        ],
+        "text": "The class comment calls it a lease because it has a set expiry, and exclusive because only one caller may obtain it for a given key at a time. It is meant to work across GitLab processes and servers, and as a cheap alternative to SQL: no schema change is needed to start using it.",
         "callouts": {
-          "result": "Cloud infrastructure"
+          "lease": "gitlab:exclusive_lease:<key>"
         },
         "facts": [
           [
-            "Context",
-            "Cloud infrastructure"
+            "Prefix",
+            "gitlab:exclusive_lease"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "jobs",
+              "lease"
             ],
-            "label": "work submitted",
+            "label": "try_obtain_lease",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "A job asks for its lease."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "lease",
+              "redis"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "SET key uuid NX EX",
+            "kind": "request",
+            "info": "One atomic SET takes it."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow ownership and release",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Acquire with an operation-specific token and an expiry, then release only when the stored token still matches. A stale unconditional delete can remove a lease acquired by a successor after expiry. A token comparison prevents that release error, but does not by itself stop an expired holder from later writing to another system. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Taking the lease",
+        "subtitle": "SET NX EX with a UUID.",
+        "focus": [
+          "lease",
+          "redis"
+        ],
+        "text": "try_obtain sends one SET with nx: true and ex: the timeout, and a value from SecureRandom.uuid. It returns the UUID on success and false when the key is taken; the source notes that a single SET is atomic. It also refuses to run inside a database transaction, because waiting there could leave idle transactions.",
         "callouts": {
-          "result": "Small explicit example"
+          "redis": "key = UUID, EX timeout"
         },
         "facts": [
           [
-            "Workload",
-            "Small explicit example"
+            "Token",
+            "a random UUID"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "lease",
+              "redis"
             ],
-            "label": "work submitted",
+            "label": "SET key uuid NX EX",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "OK for the winner."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "redis",
+              "lease"
             ],
-            "label": "state returned",
+            "label": "nil",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Taken: try_obtain returns false."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A lease expires and B obtains the key with token-B. A stale release comparing token-A cannot delete B lease; an unconditional DEL can. The owner token protects release, while fencing or resource-side validation is still needed against stale work after lease expiry. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Releasing and renewing",
+        "subtitle": "Only while the UUID matches.",
+        "focus": [
+          "lease",
+          "redis"
+        ],
+        "text": "cancel runs a Lua script: if GET of the key equals the caller's UUID, DEL it. renew runs another: if the UUID still matches, EXPIRE the key with the timeout again and return the UUID. A caller whose lease already expired and was taken by someone else changes nothing: the same check DELIFEQ makes in Valkey 9.0.",
         "callouts": {
-          "result": "Illustrative, not a benchmark"
+          "lease": "cancel, renew"
         },
         "facts": [
           [
-            "Numbers",
-            "Illustrative, not a benchmark"
+            "Release",
+            "compare, then DEL"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "lease",
+              "redis"
             ],
-            "label": "work submitted",
+            "label": "EVAL cancel script",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "GET, compare with the UUID, DEL."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "lease",
+              "redis"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "EVAL renew script",
+            "kind": "request",
+            "info": "GET, compare, EXPIRE."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Define clock, failure and pause assumptions before choosing a locking design. Use fencing tokens or resource-side version checks where stale writers can damage state. A single-instance lease, replicated failover and multi-node algorithms have different guarantees; do not present SET NX PX as a general linearizable lock across every failure. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Waiting for a lease",
+        "subtitle": "in_lock and the job guard.",
+        "focus": [
+          "jobs"
+        ],
+        "text": "in_lock blocks until it gets the lease: ttl 1 minute, 10 retries and 0.01 s between attempts by default, never more than 65 attempts, and it raises FailedToObtainLockError when it runs out. The source warns that any work should be completed within the ttl. ExclusiveLeaseGuard, for jobs, tries once and logs that another instance must already be running.",
         "callouts": {
-          "result": "Cloud infrastructure"
+          "jobs": "ttl 1 minute"
         },
         "facts": [
           [
-            "Context",
-            "Cloud infrastructure"
+            "Retries",
+            "10 by default"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "jobs",
+              "lease"
             ],
-            "label": "work submitted",
+            "label": "in_lock(key, ttl: 1.minute)",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Retries with a short sleep."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "lease",
+              "jobs"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "FailedToObtainLockError",
+            "kind": "error",
+            "info": "After the last attempt."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Where the keys live",
+        "subtitle": "shared_state, with failover.",
+        "text": "Leases are stored in the shared_state instance, which GitLab's guidelines reserve for data that cannot be regenerated and configure without key eviction. Self-managed installations that need high availability run it as a primary and replicas watched by Sentinel, which promotes a replica when the primary fails; replication is asynchronous, so a lease taken just before a crash can be missing on the new primary.",
         "callouts": {
-          "result": "Small explicit example"
+          "sent": "promotes a replica"
         },
         "facts": [
           [
-            "Workload",
-            "Small explicit example"
+            "Machines",
+            "at least 3"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "redis",
+              "reps"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "replication stream",
+            "kind": "internal",
+            "info": "Asynchronous, after the reply."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "sent",
+              "reps"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "promote",
+            "kind": "internal",
+            "info": "When the primary is down."
           }
         ]
       }

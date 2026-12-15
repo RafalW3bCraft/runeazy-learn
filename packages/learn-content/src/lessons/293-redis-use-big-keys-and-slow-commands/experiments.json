@@ -1,82 +1,135 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: DEL of a million-field hash with lazyfree-lazy-user-del yes."
     ],
     "watch": [
-      "Queued command wait ms"
+      "Main thread blocked",
+      "Freed in background",
+      "Slow log entries"
     ],
     "see": [
-      "With Elements visited by the command = 10, Illustrative visit cost = 2 ms, the Queued command wait ms reading is 20."
+      "**Main thread blocked** reads 0.01 ms and **Slow log entries** 0."
     ],
-    "why": "Commands that visit many elements can hold the execution path longer than small constant-time operations. The example walks a bounded collection at an invented per-element cost and observes the next request waiting. Socket I/O helpers do not automatically remove this command-level dependency.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "Since Valkey 8.0, lazyfree-lazy-user-del is yes, so DEL behaves like UNLINK: it takes the key out of the keyspace and the lazyfree thread frees the million fields, 1000 ms of work, while the main thread keeps serving GETs.",
+    "then": "Now turn lazy freeing off, as Redis defaults it.",
+    "wait": 10,
+    "idea": "Lazy freeing is the default since Valkey 8",
     "expect": [
       {
-        "stat": "Queued command wait ms",
-        "goes": "above",
-        "value": 19.98
+        "stat": "Main thread blocked",
+        "goes": "below",
+        "value": 1
       },
       {
-        "stat": "Queued command wait ms",
-        "goes": "below",
-        "value": 20.02
+        "stat": "Slow log entries",
+        "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Visit only two elements."
+      "Turn off **lazyfree-lazy-user-del**."
     ],
     "watch": [
-      "Queued command wait ms"
+      "Main thread blocked",
+      "GETs held up",
+      "Slow log entries"
     ],
     "see": [
-      "With Elements visited by the command = 2, Illustrative visit cost = 2 ms, the Queued command wait ms reading is 4."
+      "DEL now frees every field itself. **Main thread blocked** reads 1000 ms and **GETs held up** 10000."
     ],
-    "why": "At the baseline, one command walks ten elements at an assumed two milliseconds per visit. The next queued command waits twenty milliseconds. Visiting two or twenty elements gives four or forty milliseconds in the same example; these costs are teaching constants, not a server benchmark.",
-    "then": "Compare this run with the third setup. Track Queued command wait ms as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
+    "why": "With the setting off DEL takes the synchronous path and frees one field after another on the main thread. For that second no other command runs, so every GET that arrives waits, and the slow log gets an entry of 1000000 microseconds.",
+    "then": "Keep the setting off and use the other command.",
+    "wait": 10,
+    "idea": "Deleting a big value frees every field",
     "expect": [
       {
-        "stat": "Queued command wait ms",
+        "stat": "Main thread blocked",
         "goes": "above",
-        "value": 3.98
+        "value": 999.5
       },
       {
-        "stat": "Queued command wait ms",
+        "stat": "Main thread blocked",
         "goes": "below",
-        "value": 4.02
+        "value": 1000.5
+      },
+      {
+        "stat": "GETs held up",
+        "goes": "above",
+        "value": 9999.5
+      },
+      {
+        "stat": "GETs held up",
+        "goes": "below",
+        "value": 10000.5
       }
     ]
   },
   {
     "do": [
-      "Visit twenty elements."
+      "Set **Command** to UNLINK, still with the setting off."
     ],
     "watch": [
-      "Queued command wait ms"
+      "Main thread blocked",
+      "Freed in background",
+      "Freed on main thread"
     ],
     "see": [
-      "With Elements visited by the command = 20, Illustrative visit cost = 2 ms, the Queued command wait ms reading is 40."
+      "UNLINK ignores it. **Main thread blocked** is back to 0.01 ms and **Freed in background** reads 1000000."
     ],
-    "why": "Inspect SLOWLOG and latency signals together with value sizes, collection lengths and command mix. SLOWLOG measures server execution rather than the whole client network trip. Prefer bounded access patterns, consider asynchronous deletion where appropriate, and test memory and copy-on-write effects of unusually large values.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "UNLINK always frees lazily, whatever lazyfree-lazy-user-del says. The same million fields are freed, but by the lazyfree thread, so it is safe even on a server where someone turned lazy freeing off.",
+    "then": "Now read the hash instead of deleting it.",
+    "wait": 10,
+    "idea": "UNLINK frees in a background thread",
     "expect": [
       {
-        "stat": "Queued command wait ms",
-        "goes": "above",
-        "value": 39.98
+        "stat": "Main thread blocked",
+        "goes": "below",
+        "value": 1
       },
       {
-        "stat": "Queued command wait ms",
+        "stat": "Freed on main thread",
+        "goes": "zero"
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Command** to HGETALL."
+    ],
+    "watch": [
+      "Main thread blocked",
+      "Large-reply entries",
+      "Key after the command"
+    ],
+    "see": [
+      "Nothing is freed, but the read walks every field. **Main thread blocked** reads 500 ms and **Large-reply entries** 1."
+    ],
+    "why": "Lazy freeing only moves deletion. HGETALL is O(N): it visits all million fields on the main thread and builds a 40 MB reply, so it lands in the slow log and in the large-reply log. Read big hashes with HSCAN, or split them.",
+    "then": "Try 4000 thousand fields with DEL and lazy freeing off.",
+    "wait": 10,
+    "idea": "Reading a big key still blocks",
+    "expect": [
+      {
+        "stat": "Main thread blocked",
+        "goes": "above",
+        "value": 499.5
+      },
+      {
+        "stat": "Main thread blocked",
         "goes": "below",
-        "value": 40.02
+        "value": 500.5
+      },
+      {
+        "stat": "Large-reply entries",
+        "goes": "above",
+        "value": 0.5
+      },
+      {
+        "stat": "Large-reply entries",
+        "goes": "below",
+        "value": 1.5
       }
     ]
   }

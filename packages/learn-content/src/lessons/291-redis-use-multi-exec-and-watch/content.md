@@ -1,37 +1,29 @@
 ## Overview
 
-MULTI queues commands for execution together, EXEC runs the queued sequence, and WATCH detects relevant changes before execution. This can protect an application read-modify-write operation. It differs from SQL transactions with automatic rollback of every earlier command after a runtime error.
+A burst of clients hits one account at the same moment. `acct:a` holds 100 and `acct:b` 0, and each client wants to move 30 from `acct:a` to `acct:b`, but only if `acct:a` still has 30. That is a read, a decision in the client and two writes, so no single command does it. Each client uses a transaction: `WATCH acct:a`, `GET acct:a`, then `MULTI`, `DECRBY acct:a 30`, `INCRBY acct:b 30` and `EXEC`, and on a Null reply it reads again and retries. You choose how many clients start at once, whether they WATCH, and whether one queued command is broken. The balances, the amount and the burst, in which every client reads before the first EXEC arrives, are this example's.
 
 ## How it works
 
-- **Optimistic version checks:** Read a watched key, compute a result and attempt EXEC. A change to the watched state can abort EXEC so the client retries from the read. Without that check, a queued stale SET can overwrite another client update. Some errors are detected while queuing and others during execution, so inspect every response.
-- **Worked example:** A reads value zero and prepares to store one. If B changes the watched key before EXEC, the watched transaction aborts. Without WATCH the stale store can execute and lose B update; no abort is not the same as a correct application-level result.
-- **Operational decisions:** Retry the complete logical operation with a bounded policy, not just the last EXEC. Keep the watched interval short and understand expiration and connection-scoped watch state. Use the real engine and version to verify edge cases, and avoid promising rollback behavior that the command transaction mechanism does not provide.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-WATCH balance:7
-GET balance:7
-MULTI
-SET balance:7 101
-EXEC
-# If EXEC aborts, re-read and recompute before retrying.
-```
+- **Commands queue until EXEC:** `MULTI` always replies OK. After it, every command replies QUEUED and nothing runs yet. `EXEC` runs the whole queue as one step: a command from another client is never served in the middle, and the reply is an array with one element per queued command. `DISCARD` drops the queue, and a connection lost before EXEC runs nothing. But MULTI only isolates the writes. The `GET` that decides whether there is money happens before MULTI; queued inside, its value would only arrive in EXEC's reply, too late to decide on.
+- **WATCH makes EXEC conditional:** `WATCH acct:a`, sent before MULTI (inside a transaction Valkey refuses it), makes EXEC conditional. If another client, or Valkey itself through expiry or eviction, modifies a watched key before EXEC, the whole transaction is dropped and EXEC returns a Null reply. In `src/multi.c` the write marks every connection watching that key dirty. EXEC, DISCARD or closing the connection unwatches every key; `UNWATCH` does it by hand, here for a client that finds less than 30 and declines. At the defaults, 6 clients make 15 EXEC calls: 3 transfers and 12 Null replies, and 3 clients find 10 left and decline.
+- **Without WATCH the check goes stale:** without WATCH nothing makes EXEC conditional. All 6 clients read 100, all 6 checks pass and all 6 EXECs run. `DECRBY` itself loses no decrement, but every decision was made on a balance that was no longer true: 180 leaves an account that held 100, and `acct:a` ends at -80. No error and no Null reply appear anywhere. With 3 clients or fewer, 90 fits in 100 and nothing goes visibly wrong, which is why this race survives testing.
+- **Contention multiplies the retries:** each EXEC that runs changes `acct:a`, so in this burst only one EXEC per round can succeed and every other watcher starts again. 3 transfers fit in 100, so N clients make N + (N - 1) + (N - 2) EXEC calls, each after its own WATCH and GET: 12 clients make 33 calls, 30 of them Null, 10 retries per transfer. The documentation notes that clients usually work on different keys, so collisions are unlikely; one hot key is the case where they are not. A real retry loop needs a bound: Zulip's rate limiter gave up after 12 attempts and rejected the request.
+- **Errors do not roll back:** two kinds of error behave differently. A command that cannot be queued, here `INCRBY acct:b` without its increment, gets `ERR wrong number of arguments`, and EXEC then answers `EXECABORT Transaction discarded because of previous errors.`: nothing runs. A command that fails while EXEC runs does not stop the others. If `acct:b` holds a hash, INCRBY replies WRONGTYPE inside the array, and the DECRBY before it has already happened: Valkey does not support rollbacks. 3 transfers take 90 from `acct:a` and deliver none of it. Check every element of EXEC's reply.
+- **EXEC conditions skip the WATCH round trip:** Valkey 9.2.0 added conditions to EXEC itself: `EXEC IFEQ acct:a 100` runs the queue only if `acct:a` still holds the string 100, and answers with the same Null reply otherwise. IFNE, NX and XX test other conditions. It saves the WATCH round trip before MULTI, but under contention it fails just as often. To avoid retries altogether, the read and the decision have to run inside the server, in a script, which the documentation says can do everything a transaction can.
 
 ## Try it
 
-1. Press play at the defaults. With Watch the read version = On, B modifies the key before EXEC = On, the Aborted EXEC operations reading is 1.
-2. Remove WATCH during the competing write. With Watch the read version = Off, B modifies the key before EXEC = On, the Aborted EXEC operations reading is 0.
-3. Keep WATCH without the competing modification. With Watch the read version = On, B modifies the key before EXEC = Off, the Aborted EXEC operations reading is 0.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 6 clients at once, WATCH on, all queued commands valid. **Null replies** reads 12 and **EXEC calls** 15; **Balance of acct:a** ends at 10.
+2. Turn off **WATCH acct:a**. Every EXEC runs on the stale read of 100. **Overdrawn by** reads 80 and **Null replies** 0.
+3. Turn **WATCH acct:a** back on and set **Clients at once** to 12. **Null replies** reads 30 and **Retries per success** 10.
+4. Set **Queued commands** to INCRBY hits a hash. DECRBY still runs and nothing is rolled back: **Money missing** reads 90.
 
 ## Sources
 
-- [Valkey docs: Transactions](https://valkey.io/topics/transactions/)
+- [Transactions (Valkey documentation)](https://valkey.io/topics/transactions/): MULTI, EXEC, DISCARD and WATCH; commands serialized and executed sequentially, no other client served in the middle; QUEUED replies and EXEC's array; errors before EXEC (EXECABORT) and after EXEC (other commands still run); no rollbacks; optimistic locking with WATCH and the Null reply; modifications by clients, expiration and eviction; EXEC, DISCARD and a closed connection unwatch; UNWATCH; collisions unlikely on different keys; EXEC conditions; scripts
+- [EXEC (Valkey command reference)](https://valkey.io/commands/exec/): IFEQ, IFNE, NX and XX conditions added in 9.2.0; Null reply when a condition does not match or a watched key was touched; EXECABORT for a condition on a non-string key
+- [WATCH (Valkey command reference)](https://valkey.io/commands/watch/): marks keys for conditional execution of a transaction, O(1) per key, since 2.2.0
+- [src/multi.c and src/server.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/multi.c): touchWatchedKey sets dirty_cas on every client watching the key; execCommand answers EXECABORT for dirty_exec, a null array for dirty_cas, then checks the EXEC conditions and runs the queue; WATCH is flagged NO_MULTI and refused inside a transaction
+- [Advanced Features: pipelines and transactions (redis-py documentation)](https://redis.readthedocs.io/en/stable/advanced_features.html): pipeline.watch(), immediate mode until pipe.multi(), WatchError and the retry loop, the transaction() helper
+- [rate_limiter: Update Redis rate limiter to use in-server GCRA (Zulip commit, March 2026)](https://github.com/zulip/zulip/commit/fc9b09a9e78a41048d8fc768fa3819e5df14b243): three or more round trips with WATCH/MULTI/EXEC, retries on WatchError, RateLimiterLockingError, one EVALSHA, median 1192 to 280 microseconds in a localhost benchmark
+- [zerver/lib/rate_limiter.py before the change (Zulip on GitHub)](https://github.com/zulip/zulip/blob/b956bdf6cc90/zerver/lib/rate_limiter.py): incr_ratelimit's WATCH, LINDEX, MULTI, LPUSH, LTRIM, ZADD, ZREM and EXPIRE, and the count > 10 bound

@@ -1,36 +1,30 @@
 ## Overview
 
-Cluster-aware clients route keys according to the slot ownership map and react to ownership changes. A cluster can scale data across nodes, but it preserves constraints on multi-key commands. Two keys living somewhere in the same cluster need not be usable in one same-slot operation.
+In cluster mode no node forwards a command for a key it does not serve. The client has to know where each of the 16384 hash slots lives and send every command there itself. Here a shop API reads one user's cart and profile with a single `MGET`, 30000 times a second, for users 1 to 10000. Its client loaded the slot map when the cluster had 3 primaries, A, B and C; since then the cluster has grown, and slots have moved to new primaries. You choose how the client handles a `MOVED` reply, how the keys are named and how many primaries the cluster has now. The request rate, the users and the key names are this example's; the model hashes every real key name with CRC16 to count slots and load.
 
 ## How it works
 
-- **Slot routing:** Each key maps to one of 16384 slots using the documented CRC16 function, with a nonempty brace tag overriding the hashed bytes. MOVED reports slot ownership and ASK supports a temporary migration redirect. The example tests same-slot eligibility and reports a stale map separately from key hashing.
-- **Worked example:** The example hashes two keys using CRC16 XMODEM modulo 16384. A shared nonempty hash tag places both in the same slot. foo and bar belong to different slots. A stale owner map can require MOVED handling without changing that same-slot requirement.
-- **Operational decisions:** Use a client that implements cluster routing, refresh and redirect behavior. Design related key tags carefully to avoid creating a hot slot, and test multi-key commands during resharding. Slot count is distinct from node count and does not prove balanced request traffic.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-CLUSTER KEYSLOT "{user:7}:name"
-CLUSTER KEYSLOT "{user:7}:cart"
-CLUSTER KEYSLOT foo
-CLUSTER KEYSLOT bar
-# A multi-key operation must satisfy its documented slot rules.
-```
+- **The client keeps a slot map:** at startup a cluster client asks any node for `CLUSTER SHARDS` (Valkey 7.0 and later; `CLUSTER SLOTS` is the deprecated older form) and builds a table from each slot to the primary and replicas serving it. For each command it hashes the key to a slot, CRC16 of the key modulo 16384, and sends the command straight to that slot's primary over a connection it keeps open. The specification says this table does not have to be up to date; the cluster tells the client when it is wrong. valkey-cli `-c` keeps no table at all and simply follows every redirect, which the tutorial calls very basic.
+- **MOVED says the map is out of date:** a node asked about a slot it does not serve answers `-MOVED 15880 127.0.0.1:7006`: the slot and the address of the node that serves it. The client must resend the command there. Here the cluster grew from 3 to 4 primaries and 4096 slots moved to the new primary D, among them slot 15880 of `{user:42}`. A slot that is still being moved answers `ASK` instead, for one command only; that is part of the resharding lesson, and this example starts after the move has finished.
+- **Reload the whole map on MOVED:** the specification allows a client to update only the one slot a `MOVED` named, but calls it usually inefficient: a failover or a resharding changes many slots at once. Reloading the whole map is simpler, and here one `MOVED` and one `CLUSTER SHARDS` fix all 4096 entries. A client that updates one slot at a time gets 1914 `MOVED` replies in the first minute, one for each moved slot this workload uses, and 2182 entries stay wrong until a key in them is used. A client with no map is redirected for 75% of its commands, every second, because only a quarter of the slots are on the node it asks.
+- **Multi key commands need one slot:** a command with several keys, such as `MGET`, `MSET`, `SUNION` or a `MULTI`/`EXEC` transaction, runs only when every key hashes to the same slot. Otherwise the node answers `-CROSSSLOT Keys in request don't hash to the same slot`. In the 9.2.2 source the server checks this before it even looks up the slot's owner, so a cross-slot command never gets a `MOVED`: here every one of the 30000 requests a second fails, and a client that reloads on `MOVED` keeps its 4096 stale entries.
+- **Hash tags choose the slot:** if a key contains `{...}` with at least one character inside, only the text inside the first such braces is hashed. `{user:42}:cart` and `{user:42}:profile` both hash `user:42`, so both are in slot 15880 and one `MGET` works. Without the braces `user:42:cart` is in slot 12984 and `user:42:profile` in slot 9133, on different primaries. `CLUSTER KEYSLOT` shows the slot of any key. Sending two separate `GET`s also works, but costs a command per key, possibly to two primaries, and is not atomic.
+- **One tag for every key makes one hot shard:** a tag puts keys in one slot, and one slot lives on one primary. With one tag per user the 10000 users spread over 7607 slots and the busiest primary takes 25.1% of the requests. With one tag for every key, `{shop}`, all 30000 requests a second go to the slot of `shop`, 3808, and adding primaries does not help: at 6 primaries the busiest still takes 100% while 5 are idle. Since Valkey 8.0 `CLUSTER SLOT-STATS` shows which slots hold the keys, and with `cluster-slot-stats-enabled yes` (default `no`) also which use the CPU and network.
 
 ## Try it
 
-1. Press play at the defaults. With Give both keys the same hash tag = On, Client owner map is stale = Off, the Multi-key slot match reading is 1.
-2. Use foo and bar without a shared tag. With Give both keys the same hash tag = Off, Client owner map is stale = Off, the Multi-key slot match reading is 0.
-3. Use the common tag with a stale owner map. With Give both keys the same hash tag = On, Client owner map is stale = On, the Multi-key slot match reading is 1.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: the client reloads its map on MOVED, per-user hash tags, 4 primaries. **MOVED in the first minute** reads 1 and **Busiest shard share** 25.1%.
+2. Set **On MOVED** to update one slot. **MOVED in the first minute** reads 1914 and **Map entries still wrong** 2182.
+3. Set **On MOVED** back to reload the map and **Key names** to no tag. **CROSSSLOT errors / s** reads 30000 and **Requests served / s** 0.
+4. Set **Key names** to one tag for every key and **Primaries now** to 6. **Busiest shard share** reads 100% and **Busiest shard load** 30000/s.
 
 ## Sources
 
-- [Valkey docs: Cluster specification](https://valkey.io/topics/cluster-spec/)
+- [Valkey Cluster specification](https://valkey.io/topics/cluster-spec/): key distribution model (16384 slots, CRC16 XMODEM, HASH_SLOT = CRC16(key) mod 16384); hash tags and their rules; nodes do not proxy and redirect with -MOVED and -ASK; MOVED Redirection (the client should memorize the slot, or refresh the whole layout with CLUSTER SHARDS or the deprecated CLUSTER SLOTS, since multiple slots were likely reconfigured); Client connections and redirection handling (the map need not be up to date; fetch it at startup and on MOVED; updating just the moved slot is usually not efficient); Multi-keys operations; Scaling reads using replica nodes; the CLUSTER SLOTS example with ranges 0-5460, 5461-10922 and 10923-16383
+- [Valkey Cluster tutorial](https://valkey.io/topics/cluster-tutorial/): multi-key operations need all keys in one hash slot, user:{123}:profile and user:{123}:account; valkey-cli -c follows redirects, its cluster support is very basic, a serious client caches the map and refreshes it when the configuration changed
+- [CLUSTER SHARDS](https://valkey.io/commands/cluster-shards/) (since 7.0.0) and [CLUSTER SLOTS](https://valkey.io/commands/cluster-slots/) (since 3.0.0): issued by clients at startup and after a -MOVED redirect to learn which node serves each slot
+- [CLUSTER KEYSLOT](https://valkey.io/commands/cluster-keyslot/): the hash slot of a key, with hash tags
+- [CLUSTER SLOT-STATS](https://valkey.io/commands/cluster-slot-stats/) (since 8.0.0): key-count, cpu-usec, network-bytes-in and network-bytes-out per slot, ORDERBY to find hot slots; only key-count unless cluster-slot-stats-enabled is yes
+- [src/cluster.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/cluster.c): keyHashSlot; clusterSlotByCommand sets READ_FLAGS_CROSSSLOT; getNodeByQuery returns CLUSTER_REDIR_CROSS_SLOT before it looks up the slot's node, and CLUSTER_REDIR_MOVED when another node serves the slot; clusterRedirectClient writes -CROSSSLOT Keys in request don't hash to the same slot and -MOVED slot endpoint:port
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): cluster-slot-stats-enabled no by default, and what it captures
+- [Building resiliency at scale at Tinder with Amazon ElastiCache (AWS Database Blog, 2020)](https://aws.amazon.com/blogs/database/building-resiliency-at-scale-at-tinder-with-amazon-elasticache/): Tinder's move from Redis on EC2 with a static client-side topology to ElastiCache for Redis with cluster mode enabled

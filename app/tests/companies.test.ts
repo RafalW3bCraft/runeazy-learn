@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { companies, companyKey, realSystems, sameCompany } from '../src/lib/realWorld'
 
-/** By company (DESIGN.md 9, screen 16): 371 real systems, 112 companies, the ones with the most systems first. */
+/** By company (DESIGN.md 9, screen 16): 371 real systems, 120 companies, the ones with the most systems first. */
 describe('companies', () => {
   it('merges Facebook with Meta and Amazon with Amazon Web Services', () => {
     expect(companyKey('Meta')).toBe('Facebook')
@@ -14,11 +14,11 @@ describe('companies', () => {
   it('counts the cases by publisher', () => {
     expect(realSystems()).toHaveLength(371)
     const all = companies()
-    expect(all).toHaveLength(112)
+    expect(all).toHaveLength(120)
     const size = (name: string) => all.find((c) => c.name === name)?.topics.length
     expect(size('Google')).toBe(44)
     expect(size('Netflix')).toBe(6)
-    expect(size('Amazon')).toBe(49)
+    expect(size('Amazon')).toBe(50)
     expect(size('Uber')).toBe(8)
     expect(size('Facebook')).toBe(15)
     expect(all[0].name).toBe('Amazon')
@@ -35,6 +35,6 @@ describe('companies', () => {
 
   it('finds the other systems of the same company across the merged names', () => {
     expect(sameCompany('caching').map((s) => s.id)).toEqual(['storage-engines', 'data-modelling', 'batch-processing', 'cache-invalidation', 'internet-routing-bgp', 'inside-data-centre', 'racks-top-of-rack', 'training-inference', 'tokens', 'retrieval-augmented-generation', 'training-checkpoints', 'cloud-build-firmware-and-hardware-failures', 'cloud-build-leaf-spine-and-bgp', 'network-debugging'])
-    expect(sameCompany('multi-region').length).toBe(48)
+    expect(sameCompany('multi-region').length).toBe(49)
   })
 })

@@ -1,35 +1,30 @@
 ## Overview
 
-A sorted set associates each unique member with a numeric score and supports ordered access. It is useful for leaderboards, schedules and ranked windows. Updating a member score moves the member rather than adding a second copy of it.
+A sorted set keeps unique members ordered by a numeric score, and one of the uses the Valkey docs list for it is a sliding window rate limiter. Here API servers ask Valkey before each push notification they send for one user, at most 100 in any 60 s, the limit in the example of ClassDojo's open source rolling-rate-limiter. Every attempt becomes a member of the key `rl:42`, scored by its time. You choose how fast the user sends, whether blocked attempts are recorded too, and how the window is read back. The user sending at a steady rate, and the readings being the steady state after the first minute, are this example's.
 
 ## How it works
 
-- **Score and member ordering:** Ordering is by score and then by member bytes when scores tie. Reversed ranges reverse that ordering too. Rank-based ranges and score-based ranges answer different questions, while offset and limit affect the returned window. The three-member example uses one-based displayed leaderboard positions; native rank commands use zero-based ranks.
-- **Worked example:** Amy and Cam each score twenty while Ben scores ten. Descending order places Ben third. Raising Ben to thirty makes him first; reading in ascending order makes the same score third. Equal scores use member ordering, not arrival order.
-- **Operational decisions:** Choose whether a larger or smaller score is better and document tie behavior. Limit result sizes, consider how scores are updated atomically, and keep rank calculations separate from business rules such as shared places for equal scores. Do not assume insertion order breaks a tie.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-ZADD scores 20 amy 10 ben 20 cam
-ZRANGE scores 0 -1 REV WITHSCORES
-ZADD scores 30 ben
-ZREVRANK scores ben
-```
+- **One member per request:** a sliding window log stores one member per attempt, its score the time of the attempt. rolling-rate-limiter scores each member with the time in microseconds and uses a fresh UUID as the member, because members are unique: a ZADD of a member that is already there only moves it to the new score. ZADD costs O(log(N)) for a set of N members. The key holds exactly the attempts of the last 60 s, so the window moves with every request instead of resetting on the minute, as a fixed window counter does.
+- **Trim the old then count:** each check starts with `ZREMRANGEBYSCORE rl:42 0 <now - 60 s>`, which removes every member with a score in that range, both ends included, and replies with how many it removed. It costs O(log(N)+M) for M removed; at a steady rate that is about one per check. `ZCARD` then gives the count in O(1). `EXPIRE rl:42 60` lets Valkey delete the key of a user who stops sending, and a sorted set that ZREMRANGEBYSCORE empties is deleted at once.
+- **Blocked requests still count:** to stay atomic without a script, rolling-rate-limiter sends the trim, the ZADD, the read and EXPIRE in one MULTI and decides after EXEC. The commands of a transaction run as one isolated operation, so two API servers never both take the last free place. But the attempt is added before anyone knows it will be blocked. At 60 a minute that changes nothing. At 300 a minute the window always holds 300 members, more than 100, so after the first minute every request is blocked until the user pauses or slows down: the module's README says exactly this.
+- **A script adds only allowed requests:** an EVAL script can trim, count with ZCARD and run ZADD only when the count is under the limit. Valkey runs a script atomically and blocks all other server activity while it runs, so the check stays free of races. The window then never holds more than 100 members, and a user at 300 a minute gets 100 through and 200 blocked. The price is a script to write, test and load: ClassDojo kept to MULTI because none of its engineers had used Lua and it would be hard to mock in tests.
+- **A full ZRANGE returns every member:** rolling-rate-limiter reads the window with `ZRANGE key 0 -1 WITHSCORES` and counts the reply in Node.js; it also uses the newest time for its minimum gap between actions. ZRANGE costs O(log(N)+M) for M members returned, and the Valkey docs advise caution with large replies. Here each check returns the whole window: 60 members at the defaults, and for one user at 300 a minute 90000 members a minute. ZCARD returns one integer; `ZRANGE rl:42 -1 -1 WITHSCORES` returns only the newest member when its time is needed.
+- **Past 128 members the encoding changes:** a small sorted set is one compact listpack. valkey.conf sets `zset-max-listpack-entries 128` and `zset-max-listpack-value 64`: the ZADD that would make the 129th member, or a member longer than 64 bytes, converts the key to the normal encoding, since Valkey 9.2 a B+ tree with a hash table (`OBJECT ENCODING` says btree; skiplist in 9.1 and earlier). The docs say the small encodings use up to 10 times less memory, 5 times on average. ZREMRANGEBYSCORE never converts back, so a window that once passed 128 stays btree until it empties or expires. A 36-character UUID is under 64 bytes, so here only the count matters.
 
 ## Try it
 
-1. Press play at the defaults. With Ben score = 10, Use ascending order = Off, the Ben leaderboard rank reading is 3.
-2. Raise Ben score to thirty. With Ben score = 30, Use ascending order = Off, the Ben leaderboard rank reading is 1.
-3. Read those scores in ascending order. With Ben score = 30, Use ascending order = On, the Ben leaderboard rank reading is 3.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 60 requests a minute, blocked requests recorded, read with ZRANGE 0 -1. **Members kept** reads 60 and **Allowed / min** 60.
+2. Set **Requests per minute** to 300. **Allowed / min** drops to 0, because every blocked attempt is still added: **Members kept** reads 300 and **Encoding** btree.
+3. Turn off **Record blocked requests**. The script adds only allowed requests: **Members kept** reads 100, **Allowed / min** 100 and **Blocked / min** 200.
+4. Set **Read the window with** to ZCARD. **Reply per check** falls from 100 members to 1 integer and **Members sent / min** from 30000 to 300.
 
 ## Sources
 
-- [Valkey docs: Sorted Sets](https://valkey.io/topics/sorted-sets/)
+- [Sorted Sets (Valkey docs)](https://valkey.io/topics/sorted-sets/): unique members ordered by a floating point score, ties ordered lexicographically; rate limiters and the sliding-window rate limiter as a use; ZADD of an existing member updates its score; most operations O(log(n)); caution with ZRANGE on large replies, O(log(n) + m)
+- [ZADD](https://valkey.io/commands/zadd/), [ZREMRANGEBYSCORE](https://valkey.io/commands/zremrangebyscore/), [ZCARD](https://valkey.io/commands/zcard/) and [ZRANGE](https://valkey.io/commands/zrange/) (Valkey command reference): O(log(N)) per item added; O(log(N)+M) with M removed, min and max inclusive, replies with the number removed; O(1); O(log(N)+M) with M returned, negative indexes from the end
+- [EXPIRE](https://valkey.io/commands/expire/), [Transactions](https://valkey.io/topics/transactions/) and [Introduction to Eval Scripts](https://valkey.io/topics/eval-intro/) (Valkey docs): the key is deleted after the timeout; the commands of a MULTI are serialized and executed as a single isolated operation; Valkey guarantees a script's atomic execution and blocks all server activities while it runs; scripts call commands with server.call()
+- [Memory optimization](https://valkey.io/topics/memory-optimization/) and [OBJECT ENCODING](https://valkey.io/commands/object-encoding/) (Valkey docs): small sorted sets are specially encoded and use up to 10 times less memory, 5 times on average; zset-max-listpack-entries and zset-max-listpack-value; encodings btree, skiplist (the name before the B+ tree) and listpack
+- [valkey.conf](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf), [src/t_zset.c](https://github.com/valkey-io/valkey/blob/9.2.2/src/t_zset.c) and the [release notes](https://github.com/valkey-io/valkey/blob/9.2.2/00-RELEASENOTES) (Valkey 9.2.2): zset-max-listpack-entries 128 and zset-max-listpack-value 64; zsetAdd converts to OBJ_ENCODING_BTREE when the length + 1 or the member length passes them; zremrangeGenericCommand never converts back and deletes an emptied key; 9.2 backs large sorted sets with a B+ tree instead of a skiplist
+- [Better Rate Limiting With Redis Sorted Sets (ClassDojo Engineering, 2015)](https://engineering.classdojo.com/blog/2015/02/06/rolling-rate-limiter/): the push notification limiter, its requirements, the token bucket race, the sorted set algorithm in one MULTI, and blocked actions still counting
+- [rolling-rate-limiter (GitHub)](https://github.com/peterkhayes/rolling-rate-limiter): README and src/index.ts: ZREMRANGEBYSCORE key 0 (now - interval), ZADD key now uuid(), ZRANGE key 0 -1 WITHSCORES and EXPIRE in one MULTI; all actions blocked while a user keeps exceeding the rate
+- [An alternative approach to rate limiting (Figma blog, 2017)](https://www.figma.com/blog/an-alternative-approach-to-rate-limiting/): the sliding window log in a sorted set keeps counting requests after the limit and stores a value for every request
