@@ -1,39 +1,31 @@
 ## Overview
 
-An append-only file can contain many historical commands whose intermediate effects are no longer needed to reconstruct the final dataset. Rewriting creates a smaller recoverable representation. It must also account for new writes that arrive while the base representation is being produced.
+A Valkey primary runs with `appendonly yes` and takes 2000 writes a second, each about 100 bytes in the append-only file (AOF): it grows by 0.2 MB a second. Follow one write from the command to the disk, and the rewrite that keeps the file from growing forever. You choose `appendfsync`, how long one fsync takes on this disk, and `auto-aof-rewrite-percentage`. The write rate, the record size and the 360 MB the data takes after a rewrite are this example's values.
 
 ## How it works
 
-- **Replay-equivalent compaction:** The example replays repeated SET commands to compute final state and emits one final SET per remaining key. Replaying those two compact records yields the same values as the original example log. A real rewrite can use different base formats and must preserve a consistent boundary with incremental writes.
-- **Worked example:** Four SET operations replace x successively and one SET stores y. Replaying all five records yields the same final key values as two SET records containing the final values. The three redundant records can be removed in this example; live rewrite also must preserve writes arriving during the rewrite.
-- **Operational decisions:** Monitor rewrite failures, temporary storage and memory headroom. Understand the chosen fsync and manifest policies, validate restart behavior and retain backup coverage independent of the current AOF. Log compaction preserves the intended recovered state, not necessarily an audit history of every previous business event.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-original: SET x 1; SET x 2; SET x 3; SET x 4; SET y 1
-example rewrite: SET x 4; SET y 1
-replay both histories: {x:4, y:1}
-live writes during a real rewrite require a separate consistent suffix
-```
+- **Every write waits in a buffer first:** every command that changes the data is appended, in the same RESP format clients send, to an in-memory buffer, `aof_buf`. Just before the event loop goes back to waiting, in beforeSleep, Valkey writes the whole buffer to the AOF with one write(2) call and then fsyncs by policy, before it sends the replies still pending. write(2) puts the bytes in the kernel's page cache; only fsync (fdatasync on Linux) makes them survive a power cut. A crash of the Valkey process alone loses nothing that write(2) accepted.
+- **Always fsyncs before the reply:** with `appendfsync always`, the main thread calls fdatasync itself after the write and holds the replies until it returns, so no acknowledged write can be lost. Commands from many clients in one pass share one write and one fsync (group commit). The cost is the disk's fsync time in every reply: here 2 ms gives about 500 passes a second, and a write can wait for the fsync in progress and then its own, 4 ms. If fsync fails, Valkey exits rather than break that promise.
+- **Everysec hands the fsync to a thread:** with `appendfsync everysec`, the default, the main thread only writes; once at least 1000 ms have passed since the last fsync it queues a fsync job for a background (bio) thread and replies at once. On a healthy disk a power cut loses about the last second, 2000 writes here. While that fsync runs, the next write(2) would block on Linux, so Valkey postpones it: the data waits in `aof_buf`, not even in the page cache, for up to 2 s. With `appendfsync no` Valkey never fsyncs; the docs say Linux normally flushes about every 30 s.
+- **A slow fsync stalls the main thread:** if the background fsync is still running after 2000 ms, Valkey writes anyway, counts `aof_delayed_fsync` and logs "Asynchronous AOF fsync is taking too long (disk is busy?)". That write(2) waits behind the fsync, and the single main thread serves nobody meanwhile. In this model a 3000 ms fsync means a 1000 ms stall on each of 20 fsyncs a minute, and up to 6 s of writes not yet on disk. The latency docs say fdatasync can take from milliseconds to seconds, especially when another process does I/O.
+- **A rewrite starts when the AOF has grown:** the AOF only grows: 100 increments of a counter leave 100 entries for one key. serverCron compares `aof_current_size` with `aof_base_size`, the size after the last rewrite, and starts a rewrite when the growth reaches `auto-aof-rewrite-percentage`, 100 by default, and the file is larger than `auto-aof-rewrite-min-size 64mb`. Here a 360 MB base doubles to 720 MB every 30 minutes. A percentage of 0 turns this off: the file then gains 17280 MB a day and a restart must replay every command in it.
+- **A child writes the new base:** BGREWRITEAOF, automatic or by hand, first flushes `aof_buf`, opens a new incremental file for the parent's writes and forks. The child writes the current data as a new base, in RDB format with `aof-use-rdb-preamble yes`, fsyncing every 4 MB (`aof-rewrite-incremental-fsync yes`), then the parent switches to it. Until Redis 7.0 the parent kept the writes made meanwhile in a rewrite buffer in memory, in 10 MB blocks; Valkey inherited the newer design, so nothing piles up in memory. The child's heavy I/O can slow the parent's fsyncs; `no-appendfsync-on-rewrite yes` skips them during a rewrite, at the risk of up to 30 s. This model takes the rewrite as instant.
 
 ## Try it
 
-1. Press play at the defaults. With Repeated SET writes to x = 4, the Redundant log records reading is 3.
-2. Write x only once before writing y. With Repeated SET writes to x = 1, the Redundant log records reading is 0.
-3. Overwrite x eight times before writing y. With Repeated SET writes to x = 8, the Redundant log records reading is 7.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: appendfsync everysec, a 2 ms fsync, auto-aof-rewrite-percentage 100. **Not on disk, worst** reads 1 s and **Rewrites an hour** 2.
+2. Set **Disk fsync time** to 3000 ms. The fsync outlasts the 2 s wait. **Stall per fsync** reads 1000 ms and **aof_delayed_fsync a minute** 20.
+3. Set **appendfsync** to no. Valkey stops asking for fsyncs, so nothing stalls. **Stall per fsync** reads 0 but **Not on disk, worst** reads 30 s.
+4. Set **auto-aof-rewrite-percentage** to 0. Nothing rewrites the file any more. **Rewrites an hour** reads 0 and **AOF size, worst** 17640 MB.
 
 ## Sources
 
-- [Valkey docs: Persistence](https://valkey.io/topics/persistence/)
+- [Persistence (Valkey documentation)](https://valkey.io/topics/persistence/): Log rewriting, the 100 increments example, the parent opens a new incremental file during a rewrite; How durable is the append only file: always with group commit before the replies, everysec, no and Linux's usual 30 s flush; how to back up with auto-aof-rewrite-percentage 0
+- [Diagnosing latency issues (Valkey documentation)](https://valkey.io/topics/latency/): Latency due to AOF and disk I/O: write(2) and fdatasync(2), fdatasync taking from a few milliseconds to a few seconds, the everysec write delayed up to two seconds while a fsync runs, no-appendfsync-on-rewrite
+- [Latency monitoring (Valkey documentation)](https://valkey.io/topics/latency-monitor/): the events aof-write-pending-fsync, aof-write-active-child, aof-fsync-always; latency-monitor-threshold 0 disables monitoring; LATENCY LATEST
+- [INFO (Valkey documentation)](https://valkey.io/commands/info/): aof_current_size, aof_base_size, aof_buffer_length, aof_pending_bio_fsync, aof_delayed_fsync
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): appendfsync everysec, no-appendfsync-on-rewrite no, auto-aof-rewrite-percentage 100, auto-aof-rewrite-min-size 64mb, aof-use-rdb-preamble yes, aof-rewrite-incremental-fsync yes
+- [src/aof.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/aof.c): feedAppendOnlyFile, flushAppendOnlyFile (the 2000 ms postpone, aof_delayed_fsync, the log line, exit on a failed fsync with always), rewriteAppendOnlyFileBackground
+- [src/server.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/server.c): serverCron's growth check and "Starting automatic rewriting of AOF on %lld%% growth"; beforeSleep flushes the AOF before handleClientsWithPendingWrites
+- [src/aof.c (Redis 6.2.0 on GitHub)](https://github.com/redis/redis/blob/6.2.0/src/aof.c): the old AOF rewrite buffer, AOF_RW_BUF_BLOCK_SIZE of 10 MB per block
+- [Render Key Value (Render documentation)](https://render.com/docs/key-value): new instances run Valkey 8; the Journal + Snapshot persistence mode with appendfsync everysec

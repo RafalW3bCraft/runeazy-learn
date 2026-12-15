@@ -1,424 +1,346 @@
 {
   "parts": [
-    "client"
+    "client",
+    "server1",
+    "cache",
+    "workers"
   ],
-  "where": "This mechanism sits between incoming work and its execution, shaping how parts communicate, share state and complete requests.",
-  "company": "Valkey",
-  "system": "SDS strings",
-  "headline": "SDS strings: a documented Valkey mechanism with an illustrative workload.",
-  "story": "The linked reference explains an infrastructure mechanism used in this lesson. Appending compares the required payload length with available capacity. The example uses a small invented workload to make the state transitions visible; it is not a report of a production deployment or a provider performance claim.",
+  "where": "GitLab's incremental logging keeps each running CI job's log in Redis in 128 KB chunks, grown by SETRANGE at the end, before Sidekiq moves them to object storage.",
+  "company": "GitLab",
+  "system": "CI job log chunks in Redis (incremental logging)",
+  "headline": "GitLab appends live CI job logs to Redis strings, 128 KB per chunk key, and flushes each full chunk to object storage.",
+  "story": "With incremental logging on, GitLab Runner sends pieces of a job's log to GitLab, which appends them to a Redis string per 128 KB chunk under keys like gitlab:ci:trace:<job>:chunks:<n>. A Lua script runs EXPIRE and SETRANGE at the end of the string, or SET for a new chunk, with a one-week TTL. A full chunk is flushed to a persistent store, and when the job ends a Sidekiq worker archives the log to object storage.",
   "facts": [
     [
-      "Project",
-      "Valkey"
+      "Chunk size",
+      "128 KB (CHUNK_SIZE)"
     ],
     [
-      "Example",
-      "Bounded teaching example"
+      "Key TTL",
+      "1 week"
     ],
     [
-      "Version scope",
-      "Valkey 8.0.0 source"
+      "Write at the end",
+      "SETRANGE in Lua"
+    ],
+    [
+      "Runner updates",
+      "every 3 s or 60 s"
     ]
   ],
-  "takeaway": "Use the documented mechanism to explain the result, and measure your own workload before extrapolating the model.",
+  "takeaway": "A string that grows in place, by APPEND or SETRANGE, holds up to as much again in reserve. Size Redis or Valkey for live chunks by MEMORY USAGE, not by their length.",
   "sources": [
     {
-      "label": "Valkey 8.0.0 source: src/sds.h",
-      "url": "https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/sds.h"
+      "label": "Job logs (GitLab documentation)",
+      "url": "https://docs.gitlab.com/administration/cicd/job_logs/"
+    },
+    {
+      "label": "app/models/ci/build_trace_chunks/redis_base.rb (GitLab source)",
+      "url": "https://gitlab.com/gitlab-org/gitlab/-/blob/master/app/models/ci/build_trace_chunks/redis_base.rb"
+    },
+    {
+      "label": "app/models/ci/build_trace_chunk.rb (GitLab source)",
+      "url": "https://gitlab.com/gitlab-org/gitlab/-/blob/master/app/models/ci/build_trace_chunk.rb"
+    },
+    {
+      "label": "src/sds.c (Valkey 9.2.2)",
+      "url": "https://github.com/valkey-io/valkey/blob/9.2.2/src/sds.c"
     }
   ],
   "asOf": "2026",
   "scene": {
     "nodes": [
       {
-        "id": "client",
-        "type": "client",
-        "pos": [
-          -9,
-          0,
-          0
-        ],
-        "label": "APPEND",
-        "info": "Request: A simple dynamic string stores length and allocation information with a byte buffer. This avoids repeatedly scanning for a terminating zero to learn the payload length and can reserve space for later changes. The payload remains binary-safe even though a compatible terminating byte is also maintained.",
-        "failable": false
-      },
-      {
-        "id": "control",
-        "type": "service",
-        "pos": [
-          -5,
-          0,
-          0
-        ],
-        "label": "CAPACITY CHECK",
-        "info": "Controller: Appending compares the required payload length with available capacity. If enough capacity exists, it reuses the allocation and updates length; otherwise it grows the buffer. The example counts a possible growth operation and leaves actual allocation strategy, header type and allocator rounding outside the model.",
-        "failable": false
-      },
-      {
-        "id": "a",
+        "id": "runner",
         "type": "worker",
         "pos": [
+          -7,
           0,
-          0,
-          -4
+          2
         ],
-        "label": "LENGTH HEADER",
-        "info": "Input state: A four-byte payload has eight bytes of reserved payload capacity. Appending five requires a larger buffer, while appending four fits exactly. With sixteen bytes reserved, the five-byte append also fits. The stored payload length is independent of embedded zero bytes and the terminating byte.",
-        "failable": false
+        "label": "GITLAB RUNNER",
+        "info": "Runs the CI job and sends pieces of its log to GitLab: every 3 s while someone has the log open, every 60 s otherwise, by default."
       },
       {
-        "id": "b",
+        "id": "rails",
+        "type": "server",
+        "tech": "rails",
+        "pos": [
+          -2,
+          0,
+          -3
+        ],
+        "label": "GITLAB RAILS",
+        "info": "Receives each piece and appends it to the job's current chunk with a Lua script, holding a lock per chunk. When a chunk reaches 128 KB it schedules a flush."
+      },
+      {
+        "id": "redis",
+        "type": "cache",
+        "tech": "redis",
+        "pos": [
+          3,
+          0,
+          3
+        ],
+        "label": "TRACE CHUNKS REDIS",
+        "info": "The Redis instance of the Gitlab::Redis::TraceChunks namespace. One string per chunk, key gitlab:ci:trace:<job>:chunks:<n>, with a one-week TTL."
+      },
+      {
+        "id": "sidekiq",
         "type": "worker",
+        "tech": "rails",
         "pos": [
+          7,
           0,
-          0,
-          0
+          -3
         ],
-        "label": "BYTE BUFFER",
-        "info": "Policy: Read the header macros and growth routines in the pinned source to understand representation choices. Do not confuse logical length with allocated size or C string termination. The exact extra capacity after a growth is an implementation policy, so applications should rely on command behavior rather than an assumed doubling rule.",
-        "failable": false
+        "label": "SIDEKIQ",
+        "info": "Background workers. One flushes each full chunk to the persistent store; after the job, another archives the whole log to object storage and cleans up."
       },
       {
-        "id": "c",
-        "type": "worker",
+        "id": "store",
+        "type": "database",
         "pos": [
+          8,
           0,
-          0,
-          4
+          3
         ],
-        "label": "RESERVED SPACE",
-        "info": "Resource state: The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.",
-        "failable": false
-      },
-      {
-        "id": "result",
-        "type": "service",
-        "pos": [
-          6,
-          0,
-          0
-        ],
-        "label": "GROWTH COUNT",
-        "info": "Result: The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.",
-        "failable": false
+        "label": "OBJECT STORAGE",
+        "info": "Where GitLab keeps job logs once they leave Redis. Incremental logging requires object storage to be configured first."
       }
     ],
     "edges": [
       [
-        "client",
-        "control"
+        "runner",
+        "rails"
       ],
       [
-        "control",
-        "a"
+        "rails",
+        "redis"
       ],
       [
-        "control",
-        "b"
+        "rails",
+        "sidekiq"
       ],
       [
-        "control",
-        "c"
+        "sidekiq",
+        "redis"
       ],
       [
-        "a",
-        "result"
-      ],
-      [
-        "b",
-        "result"
-      ],
-      [
-        "c",
-        "result"
+        "sidekiq",
+        "store"
       ]
-    ],
-    "sim": {
-      "kind": "redis-inside-sds-strings",
-      "controls": [
-        {
-          "type": "slider",
-          "key": "append",
-          "label": "Appended payload bytes",
-          "min": 1,
-          "max": 8,
-          "step": 1,
-          "default": 5,
-          "unit": "",
-          "target": [
-            "control"
-          ]
-        },
-        {
-          "type": "slider",
-          "key": "capacity",
-          "label": "Reserved payload capacity",
-          "min": 8,
-          "max": 16,
-          "step": 4,
-          "default": 8,
-          "unit": "",
-          "target": [
-            "control"
-          ]
-        }
-      ],
-      "legend": [
-        {
-          "color": "#ffc53d",
-          "label": "Work or request"
-        },
-        {
-          "color": "#34d399",
-          "label": "Successful result"
-        },
-        {
-          "color": "#60a5fa",
-          "label": "Peer update"
-        }
-      ]
-    }
+    ]
   },
   "walk": {
     "id": "real",
-    "title": "The mechanism in a real system",
-    "summary": "SDS strings: a simplified view of the mechanism described in the primary reference.",
-    "level": "beginner",
+    "title": "GitLab's live job logs",
+    "summary": "How GitLab keeps running CI job logs in Redis strings, 128 KB at a time, from its documentation and source.",
+    "level": "professional",
     "kind": "normal",
     "overview": {
-      "text": "Valkey: SDS strings. A simple dynamic string stores length and allocation information with a byte buffer. This avoids repeatedly scanning for a terminating zero to learn the payload length and can reserve space for later changes. The payload remains binary-safe even though a compatible terminating byte is also maintained.",
+      "text": "GitLab can keep the logs of running CI jobs in Redis instead of on a shared disk. Its documentation calls this incremental logging, and its source shows how each piece of log is added to a Redis string and when the string is moved out.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "Feature",
+          "incremental logging"
         ],
         [
-          "Metric",
-          "Buffer growth operations"
+          "Chunk",
+          "128 KB string"
         ],
         [
-          "Model scope",
-          "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference."
+          "Then",
+          "object storage"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A simple dynamic string stores length and allocation information with a byte buffer. This avoids repeatedly scanning for a terminating zero to learn the payload length and can reserve space for later changes. The payload remains binary-safe even though a compatible terminating byte is also maintained. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
+        "title": "Why Redis",
+        "subtitle": "No shared disk for logs.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "runner",
+          "rails",
+          "redis",
+          "sidekiq",
+          "store"
         ],
+        "text": "By default GitLab Runner sends a job's log in pieces and GitLab caches them on disk until the job finishes. With incremental logging the pieces go to Redis and a persistent store instead, which GitLab's documentation says avoids local disk use and NFS shared between Rails and Sidekiq servers in multi-node installations. Redis Cluster is not supported for it.",
         "callouts": {
-          "result": "Cloud infrastructure"
+          "redis": "Gitlab::Redis::TraceChunks"
         },
         "facts": [
           [
-            "Context",
-            "Cloud infrastructure"
+            "Requires",
+            "object storage"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "runner",
+              "rails"
             ],
-            "label": "work submitted",
+            "label": "PATCH job log piece",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Every 3 s while the log is watched."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "rails",
+              "redis"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "append to the chunk",
+            "kind": "request",
+            "info": "Into the job's current chunk key."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow length and reserved capacity",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Appending compares the required payload length with available capacity. If enough capacity exists, it reuses the allocation and updates length; otherwise it grows the buffer. The example counts a possible growth operation and leaves actual allocation strategy, header type and allocator rounding outside the model. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "One string per chunk",
+        "subtitle": "128 KB each.",
+        "focus": [
+          "redis"
+        ],
+        "text": "GitLab's Ci::BuildTraceChunk model splits a job's log into chunks of CHUNK_SIZE, 128 kilobytes. While a chunk is live its data store is redis_trace_chunks, and its bytes are one Redis string under the key gitlab:ci:trace:<build_id>:chunks:<chunk_index>. A piece that would take a chunk past 128 KB is refused with Chunk size overflow.",
         "callouts": {
-          "result": "Small explicit example"
+          "redis": "one key per chunk"
         },
         "facts": [
           [
-            "Workload",
-            "Small explicit example"
+            "Key",
+            "gitlab:ci:trace:...:chunks:n"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "rails",
+              "redis"
             ],
-            "label": "work submitted",
+            "label": "STRLEN chunk key",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "How much of the chunk is used."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "redis",
+              "rails"
             ],
-            "label": "state returned",
+            "label": "(integer) 40960",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Room for 88 KB more."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "A four-byte payload has eight bytes of reserved payload capacity. Appending five requires a larger buffer, while appending four fits exactly. With sixteen bytes reserved, the five-byte append also fits. The stored payload length is independent of embedded zero bytes and the terminating byte. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "SETRANGE at the end",
+        "subtitle": "A Lua script.",
+        "focus": [
+          "rails",
+          "redis"
+        ],
+        "text": "append_data runs one Lua script: for offset 0 it SETs the new data with a one-week expiry; when the new data reaches the end of the current string it refreshes the expiry and calls SETRANGE at the offset, which grows the string; otherwise it rebuilds the string with GET and SET. In Valkey and Redis, a SETRANGE past the end grows the sds the same way APPEND does.",
         "callouts": {
-          "result": "Illustrative, not a benchmark"
+          "rails": "LUA_APPEND_CHUNK"
         },
         "facts": [
           [
-            "Numbers",
-            "Illustrative, not a benchmark"
+            "TTL",
+            "1 week"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "rails",
+              "redis"
             ],
-            "label": "work submitted",
+            "label": "EVAL LUA_APPEND_CHUNK",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "EXPIRE then SETRANGE at the end."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "redis",
+              "rails"
             ],
-            "label": "state returned",
+            "label": "new length",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "The script returns the size."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Read the header macros and growth routines in the pinned source to understand representation choices. Do not confuse logical length with allocated size or C string termination. The exact extra capacity after a growth is an implementation policy, so applications should rely on command behavior rather than an assumed doubling rule. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "Full chunks leave",
+        "subtitle": "Flushed to a persistent store.",
+        "focus": [
+          "sidekiq",
+          "store"
+        ],
+        "text": "When a chunk is full, GitLab schedules Ci::BuildTraceChunkFlushWorker, a Sidekiq job, to copy the chunk to the persistent store, object storage when it is available and otherwise the database, and then delete its Redis data. The documentation describes the cycle: after the data in Redis reaches 128 KB it is flushed, and the steps repeat until the job ends. Live chunks only last while a job writes them.",
         "callouts": {
-          "result": "Cloud infrastructure"
+          "sidekiq": "flush worker"
         },
         "facts": [
           [
-            "Context",
-            "Cloud infrastructure"
+            "Trigger",
+            "chunk size = 128 KB"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "rails",
+              "sidekiq"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "BuildTraceChunkFlushWorker",
+            "kind": "internal",
+            "info": "Scheduled when the chunk is full."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "sidekiq",
+              "store"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "write 128 KB chunk",
+            "kind": "request",
+            "info": "Then the Redis key is deleted."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference. This diagram illustrates the mechanism; its small workload and numbers are not a production benchmark.",
-        "show": [],
+        "title": "What the strings cost",
+        "subtitle": "Valkey's rules, GitLab's sizes.",
+        "text": "Applying the sds rules to these sizes: a chunk grown at its end by many small pieces doubles its buffer when it runs out, so a chunk at 64 KB can sit in a 160 KiB allocation, and a full 128 KB chunk takes the 160 KiB class however it was written, because of the header and null byte. GitLab's documents do not give these figures; they follow from Valkey's sds.c and jemalloc's size classes.",
         "callouts": {
-          "result": "Small explicit example"
+          "redis": "MEMORY USAGE per chunk"
         },
         "facts": [
           [
-            "Workload",
-            "Small explicit example"
+            "Full chunk",
+            "160 KiB class"
           ]
         ],
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "sidekiq",
+              "redis"
             ],
-            "label": "work submitted",
+            "label": "DEL chunk key",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Frees the whole buffer."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "redis",
+              "sidekiq"
             ],
-            "label": "state returned",
+            "label": "(integer) 1",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "The chunk is gone from Redis."
           }
         ]
       }

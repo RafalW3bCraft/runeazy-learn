@@ -1,43 +1,27 @@
 ## Overview
 
-TCP delivers a byte stream rather than one complete application command per read. The query buffer can contain a partial frame, several frames or a combination of both. RESP parsing must preserve boundaries before dispatching an operation.
+A client talks to Valkey in RESP, the Valkey serialization protocol, over a TCP connection, and TCP has no idea where one command ends. So the server reads whatever bytes have arrived into that client's query buffer, finds the complete commands in it and runs them, and keeps the rest for the next read. Here several hundred application connections each stream `SET img:42 <value>` commands to one Valkey with `maxmemory 2gb`, where the keys already take 800 MB. You choose the value size, how many connections are sending at once and `client-query-buffer-limit`. The 800 MB of keys, the key name and the connection counts are this example's; the frame sizes, the 16 KB read and the 32 KB big-argument rule come from the Valkey 9.2.2 source.
 
 ## How it works
 
-- **Frame boundaries:** An RESP2 array of bulk strings declares an argument count and a byte length for each argument. The parser must wait for every declared payload and terminator. The included parser implements only the bounded ASCII array-of-bulk-strings example, so its string indexing must not be mistaken for a complete binary-safe RESP implementation.
-- **Worked example:** The RESP2 example is an array containing the INCR command and counter key as bulk strings. Its final CRLF must be present before dispatch. The incremental parser keeps an incomplete frame buffered and emits a command only when every declared bulk length and terminator is available.
-- **Operational decisions:** Bound query buffers and validate malformed lengths and framing without executing an incomplete command. Test fragmentation at every byte boundary and several commands arriving together. Production protocol handling includes additional request forms and RESP versions; byte lengths, embedded zeros and client limits remain important beyond this small example.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-*2
-$4
-INCR
-$7
-counter
-
-# Displayed escapes stand for CRLF bytes in the transmitted frame.
-# The complete ASCII frame has 27 bytes.
-```
+- **Every argument declares its length:** a command is an array of bulk strings: `*3\r\n` says three arguments follow, and each argument is `$<length>\r\n<bytes>\r\n`. `SET img:42` with a 100-byte value is 133 bytes, 31 of them header. Because every length is given up front, the server never scans the value for a terminator, and the value may contain any bytes. The parser keeps its place per client (arguments still expected, length of the current one), so a frame split over several reads simply continues. A request that does not start with `*` is an inline command, the telnet form, and an unfinished line of more than 64 KB is a protocol error.
+- **One read can hold many commands:** the server reads at most 16 KB (`PROTO_IOBUF_LEN`) into the buffer per read, then parses every complete frame in it before it reads again. With 133-byte frames one read holds 123 whole SETs; the incomplete tail stays for the next read. In Valkey 9.2.2 the parser also runs ahead of execution: it parses further pipelined commands into a per-client command queue so their keys can be prefetched.
+- **Idle clients share one query buffer:** since Valkey 8.0 a client with nothing pending has no query buffer of its own. It reads into one buffer shared by the thread, and only if a read ends in the middle of a frame does the client keep that buffer and a new shared one is made. A private buffer of a client idle for more than 2 seconds with nothing pending is freed; a busy one is trimmed when it is over 32 KB and more than twice its recent peak. This is why 300 connections sending 100-byte SETs hold 0 MB of query buffers here (this example assumes each read ends on a frame boundary).
+- **A big argument reserves its length:** an argument of 32 KB or more (`PROTO_MBULK_BIG_ARG`) is handled differently. As soon as the `$2097152` line of a 2 MB value is parsed, the buffer is grown to exactly 2097154 bytes, the value plus its CRLF, before the value arrives. Later reads ask only for the bytes still missing, and the full buffer becomes the stored string without a copy. The price: a connection in the middle of a 2 MB SET holds 2 MB, so 300 of them hold 600 MB. Big values are read one at a time, so pipelining more SETs on a connection does not add to this.
+- **Two limits close a client:** `proto-max-bulk-len`, 512mb by default, is checked on the `$` line: a 600 MB value gets `-ERR Protocol error: invalid bulk length` and the connection is closed after the reply, with nothing reserved. `client-query-buffer-limit`, 1gb by default, is checked after each read against the bytes received plus the arguments of commands queued in MULTI; above it the server logs "Closing client that reached max query buffer length" and counts it in INFO's `client_query_buffer_limit_disconnections`. It counts bytes received, not bytes reserved, and it cannot be set below 1mb. Since Valkey 8.0, when a password is required, a client that has not authenticated is limited to a 1 MB buffer, 10 arguments and 16384-byte bulk strings.
+- **Query buffers count as used memory:** query buffers are ordinary allocations and count in `used_memory`; only replica output buffers beyond the backlog and the AOF buffer are left out when maxmemory is checked. 1000 connections in the middle of 2 MB SETs hold 2000 MB, and with the 800 MB of keys that is 2800 MB, over `maxmemory 2gb`. With `maxmemory-policy noeviction`, the default, every SET then gets `-OOM command not allowed when used memory > 'maxmemory'.` after its value has been received, while GET still works. Another policy would evict keys, which cannot shrink a buffer. 64 KB values hold 62.5 MB for the same 1000 connections; `maxmemory-clients`, 0 (off) by default, can cap all clients together by closing the biggest first.
 
 ## Try it
 
-1. Press play at the defaults. With Available ASCII command bytes = 26, the Complete parsed commands reading is 0.
-2. Receive the complete command frame. With Available ASCII command bytes = 27, the Complete parsed commands reading is 1.
-3. Stop one byte before the final terminator. With Available ASCII command bytes = 26, the Complete parsed commands reading is 0.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 100-byte values, 300 connections, `client-query-buffer-limit 1gb`. **Query buffers, all clients** reads 0 MB and **Commands per read** 123.
+2. Set **Value per SET** to 2 MB. Each connection reserves 2097154 bytes as soon as the `$2097152` line arrives. **Query buffers, all clients** reads 600 MB.
+3. Set **Connections sending** to 1000. 2000 MB of buffers and 800 MB of keys pass maxmemory. **Writes** reads -OOM and **Used memory** 2800 MB.
+4. Set **Value per SET** to 64 KB. Each connection now holds 65538 bytes. **Query buffers, all clients** reads 62.5 MB and **Writes** reads OK.
 
 ## Sources
 
-- [Valkey docs: Serialization protocol specification](https://valkey.io/topics/protocol/)
+- [Serialization protocol specification (Valkey docs)](https://valkey.io/topics/protocol/): arrays of bulk strings, the CRLF terminator, bulk strings limited to 512 MB by proto-max-bulk-len, inline commands, prefixed lengths so the payload is not scanned
+- [Client handling (Valkey docs)](https://valkey.io/topics/clients/): the query buffer hard limit of 1 GB by default, client-query-buffer-limit, the 1 MB limit for unauthenticated clients from Valkey 8.0, client eviction with maxmemory-clients
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): client-query-buffer-limit 1gb, proto-max-bulk-len 512mb (1mb or greater), maxmemory-clients 0, maxmemory-policy noeviction and its errors on SET
+- [src/networking.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/networking.c): parseMultibulk, readToQueryBuf, the shared query buffer, the command queue, handleQbLimitReached and the protocol error replies; src/server.h for PROTO_IOBUF_LEN, PROTO_INLINE_MAX_SIZE and PROTO_MBULK_BIG_ARG; src/server.c clientsCronResizeQueryBuffer and the OOM reply; src/evict.c freeMemoryGetNotCountedMemory
+- [Learn Nearly Everything About Redis Through An Incident (Alibaba Cloud Community)](https://www.alibabacloud.com/blog/602055): a 2 GB Tair (Redis OSS-compatible) instance made unavailable when output and query buffers filled its memory during a burst of 2 MB writes

@@ -1,40 +1,28 @@
 ## Overview
 
-A reconnecting replica may catch up from retained replication history instead of receiving a full dataset. Whether that works depends on both the requested offset and the replication identity. A numeric offset alone does not prove that two histories match.
+A Valkey primary sends every change to its replicas as a stream of commands, and keeps the last part of that stream in a buffer called the replication backlog. When a replica's link breaks and comes back, the replica asks with `PSYNC` for the bytes it missed. If the backlog still has them, a partial resync sends just those; if not, the primary sends the whole dataset again. Here an app writes enough to make 2 MB of replication stream a second, and one replica's link is cut. You choose how long the cut lasts, `repl-backlog-size` and `dual-channel-replication-enabled`. The 2 MB a second, the 8000 MB snapshot sent at 100 MB a second and the 30 s the replica needs to load it are this example's; the settings and their defaults are Valkey 9.2.2's.
 
 ## How it works
 
-- **History and byte ranges:** The backlog retains a finite suffix of a replication stream. A replica with matching history can request bytes after its last applied offset when that suffix still exists. The example models one history identity and one retained range; the real protocol can also retain secondary identity information across transitions.
-- **Worked example:** The primary offset is one hundred and the retained backlog spans bytes sixty-one through one hundred. A replica at seventy can request the next thirty bytes. A replica at fifty needs discarded bytes, while a mismatched history identity cannot use this suffix even if its numeric offset appears in range.
-- **Operational decisions:** Size and observe the backlog according to write volume and expected disconnect duration. Monitor offsets, link state and full resynchronizations. A larger backlog helps only when the required history and identity relationship remain valid; it does not turn asynchronous replication into a guarantee against acknowledged-write loss.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-primary offset: 100
-retained bytes: 61..100
-replica offset 70: request 71..100, partial sync possible
-replica offset 50: bytes 51..60 missing, full sync required
-wrong replication identity: offset range alone is insufficient
-```
+- **A replication ID and an offset name a dataset:** every primary has a replication ID, a 40-character pseudo random string that marks one history of the data, and an offset that grows by one for every byte of replication stream it produces. Two servers with the same ID and offset hold the same data; with the same ID and a lower offset, a replica just lacks the latest bytes. A server that starts from scratch as a primary, or a replica that is promoted, takes a new ID. A promoted replica keeps the old one as its secondary ID, valid up to the offset where it switched, so the other replicas can still resync partially after a failover. `INFO replication` shows them as `master_replid`, `master_replid2`, `master_repl_offset` and `second_repl_offset`.
+- **PSYNC asks for the bytes after its offset:** a replica that reconnects sends `PSYNC <replid> <offset+1>`: the ID it followed and the first byte it does not have. In `primaryTryPartialResynchronization` (src/replication.c) the primary checks two things. The ID must be its own, or its secondary ID up to `second_repl_offset`. The offset must lie inside the backlog. Then it answers `+CONTINUE` and sends the backlog from that byte on. Otherwise it answers `+FULLRESYNC <replid> <offset>` and starts a full sync. A brand new replica sends `PSYNC ? -1` to ask for one. The primary counts the outcomes in `INFO stats` as `sync_partial_ok`, `sync_partial_err` and `sync_full`.
+- **The backlog keeps only the last bytes:** `repl-backlog-size` is 10mb by default in Valkey (Redis uses 1mb). The backlog keeps only that many of the newest bytes, so it covers a cut of its size divided by the stream rate: 10 MB at 2 MB a second is 5 s. A 4 s cut misses 8 MB and resyncs partially, in a fraction of a second. The backlog is allocated once a replica has connected, and freed after `repl-backlog-ttl` (3600 s) without any replica. When that happens the primary also takes a new replication ID. A replica keeps its own backlog, in case it is promoted.
+- **A full sync sends a snapshot and buffers writes:** with `repl-diskless-sync yes`, the default, the primary waits `repl-diskless-sync-delay` (5 s) for other replicas, then forks a child that streams an RDB snapshot straight to the replica's socket. By default the replica writes it to a temporary file and loads it from there (`repl-diskless-load disabled`). Meanwhile every new write is kept for the replica in its output buffer on the primary, and sent only after the replica has loaded the snapshot. Here a 30 s cut misses 60 MB, more than the 10 MB backlog: 80 s of snapshot and 30 s of loading follow, with 2 MB a second piling up. Valkey 9.2 can also take the snapshot without fork (`forkless-policy`, off by default); this lesson keeps the default.
+- **The replica output buffer can end a full sync:** `client-output-buffer-limit replica 256mb 64mb 60` drops a replica at once at 256 MB, or once it has stayed above 64 MB for 60 s. Here the buffer passes 64 MB 32 s into the sync and is still above it at 92 s, so at 97 s after reconnecting, with 184 MB buffered, the primary drops the replica. The replica loads the snapshot anyway and asks again from that snapshot's offset, which is long gone from the backlog. It needs a new full sync, every 115 s: 31 an hour, and it is never in sync. A replica limit set below `repl-backlog-size` is raised to it. Valkey 9.2 adds `repl-throttling-enabled` (off by default), which slows writing clients instead of dropping the replica.
+- **Dual channel replication buffers on the replica:** with `dual-channel-replication-enabled yes` on both sides (Valkey 8.0 and later, off by default, and it needs `repl-diskless-sync yes` on the primary), the replica opens a second connection. The snapshot comes on one, and the stream on the other from the snapshot's offset, which the replica buffers itself. The primary's buffer for the replica stays near 0 MB, and the replica holds up to 220 MB, below its own 256 MB hard limit: the sync completes and the replica is back in sync 145 s after the cut began. A bigger backlog avoids the full sync entirely: 64mb covers 32 s, so the same 30 s cut resyncs 60 MB.
 
 ## Try it
 
-1. Press play at the defaults. With Replica last applied byte offset = 70, Replication history identity matches = On, the Full sync required reading is 0.
-2. Reconnect from offset fifty, beyond retained history. With Replica last applied byte offset = 50, Replication history identity matches = On, the Full sync required reading is 1.
-3. Reconnect at seventy with another history identity. With Replica last applied byte offset = 70, Replication history identity matches = Off, the Full sync required reading is 1.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: a 4 s cut, repl-backlog-size 10mb, dual channel off. **Resync type** reads partial and **Sent to the replica** 8 MB.
+2. Set **Link cut** to 30 s. 60 MB is missed and the backlog holds 10 MB. The full sync is dropped at 97 s, and **Full syncs an hour** reads 31.
+3. Turn on **dual-channel-replication-enabled**. **Replica buffer, peak** on the primary reads 0 MB and **Back in sync after** 145 s.
+4. Set **repl-backlog-size** to 64 MB. The 60 MB missed are still in the backlog: **Resync type** reads partial and **Sent to the replica** 60 MB.
 
 ## Sources
 
-- [Valkey docs: Replication](https://valkey.io/topics/replication/)
+- [Replication (Valkey documentation)](https://valkey.io/topics/replication/): how Valkey replication works, replication ID and offset, the secondary ID after a failover, full synchronization (diskless by default, repl-diskless-sync-delay 5, repl-diskless-load), dual-channel replication since Valkey 8.0, replication throttling and compression since Valkey 9.2, partial sync after restarts and failovers, safety when the primary has persistence turned off
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): repl-backlog-size 10mb, allocated only with a replica connected; repl-backlog-ttl 3600; repl-diskless-sync yes; repl-diskless-sync-delay 5; repl-diskless-load disabled; dual-channel-replication-enabled no and the replica's local buffer capped by its replica hard limit; repl-throttling-enabled no; client-output-buffer-limit replica 256mb 64mb 60 and a limit below repl-backlog-size raised to it
+- [src/replication.c and src/networking.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/replication.c): primaryTryPartialResynchronization (replid or replid2 up to second_replid_offset, offset inside the backlog, +CONTINUE, +FULLRESYNC), shiftReplicationId, replicaSendPsyncCommand (PSYNC ? -1), the backlog freed after repl-backlog-ttl with a new replication ID; checkClientOutputBufferLimits (soft limit reached continuously for more than the soft seconds); src/config.c sets repl-backlog-size to 10 * 1024 * 1024
+- [INFO (Valkey documentation)](https://valkey.io/commands/info/): master_replid, master_replid2, master_repl_offset, second_repl_offset, repl_backlog_size, repl_backlog_first_byte_offset, repl_backlog_histlen, sync_full, sync_partial_ok, sync_partial_err
+- [Billing Incident Post-Mortem: Breakdown, Analysis and Root Cause (Twilio blog)](https://www.twilio.com/en-us/blog/company/communications/billing-incident-post-mortem-breakdown-analysis-and-root-cause-html): the 18 July 2013 billing incident, all Redis replicas requesting a full synchronization at the same time, the restart with an incorrect configuration file
+- [Redis 2.8 release notes (Redis on GitHub)](https://raw.githubusercontent.com/redis/redis/2.8/00-RELEASENOTES): Redis 2.8.0, released 22 November 2013, the first stable release with PSYNC; Valkey inherited the mechanism from it

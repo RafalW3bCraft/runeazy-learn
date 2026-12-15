@@ -1,40 +1,32 @@
 ## Overview
 
-A parsed command still needs a recognized name, valid arguments and permission to execute. The command table connects protocol-level names to implementation metadata and handlers. Dispatch is a sequence of checks rather than a direct jump from arbitrary socket bytes to a function.
+Before Valkey runs a command it looks the name up in its command table, a table with one entry per command, generated from the JSON files in `src/commands/` of the source. The entry says how many arguments the command takes, what kind of command it is (flags such as `write`, `readonly` and `denyoom`), where its keys are and which C function runs it. `processCommand()` then runs a fixed series of checks that read that entry, and only if they all pass does the handler run. Here an app sends one command to one standalone Valkey 9.2 node, 1000 times a second (this example's rate), as the default user. You choose the command (GET, SET or DEL), how many arguments follow its name, and the node: a primary with memory to spare, a primary over `maxmemory` with the default `maxmemory-policy noeviction`, or a read-only replica.
 
 ## How it works
 
-- **Lookup and validation:** Lookup resolves a normalized command name and metadata such as arity and flags. Validation can reject a command before its handler runs. The example table contains only GET and INCR with one key argument each, intentionally omitting the full generated command catalogue, subcommands and permission evaluation.
-- **Worked example:** The example command table contains GET and INCR with one key argument each. A known name with valid arity selects its handler. An unknown name or wrong arity returns an error before the handler runs; actual dispatch also applies permissions, flags and other execution checks.
-- **Operational decisions:** Distinguish protocol errors, unknown commands, argument errors and execution errors in diagnostics. ACL and cluster checks add boundaries beyond this small lookup. The pinned generated table and command definitions show the implementation metadata; a public command contract should be verified against the intended release rather than guessed from one handler name.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-parsed: [INCR, counter]
-lookup: INCR metadata
-arity: command name + one key argument
-validate permissions and execution context
-dispatch: registered handler, or reject before invocation
-```
+- **Every command is one table entry:** each command is a JSON file such as `src/commands/set.json`: arity, `command_flags`, ACL categories, key specs and the C function. A script, `utils/generate-command-code.py`, turns them into `src/commands.def`, and at start-up `populateCommandTable()` adds every entry to `server.commands`, a hash table with a case-insensitive hash, so `get` and `GET` find the same entry. In Valkey 9.2.2 GET is arity 2 with `readonly` and `fast`, handler `getCommand`; SET is arity -3 with `write` and `denyoom`, handler `setCommand`; DEL is arity -2 with `write` only, handler `delCommand`. Commands such as CONFIG keep their subcommands in a table of their own.
+- **Arity is checked first:** arity counts the command name too. A positive arity means exactly that many words, a negative one at least that many: GET needs exactly 2 (`GET page:1`), SET at least 3, DEL at least 2. A name that is not in the table gets `-ERR unknown command`, a wrong count `-ERR wrong number of arguments for 'get' command`. In Valkey 9.2 the lookup and the arity check run in `prepareCommand()`, before `processCommand()`, and I/O threads can do them. Nothing else has been checked yet, so the error is the same on a full primary or a replica.
+- **Flags decide each later check:** after the arity check, `processCommand()` reads the entry's flags and runs its checks in a fixed order: ACL permission (`-NOPERM`), cluster redirects, `-OOM`, disk errors (`-MISCONF`), `min-replicas-to-write` (`-NOREPLICAS`), `-READONLY`, `-MASTERDOWN` for commands without `stale`, `-LOADING` for commands without `loading`, and busy scripts. A refused command never reaches its handler; `INFO commandstats` counts it as `rejected_calls`, not as `calls`, and keeps `failed_calls` for errors raised inside the handler. This model shows five of the checks: name lookup, arity, ACL (the default user may run everything), OOM and READONLY.
+- **Denyoom refuses only growing commands:** with `maxmemory` set and `maxmemory-policy noeviction`, the default, a primary over the limit cannot evict anything, so `performEvictions()` fails. `processCommand()` then refuses only commands with the `denyoom` flag: `-OOM command not allowed when used memory > 'maxmemory'.` SET has `denyoom`; GET has not; DEL is a write without `denyoom`, so it runs and frees memory. A replica never answers OOM: with `replica-ignore-maxmemory yes`, the default, eviction is left to the primary. The model keeps the node's memory fixed; on a real node enough deletes bring it back under the limit.
+- **A replica refuses the write flag:** with `replica-read-only yes`, the default, a replica answers every command with the `write` flag `-READONLY You can't write against a read only replica.`, DEL as much as SET, while GET runs. Writes that come from the primary's replication stream are obeyed. A client that announced `CLIENT CAPA redirect` (Valkey 8.0 and later) gets `-REDIRECT` with the primary's address instead, for read commands too unless it sent READONLY; this model's app has not.
+- **Clients route by the same table:** `COMMAND` and `COMMAND INFO` return the same entries: name, arity, flags, first key, last key, step, ACL categories, tips, key specs and subcommands, so clients can cache them. The Node.js client ioredis ships them in its `@ioredis/commands` package, built from a COMMAND reply; in a cluster with `scaleReads` set to "slave" it sends a command to a replica only if the entry has the `readonly` flag, and finds its keys from the same entry. Commands flagged `movablekeys`, such as SORT or ZUNION, need their key specs or `COMMAND GETKEYS` to find their keys.
 
 ## Try it
 
-1. Press play at the defaults. With Parsed command = INCR, Arguments after the command name = 1, the Dispatched commands reading is 1.
-2. Look up an unknown command name. With Parsed command = Unknown command, Arguments after the command name = 1, the Dispatched commands reading is 0.
-3. Give INCR two arguments instead of one. With Parsed command = INCR, Arguments after the command name = 2, the Dispatched commands reading is 0.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: SET page:1 <html> on a primary with memory to spare. **Commands OK/s** reads 1000 and **Checks passed** 5 of 5.
+2. Set **Node** to Primary at maxmemory. SET has the denyoom flag, so **Commands OK/s** drops to 0 and **Rejected by** reads OOM check.
+3. Set **Command** to DEL. DEL is a write without denyoom, so it runs on the full node: **Commands OK/s** reads 1000 and **Keys by key spec** 2.
+4. Set **Node** to Read-only replica. DEL has the write flag, so **Commands OK/s** reads 0 and **Checks passed** 4 of 5.
 
 ## Sources
 
-- [Valkey 8.0.0 source: src/commands.def](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/commands.def)
+- [src/server.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/server.c): prepareCommandGeneric (lookup, arity, slot, may run on I/O threads), processCommand and its order of checks, commandCheckArity, commandCheckExistence, rejectCommand (rejected_calls), populateCommandTable, the shared -OOM and -READONLY errors
+- [src/commands/*.json (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/commands/set.json): get.json arity 2, READONLY and FAST; set.json arity -3, WRITE and DENYOOM; del.json arity -2, WRITE, REQUEST_POLICY:MULTI_SHARD; their key specs
+- [src/evict.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/evict.c): performEvictions returns EVICT_FAIL over maxmemory with noeviction; a replica with replica-ignore-maxmemory skips eviction
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): maxmemory-policy noeviction default, replica-read-only yes, replica-ignore-maxmemory yes, replica-serve-stale-data yes
+- [COMMAND (Valkey docs)](https://valkey.io/commands/command/): the reply's elements, arity rules, every command flag including denyoom, readonly, write, stale, loading and movablekeys
+- [Command key specifications (Valkey docs)](https://valkey.io/topics/key-specs/): begin_search, find_keys range and keynum, key flags, SET's key spec
+- [INFO (Valkey docs)](https://valkey.io/commands/info/): commandstats calls, rejected_calls (errors before execution) and failed_calls
+- [CLIENT CAPA (Valkey docs)](https://valkey.io/commands/client-capa/): the redirect capability, since 8.0
+- [ioredis README: Read-Write Splitting](https://github.com/redis/ioredis/blob/v6.2.0/README.md#read-write-splitting) and [lib/cluster/index.ts](https://github.com/redis/ioredis/blob/v6.2.0/lib/cluster/index.ts): scaleReads "master" by default, readonly check with hasFlag
+- [@ioredis/commands tools/build.js](https://github.com/ioredis/commands/blob/main/tools/build.js): the package is built from a COMMAND reply

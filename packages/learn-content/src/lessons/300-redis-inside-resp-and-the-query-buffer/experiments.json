@@ -1,70 +1,141 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: 100-byte values, 300 connections, client-query-buffer-limit 1gb."
     ],
     "watch": [
-      "Complete parsed commands"
+      "Query buffers, all clients",
+      "Commands per read",
+      "Writes"
     ],
     "see": [
-      "With Available ASCII command bytes = 26, the Complete parsed commands reading is 0."
+      "**Query buffers, all clients** reads 0 MB and **Commands per read** 123."
     ],
-    "why": "An RESP2 array of bulk strings declares an argument count and a byte length for each argument. The parser must wait for every declared payload and terminator. The included parser implements only the bounded ASCII array-of-bulk-strings example, so its string indexing must not be mistaken for a complete binary-safe RESP implementation.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "A 133-byte SET frame is complete inside one 16 KB read, 123 of them per read. Each is parsed and run before the next read, nothing is left pending, and the client goes back to the thread's shared query buffer.",
+    "then": "Now make each value 2 MB.",
+    "wait": 10,
+    "idea": "One read can hold many commands",
     "expect": [
       {
-        "stat": "Complete parsed commands",
+        "stat": "Query buffers, all clients",
         "goes": "zero"
-      }
-    ]
-  },
-  {
-    "do": [
-      "Receive the complete command frame."
-    ],
-    "watch": [
-      "Complete parsed commands"
-    ],
-    "see": [
-      "With Available ASCII command bytes = 27, the Complete parsed commands reading is 1."
-    ],
-    "why": "At the baseline, the RESP2 example is an array containing the INCR command and counter key as bulk strings. Its final CRLF must be present before dispatch. The incremental parser keeps an incomplete frame buffered and emits a command only when every declared bulk length and terminator is available.",
-    "then": "Compare this run with the third setup. Track Complete parsed commands as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
-    "expect": [
-      {
-        "stat": "Complete parsed commands",
-        "goes": "above",
-        "value": 0.98
       },
       {
-        "stat": "Complete parsed commands",
+        "stat": "Commands per read",
+        "goes": "above",
+        "value": 122.5
+      },
+      {
+        "stat": "Commands per read",
         "goes": "below",
-        "value": 1.02
+        "value": 123.5
       }
     ]
   },
   {
     "do": [
-      "Stop one byte before the final terminator."
+      "Set **Value per SET** to 2 MB."
     ],
     "watch": [
-      "Complete parsed commands"
+      "Query buffers, all clients",
+      "Query buffer, per client",
+      "Argument path"
     ],
     "see": [
-      "With Available ASCII command bytes = 26, the Complete parsed commands reading is 0."
+      "Each connection reserves 2097154 bytes as soon as the `$2097152` line arrives. **Query buffers, all clients** reads 600 MB."
     ],
-    "why": "Bound query buffers and validate malformed lengths and framing without executing an incomplete command. Test fragmentation at every byte boundary and several commands arriving together. Production protocol handling includes additional request forms and RESP versions; byte lengths, embedded zeros and client limits remain important beyond this small example.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "2 MB is above the 32 KB big-argument threshold, so the parser grows the buffer to the value plus CRLF before the value is read, and the full buffer becomes the stored string. 300 connections in the middle of a SET hold 300 x 2 MB.",
+    "then": "Add connections.",
+    "wait": 10,
+    "idea": "A big argument reserves its length",
     "expect": [
       {
-        "stat": "Complete parsed commands",
-        "goes": "zero"
+        "stat": "Query buffers, all clients",
+        "goes": "above",
+        "value": 599.5
+      },
+      {
+        "stat": "Query buffers, all clients",
+        "goes": "below",
+        "value": 600.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Connections sending** to 1000."
+    ],
+    "watch": [
+      "Used memory",
+      "Writes",
+      "Query buffers, all clients"
+    ],
+    "see": [
+      "2000 MB of buffers and 800 MB of keys pass maxmemory. **Writes** reads -OOM and **Used memory** 2800 MB."
+    ],
+    "why": "Query buffers count in used_memory. At 2800 MB, over maxmemory 2gb, noeviction rejects each SET with -OOM after its 2 MB has been received; GET still works. No client is near the 1gb per-client limit, so none is closed.",
+    "then": "Make the values smaller.",
+    "wait": 10,
+    "idea": "Query buffers count as used memory",
+    "expect": [
+      {
+        "stat": "Used memory",
+        "goes": "above",
+        "value": 2799.5
+      },
+      {
+        "stat": "Used memory",
+        "goes": "below",
+        "value": 2800.5
+      },
+      {
+        "stat": "Query buffers, all clients",
+        "goes": "above",
+        "value": 1999.5
+      },
+      {
+        "stat": "Query buffers, all clients",
+        "goes": "below",
+        "value": 2000.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **Value per SET** to 64 KB."
+    ],
+    "watch": [
+      "Query buffers, all clients",
+      "Used memory",
+      "Writes"
+    ],
+    "see": [
+      "Each connection now holds 65538 bytes. **Query buffers, all clients** reads 62.5 MB and **Writes** reads OK."
+    ],
+    "why": "64 KB is still a big argument, so its length is reserved, but 1000 x 65538 bytes is 62.5 MB. Used memory is 862.5 MB, well under maxmemory. Storing a large object as smaller keys, or writing from fewer connections at once, keeps the buffers small.",
+    "then": "Try client-query-buffer-limit 1mb with 2 MB values.",
+    "wait": 10,
+    "idea": "Query buffers count as used memory",
+    "expect": [
+      {
+        "stat": "Query buffers, all clients",
+        "goes": "above",
+        "value": 62.0
+      },
+      {
+        "stat": "Query buffers, all clients",
+        "goes": "below",
+        "value": 63.0
+      },
+      {
+        "stat": "Used memory",
+        "goes": "above",
+        "value": 862.0
+      },
+      {
+        "stat": "Used memory",
+        "goes": "below",
+        "value": 863.0
       }
     ]
   }

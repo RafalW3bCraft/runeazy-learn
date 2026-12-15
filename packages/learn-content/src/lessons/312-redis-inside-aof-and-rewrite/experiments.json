@@ -1,76 +1,149 @@
 [
   {
     "do": [
-      "Press play at the defaults."
+      "Press play at the defaults: appendfsync everysec, a 2 ms fsync, auto-aof-rewrite-percentage 100."
     ],
     "watch": [
-      "Redundant log records"
+      "Not on disk, worst",
+      "Rewrites an hour",
+      "Stall per fsync"
     ],
     "see": [
-      "With Repeated SET writes to x = 4, the Redundant log records reading is 3."
+      "**Not on disk, worst** reads 1 s and **Rewrites an hour** 2."
     ],
-    "why": "The example replays repeated SET commands to compute final state and emits one final SET per remaining key. Replaying those two compact records yields the same values as the original example log. A real rewrite can use different base formats and must preserve a consistent boundary with incremental writes.",
-    "then": "Predict the next reading before you change the settings.",
-    "wait": 8,
-    "idea": "Overview",
+    "why": "The fsync thread syncs about once a second and each fsync takes 2 ms, so a power cut loses at most about the last second, 2000 writes. The AOF grows 0.2 MB a second from a 360 MB base and doubles every 30 minutes, when a child rewrites it.",
+    "then": "Now make the disk slow.",
+    "wait": 10,
+    "idea": "Everysec hands the fsync to a thread",
     "expect": [
       {
-        "stat": "Redundant log records",
+        "stat": "Not on disk, worst",
         "goes": "above",
-        "value": 2.98
+        "value": 0.5
       },
       {
-        "stat": "Redundant log records",
+        "stat": "Not on disk, worst",
         "goes": "below",
-        "value": 3.02
-      }
-    ]
-  },
-  {
-    "do": [
-      "Write x only once before writing y."
-    ],
-    "watch": [
-      "Redundant log records"
-    ],
-    "see": [
-      "With Repeated SET writes to x = 1, the Redundant log records reading is 0."
-    ],
-    "why": "At the baseline, four SET operations replace x successively and one SET stores y. Replaying all five records yields the same final key values as two SET records containing the final values. The three redundant records can be removed in this example; live rewrite also must preserve writes arriving during the rewrite.",
-    "then": "Compare this run with the third setup. Track Redundant log records as you change the inputs.",
-    "wait": 8,
-    "idea": "Worked example",
-    "expect": [
+        "value": 1.5
+      },
       {
-        "stat": "Redundant log records",
+        "stat": "Rewrites an hour",
+        "goes": "above",
+        "value": 1.5
+      },
+      {
+        "stat": "Rewrites an hour",
+        "goes": "below",
+        "value": 2.5
+      },
+      {
+        "stat": "Stall per fsync",
         "goes": "zero"
       }
     ]
   },
   {
     "do": [
-      "Overwrite x eight times before writing y."
+      "Set **Disk fsync time** to 3000 ms."
     ],
     "watch": [
-      "Redundant log records"
+      "Stall per fsync",
+      "aof_delayed_fsync a minute",
+      "Write reply wait, worst"
     ],
     "see": [
-      "With Repeated SET writes to x = 8, the Redundant log records reading is 7."
+      "The fsync outlasts the 2 s wait. **Stall per fsync** reads 1000 ms and **aof_delayed_fsync a minute** 20."
     ],
-    "why": "Monitor rewrite failures, temporary storage and memory headroom. Understand the chosen fsync and manifest policies, validate restart behavior and retain backup coverage independent of the current AOF. Log compaction preserves the intended recovered state, not necessarily an audit history of every previous business event.",
-    "then": "Open Make an operating decision and choose what you would do in the field scenario.",
-    "wait": 8,
-    "idea": "Operational decisions",
+    "why": "While the fsync runs, each write is postponed and waits in aof_buf. After 2000 ms Valkey writes anyway and logs the warning, and write(2) waits behind the fsync for the last 1000 ms. The main thread serves nobody during that time, so a write can wait 1000 ms for its reply.",
+    "then": "Stop asking for fsyncs.",
+    "wait": 10,
+    "idea": "A slow fsync stalls the main thread",
     "expect": [
       {
-        "stat": "Redundant log records",
+        "stat": "Stall per fsync",
         "goes": "above",
-        "value": 6.98
+        "value": 999.5
       },
       {
-        "stat": "Redundant log records",
+        "stat": "Stall per fsync",
         "goes": "below",
-        "value": 7.02
+        "value": 1000.5
+      },
+      {
+        "stat": "aof_delayed_fsync a minute",
+        "goes": "above",
+        "value": 19.5
+      },
+      {
+        "stat": "aof_delayed_fsync a minute",
+        "goes": "below",
+        "value": 20.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **appendfsync** to no."
+    ],
+    "watch": [
+      "Stall per fsync",
+      "Not on disk, worst",
+      "fsync calls a second"
+    ],
+    "see": [
+      "Valkey stops asking for fsyncs, so nothing stalls. **Stall per fsync** reads 0 but **Not on disk, worst** reads 30 s."
+    ],
+    "why": "Without fsyncs nothing makes write(2) wait, so the stall goes. But the kernel now decides when the page cache reaches the disk, about every 30 s on Linux, and a power cut can lose 60000 acknowledged writes. A crash of Valkey alone would still lose nothing that was written.",
+    "then": "Now look at the rewrite.",
+    "wait": 10,
+    "idea": "Everysec hands the fsync to a thread",
+    "expect": [
+      {
+        "stat": "Stall per fsync",
+        "goes": "zero"
+      },
+      {
+        "stat": "Not on disk, worst",
+        "goes": "above",
+        "value": 29.5
+      },
+      {
+        "stat": "Not on disk, worst",
+        "goes": "below",
+        "value": 30.5
+      }
+    ]
+  },
+  {
+    "do": [
+      "Set **auto-aof-rewrite-percentage** to 0."
+    ],
+    "watch": [
+      "Rewrites an hour",
+      "AOF size, worst",
+      "Commands to replay, worst"
+    ],
+    "see": [
+      "Nothing rewrites the file any more. **Rewrites an hour** reads 0 and **AOF size, worst** 17640 MB."
+    ],
+    "why": "A percentage of 0 turns the automatic rewrite off. The AOF gains 0.2 MB a second, 17280 MB a day on top of the 360 MB base, and a restart would replay 172800000 commands. The docs use this setting on purpose, but only while a backup copies the files.",
+    "then": "Set it back to 100 or 200 and compare.",
+    "wait": 10,
+    "idea": "A rewrite starts when the AOF has grown",
+    "expect": [
+      {
+        "stat": "Rewrites an hour",
+        "goes": "zero"
+      },
+      {
+        "stat": "AOF size, worst",
+        "goes": "above",
+        "value": 17639.5
+      },
+      {
+        "stat": "AOF size, worst",
+        "goes": "below",
+        "value": 17640.5
       }
     ]
   }

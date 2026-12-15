@@ -1,40 +1,29 @@
 ## Overview
 
-A multi-part AOF separates a base representation from incremental history and uses a manifest to select the recoverable file set. Files existing in a directory are not all automatically members of the active history. Publication and cleanup order are part of crash-safe operation.
+With `appendonly yes`, Valkey keeps its append-only file as several files in one directory, `appenddirname`, which is `appendonlydir` by default: at most one BASE file with a snapshot of the dataset, one or more INCR files with the write commands since, and a manifest, `appendonly.aof.manifest`, that names them and their order. This design came from Redis 7.0 and Valkey kept it. Here the server starts with `appendonly.aof.1.base.rdb` and `appendonly.aof.1.incr.aof`, and a background rewrite begins. You choose when the power is cut (never, while the child writes the new base, or just after the manifest swap), how many automatic rewrites failed before this one, and `aof-load-truncated`. Then the server restarts. The model follows the file names and manifest lines that `src/aof.c` writes; that a power cut tears exactly the last write is this example's assumption.
 
 ## How it works
 
-- **Manifest membership:** The example replays only files named by the manifest, in the intended order. An unreferenced orphan that writes a different value must not be appended merely because it looks recent. A missing referenced file makes the illustrated recovery unavailable instead of silently accepting a truncated history.
-- **Worked example:** The manifest references a base setting x to one and an increment setting x to two and y to one. An orphan file setting x to ninety-nine is ignored. Replaying it is an injected recovery fault. A missing referenced increment rejects recovery; the displayed zero denotes failure rather than a valid empty restore.
-- **Operational decisions:** Study manifest publication, rewrite transitions and restart validation in the pinned Valkey 8 source. Back up the required file set consistently, not just one guessed filename. Avoid editing manifests or selecting orphan files without a tested recovery procedure and a clear understanding of the data boundary.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-manifest: [base, increment]
-base: SET x 1
-increment: SET x 2; SET y 1
-orphan: SET x 99  # not referenced, do not replay
-recovered: x=2, y=1
-```
+- **One base file and ordered incr files:** the BASE file is a snapshot made by the last rewrite, in RDB format when `aof-use-rdb-preamble yes`, the default, so it is named `appendonly.aof.1.base.rdb`. INCR files hold the commands applied after it: `appendonly.aof.1.incr.aof`, `appendonly.aof.2.incr.aof`. The manifest has one line per file, such as `file appendonly.aof.1.incr.aof seq 1 type i`, with type b for base, i for incr and h for history. The BASE line is always first. New writes go only to the last INCR file.
+- **A rewrite starts with a new incr file:** when a rewrite starts, by `BGREWRITEAOF` or when the AOF has grown by `auto-aof-rewrite-percentage 100` and is over `auto-aof-rewrite-min-size 64mb`, the parent first opens the next INCR file, here `appendonly.aof.2.incr.aof`, and writes a manifest that lists it. Only then does it fork. The child writes the new base to `temp-rewriteaof-bg-<pid>.aof` in the working directory. New writes go to INCR 2 the whole time, once. Before Redis 7.0 the parent kept them in a rewrite buffer in memory and wrote them to the old and the new file; that buffer is gone.
+- **The manifest swap commits the rewrite:** a manifest is never edited in place. `writeAofManifestFile` writes `temp-appendonly.aof.manifest`, fsyncs it, renames it over the real one and fsyncs the directory, so a crash leaves either the old manifest or the new one. When the child exits with success, the parent renames its file to `appendonly.aof.2.base.rdb` and swaps in a manifest that names BASE 2 and INCR 2. A power cut before that leaves the old manifest, which still names BASE 1, INCR 1 and INCR 2: together they hold every write that reached the disk, and the child's half-written file is never read.
+- **Old files become history and are deleted:** the swap does not delete anything yet. The new manifest marks the old BASE and the INCR files the new base replaces as type h, HISTORY. Right after, `aofDelHistoryFiles` unlinks them in a background thread and writes the manifest once more, leaving 3 files: the manifest, BASE 2 and INCR 2. If the power is cut between the two steps, the HISTORY files are still on disk; the restart skips them and the server deletes them as it starts. The hidden setting `aof-disable-auto-gc`, for tests, keeps them.
+- **Loading follows the manifest:** at start Valkey reads the manifest and loads the BASE file, then each INCR file in order. HISTORY files and files the manifest does not name are never read, and a named file that is missing stops the start. If the last file ends in a half-written command, `aof-load-truncated yes`, the default, truncates it there and starts. With `no` the server exits and asks for `valkey-check-aof --fix` on the manifest. A torn file that is not the last one is fatal either way: "the truncated file is not the last file".
+- **Failed rewrites pile up incr files:** a failed rewrite deletes its temp file but keeps the INCR file it opened, because the writes since are in it. Each failure adds one: after 4 failures this rewrite is the fifth and opens INCR 6, so the manifest lists BASE 1 and 6 INCR files. After 3 failures in a row Valkey waits before the next automatic rewrite: 1 minute, then 2, 4, 8, up to 60. `BGREWRITEAOF` still runs at once, and a successful rewrite resets the count. `INFO persistence` shows `aof_rewrites_consecutive_failures` and `aof_last_bgrewrite_status`.
 
 ## Try it
 
-1. Press play at the defaults. With Inject replay of an unreferenced orphan file = Off, A referenced incremental file is missing = Off, the Recovered x value reading is 2.
-2. Incorrectly replay an orphan file after the manifest. With Inject replay of an unreferenced orphan file = On, A referenced incremental file is missing = Off, the Recovered x value reading is 99.
-3. Require recovery when a referenced file is missing. With Inject replay of an unreferenced orphan file = Off, A referenced incremental file is missing = On, the Recovered x value reading is 0.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: no power cut, no failed rewrites, aof-load-truncated yes. **Files in appendonlydir** reads 3 and **Files loaded on restart** 2: BASE 2 and INCR 2.
+2. Set **Power cut** to While the child writes. **Files in appendonlydir** reads 4 and **Files loaded on restart** 3: BASE 1, INCR 1 and INCR 2, the last one truncated.
+3. Turn off **aof-load-truncated**. **Files loaded on restart** reads 0: the server exits at the torn write at the end of INCR 2.
+4. Turn **aof-load-truncated** back on and set **Failed rewrites before** to 4. **INCR files in manifest** reads 6, **Files in appendonlydir** 8 and **Retry delay** 2 min.
 
 ## Sources
 
-- [Valkey 8.0.0 source: src/aof.c](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/aof.c)
+- [Persistence (Valkey docs)](https://valkey.io/topics/persistence/): Valkey uses a multi part AOF, a base file (at most one) and incremental files in a separate directory tracked by a manifest; the parent opens a new incremental file, the child writes a new base, a temp manifest is swapped in atomically and the old base and unused incremental files are cleaned up; failed rewrites are retried at a slower and slower rate; a truncated last command is discarded because aof-load-truncated is enabled; backing up the appenddirname directory with rewrites disabled
+- [BGREWRITEAOF (Valkey docs)](https://valkey.io/commands/bgrewriteaof/): if a rewrite fails no data gets lost, the old AOF is untouched; a rewrite waits for a running RDB child
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): appendfilename "appendonly.aof" and the names appendonly.aof.1.base.rdb, appendonly.aof.1.incr.aof, appendonly.aof.manifest; appenddirname "appendonlydir"; auto-aof-rewrite-percentage 100; auto-aof-rewrite-min-size 64mb; aof-load-truncated yes; aof-use-rdb-preamble yes
+- [src/aof.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/aof.c): manifest line format and order; writeAofManifestFile (temp manifest, fsync, rename, directory fsync); openNewIncrAofForAppend; rewriteAppendOnlyFileBackground and temp-rewriteaof-bg-<pid>.aof; backgroundRewriteDoneHandler; markRewrittenIncrAofAsHistory; aofDelHistoryFiles; loadAppendOnlyFiles and "the truncated file is not the last file"; aofRewriteLimited, threshold 3, 1 to 60 minutes
+- [src/server.c and src/valkey-check-aof.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/server.c): aofDelHistoryFiles at start; the automatic rewrite on growth; INFO aof_rewrites_consecutive_failures; valkey-check-aof checks a manifest and truncates only the last file
+- [Implement Multi Part AOF mechanism to avoid AOFRW overheads (redis/redis PR #9788)](https://github.com/redis/redis/pull/9788): the rewrite buffer, the freeze at the end and the double disk IO it removed; BASE, INCR, HISTORY and the manifest; aof-disable-auto-gc; only the last file may be truncated
+- [Valkey 7.2 release notes](https://github.com/valkey-io/valkey/blob/7.2/00-RELEASENOTES): Valkey 7.2.4 is based off of OSS Redis 7.2.4

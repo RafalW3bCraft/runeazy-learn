@@ -185,6 +185,25 @@ import { vknoisyCycle, vknoisyStats, vknoisyConfig } from './scenarios/vkcNoisy'
 import { vkfailCycle, vkfailStats, vkfailConfig } from './scenarios/vkcFailover'
 import { vksettingsCycle, vksettingsStats, vksettingsConfig } from './scenarios/vkcSettings'
 import { vkreshardCycle, vkreshardStats, vkreshardConfig } from './scenarios/vkcReshard'
+import { vkgossipCycle, vkgossipStats, vkgossipConfig } from './scenarios/vkiGossip'
+import { vkslotCycle, vkslotStats, vkslotConfig } from './scenarios/vkiSlots'
+import { vksentinCycle, vksentinStats, vksentinConfig } from './scenarios/vkiSentinel'
+import { vkbacklogCycle, vkbacklogStats, vkbacklogConfig } from './scenarios/vkiBacklog'
+import { vkmaofCycle, vkmaofStats, vkmaofConfig } from './scenarios/vkiManifest'
+import { vkaofCycle, vkaofStats, vkaofConfig } from './scenarios/vkiAof'
+import { vkforkCycle, vkforkStats, vkforkConfig } from './scenarios/vkiFork'
+import { vkarenaCycle, vkarenaStats, vkarenaConfig } from './scenarios/vkiFragmentation'
+import { vksampCycle, vksampStats, vksampConfig } from './scenarios/vkiSampling'
+import { vksdsCycle, vksdsStats, vksdsConfig } from './scenarios/vkiSds'
+import { vkqlistCycle, vkqlistStats, vkqlistConfig } from './scenarios/vkiQuicklist'
+import { vkexpCycle, vkexpStats, vkexpConfig } from './scenarios/vkiExpiry'
+import { vkskipCycle, vkskipStats, vkskipConfig } from './scenarios/vkiSkiplist'
+import { vkpackCycle, vkpackStats, vkpackConfig } from './scenarios/vkiPacked'
+import { vkdictCycle, vkdictStats, vkdictConfig } from './scenarios/vkiRehash'
+import { vkcmdCycle, vkcmdStats, vkcmdConfig } from './scenarios/vkiCommands'
+import { vkioCycle, vkioStats, vkioConfig } from './scenarios/vkiIoThreads'
+import { vkaeCycle, vkaeStats, vkaeConfig } from './scenarios/vkiEventLoop'
+import { vkrespCycle, vkrespStats, vkrespConfig } from './scenarios/vkiResp'
 import { vkaclCycle, vkaclStats, vkaclConfig } from './scenarios/vkuAcl'
 import { vkclusCycle, vkclusStats, vkclusConfig } from './scenarios/vkuCluster'
 import { vksentCycle, vksentStats, vksentConfig } from './scenarios/vkuSentinel'
@@ -261,6 +280,25 @@ const SCENARIOS: Record<string, Scenario<any>> = {
   'redis-cloud-memory-limits-that-hold': cycledScenario({ cycle: vkmemoryCycle, stats: vkmemoryStats, config: vkmemoryConfig }),
   'redis-cloud-backups-and-restore': cycledScenario({ cycle: vkbackupCycle, stats: vkbackupStats, config: vkbackupConfig }),
   'redis-cloud-labs-on-demand': cycledScenario({ cycle: vklabCycle, stats: vklabStats, config: vklabConfig }),
+  'redis-inside-the-cluster-bus-and-gossip': cycledScenario({ cycle: vkgossipCycle, stats: vkgossipStats, config: vkgossipConfig }),
+  'redis-inside-cluster-16-384-hash-slots': cycledScenario({ cycle: vkslotCycle, stats: vkslotStats, config: vkslotConfig }),
+  'redis-inside-how-sentinel-fails-over': cycledScenario({ cycle: vksentinCycle, stats: vksentinStats, config: vksentinConfig }),
+  'redis-inside-replication-and-the-backlog': cycledScenario({ cycle: vkbacklogCycle, stats: vkbacklogStats, config: vkbacklogConfig }),
+  'redis-inside-multi-part-aof': cycledScenario({ cycle: vkmaofCycle, stats: vkmaofStats, config: vkmaofConfig }),
+  'redis-inside-aof-and-rewrite': cycledScenario({ cycle: vkaofCycle, stats: vkaofStats, config: vkaofConfig }),
+  'redis-inside-rdb-snapshots-and-fork': cycledScenario({ cycle: vkforkCycle, stats: vkforkStats, config: vkforkConfig }),
+  'redis-inside-jemalloc-and-fragmentation': cycledScenario({ cycle: vkarenaCycle, stats: vkarenaStats, config: vkarenaConfig }),
+  'redis-inside-eviction-by-sampling': cycledScenario({ cycle: vksampCycle, stats: vksampStats, config: vksampConfig }),
+  'redis-inside-sds-strings': cycledScenario({ cycle: vksdsCycle, stats: vksdsStats, config: vksdsConfig }),
+  'redis-inside-quicklist': cycledScenario({ cycle: vkqlistCycle, stats: vkqlistStats, config: vkqlistConfig }),
+  'redis-inside-expiry-lazy-and-active': cycledScenario({ cycle: vkexpCycle, stats: vkexpStats, config: vkexpConfig }),
+  'redis-inside-skiplists-for-sorted-sets': cycledScenario({ cycle: vkskipCycle, stats: vkskipStats, config: vkskipConfig }),
+  'redis-inside-listpack-and-intset': cycledScenario({ cycle: vkpackCycle, stats: vkpackStats, config: vkpackConfig }),
+  'redis-inside-the-dict-and-incremental-rehashing': cycledScenario({ cycle: vkdictCycle, stats: vkdictStats, config: vkdictConfig }),
+  'redis-inside-the-command-table': cycledScenario({ cycle: vkcmdCycle, stats: vkcmdStats, config: vkcmdConfig }),
+  'redis-inside-i-o-threads': cycledScenario({ cycle: vkioCycle, stats: vkioStats, config: vkioConfig }),
+  'redis-inside-ae-the-event-loop': cycledScenario({ cycle: vkaeCycle, stats: vkaeStats, config: vkaeConfig }),
+  'redis-inside-resp-and-the-query-buffer': cycledScenario({ cycle: vkrespCycle, stats: vkrespStats, config: vkrespConfig }),
   'redis-use-acls-and-tls': cycledScenario({ cycle: vkaclCycle, stats: vkaclStats, config: vkaclConfig }),
   'redis-use-cluster-mode-for-clients': cycledScenario({ cycle: vkclusCycle, stats: vkclusStats, config: vkclusConfig }),
   'redis-use-replicas-and-sentinel': cycledScenario({ cycle: vksentCycle, stats: vksentStats, config: vksentConfig }),

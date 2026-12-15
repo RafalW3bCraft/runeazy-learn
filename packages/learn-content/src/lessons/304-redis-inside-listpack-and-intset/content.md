@@ -1,40 +1,32 @@
 ## Overview
 
-Small aggregate values can use compact representations instead of a separately allocated object and pointer structure for every entry. listpack stores a sequence of encoded entries, while intset stores an ordered integer-only collection. They have different layouts and conversion rules.
+A deletion service keeps one Valkey set per organisation, `done:org:42`, holding the ids of the child jobs that have finished. Valkey can store the same set in three ways: an intset, a listpack or a hashtable. `OBJECT ENCODING done:org:42` says which. Which one it gets depends on what the members are and how many there are, and the difference is large: 100 job numbers take 224 bytes as an intset, while 300 job numbers and one string take 6528 bytes as a hashtable. You choose the members, how many there are, and whether one string member is added at the end. The model replays one `SADD` per member through the rules in Valkey 9.2.2's `t_set.c`. The byte counts cover the set's own data, rounded up to jemalloc's size classes. The key, the object header and the hashtable's own header are left out.
 
 ## How it works
 
-- **Compact entry encoding:** The listpack example counts a six-byte header, a one-byte end marker and entry encodings with their back-length fields. The selected small integer, 32-bit integer and ten-byte string all have one-byte back-lengths. intset instead stores its integer encoding width and count before the integer array; it is not a listpack containing integers.
-- **Worked example:** A listpack has a six-byte header and one-byte end marker. In this small example, an integer entry plus its back-length uses two bytes, a 32-bit integer uses six, and a ten-byte string uses twelve. Four entries therefore need fifteen, thirty-one or fifty-five bytes; intset uses a different format.
-- **Operational decisions:** Inspect OBJECT ENCODING in a disposable instance and verify thresholds for the exact engine version. A new value or cardinality change can trigger a representation conversion. Compact storage trades memory against traversal and update costs, and these example byte counts exclude object headers, allocator size classes and dictionary references.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-OBJECT ENCODING small:set
-OBJECT ENCODING small:hash
-listpack example: header(6) + entries + EOF(1)
-small integer entry plus back-length: 2 bytes
-intset: separate integer-array representation
-```
+- **Three encodings for one set:** a set whose members are all integers starts as an intset and stays one up to `set-max-intset-entries 512` members. A set with any other member is a listpack up to `set-max-listpack-entries 128` members of at most `set-max-listpack-value 64` bytes. Anything bigger is a hashtable. These are the defaults in valkey.conf (9.2.2), and `CONFIG SET` can change them at run time. Valkey's memory guide says the small encodings use up to 10 times less memory, 5 times less on average. Listpack sets came with Redis 7.2, before Valkey forked from it; until then a set of strings was always a hashtable.
+- **An intset is a sorted array of integers:** an intset is an 8-byte header (the element width and the count) followed by every member in ascending order, each 2, 4 or 8 bytes wide. 100 job numbers fit in 2 bytes each: 208 bytes, which jemalloc serves from its 224-byte class. `SISMEMBER` is a binary search, so it compares at most 7 values out of 100, and 9 out of 500. Adding a member in the middle shifts the larger ones up by one place, which is O(N), so the array is kept small.
+- **One wide value widens every element:** all members of an intset share one width, chosen by the largest value. Job numbers up to 32767 fit in int16. One 64-bit id such as 1700000000000000001 is beyond int32, so `intsetUpgradeAndAdd` widens every element to int64: 99 job numbers and the id take 808 bytes, 896 with rounding, 4 times as much. The width never shrinks, even after the id is removed.
+- **A listpack is one block of entries:** a listpack is a 6-byte header, the entries one after another and a 1-byte end marker. An integer 0 to 127 takes 1 byte plus a 1-byte back length, so the entry is 2 bytes. Larger integers take 3 to 10 bytes. A string under 64 bytes takes its length plus 2, and a string that reads as an integer is stored as an integer. There is no index, so `SISMEMBER` walks the entries one by one: 100 job numbers and one string take 233 bytes (256 rounded), about the same as the intset, but a lookup may check all 101 entries.
+- **Crossing a limit converts to a hashtable:** when a string arrives, an intset becomes a listpack only if it has fewer than 128 members; otherwise it goes straight to a hashtable, presized for every member. The 513th integer also turns an intset into a hashtable, and so does the 129th member of a listpack, or a member longer than 64 bytes. The hashtable has 64-byte buckets of 7 slots plus one sds string per member: 300 job numbers and one string take 4096 bytes of buckets and 2432 of strings, 6528 bytes, against 640 as an intset. A lookup then reads one bucket.
+- **Conversions never go back:** removing members never converts a set back. `SREM` the string, and the set stays a hashtable. The Redis pull request that added listpack sets says so: conversions happen only as elements are added. Only a set rebuilt from scratch gets a small encoding again, for example after `DEL` and new `SADD`s, or when a command writes a new result key. Salesforce once stored sets as hashes for exactly this kind of saving, because before Redis 7.2 a set of strings had no small encoding.
 
 ## Try it
 
-1. Press play at the defaults. With Listpack entry example = One-byte integer, Entries = 4, the Listpack example bytes reading is 15.
-2. Use four 32-bit integer entries. With Listpack entry example = 32-bit integer, Entries = 4, the Listpack example bytes reading is 31.
-3. Use four ten-byte strings. With Listpack entry example = Ten-byte string, Entries = 4, the Listpack example bytes reading is 55.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 100 job numbers, no string. **Set bytes** reads 224 bytes, **Intset element width** int16 and **SISMEMBER worst case** 7 compares.
+2. Set **Members** to job numbers and one 64-bit id. **Intset element width** becomes int64 and **Set bytes** rises to 896 bytes.
+3. Set **Members** back to job numbers and turn on **SADD one string member**. **Encoding** is listpack, **Set bytes** 256 and **SISMEMBER worst case** 101 entries.
+4. Keep the string and set **Members in the set** to 300. **Encoding** becomes hashtable and **Set bytes** 6528: ten times the intset's 640.
 
 ## Sources
 
-- [Valkey 8.0.0 source: src/listpack.c](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/listpack.c)
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): ADVANCED CONFIG, sets containing only integers can use intset encoding, set-max-intset-entries 512, set-max-listpack-entries 128, set-max-listpack-value 64; src/config.c has the same defaults, all modifiable at run time
+- [Memory optimization (Valkey documentation)](https://valkey.io/topics/memory-optimization/): special encoding of small aggregate data types, up to 10 times less memory, 5 times on average, automatic conversion when a value overflows the limits, O(N) structures kept small
+- [OBJECT ENCODING (Valkey documentation)](https://valkey.io/commands/object-encoding/): sets can be encoded as hashtable, intset or listpack
+- [src/intset.c and src/intset.h (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/intset.c): struct intset with a uint32 encoding and length, _intsetValueEncoding, intsetUpgradeAndAdd, intsetSearch (binary search), intsetMoveTail
+- [src/listpack.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/listpack.c): LP_HDR_SIZE 6, the end byte, lpEncodeIntegerGetType (1, 2, 3, 4, 5 or 9 bytes), lpEncodeGetType (strings that parse as integers become integers), lpEncodeBacklen
+- [src/t_set.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/t_set.c): setTypeCreate, setTypeAddAux, maybeConvertIntset, setTypeConvertAndExpand
+- [src/hashtable.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/hashtable.c): ENTRIES_PER_BUCKET 7 on 64-bit, BUCKET_FACTOR 5 and BUCKET_DIVISOR 32, nextBucketExp, expand above 100% fill
+- [Listpack encoding for sets, redis/redis pull request 11290 (Redis 7.2)](https://github.com/redis/redis/pull/11290): small non-integer sets as listpacks, the three conversions, no conversion when elements are deleted
+- [jemalloc(3) manual](https://jemalloc.net/jemalloc.3.html): size classes 8, 16 to 128 in steps of 16, then four classes per doubling
+- [Using Redis HASH instead of SET to reduce cache size and operating costs (Salesforce Engineering, 2021)](https://engineering.salesforce.com/using-redis-hash-instead-of-set-to-reduce-cache-size-and-operating-costs-2a1f7b847ded/): the Activity Platform deletion pipeline, HASH against SET memory, 14403 against 32920 bytes for 1000 entries

@@ -1,40 +1,28 @@
 ## Overview
 
-Cluster nodes exchange membership and health information over a cluster bus in addition to serving client commands. Repeated peer exchanges can spread information without a single broadcast coordinator. That dissemination alone does not establish a consensus decision or prove a node is dead.
+A Valkey cluster has two networks in one. Clients talk to each node on its normal port; the nodes talk to each other on the cluster bus, a second port, by default the client port plus 10000. Over the bus they send PING and PONG packets, gossip about other nodes, agree that a primary has failed, and vote a replica into its place. Here a cluster of 6 nodes, 3 primaries with one replica each, loses primary P1. You choose the number of nodes, `cluster-node-timeout` and the fault, and watch the failure reports, the votes, the epoch and what the heartbeats cost. The model's timings are worst cases, explained below.
 
 ## How it works
 
-- **Versioned propagation:** The example forwards one monotonically versioned membership update around four peers in logical rounds. A round uses the informed set from its beginning, keeping propagation one hop at a time. It models dissemination only, without reproducing cluster failure reports, configuration epochs or election rules.
-- **Worked example:** Four peers form a directed ring in the example, with peer zero initially holding membership version two. A round forwards the known update one hop from each informed peer. Three rounds reach all four; one reaches two, and isolating peer three prevents it learning the update. Dissemination is not a consensus proof.
-- **Operational decisions:** Separate client-port reachability from bus connectivity when troubleshooting. Understand cluster metadata, ownership epochs and failover authorization as additional mechanisms. An isolated peer cannot learn updates through a missing path, and a successful gossip exchange does not make every data replica current.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-peer-0 begins with membership version 2
-round 1: [0,1]
-round 2: [0,1,2]
-round 3: [0,1,2,3]
-partition peer-3: dissemination stops at the reachable component
-```
+- **Every node pings over a second port:** each node keeps a TCP link to every other node on the cluster bus port (`cluster-port 0` means client port + 10000). It pings one random node a second, and every node it has not heard from in half of `cluster-node-timeout`, 15000 ms by default. Each PING and PONG starts with a 2256-byte header in the 9.2.2 source, most of it a 2048-byte bitmap of the 16384 hash slots the sender serves, plus its currentEpoch, configEpoch and flags.
+- **Gossip sections carry news about other nodes:** after the header comes a gossip section: 104 bytes for each of a few other nodes, with their name, address, flags and when they were last pinged. The source picks 10 percent of the known nodes (the hidden setting `cluster-message-gossip-perc`), at least 3, and always adds every node it has flagged PFAIL, so suspicion spreads fast. This is how nodes learn about each other without a coordinator.
+- **PFAIL is the opinion of one node:** when a ping has been pending for longer than `cluster-node-timeout`, the node flags the silent peer PFAIL, shown as `fail?` in CLUSTER NODES. It is a local opinion: nothing is promoted on it. This model takes every primary that cannot reach P1 to flag it at exactly the timeout.
+- **Failure reports from a majority make FAIL:** a gossip entry with PFAIL or FAIL from a primary that serves slots counts as a failure report. Reports older than twice the node timeout are dropped. When a node holds reports from a majority of primaries (itself included), it logs "Marking node ... as failing (quorum reached)" and broadcasts FAIL to every node. If only one primary has a broken link to P1, there is one report, no majority, and P1 is never marked FAIL. The model takes the reports to arrive within half the node timeout, the worst case of the regular pings, so FAIL comes by 1.5 x the timeout.
+- **A new epoch for every election:** the replica of a FAIL primary increments currentEpoch, asks every primary for a vote, and needs a majority; a primary votes once per epoch. The winner takes that epoch as its configEpoch, and the higher configEpoch wins any conflict about who owns a slot. In the 9.2.2 source the best ranked replica starts at once; when two primaries fail together the second shard waits up to 3 x min(timeout / 30, 500 ms), 1.5 s at the default. If two of three primaries crash, the survivor cannot reach a majority: no FAIL, no vote, and with `cluster-require-full-coverage yes` the cluster answers CLUSTERDOWN.
+- **Heartbeats grow with the square of the cluster:** each node pings every other node about once per half timeout, so the whole cluster sends about N x (N - 1) / (timeout / 2) pings a second, and each one carries N / 10 gossip entries. The specification's example: 100 nodes with a 60 s timeout send 330 pings a second. This model counts one PONG for every ping and leaves out ping extensions and TCP overhead. The suggested maximum is about 1000 nodes.
 
 ## Try it
 
-1. Press play at the defaults. With Logical gossip rounds = 3, Isolate peer three = Off, the Peers with the update reading is 4.
-2. Run only one round. With Logical gossip rounds = 1, Isolate peer three = Off, the Peers with the update reading is 2.
-3. Run three rounds with peer three isolated. With Logical gossip rounds = 3, Isolate peer three = On, the Peers with the update reading is 3.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 6 nodes, cluster-node-timeout 15 s, primary P1 crashes. **FAIL by, worst case** reads 22.5 s and **Failure reports** 2.
+2. Set **Fault** to P1 unreachable from one primary only. Only P2 reports it. **Failure reports** reads 1 and **FAIL by, worst case** never.
+3. Set **Fault** to P1 and P2 crash at once. The survivor P3 is no majority of 3 primaries. **Slots unserved** reads 10923 and **Cluster state** fail.
+4. Set **Nodes in the cluster** to 400. 198 primaries survive, a majority: both shards fail over. **Cluster epoch** reads 8 and **Gossip read per node** 4256.
 
 ## Sources
 
-- [Valkey docs: Cluster specification](https://valkey.io/topics/cluster-spec/)
+- [Valkey Cluster specification](https://valkey.io/topics/cluster-spec/): cluster bus port, heartbeat and gossip messages, the 100-node 60 s example (330 pings a second), heartbeat packet content, failure detection (PFAIL, FAIL, NODE_TIMEOUT * 2 report validity, weak agreement), current epoch, configEpoch, replica election and lastVoteEpoch, suggested maximum of about 1000 nodes
+- [src/cluster_legacy.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/cluster_legacy.c): clusterSendPing (gossip count and PFAIL nodes), clusterCron (random ping each second, ping after half the node timeout), clusterProcessGossipSection, markNodeAsFailingIfNeeded, clusterHandleReplicaFailover (delay, ranks, currentEpoch++), clusterUpdateState (minority partition)
+- [src/cluster_legacy.h (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/cluster_legacy.h): CLUSTER_PORT_INCR 10000, CLUSTER_FAIL_REPORT_VALIDITY_MULT 2, the clusterMsg header (data at offset 2256) and clusterMsgDataGossip
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): cluster-node-timeout 15000, cluster-port 0, cluster-require-full-coverage yes; src/config.c: the hidden cluster-message-gossip-perc 10 and cluster-ping-interval 0
+- [CLUSTER INFO (Valkey docs)](https://valkey.io/commands/cluster-info/) and [CLUSTER NODES (Valkey docs)](https://valkey.io/commands/cluster-nodes/): cluster_current_epoch, cluster_nodes_pfail, cluster_stats_bytes_sent (added in Valkey 9.1); the fail? and fail flags
+- [How Roblox's Cache Sustained 1.38B QPS Beyond Redis Limits (Roblox)](https://about.roblox.com/newsroom/2026/03/roblox-cache-sustained-138b-qps-beyond-redis-limits): gossip overhead and Roblox's 400-node limit per cluster, a federation of more than 15 clusters

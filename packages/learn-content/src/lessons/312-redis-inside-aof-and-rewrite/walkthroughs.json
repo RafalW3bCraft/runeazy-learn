@@ -1,303 +1,229 @@
 [
   {
     "id": "baseline",
-    "title": "The baseline system",
-    "summary": "Press play at the defaults. With Repeated SET writes to x = 4, the Redundant log records reading is 3.",
+    "title": "One write, and the file it grows",
+    "summary": "Follow a write through aof_buf, write(2) and the fsync thread at the defaults, and see the rewrite that keeps the AOF small.",
     "level": "beginner",
     "kind": "normal",
     "overview": {
-      "text": "An append-only file can contain many historical commands whose intermediate effects are no longer needed to reconstruct the final dataset. Rewriting creates a smaller recoverable representation. It must also account for new writes that arrive while the base representation is being produced. With Repeated SET writes to x = 4, the Redundant log records reading is 3.",
+      "text": "A Valkey primary runs with appendonly yes and appendfsync everysec, the default. The app writes 2000 times a second, about 100 bytes each in the AOF; one fsync on this disk takes 2 ms. Follow one write to the disk, then watch the file grow to its first rewrite.",
       "facts": [
         [
-          "Scenario",
-          "Press play at the defaults."
+          "appendfsync",
+          "everysec"
         ],
         [
-          "Metric",
-          "Redundant log records"
+          "fsync time",
+          "2 ms"
         ],
         [
-          "Model scope",
-          "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference."
+          "Growth",
+          "0.2 MB a second"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "An append-only file can contain many historical commands whose intermediate effects are no longer needed to reconstruct the final dataset. Rewriting creates a smaller recoverable representation. It must also account for new writes that arrive while the base representation is being produced. With Repeated SET writes to x = 4, the Redundant log records reading is 3. The settings for this example are repeats=4.",
+        "title": "The command runs",
+        "subtitle": "Then waits in aof_buf.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "main",
+          "bio",
+          "disk",
+          "child"
         ],
+        "text": "The app sends SET session:4711 with a 60-byte value. The main thread runs it, changing the data in memory, and feedAppendOnlyFile appends the command to aof_buf in RESP, the format clients use: about 100 bytes. Every other write in this pass of the event loop lands in the same buffer. Nothing has gone to the file yet.",
         "callouts": {
-          "result": "Redundant log records: 3.00"
+          "main": "aof_buf"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "Record",
+            "about 100 bytes"
           ]
         ],
         "artefact": {
-          "title": "Illustrative operation trace",
-          "text": "original: SET x 1; SET x 2; SET x 3; SET x 4; SET y 1\nfixture rewrite: SET x 4; SET y 1\nreplay both histories: {x:4, y:1}\nlive writes during a real rewrite require a separate consistent suffix"
+          "title": "aof_buf, one SET in RESP",
+          "text": "*3\\r\\n$3\\r\\nSET\\r\\n$12\\r\\nsession:4711\\r\\n$60\\r\\n<60 bytes>\\r\\n\n(about 100 bytes in the AOF)"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "app",
+              "main"
             ],
-            "label": "work submitted",
+            "label": "SET session:4711",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Runs in the main thread."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "main",
+              "app"
             ],
-            "label": "state returned",
+            "label": "OK",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Sent in the same pass of the loop."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow replay-equivalent compaction",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The example replays repeated SET commands to compute final state and emits one final SET per remaining key. Replaying those two compact records yields the same values as the original example log. A real rewrite can use different base formats and must preserve a consistent boundary with incremental writes. With Repeated SET writes to x = 4, the Redundant log records reading is 3. The settings for this example are repeats=4.",
-        "show": [],
+        "title": "beforeSleep writes the buffer",
+        "subtitle": "One write(2).",
+        "focus": [
+          "main",
+          "disk"
+        ],
+        "text": "Before the event loop waits for new events, beforeSleep calls flushAppendOnlyFile: one write(2) of the whole aof_buf to the current incremental file in appendonlydir. Then it sends the replies still pending; with I/O threads on, a reply may already have left unless appendfsync is always. The bytes are now in the kernel's page cache: if Valkey itself crashed now, the write would survive; if the power failed, it would not.",
         "callouts": {
-          "result": "Redundant log records: 3.00"
+          "disk": "page cache"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "Survives a Valkey crash",
+            "yes"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 4\nRedundant log records = 3.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "main",
+              "disk"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "write(2) aof_buf",
+            "kind": "internal",
+            "info": "Into the page cache."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "main",
+              "app"
             ],
-            "label": "state returned",
+            "label": "OK",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "The replies of this pass."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Four SET operations replace x successively and one SET stores y. Replaying all five records yields the same final key values as two SET records containing the final values. The three redundant records can be removed in this example; live rewrite also must preserve writes arriving during the rewrite. With Repeated SET writes to x = 4, the Redundant log records reading is 3. The settings for this example are repeats=4.",
-        "show": [],
+        "title": "The fsync thread",
+        "subtitle": "About once a second.",
+        "focus": [
+          "bio",
+          "disk"
+        ],
+        "text": "With everysec, flushAppendOnlyFile checks how long ago the last fsync was. Once 1000 ms have passed it queues a job for the background I/O thread, which calls fdatasync on the file; the main thread does not wait. Here the fsync takes 2 ms. INFO persistence shows aof_pending_bio_fsync while a job is queued or running.",
         "callouts": {
-          "result": "Redundant log records: 3.00"
+          "bio": "1 fsync a second"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "Not on disk, worst",
+            "1 s"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 4\nRedundant log records = 3.00"
+          "title": "valkey-cli INFO persistence (abridged)",
+          "text": "aof_enabled:1\naof_buffer_length:0\naof_pending_bio_fsync:0\naof_delayed_fsync:0\naof_last_write_status:ok"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "main",
+              "bio"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "fsync job",
+            "kind": "internal",
+            "info": "Queued, not waited for."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "bio",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "fdatasync, 2 ms",
+            "kind": "internal",
+            "info": "Now the data survives a power cut."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Monitor rewrite failures, temporary storage and memory headroom. Understand the chosen fsync and manifest policies, validate restart behavior and retain backup coverage independent of the current AOF. Log compaction preserves the intended recovered state, not necessarily an audit history of every previous business event. With Repeated SET writes to x = 4, the Redundant log records reading is 3. The settings for this example are repeats=4.",
-        "show": [],
+        "title": "The file grows",
+        "subtitle": "0.2 MB a second.",
+        "focus": [
+          "disk"
+        ],
+        "text": "2000 writes a second of about 100 bytes add 0.2 MB a second, whether they create new keys or overwrite the same one again and again: the AOF keeps every command. aof_base_size remembers the size after the last rewrite, here 360 MB; aof_current_size is the size now. serverCron, 10 times a second at hz 10, compares the two.",
         "callouts": {
-          "result": "Redundant log records: 3.00"
+          "disk": "aof_current_size"
         },
         "facts": [
           [
-            "Example",
-            "1"
+            "Base",
+            "360 MB"
           ],
           [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "After 30 min",
+            "720 MB"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 4\nRedundant log records = 3.00"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "main",
+              "disk"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "+0.2 MB a second",
+            "kind": "internal",
+            "info": "Every write command, kept."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "app",
+              "main"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "SET session:4711",
+            "kind": "request",
+            "info": "The same key, one more record."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference. With Repeated SET writes to x = 4, the Redundant log records reading is 3. The settings for this example are repeats=4.",
-        "show": [],
+        "title": "The first rewrite",
+        "subtitle": "At 100% growth.",
+        "text": "After 30 minutes aof_current_size is 720 MB, twice the base and above auto-aof-rewrite-min-size 64mb: 100% growth, the default auto-aof-rewrite-percentage. serverCron logs the line below and starts a rewrite: a forked child writes the current data as a new 360 MB base, and the 3.6 million commands since the last base no longer need replaying at restart.",
         "callouts": {
-          "result": "Redundant log records: 3.00"
+          "child": "2 rewrites an hour"
         },
         "facts": [
           [
-            "Example",
-            "1"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "3.00"
+            "Rewrites an hour",
+            "2"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 4\nRedundant log records = 3.00"
+          "title": "valkey log",
+          "text": "Starting automatic rewriting of AOF on 100% growth\nBackground append only file rewriting started by pid 4242\nSuccessfully created the temporary AOF base file\n  temp-rewriteaof-bg-4242.aof"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "main",
+              "child"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "fork: BGREWRITEAOF",
+            "kind": "internal",
+            "info": "The child gets a copy of the data."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "child",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "new base, RDB format",
+            "kind": "internal",
+            "info": "Fsynced every 4 MB."
           }
         ]
       }
@@ -305,303 +231,229 @@
   },
   {
     "id": "changed-setting",
-    "title": "Change one setting",
-    "summary": "Write x only once before writing y. With Repeated SET writes to x = 1, the Redundant log records reading is 0.",
+    "title": "A busy disk stalls the server",
+    "summary": "The same primary on a disk where one fsync takes 3000 ms: postponed writes, the warning in the log, and a main thread that stops for 1 s.",
     "level": "expert",
-    "kind": "tradeoff",
+    "kind": "failure",
     "overview": {
-      "text": "An append-only file can contain many historical commands whose intermediate effects are no longer needed to reconstruct the final dataset. Rewriting creates a smaller recoverable representation. It must also account for new writes that arrive while the base representation is being produced. With Repeated SET writes to x = 1, the Redundant log records reading is 0.",
+      "text": "Another process on the same server starts heavy I/O, and one fsync of the AOF now takes 3000 ms. appendfsync is still everysec, so the fsync runs on the background thread. Follow why the main thread stops anyway, what the log and INFO show, and what can be done.",
       "facts": [
         [
-          "Scenario",
-          "Write x only once before writing y."
+          "appendfsync",
+          "everysec"
         ],
         [
-          "Metric",
-          "Redundant log records"
+          "fsync time",
+          "3000 ms"
         ],
         [
-          "Model scope",
-          "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference."
+          "Writes",
+          "2000 a second"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "An append-only file can contain many historical commands whose intermediate effects are no longer needed to reconstruct the final dataset. Rewriting creates a smaller recoverable representation. It must also account for new writes that arrive while the base representation is being produced. With Repeated SET writes to x = 1, the Redundant log records reading is 0. The settings for this example are repeats=1.",
+        "title": "The disk gets busy",
+        "subtitle": "A fsync takes 3 s.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "main",
+          "bio",
+          "disk",
+          "child"
         ],
+        "text": "The latency documentation warns that fdatasync can take from a few milliseconds to a few seconds with many kernels and file systems, especially when another process is doing I/O: a backup copying files, a log shipper, or Valkey's own rewrite child or snapshot. Here a fsync that took 2 ms now takes 3000 ms. The background thread starts one and waits.",
         "callouts": {
-          "result": "Redundant log records: 0.00"
+          "bio": "fdatasync: 3000 ms"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "fsync time",
+            "3000 ms"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative operation trace",
-          "text": "original: SET x 1; SET x 2; SET x 3; SET x 4; SET y 1\nfixture rewrite: SET x 4; SET y 1\nreplay both histories: {x:4, y:1}\nlive writes during a real rewrite require a separate consistent suffix"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "main",
+              "bio"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "fsync job",
+            "kind": "internal",
+            "info": "Queued as usual."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "bio",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "fdatasync",
+            "kind": "internal",
+            "info": "Takes 3000 ms on the busy disk."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow replay-equivalent compaction",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The example replays repeated SET commands to compute final state and emits one final SET per remaining key. Replaying those two compact records yields the same values as the original example log. A real rewrite can use different base formats and must preserve a consistent boundary with incremental writes. With Repeated SET writes to x = 1, the Redundant log records reading is 0. The settings for this example are repeats=1.",
-        "show": [],
+        "title": "Writes are postponed",
+        "subtitle": "aof_buf holds them.",
+        "focus": [
+          "main"
+        ],
+        "text": "On Linux a write(2) to a file blocks while a fsync on it is running, so flushAppendOnlyFile does not write: it notes when it started postponing and returns. The replies still go out. New writes pile up in aof_buf: 2000 a second, in Valkey's memory and not even in the page cache. serverCron and beforeSleep try again on every pass.",
         "callouts": {
-          "result": "Redundant log records: 0.00"
+          "main": "aof_buf growing"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "aof_buf held",
+            "up to 2000 ms"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 1\nRedundant log records = 0.00"
+          "title": "valkey-cli INFO persistence, during the fsync",
+          "text": "aof_buffer_length:2400000\naof_pending_bio_fsync:1\naof_delayed_fsync:0"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "app",
+              "main"
             ],
-            "label": "work submitted",
+            "label": "SET session:4712",
             "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Answered OK; kept in aof_buf."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "main",
+              "app"
             ],
-            "label": "state returned",
+            "label": "OK",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "Before the write reaches the file."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "At baseline, four SET operations replace x successively and one SET stores y. Replaying all five records yields the same final key values as two SET records containing the final values. The three redundant records can be removed in this example; live rewrite also must preserve writes arriving during the rewrite. With Repeated SET writes to x = 1, the Redundant log records reading is 0. The settings for this example are repeats=1.",
-        "show": [],
+        "title": "Two seconds is the limit",
+        "subtitle": "The warning.",
+        "focus": [
+          "main",
+          "disk"
+        ],
+        "text": "After 2000 ms of postponing, Valkey will not wait longer. It adds 1 to aof_delayed_fsync, logs the warning below and calls write(2) anyway. That call now waits behind the running fsync for the last 1000 ms. The main thread is the only thread that runs commands, so for that second no client gets an answer, reads included.",
         "callouts": {
-          "result": "Redundant log records: 0.00"
+          "main": "Stall per fsync: 1000 ms"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Stall",
+            "1000 ms"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 1\nRedundant log records = 0.00"
+          "title": "valkey log",
+          "text": "Asynchronous AOF fsync is taking too long (disk is busy?).\n  Writing the AOF buffer without waiting for fsync to\n  complete, this may slow down the server."
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "main",
+              "disk"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "write(2), blocked",
+            "kind": "error",
+            "info": "Waits for the fsync to end."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "app",
+              "main"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "GET session:4711",
+            "kind": "retry",
+            "info": "Not served until the write returns."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Monitor rewrite failures, temporary storage and memory headroom. Understand the chosen fsync and manifest policies, validate restart behavior and retain backup coverage independent of the current AOF. Log compaction preserves the intended recovered state, not necessarily an audit history of every previous business event. With Repeated SET writes to x = 1, the Redundant log records reading is 0. The settings for this example are repeats=1.",
-        "show": [],
+        "title": "What it costs",
+        "subtitle": "Stalls and a wider gap.",
+        "text": "In this model the fsyncs now run back to back, one every 3 s, so the stall repeats 20 times a minute and so does the log line. Replies to writes can wait 1000 ms. The promise of about one second is gone too: just before a fsync ends, the disk holds only what was there two fsyncs ago, up to 6 s or 12000 writes. With latency monitoring on, the stalls show as aof-write-pending-fsync.",
         "callouts": {
-          "result": "Redundant log records: 0.00"
+          "app": "reply wait: 1000 ms"
         },
         "facts": [
           [
-            "Example",
-            "2"
+            "aof_delayed_fsync",
+            "20 a minute"
           ],
           [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "Not on disk, worst",
+            "6 s"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 1\nRedundant log records = 0.00"
+          "title": "valkey-cli",
+          "text": "CONFIG SET latency-monitor-threshold 100\nLATENCY LATEST\n1) 1) \"aof-write-pending-fsync\"\n   2) (integer) 1765800000\n   3) (integer) 1000\n   4) (integer) 1000"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "main",
+              "bio"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "fsync job",
+            "kind": "internal",
+            "info": "Again as soon as the last ends."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "main",
+              "app"
             ],
-            "label": "state returned",
+            "label": "OK, 1000 ms late",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "After the stall."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference. With Repeated SET writes to x = 1, the Redundant log records reading is 0. The settings for this example are repeats=1.",
-        "show": [],
+        "title": "Ways out",
+        "subtitle": "Each with a price.",
+        "text": "Best is to remove the cause: move the other I/O off this disk, or use a disk that fsyncs fast. no-appendfsync-on-rewrite yes skips the parent's fsyncs while a rewrite or snapshot child runs, the usual time of trouble; valkey.conf says durability is then that of appendfsync no, up to 30 s. appendfsync no stops the stalls for good at the same risk. appendfsync always would make every reply wait for a 3000 ms fsync.",
         "callouts": {
-          "result": "Redundant log records: 0.00"
+          "disk": "no stalls, 30 s at risk"
         },
         "facts": [
           [
-            "Example",
-            "2"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "0.00"
+            "appendfsync no",
+            "0 ms stall, 30 s"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 1\nRedundant log records = 0.00"
+          "title": "valkey.conf, two ways to trade durability for latency",
+          "text": "no-appendfsync-on-rewrite yes   # only while a child runs\nappendfsync no                  # always"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "main",
+              "disk"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "write(2) only",
+            "kind": "internal",
+            "info": "No fsync to wait behind."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "main",
+              "app"
             ],
-            "label": "state returned",
+            "label": "OK",
             "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "info": "No stall, but up to 30 s at risk."
           }
         ]
       }
@@ -609,303 +461,225 @@
   },
   {
     "id": "comparison",
-    "title": "Compare a second setup",
-    "summary": "Overwrite x eight times before writing y. With Repeated SET writes to x = 8, the Redundant log records reading is 7.",
+    "title": "Choosing the rewrite percentage",
+    "summary": "Weigh rewriting often against rewriting rarely: forks an hour, the largest file on disk and the commands a restart must replay.",
     "level": "expert",
     "kind": "tradeoff",
     "overview": {
-      "text": "An append-only file can contain many historical commands whose intermediate effects are no longer needed to reconstruct the final dataset. Rewriting creates a smaller recoverable representation. It must also account for new writes that arrive while the base representation is being produced. With Repeated SET writes to x = 8, the Redundant log records reading is 7.",
+      "text": "The same primary grows its AOF by 0.2 MB a second from a 360 MB base. Compare auto-aof-rewrite-percentage 50, the default 100, 200 and 0, and see what auto-aof-rewrite-min-size does for a small dataset and why a backup turns rewrites off for a while.",
       "facts": [
         [
-          "Scenario",
-          "Overwrite x eight times before writing y."
+          "Candidates",
+          "50, 100, 200, 0"
         ],
         [
-          "Metric",
-          "Redundant log records"
+          "Base",
+          "360 MB"
         ],
         [
-          "Model scope",
-          "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference."
+          "Growth",
+          "0.2 MB a second"
         ]
       ]
     },
     "steps": [
       {
-        "title": "Follow overview",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "An append-only file can contain many historical commands whose intermediate effects are no longer needed to reconstruct the final dataset. Rewriting creates a smaller recoverable representation. It must also account for new writes that arrive while the base representation is being produced. With Repeated SET writes to x = 8, the Redundant log records reading is 7. The settings for this example are repeats=8.",
+        "title": "Rewrite often",
+        "subtitle": "50%: every 15 minutes.",
         "show": [
-          "client",
-          "control",
-          "a",
-          "b",
-          "c",
-          "result"
+          "app",
+          "main",
+          "bio",
+          "disk",
+          "child"
         ],
+        "text": "At 50% a rewrite starts when the AOF reaches 540 MB, every 15 minutes: 4 forks an hour. The file never passes 540 MB and a restart replays at most 1.8 million commands after loading the base. Each rewrite forks the whole process and writes 360 MB, so the disk is busy more often, and a busy disk is what makes the parent's fsyncs slow.",
         "callouts": {
-          "result": "Redundant log records: 7.00"
+          "child": "4 rewrites an hour"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "7.00"
+            "Peak size",
+            "540 MB"
           ]
         ],
-        "artefact": {
-          "title": "Illustrative operation trace",
-          "text": "original: SET x 1; SET x 2; SET x 3; SET x 4; SET y 1\nfixture rewrite: SET x 4; SET y 1\nreplay both histories: {x:4, y:1}\nlive writes during a real rewrite require a separate consistent suffix"
-        },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "main",
+              "child"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "fork: BGREWRITEAOF",
+            "kind": "internal",
+            "info": "4 times an hour."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "child",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "new base, 360 MB",
+            "kind": "internal",
+            "info": "Disk busy each time."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow replay-equivalent compaction",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The example replays repeated SET commands to compute final state and emits one final SET per remaining key. Replaying those two compact records yields the same values as the original example log. A real rewrite can use different base formats and must preserve a consistent boundary with incremental writes. With Repeated SET writes to x = 8, the Redundant log records reading is 7. The settings for this example are repeats=8.",
-        "show": [],
+        "title": "The default",
+        "subtitle": "100%: every 30 minutes.",
+        "focus": [
+          "disk",
+          "child"
+        ],
+        "text": "At 100% the AOF doubles to 720 MB before a rewrite, every 30 minutes: 2 forks an hour, at most 3.6 million commands to replay. This is valkey.conf's default and a reasonable middle: the file is at most twice the data.",
         "callouts": {
-          "result": "Redundant log records: 7.00"
+          "disk": "720 MB at most"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "7.00"
+            "Replay, worst",
+            "3600000"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 8\nRedundant log records = 7.00"
+          "title": "valkey.conf",
+          "text": "auto-aof-rewrite-percentage 100\nauto-aof-rewrite-min-size 64mb"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "main",
+              "disk"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "+0.2 MB a second",
+            "kind": "internal",
+            "info": "Until 720 MB."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "main",
+              "child"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "BGREWRITEAOF",
+            "kind": "internal",
+            "info": "Every 30 minutes."
           }
-        ],
-        "focus": [
-          "control",
-          "b"
         ]
       },
       {
-        "title": "Follow worked example",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "At baseline, four SET operations replace x successively and one SET stores y. Replaying all five records yields the same final key values as two SET records containing the final values. The three redundant records can be removed in this example; live rewrite also must preserve writes arriving during the rewrite. With Repeated SET writes to x = 8, the Redundant log records reading is 7. The settings for this example are repeats=8.",
-        "show": [],
+        "title": "Rewrite rarely",
+        "subtitle": "200%: every hour.",
+        "focus": [
+          "child"
+        ],
+        "text": "At 200% the file triples to 1080 MB before a rewrite, once an hour: half the forks, but 50% more disk at the peak and up to 7.2 million commands to replay, so a restart takes longer. The commands before the last base are gone at each rewrite, either way: the AOF is a way to rebuild the data, not a history to keep.",
         "callouts": {
-          "result": "Redundant log records: 7.00"
+          "child": "1 rewrite an hour"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "7.00"
+            "Peak size",
+            "1080 MB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 8\nRedundant log records = 7.00"
+          "title": "this example",
+          "text": "percentage  peak MB  rewrites/h  replay, worst\n  50          540       4        1800000\n 100          720       2        3600000\n 200         1080       1        7200000"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "c",
-              "result"
+              "main",
+              "child"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "BGREWRITEAOF",
+            "kind": "internal",
+            "info": "Once an hour."
           },
           {
             "path": [
-              "result",
-              "c",
-              "control",
-              "client"
+              "child",
+              "disk"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "new base, 360 MB",
+            "kind": "internal",
+            "info": "The 7.2 million commands go."
           }
-        ],
-        "focus": [
-          "control",
-          "c"
         ]
       },
       {
-        "title": "Follow operational decisions",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "Monitor rewrite failures, temporary storage and memory headroom. Understand the chosen fsync and manifest policies, validate restart behavior and retain backup coverage independent of the current AOF. Log compaction preserves the intended recovered state, not necessarily an audit history of every previous business event. With Repeated SET writes to x = 8, the Redundant log records reading is 7. The settings for this example are repeats=8.",
-        "show": [],
+        "title": "Small datasets",
+        "subtitle": "The 64mb floor.",
+        "text": "For a dataset of 5 MB, 100% growth would mean a rewrite at 10 MB, again and again for a tiny file. auto-aof-rewrite-min-size 64mb stops that: serverCron checks the growth only once aof_current_size is above it. Rewrites that fail three times in a row are retried only after 1, 2, 4 and up to 60 minutes, so a full disk does not fill appendonlydir with incremental files.",
         "callouts": {
-          "result": "Redundant log records: 7.00"
+          "disk": "above 64mb first"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "7.00"
+            "Retry limit",
+            "up to 60 min"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 8\nRedundant log records = 7.00"
+          "title": "valkey log, after three failed rewrites",
+          "text": "Background AOF rewrite has repeatedly failed and triggered\n  the limit, will retry in 1 minutes"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "a",
-              "result"
+              "main",
+              "disk"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "+0.2 MB a second",
+            "kind": "internal",
+            "info": "Checked against 64mb first."
           },
           {
             "path": [
-              "result",
-              "a",
-              "control",
-              "client"
+              "main",
+              "child"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "BGREWRITEAOF",
+            "kind": "error",
+            "info": "Fails: retried later and later."
           }
-        ],
-        "focus": [
-          "control",
-          "a"
         ]
       },
       {
-        "title": "Follow model boundaries",
-        "subtitle": "One controlled workload, with the local state visible.",
-        "text": "The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference. With Repeated SET writes to x = 8, the Redundant log records reading is 7. The settings for this example are repeats=8.",
-        "show": [],
+        "title": "Turning it off",
+        "subtitle": "0, for a backup.",
+        "text": "At 0 nothing rewrites the file: 17280 MB more every day and a replay of 172.8 million commands after a day. The persistence docs use this on purpose: before copying appendonlydir for a backup, set the percentage to 0, check aof_rewrite_in_progress is 0, copy, then set it back, because a rewrite during the copy can leave an invalid backup.",
         "callouts": {
-          "result": "Redundant log records: 7.00"
+          "child": "no rewrites"
         },
         "facts": [
           [
-            "Example",
-            "3"
-          ],
-          [
-            "Metric",
-            "Redundant log records"
-          ],
-          [
-            "Expected after setup",
-            "7.00"
+            "After a day",
+            "17640 MB"
           ]
         ],
         "artefact": {
-          "title": "Illustrative model trace",
-          "text": "repeats = 8\nRedundant log records = 7.00"
+          "title": "valkey-cli, around a backup",
+          "text": "CONFIG SET auto-aof-rewrite-percentage 0\nINFO persistence   # aof_rewrite_in_progress:0\n# copy appendonlydir, then\nCONFIG SET auto-aof-rewrite-percentage 100"
         },
         "packets": [
           {
             "path": [
-              "client",
-              "control",
-              "b",
-              "result"
+              "main",
+              "disk"
             ],
-            "label": "work submitted",
-            "kind": "request",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "+0.2 MB a second",
+            "kind": "internal",
+            "info": "Nothing shrinks the file."
           },
           {
             "path": [
-              "result",
-              "b",
-              "control",
-              "client"
+              "main",
+              "child"
             ],
-            "label": "state returned",
-            "kind": "response",
-            "info": "The message carries this step of the modeled operation between the highlighted parts."
+            "label": "no rewrite",
+            "kind": "error",
+            "info": "Percentage 0: off."
           }
         ]
       }

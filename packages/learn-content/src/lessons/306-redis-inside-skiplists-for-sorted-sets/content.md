@@ -1,40 +1,32 @@
 ## Overview
 
-A skiplist adds forward links at several levels to an ordered sequence. Tall links can skip many members before a search descends toward a precise position. Some sorted-set encodings use this structure together with a dictionary, while smaller values can use compact encodings.
+A leaderboard keeps one sorted set, `board`: one member per player, the player's points as the score. Up to 128 members the set is one compact listpack. Past that Valkey keeps two structures over the same members: a hashtable from member to node, for ZSCORE, and a skiplist in score order, for everything that needs order. This lesson follows the skiplist as Valkey 9.1.5 writes it in `src/t_zset.c`, the newest release that still has one. Valkey 9.2 replaced it with a B+ tree, and `OBJECT ENCODING` now says `btree`; the version control compares the two, and Valkey 7.2.4, the code Valkey forked from Redis. You choose the command, the number of members and the version. The random scores, the page in the middle of the set and the node counts, which are averages for random levels, are this example's.
 
 ## How it works
 
-- **Forward levels:** The example builds sixteen ordered members with deterministic tower heights based on powers of two, then follows forward links from high levels to low levels. It records actual traversed links. Real skiplist level selection is probabilistic, and the fixed favorable path to member sixteen is not a guarantee for arbitrary inserted data.
-- **Worked example:** Sixteen ordered example members have fixed towers based on powers of two. Searching thirteen follows links to eight, twelve and thirteen. Fifteen takes four forward links and sixteen one tall link. Real insertion chooses levels probabilistically; this example fixes them so the path can be replayed.
-- **Operational decisions:** Distinguish rank, score lookup and range iteration costs. Inspect compact-to-expanded encoding changes and account for both member lookup and ordered access structures. The model searches numeric members in one static ordering rather than emulating concurrent updates, span maintenance or every sorted-set command.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-fixed towers: member 8 has a high forward level
-search 13: head -> 8 -> 12 -> 13
-search 15: head -> 8 -> 12 -> 14 -> 15
-search 16: head -> 16
-real insertion: probabilistic levels
-```
+- **One set and two structures:** a large sorted set is a hashtable that maps each member to its skiplist node, and a skiplist ordered by score, then by member for equal scores. Since 9.1 the member string is stored inside the node, so both structures share one allocation. ZSCORE is one hashtable lookup and never touches the skiplist; ZADD looks the member up first, then inserts a node. A set of at most 128 members of at most 64 bytes (`zset-max-listpack-entries 128`, `zset-max-listpack-value 64`) has neither: it is one listpack read entry by entry, so ZSCORE on 100 members compares about 50.
+- **Each level keeps a quarter of the nodes:** every node is on level 1, and `zslRandomLevel()` gives a new node one more level with probability 0.25, up to `ZSKIPLIST_MAXLEVEL` 32. Since 9.0 it counts the leading zeros of one 64-bit random number; 7.2.4 called `random()` once per level against `ZSKIPLIST_P` 0.25. So about a quarter of the nodes reach level 2, a sixteenth level 3, and 1000000 members need about 10 levels. A search starts at the top level of the head and moves forward while the next node sorts before the target, then drops a level. With one node in four going up, it passes about 3 nodes per level: about 30 nodes for a ZADD here.
+- **Spans count the members a link skips:** each level of a node holds a forward pointer and a span: how many members that link jumps over. At level 0 every span is 1, so Valkey keeps the node's height there instead. For ZRANK, 9.1.5 finds the node in the hashtable, walks forward from it along its highest levels to the end, adds up the spans, and subtracts the total from the set's length. ZRANGE by index goes the other way, from the head down, adding spans until it reaches the rank. Both are O(log N) because spans let a single link count thousands of members.
+- **A deep page jumps with spans:** `ZRANGEBYSCORE board -inf +inf LIMIT 500000 10` asks for a page in the middle. Valkey 7.2.4 found the first member in the range, then followed 500000 level-0 links one by one: 500009 nodes for 10 members. Valkey 8.0 changed this (release notes: ZRANGE offset location from linear search to skip list jump): `zslNthInRange()` walks node by node only for an offset under 10, `ZSKIPLIST_MAX_SEARCH`, and otherwise jumps to the rank with spans: 39 nodes. The ZRANGE and ZRANGEBYSCORE pages still warn that a large offset can add up to O(N); for a skiplist or B+ tree set that is no longer what the code does.
+- **Every member pays for its own node:** a node is an 8-byte score, an 8-byte backward pointer for reverse ranges, and 16 bytes per level for the forward pointer and span, 1.33 levels on average: about 37 bytes before the member, as the Valkey blog adds it up. Measured on 5 million 20-byte members, the skiplist cost 50.3 B per member, member and hashtable excluded: 50.3 MB for 1000000 members and 2515 MB for 50000000. Embedding the member in 9.1 saved 6 to 8.5 B per member for 10 to 40 byte members, so 7.2.4 paid about 56 to 59 B. Each node is also its own allocation, so every step of a search can be a cache miss.
+- **Wide nodes replaced the skiplist:** Valkey 9.2 stores large sorted sets in fbtree, a B+ tree with 61 entries per node. A 512-byte leaf holds up to 61 pointers to packed items, the score followed by the member; inner nodes keep the size of each subtree, so ranks still cost O(log N), and leaves are linked for ranges. 1000000 members fit in about 4 levels, and the same deep page visits about 5 nodes. The blog measured 32.0 B per member for random inserts and 28.5 B for sequential ones instead of 50.3 B, and 105% more throughput for ZADD score updates, 19% for ZRANK and 2% for ZSCORE, which uses the hashtable. The commands did not change.
 
 ## Try it
 
-1. Press play at the defaults. With Target member number = 13, the Traversed forward links reading is 3.
-2. Search for member fifteen. With Target member number = 15, the Traversed forward links reading is 4.
-3. Search for member sixteen. With Target member number = 16, the Traversed forward links reading is 1.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: ZADD of a new member into 1000000 members on Valkey 9.1.5. **Nodes visited** reads 30, **Index height** 10 levels and **Index bytes per member** 50.3 B.
+2. Set **Command** to ZRANGEBYSCORE, page in the middle. **Offset found by** reads span jump and **Nodes visited** 39 for an offset of 500000.
+3. Set **Valkey version** to Valkey 7.2.4. **Nodes visited** jumps to 500009: the offset is walked one node at a time.
+4. Set **Valkey version** to Valkey 9.2.2. **Encoding** reads btree, **Index height** 4 levels, **Nodes visited** 5 and **Index bytes per member** 32 B.
 
 ## Sources
 
-- [Valkey 8.0.0 source: src/t_zset.c](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/t_zset.c)
+- [src/t_zset.c (Valkey 9.1.5)](https://github.com/valkey-io/valkey/blob/9.1.5/src/t_zset.c): the hashtable plus skiplist, zslRandomLevel with a 0.25 chance per extra level from the leading zeros of a 64-bit random number, spans with the node height kept at level 0, zslGetRank walking forward from the node, zslNthInRange jumping with spans when the offset is ZSKIPLIST_MAX_SEARCH or more, the node layout with the member embedded, the listpack thresholds in zsetAdd
+- [src/server.h (Valkey 9.1.5)](https://github.com/valkey-io/valkey/blob/9.1.5/src/server.h): ZSKIPLIST_MAXLEVEL 32, ZSKIPLIST_MAX_SEARCH 10, struct zskiplistNode and struct zset
+- [valkey.conf (Valkey 9.1.5)](https://github.com/valkey-io/valkey/blob/9.1.5/valkey.conf): zset-max-listpack-entries 128, zset-max-listpack-value 64
+- [src/t_zset.c (Valkey 7.2.4)](https://github.com/valkey-io/valkey/blob/7.2.4/src/t_zset.c): ZSKIPLIST_P 0.25 with random(), genericZrangebyscoreCommand walking the offset at level 0
+- [00-RELEASENOTES (Valkey 8.0.0)](https://github.com/valkey-io/valkey/blob/8.0.0/00-RELEASENOTES): Optimize ZRANGE offset location from linear search to skip list jump (Redis#12450)
+- [00-RELEASENOTES (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/00-RELEASENOTES) and [src/fbtree_internal.h (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/fbtree_internal.h): large sorted sets backed by a B+ tree, OBJECT ENCODING btree; NODE_SIZE 61, 512-byte leaves, 2048-byte inner nodes with child_sizes for ranks
+- [From Skiplists to B+ Trees: Making Valkey Sorted Sets More Memory Efficient (Valkey blog)](https://valkey.io/blog/from-skiplist-to-b+tree/): about 37 B per skiplist node before the member, 1.33 levels on average, effective branching factor about 4 against a fanout of 61, 50.3 B against 32.0 B and 28.5 B per member for 5 million 20-byte members, the command throughput table
+- [Valkey 9.1 memory efficiency (Valkey blog)](https://valkey.io/blog/9.1-memory-efficiency/): the member embedded in the skiplist node, 6 to 8.5 B saved per member for 10 to 40 byte members
+- [ZRANGEBYSCORE (Valkey docs)](https://valkey.io/commands/zrangebyscore/) and [OBJECT ENCODING (Valkey docs)](https://valkey.io/commands/object-encoding/): O(log(N)+M), the large offset warning; btree as the normal sorted set encoding, skiplist its name before
+- [How Valkey 8.1 Handles 50 Million Sorted Set Inserts (Valkey blog, by Momento)](https://valkey.io/blog/50-million-zsets/): Raider.IO's leaderboards on Momento, the 50 million member ZADD test on Valkey 8.0 and 8.1.1

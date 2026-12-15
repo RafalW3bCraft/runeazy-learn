@@ -1,41 +1,30 @@
 ## Overview
 
-Cluster partitioning assigns keys to a fixed slot space and assigns slots to nodes. The slot function must be consistent across clients and servers. A node owning many slots is distinct from those slots receiving equal traffic.
+A Valkey cluster does not place keys on nodes directly. It puts every key in one of 16384 hash slots, and each primary owns a set of slots. To add a primary, slots, and every key in them, must move to it while clients keep reading and writing. Here primaries A, B and C serve the cluster, A owns slots 0 to 5460, and a new primary D, with one replica, takes slots 0 to 1364 from A. Those 1365 slots hold 4096 MB in this example, and the snapshot and the network both run at 256 MB a second. You choose the method, legacy key by key migration or the atomic slot migration of Valkey 9.0, how fast the application writes to the moving slots, and the output buffer limit that the source applies to the migration link.
 
 ## How it works
 
-- **Hash tags and CRC16:** The documented function uses CRC16 XMODEM modulo 16384, using the contents of the first brace pair if nonempty. The implementation in this lesson hashes actual UTF-8 bytes and follows the tag selection rule. It computes slots rather than claiming to implement the full cluster routing or migration protocol.
-- **Worked example:** The documented slot function computes CRC16 XMODEM over key bytes, or the contents of the first brace pair if nonempty, then reduces modulo 16384. foo maps to 12182 and bar to 5061. The key {foo}:bar hashes foo, so it shares slot 12182 despite its different full key bytes.
-- **Operational decisions:** Use CLUSTER KEYSLOT to compare application assumptions with a real server. Avoid accidental hot tags that concentrate related traffic too heavily. Empty or unmatched braces follow specific fallback rules; do not substitute a generic language hash function or divide by the number of current nodes.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-CLUSTER KEYSLOT foo
-# 12182
-CLUSTER KEYSLOT bar
-# 5061
-CLUSTER KEYSLOT "{foo}:bar"
-# 12182
-```
+- **A slot is a bucket of keys:** a node computes a key's slot as CRC16 of the key, or of the text inside its first non-empty `{...}` hash tag, keeping the low 14 bits: `& 0x3FFF` in `keyHashSlot` (src/cluster.c), the same as modulo 16384. `{cart:12}:items` is in slot 624. In cluster mode Valkey keeps the keys of each slot in their own hash table (src/kvstore.c), so it can count, scan, copy or delete one slot without touching the others.
+- **Every heartbeat carries the slot bitmap:** every node keeps a table from each of the 16384 slots to a node. Each ping and pong carries the sender's configEpoch and a bitmap of the slots it serves, 16384 bits, 2048 bytes (`myslots[CLUSTER_SLOTS / 8]` in src/cluster_legacy.h). A node rebinds a slot when someone claims it with a greater configEpoch. A node that finishes importing slots bumps its own configEpoch, without asking the others, so its claim wins: here D takes epoch 4, above A's 1, B's 2 and C's 3.
+- **Legacy migration moves keys one by one:** in legacy slot migration valkey-cli sets each slot IMPORTING on D and MIGRATING on A, then repeats `CLUSTER GETKEYSINSLOT` and `MIGRATE ... KEYS` until the slot is empty, and ends it with `CLUSTER SETSLOT <slot> NODE <D-id>`. Meanwhile the keys of a slot are partly on A and partly on D, where `DBSIZE` already counts them, and clients are sent back and forth with ASK. Each of the 1365 slots is a separate ownership change. Since Valkey 8.0 each SETSLOT is replicated and waits up to 2 s for the replicas.
+- **Atomic migration copies slots like a replica:** with `CLUSTER MIGRATESLOTS SLOTSRANGE 0 1364 NODE <D-id>`, new in Valkey 9.0, A opens a link to D like a replication link. A forked child sends a snapshot of the slots as ordinary commands, the parent records the writes made to those slots in the meantime and sends them after the snapshot, then A pauses writes, D catches up, claims all 1365 slots at once with a bumped configEpoch and broadcasts it, and A deletes its copies. One ownership change, and clients see a single MOVED.
+- **Writes during the snapshot wait in a buffer:** the writes A records during the snapshot wait in the migration link's output buffer, and Valkey treats that link as a replica for `client-output-buffer-limit`: `replica 256mb 64mb 60` by default, dropped at once when the buffer reaches 256 MB. At 10 MB a second for the 16 s snapshot, 160 MB wait: fine. At 20 MB a second the buffer reaches 256 MB at 12.8 s, the link is dropped and the job fails. The model leaves out the soft limit, 64 MB for 60 s, which this 16 s snapshot cannot hold for that long.
+- **A failed import is wiped from staging:** while D imports, the moving slots are hidden on D and its replica from KEYS, SCAN, DBSIZE and INFO, and D does not own them, so clients still go to A. When a job fails or is cancelled with `CLUSTER CANCELSLOTMIGRATIONS`, D deletes what it imported and A, which never stopped owning the slots, carries on: the operator raises the limit and runs it again. A legacy migration that stops halfway instead leaves a slot MIGRATING with its keys split over both nodes, for `valkey-cli --cluster fix` to finish.
 
 ## Try it
 
-1. Press play at the defaults. With Key to hash = foo, the Key hash slot reading is 12182.
-2. Hash bar instead of foo. With Key to hash = bar, the Key hash slot reading is 5061.
-3. Hash a key with foo as a nonempty tag. With Key to hash = {foo}:bar, the Key hash slot reading is 12182.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: atomic slot migration, 10 MB a second of writes, the default buffer limit. **Buffered for D at peak** reads 160 MB, **Slots owned by D** 1365 and **Ownership changes** 1.
+2. Set **Writes to the moving slots** to 20 MB/s. The buffer hits the 256 MB hard limit. **Migration result** reads failed at 12.8 s and **Slots owned by D** 0.
+3. Set **client-output-buffer-limit replica** to 1gb 512mb 60. **Buffered for D at peak** reads 320 MB, **Slots owned by D** 1365 and **Job time** 17.4 s.
+4. Set **Migration method** to SETSLOT + MIGRATE. Nothing is buffered, but **Ownership changes** reads 1365: one per slot.
 
 ## Sources
 
-- [Valkey docs: Cluster specification](https://valkey.io/topics/cluster-spec/)
+- [Cluster specification (Valkey docs)](https://valkey.io/topics/cluster-spec/): 16384 slots and CRC16 XMODEM; hash tags; slots assigned with ADDSLOTS and SETSLOT; legacy slot migration with MIGRATING, IMPORTING, GETKEYSINSLOT, MIGRATE and SETSLOT NODE; replication of CLUSTER SETSLOT since 8.0 with a 2 s default wait; heartbeat header with configEpoch and the slots bitmap; rules 1 and 2 and last failover wins; an importing node bumps its configEpoch without agreement
+- [Atomic slot migration (Valkey docs)](https://valkey.io/topics/atomic-slot-migration/): CLUSTER MIGRATESLOTS, GETSLOTMIGRATIONS and CANCELSLOTMIGRATIONS; the forked snapshot, the tracked mutations, the write pause and the takeover; importing slots hidden from KEYS, SCAN, DBSIZE and INFO on the target primary and replica; FLUSHDB and FLUSHALL fail the migration; client-output-buffer-limit, slot-migration-max-failover-repl-bytes and cluster-slot-migration-log-max-len
+- [Resharding, Reimagined: Introducing Atomic Slot Migration (Valkey blog, 2025-10-29)](https://valkey.io/blog/atomic-slot-migration/): the legacy steps and their problems; snapshot, streaming and finalization phases; rollback by cleaning the staging area; CLUSTER SYNCSLOTS subcommands; measured speedups
+- [CLUSTER MIGRATESLOTS](https://valkey.io/commands/cluster-migrateslots/), [CLUSTER GETSLOTMIGRATIONS](https://valkey.io/commands/cluster-getslotmigrations/) and [CLUSTER CANCELSLOTMIGRATIONS](https://valkey.io/commands/cluster-cancelslotmigrations/) (Valkey command reference): syntax, since 9.0.0; the reported fields state, cow_size and remaining_repl_size; only migrations started on this node are cancelled
+- [MIGRATE (Valkey command reference)](https://valkey.io/commands/migrate/): DUMP and DEL on the source, RESTORE on the target, atomic, blocking both instances while a key moves
+- [src/cluster.c, src/cluster_legacy.h, src/cluster_migrateslots.c and src/networking.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/cluster_migrateslots.c): keyHashSlot; myslots[CLUSTER_SLOTS / 8]; performSlotImportJobFailover; finishSlotMigrationJob and delKeysNotOwnedByMyself; slotExportTryDoPause; slot export clients limited as replicas, dropped when the buffer reaches the hard limit
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): client-output-buffer-limit replica 256mb 64mb 60; cluster-manual-failover-timeout 5000; slot-migration-max-failover-repl-bytes 0; cluster-slot-migration-log-max-len 1000
+- [Migration to Redis Cluster (The Houzz Blog, 2017)](https://blog.houzz.com/migration-to-redis-cluster/): Houzz's move from functional shards to Redis Cluster, its AOF replay live migration, the outage and the 12 hour resharding onto 50% more hosts

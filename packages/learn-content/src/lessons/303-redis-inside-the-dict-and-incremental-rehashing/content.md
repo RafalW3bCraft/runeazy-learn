@@ -1,40 +1,30 @@
 ## Overview
 
-A dictionary resize changes where keys belong in a hash table. Moving every bucket at once can create a large pause, so an incremental design spreads migration across operations. Lookups must remain correct while old and new tables coexist.
+Every key in a Valkey database lives in one hash table, the keyspace. When it fills up, Valkey allocates a table twice the size and moves the keys across bit by bit instead of all at once, so no command waits for the whole move. Here a standalone primary holds exactly 7340032 keys in db 0, the most its 1048576 buckets take before the table grows, and one more `SET` makes the table grow. You choose how busy the server is, whether `activerehashing` is on, and whether a `BGSAVE` child is running while the keys move. This lesson follows the Valkey 9.2.2 source; since Valkey 8.1 the keyspace uses `hashtable.c`, which replaced the older dict. The traffic levels, the 20% share of writes, the 0.25 µs cost of moving one bucket and the 60 s save are this example's.
 
 ## How it works
 
-- **Dual-table lookup:** During the modeled transition, migrated keys live in the larger table and unmigrated keys remain in the old table. A lookup checks the relevant locations in both until migration is complete. The example uses numeric key suffixes as a toy hash so bucket movement can be inspected; it does not implement the Valkey hash function or resize scheduling policy.
-- **Worked example:** Eight example keys occupy four old buckets. Migrating one bucket moves its two keys to an eight-bucket table, leaving six in the old table. Lookups search the new location and any unmigrated old location until migration finishes. The example hash is a simple numeric mapping, not the engine hash function.
-- **Operational decisions:** Check how reads, writes and deletion interact with rehash progress in the pinned implementation. Incremental work still has cost, and unusual bucket distributions affect it. Memory can temporarily include both table arrays, so a resize is not solely a CPU event. These details describe the Valkey 8.0.0 source structure.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-old table: 4 buckets, keys k0..k7
-new table: 8 buckets
-migrate old bucket 0: k0 and k4 move
-remaining old keys: 6
-lookup: new bucket, then any relevant old bucket
-```
+- **A full table doubles its buckets:** a bucket is 64 bytes, one CPU cache line, with room for 7 keys on a 64-bit system; a full bucket chains a child bucket. When an insert would take the table past 100% of its slots, Valkey allocates a new table of the next power of two buckets: here 2097152 buckets, 128 MiB, allocated in one go, and the keys end up 50% full. In cluster mode every hash slot has a table of its own, so each resize is much smaller.
+- **Every command moves one bucket:** while two tables exist, a lookup checks the old table and then the new one, and before it does, it moves one bucket chain, about 7 keys, from the old table to the new. Inserts and deletes do the same. At 20000 commands a second that is 20000 buckets a second, and each command pays for one bucket, 0.25 µs here. Moving all 1048576 buckets inside one command would stall the server for 262.1 ms.
+- **The cron rehashes for 1 ms:** an idle server would never finish, so with `activerehashing yes`, the default, the server cron also rehashes for 1% of the time: up to 1 ms every 100 ms at the default `hz 10`, or 100 µs every 10 ms at `hz 100`. In this example 1 ms moves 4000 buckets, 40000 a second, so with almost no traffic the rehash still ends in 26.1 s. That 1 ms is the longest pause rehashing adds.
+- **Both tables stay until the end:** the old table is freed only when its last bucket has moved, so for the whole rehash the keyspace holds both: 64 MiB more than before, shown as `mem_overhead_db_hashtable_rehashing` in `INFO memory`. With `activerehashing no` and 200 commands a second, that lasts 5242.9 s, almost an hour and a half. To avoid evicting keys for buckets, Valkey refuses to grow the table when the new one would push used memory over `maxmemory`, unless it is already 500% full, a rule it kept from Redis 6.2.
+- **A fork pauses most rehashing:** a `BGSAVE` or AOF rewrite forks a child that shares the parent's memory pages; every page the parent changes is copied. Moving keys changes pages in both tables, so while a child runs Valkey moves a bucket only on inserts and deletes, the cron does not rehash, and a full table grows only past 500%. With the default save points a server with 10000 changes in 60 s saves every minute. Here the 60 s save moves 240000 buckets instead of 1048576 and the rehash ends after 73.5 s.
+- **The new hashtable replaced the dict:** the old dict kept every key in a separately allocated entry with three pointers, so reading a value took four memory reads. Valkey 8.1's hashtable keeps 7 key pointers and a one-byte hash of each in the bucket and embeds the key in the value object: two memory reads and about 20 bytes less per key, 30 with a TTL. It keeps the dict's two tables and incremental rehashing; the 9.2.2 source also returns the old table's pages to the system as it goes.
 
 ## Try it
 
-1. Press play at the defaults. With Old buckets migrated = 1, the Keys in old table reading is 6.
-2. Migrate two of the four old buckets. With Old buckets migrated = 2, the Keys in old table reading is 4.
-3. Finish all four buckets. With Old buckets migrated = 4, the Keys in old table reading is 0.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 20000 commands a second and activerehashing on. **Rehash finishes after** reads 17.5 s.
+2. Set **Traffic** to quiet, 200 commands a second. The cron now moves almost every bucket. **Rehash finishes after** reads 26.1 s.
+3. Turn off **activerehashing**, still quiet. Only commands move buckets. **Rehash finishes after** reads 5242.9 s.
+4. Set **Traffic** to busy and turn on **BGSAVE child running**. Only writes move buckets for 60 s. **Rehash finishes after** reads 73.5 s.
 
 ## Sources
 
-- [Valkey 8.0.0 source: src/dict.c](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/dict.c)
+- [src/hashtable.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/hashtable.c): 64-byte buckets with 7 entries and child buckets; MAX_FILL_PERCENT_SOFT 100 and MAX_FILL_PERCENT_HARD 500; new size ceil(n * 5 / 32) buckets as a power of two; resize allocates the new table at once; rehashStep moves one bucket chain; a step on every lookup under the ALLOW policy, only on inserts and deletes under AVOID; hashtableRehashMicroseconds; the old table freed when rehashing completes and its pages released 16 at a time
+- [src/server.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/server.c): databasesCron rehashes only without a child process, for 1000000 / hz / 100 microseconds; updateDictResizePolicy (AVOID with a child, FORBID inside it); hashtableResizeAllowed refuses growth over maxmemory
+- [src/kvstore.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/kvstore.c): one hash table per hash slot in cluster mode; the rehashing overhead counts the old table's buckets from start to end
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): activerehashing yes uses 1% of the CPU time, up to 1 ms every 100 ms at hz 10; hz 10; default save points 3600 1, 300 100, 60 10000
+- [A new hash table (Valkey blog, 2025)](https://valkey.io/blog/new-hash-table/): the dict's two tables and four memory reads; 64-byte buckets of 7 elements, metadata with a one-byte secondary hash; about 20 bytes less per key, 30 with a TTL
+- [INFO (Valkey docs)](https://valkey.io/commands/info/) and [MEMORY STATS (Valkey docs)](https://valkey.io/commands/memory-stats/): mem_overhead_db_hashtable_rehashing and overhead.db.hashtable.rehashing, added in Valkey 8.0
+- [Limit the main db and expires dictionaries to expand (Redis pull request 7954)](https://github.com/redis/redis/pull/7954): the maxmemory check on growing the main table, merged for Redis 6.2 and kept by Valkey
+- [Valkey Memory Optimization, Version by Version and Encoding (Percona blog, 2026)](https://www.percona.com/blog/valkey-memory-optimization/): bytes per key in Valkey 7.2.14 to 9.1.1

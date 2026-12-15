@@ -10,6 +10,25 @@ import { k8scapiOutcome } from '@runeazy/learn-engine/sim/scenarios/k8cCapi'
 import { k8spoolOutcome } from '@runeazy/learn-engine/sim/scenarios/k8cPools'
 import { k8shostOutcome } from '@runeazy/learn-engine/sim/scenarios/k8cHosted'
 import { k8sctlOutcome } from '@runeazy/learn-engine/sim/scenarios/k8cControl'
+import { vkgossipOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiGossip'
+import { vkslotOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiSlots'
+import { vksentinOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiSentinel'
+import { vkbacklogOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiBacklog'
+import { vkmaofOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiManifest'
+import { vkaofOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiAof'
+import { vkforkOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiFork'
+import { vkarenaOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiFragmentation'
+import { vksampOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiSampling'
+import { vksdsOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiSds'
+import { vkqlistOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiQuicklist'
+import { vkexpOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiExpiry'
+import { vkskipOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiSkiplist'
+import { vkpackOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiPacked'
+import { vkdictOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiRehash'
+import { vkcmdOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiCommands'
+import { vkioOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiIoThreads'
+import { vkaeOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiEventLoop'
+import { vkrespOutcome } from '@runeazy/learn-engine/sim/scenarios/vkiResp'
 import { vkaclOutcome } from '@runeazy/learn-engine/sim/scenarios/vkuAcl'
 import { vkclusOutcome } from '@runeazy/learn-engine/sim/scenarios/vkuCluster'
 import { vksentOutcome } from '@runeazy/learn-engine/sim/scenarios/vkuSentinel'
@@ -371,6 +390,313 @@ describe('Redis and Valkey learning examples', () => {
     expect(vkaclOutcome({ ...base, rules: 'rw', mistake: 'keys' })).toMatchObject({ lost: 0, namesListed: 20000 })
     // the job's own user (~cache:* +scan +unlink) refuses FLUSHALL whatever cache-svc may do
     expect(vkaclOutcome({ ...base, jobUser: true })).toMatchObject({ lost: 0, jobAs: 'cleanup-job', newest: 'flushall by cleanup-job' })
+  })
+  it('reserves a big argument at its $ line, counts query buffers as used memory and refuses a value above proto-max-bulk-len (Valkey 9.2.2 networking.c, evict.c)', () => {
+    const base = { value: '100b', clients: 300, limit: '1gb' } as const
+    // 100-byte values: 133-byte frames, 123 per 16 KB read, nothing pending, no private buffer
+    expect(vkrespOutcome(base)).toMatchObject({ frame: 133, header: 31, perRead: 123, bigArg: false, totalMb: 0, usedMb: 800, oom: false, closed: 0, writes: 'OK' })
+    // 2 MB is at least 32 KB: length + 2 bytes reserved per connection
+    expect(vkrespOutcome({ ...base, value: '2mb' })).toMatchObject({ bigArg: true, perClientBytes: 2097154, totalMb: 600, usedMb: 1400, oom: false })
+    // 1000 connections: 2000 MB of buffers + 800 MB of keys passes maxmemory 2gb, SET gets -OOM
+    expect(vkrespOutcome({ ...base, value: '2mb', clients: 1000 })).toMatchObject({ totalMb: 2000, usedMb: 2800, oom: true, closed: 0, writes: '-OOM, reads still served' })
+    expect(vkrespOutcome({ ...base, value: '64kb', clients: 1000 })).toMatchObject({ perClientBytes: 65538, totalMb: 62.5, usedMb: 862.5, oom: false })
+    // client-query-buffer-limit counts bytes received: 1mb closes every 2 MB upload; a 64 MB value plus CRLF passes 16mb
+    expect(vkrespOutcome({ ...base, value: '2mb', limit: '1mb' })).toMatchObject({ closedAtLimit: true, closed: 300, writes: 'closed at the limit' })
+    expect(vkrespOutcome({ value: '64mb', clients: 1, limit: '16mb' })).toMatchObject({ closed: 1 })
+    expect(vkrespOutcome({ value: '64mb', clients: 1, limit: '1gb' })).toMatchObject({ closed: 0, usedMb: 864 })
+    // 600 MB is above proto-max-bulk-len 512mb: refused at the header, nothing reserved
+    expect(vkrespOutcome({ ...base, value: '600mb' })).toMatchObject({ rejected: true, perClientBytes: 0, totalMb: 0, closed: 300, writes: 'Protocol error, closed' })
+  })
+  it('drains priority links between client events every priority-preemptive-poll-interval-us, never inside one command, and runs timers after the batch (Valkey 9.2.2 ae.c, server.c)', () => {
+    const base = { work: 'light', hz: 10, preempt: 2000 } as const
+    // 100 ready clients at 10 µs: a 1 ms turn, shorter than the interval, so the PING waits for the next turn
+    expect(vkaeOutcome(base)).toMatchObject({ events: 100, turnMs: 1, pingWaitMs: 1, polls: 0, periodMs: 100, idleTimeoutMs: 100, rehashUs: 1000, cronPerSec: 10 })
+    // 2000 ready clients: a 20 ms turn, serverCron 20 ms late, a priority poll after events 200, 400, ... 1800
+    expect(vkaeOutcome({ ...base, work: 'burst' })).toMatchObject({ turnMs: 20, lastClientMs: 20, cronLateMs: 20, pingWaitMs: 2.01, polls: 9 })
+    expect(vkaeOutcome({ ...base, work: 'burst', preempt: 0 })).toMatchObject({ pingWaitMs: 20, polls: 0 })
+    expect(vkaeOutcome({ ...base, work: 'burst', preempt: 500 })).toMatchObject({ pingWaitMs: 0.53, polls: 38 })
+    expect(vkaeOutcome({ ...base, work: 'burst', preempt: 10000 })).toMatchObject({ pingWaitMs: 10.01, polls: 1 })
+    // one 30 ms command first: the clock is checked only after it returns
+    expect(vkaeOutcome({ ...base, work: 'slow' })).toMatchObject({ events: 101, turnMs: 31, pingWaitMs: 30, polls: 1, lastClientMs: 31 })
+    expect(vkaeOutcome({ ...base, work: 'slow', preempt: 500 }).pingWaitMs).toBe(30)
+    expect(vkaeOutcome({ ...base, work: 'slow', preempt: 0 }).pingWaitMs).toBe(31)
+    // hz: serverCron every 1000 / hz ms, at most once per turn; rehash budget 1000000 / hz / 100 µs
+    expect(vkaeOutcome({ ...base, work: 'burst', hz: 100 })).toMatchObject({ periodMs: 10, cronPerSec: 50, rehashUs: 100 })
+    expect(vkaeOutcome({ ...base, hz: 1 })).toMatchObject({ periodMs: 1000, idleTimeoutMs: 1000, rehashUs: 10000, cronPerSec: 1 })
+    expect(vkaeOutcome({ ...base, hz: 500 })).toMatchObject({ periodMs: 2, idleTimeoutMs: 2, rehashUs: 20, cronPerSec: 500 })
+  })
+  it('moves I/O off the main thread until commands fill it, and loses speed with more busy threads than vCPUs (Valkey 9.2.2 io_threads.c, valkey.conf)', () => {
+    const base = { threads: 1, command: 'set', vcpus: 16 } as const
+    // io-threads 1: 2 us of I/O + 0.8 us of SET on the main thread
+    expect(vkioOutcome(base)).toMatchObject({ throughput: 357000, mainActive: 100, activeIo: 0, bottleneck: 'main thread, doing I/O' })
+    // the I/O threads are the limit at 2 and 3, the main thread from 4 on; the scaler wakes only 3 of 8
+    expect(vkioOutcome({ ...base, threads: 2 }).throughput).toBe(500000)
+    expect(vkioOutcome({ ...base, threads: 3 })).toMatchObject({ throughput: 1000000, bottleneck: 'I/O threads' })
+    expect(vkioOutcome({ ...base, threads: 9 })).toMatchObject({ throughput: 1176000, speedup: 3.3, activeIo: 3, configuredIo: 8, ioActive: 78, bottleneck: 'main thread, commands' })
+    expect(vkioOutcome({ ...base, threads: 4 }).throughput).toBe(1176000)
+    // a 25 us script gains almost nothing; a 64 KB GET keeps all 8 busy
+    expect(vkioOutcome({ ...base, threads: 9, command: 'lua' })).toMatchObject({ throughput: 40000, speedup: 1.1, activeIo: 1 })
+    expect(vkioOutcome({ ...base, threads: 9, command: 'big' })).toMatchObject({ throughput: 667000, speedup: 8.5, activeIo: 8, mainActive: 57 })
+    expect(vkioOutcome({ ...base, threads: 5, command: 'big' }).throughput).toBe(333000)
+    // 4 vCPUs, one left to the kernel: 4 busy threads on 3 share 75% each; io-threads 3 fits
+    expect(vkioOutcome({ ...base, threads: 9, vcpus: 4 })).toMatchObject({ throughput: 882000, share: 75, running: 4, bottleneck: 'CPU cores shared' })
+    expect(vkioOutcome({ ...base, threads: 3, vcpus: 4 })).toMatchObject({ throughput: 1000000, share: 100 })
+  })
+  it('checks arity first, then refuses denyoom commands over maxmemory and write commands on a replica (Valkey 9.2.2 server.c, commands/*.json)', () => {
+    const base = { command: 'set', args: 2, node: 'primary' } as const
+    // SET page:1 <html>: arity -3 fits, 5 of 5 checks pass, setCommand runs
+    expect(vkcmdOutcome(base)).toMatchObject({ arityOk: true, keys: 1, rejection: null, passed: 5, okPerSec: 1000, flags: 'write denyoom' })
+    // over maxmemory with noeviction: SET is denyoom, refused with -OOM after lookup, arity and ACL
+    expect(vkcmdOutcome({ ...base, node: 'full' })).toMatchObject({ rejection: 'oom', passed: 3, okPerSec: 0, rejectedPerSec: 1000 })
+    // DEL is write but not denyoom: it runs on the full primary; its key spec runs to the last argument
+    expect(vkcmdOutcome({ ...base, node: 'full', command: 'del' })).toMatchObject({ rejection: null, keys: 2, okPerSec: 1000, changedPerSec: 2000 })
+    expect(vkcmdOutcome({ ...base, node: 'full', command: 'del', args: 3 })).toMatchObject({ keys: 3, okPerSec: 1000 })
+    // a read-only replica refuses the write flag, and never answers OOM; GET runs there
+    expect(vkcmdOutcome({ ...base, node: 'replica', command: 'del' })).toMatchObject({ rejection: 'readonly', passed: 4, okPerSec: 0 })
+    expect(vkcmdOutcome({ ...base, node: 'replica' }).rejection).toBe('readonly')
+    expect(vkcmdOutcome({ command: 'get', args: 1, node: 'replica' })).toMatchObject({ rejection: null, okPerSec: 1000 })
+    // arity is checked before anything that looks at memory or role
+    expect(vkcmdOutcome({ command: 'get', args: 2, node: 'full' })).toMatchObject({ rejection: 'arity', passed: 1, keys: 0 })
+    expect(vkcmdOutcome({ ...base, args: 1, node: 'replica' })).toMatchObject({ rejection: 'arity', error: "-ERR wrong number of arguments for 'set' command" })
+  })
+  it('moves one bucket per command plus 1 ms per cron run, keeps both tables until the end and holds back while a fork child runs (Valkey 9.2.2 hashtable.c, server.c)', () => {
+    const base = { traffic: 'busy', active: true, save: false } as const
+    // 7340032 keys fill 2^20 buckets of 7: one SET allocates 2^21 buckets, 128 MiB, and 64 MiB stays until the end
+    expect(vkdictOutcome(base)).toMatchObject({ oldBuckets: 1048576, newBuckets: 2097152, oldMiB: 64, newMiB: 128, overheadBytes: 67108864, fillAfter: 50, commandSteps: 20000, cronSteps: 40000, seconds: 17.5, pauseUs: 1000, oneShotMs: 262.1 })
+    // quiet: the cron does almost all of it; off: only commands, and an idle server never finishes
+    expect(vkdictOutcome({ ...base, traffic: 'quiet' }).seconds).toBe(26.1)
+    expect(vkdictOutcome({ ...base, traffic: 'quiet', active: false })).toMatchObject({ seconds: 5242.9, pauseUs: 0.25, cronSteps: 0 })
+    expect(vkdictOutcome({ ...base, active: false }).seconds).toBe(52.4)
+    expect(vkdictOutcome({ ...base, traffic: 'idle', active: false })).toMatchObject({ seconds: null, finish: 'never' })
+    // a 60 s BGSAVE: policy AVOID, only writes step and the cron skips; the rest moves afterwards
+    expect(vkdictOutcome({ ...base, save: true })).toMatchObject({ commandSteps: 4000, cronSteps: 0, movedInSave: 240000, seconds: 73.5 })
+    expect(vkdictOutcome({ ...base, traffic: 'quiet', save: true })).toMatchObject({ movedInSave: 2400, seconds: 86 })
+  })
+  it('keeps small sets as intsets or listpacks and converts them to hashtables for good past the limits (Valkey 9.2.2 t_set.c, intset.c, listpack.c; Salesforce)', () => {
+    const base = { kind: 'ints', count: 100, word: false } as const
+    // 100 job numbers: an int16 intset, 8 + 200 bytes in jemalloc's 224 class, binary search
+    expect(vkpackOutcome(base)).toMatchObject({ encoding: 'intset', widthBytes: 2, intsetRaw: 208, bytes: 224, compares: 7, conversions: 'none' })
+    // one 64-bit id widens every element to int64
+    expect(vkpackOutcome({ ...base, kind: 'wide' })).toMatchObject({ encoding: 'intset', widthBytes: 8, intsetRaw: 808, bytes: 896, conversions: 'int16 to int64' })
+    // a string into an intset of fewer than 128 members: a listpack walked entry by entry
+    expect(vkpackOutcome({ ...base, word: true })).toMatchObject({ encoding: 'listpack', listpackRaw: 233, bytes: 256, compares: 101, conversions: 'intset to listpack' })
+    // 300 members: the string sends the intset straight to a hashtable presized for 301
+    expect(vkpackOutcome({ ...base, count: 300, word: true })).toMatchObject({ encoding: 'hashtable', buckets: 64, sdsBytes: 2432, bytes: 6528, sremBack: 'stays hashtable' })
+    expect(vkpackOutcome({ ...base, count: 300 })).toMatchObject({ encoding: 'intset', bytes: 640, compares: 9 })
+    // set-max-intset-entries 512: 500 stays, 600 converts
+    expect(vkpackOutcome({ ...base, count: 500 })).toMatchObject({ encoding: 'intset', intsetRaw: 1008, bytes: 1024 })
+    expect(vkpackOutcome({ ...base, count: 600 })).toMatchObject({ encoding: 'hashtable', buckets: 128, bytes: 12992 })
+    // strings: a listpack up to set-max-listpack-entries 128, then a hashtable
+    expect(vkpackOutcome({ ...base, kind: 'text' })).toMatchObject({ encoding: 'listpack', listpackRaw: 2607, bytes: 3072 })
+    expect(vkpackOutcome({ ...base, kind: 'text', count: 150 })).toMatchObject({ encoding: 'hashtable', buckets: 32, bytes: 6848, conversions: 'listpack to hashtable' })
+  })
+  it('passes about 3 skiplist nodes per level at p = 1/4, jumps a deep LIMIT offset with spans since 8.0 and walks it at 7.2.4 (Valkey t_zset.c 9.1.5, fbtree 9.2.2)', () => {
+    const base = { command: 'zadd', members: 1000000, version: 'v91' } as const
+    // 1000000 members: about 10 levels, 3 nodes per level, the blog's 50.3 B of index per member
+    expect(vkskipOutcome(base)).toMatchObject({ encoding: 'skiplist', levels: 10, visited: 30, lookups: 1, perMember: 50.3, wholeMb: 50.3 })
+    expect(vkskipOutcome({ ...base, command: 'zscore' })).toMatchObject({ visited: 0, lookups: 1 })
+    // LIMIT 500000 10: span jump on 9.1.5, a level-0 walk on 7.2.4, a rank seek in the 9.2.2 B+ tree
+    expect(vkskipOutcome({ ...base, command: 'page' })).toMatchObject({ visited: 39, offsetBy: 'span jump', lookups: 0 })
+    expect(vkskipOutcome({ ...base, command: 'page', version: 'v72' })).toMatchObject({ visited: 500009, offsetBy: 'walk at level 0', perMember: null, v72Range: [56.3, 58.8] })
+    expect(vkskipOutcome({ ...base, command: 'page', version: 'v92' })).toMatchObject({ encoding: 'btree', height: 4, visited: 5, perMember: 32 })
+    // 50000000 members: 13 levels, 48 nodes for the page; the B+ tree has 5 levels and 1600 MB of index
+    expect(vkskipOutcome({ ...base, command: 'page', members: 50000000 })).toMatchObject({ levels: 13, visited: 48, wholeMb: 2515 })
+    expect(vkskipOutcome({ ...base, members: 50000000, version: 'v92' })).toMatchObject({ height: 5, visited: 5, wholeMb: 1600 })
+    // up to zset-max-listpack-entries 128 the set is one listpack, read entry by entry
+    expect(vkskipOutcome({ ...base, command: 'page', members: 100 })).toMatchObject({ encoding: 'listpack', visited: 59, lookups: 0 })
+  })
+  it('holds the stale share at 10 - (effort - 1) percent while the time budget lasts, lets reads expire keys first and climbs past it when every cycle hits its limit (Valkey 9.2.2 expire.c, db.c)', () => {
+    const base = { rate: 'steady', effort: 1, reads: false } as const
+    // 5000 expiring a second, nobody reads: the cycle stops at 10%, checking 10 keys per deletion
+    expect(vkexpOutcome(base)).toMatchObject({ perLoop: 20, acceptPct: 10, slowPct: 25, fastUs: 1000, stale: 1000000, stalePct: 10, staleMB: 100, checked: 50000, cpuPct: 2.5, pauseMs: 2.5, regime: 'slow', fast: false })
+    // effort 10: 65 keys a loop, 1% accepted, 43% slow share, 3250 us fast cycles; 10 times the checks
+    expect(vkexpOutcome({ ...base, effort: 10 })).toMatchObject({ perLoop: 65, acceptPct: 1, slowPct: 43, fastUs: 3250, stale: 100000, checked: 500000, cpuPct: 25, pauseMs: 25 })
+    expect(vkexpOutcome({ ...base, effort: 5 })).toMatchObject({ acceptPct: 6, stale: 600000, cpuPct: 4.17 })
+    // random reads delete most expired keys on access; the cycle does one loop a run
+    expect(vkexpOutcome({ ...base, reads: true })).toMatchObject({ stale: 249750, lazyDeletes: 4995, activeDeletes: 5, checked: 200, cpuPct: 0.01, regime: 'one loop' })
+    expect(vkexpOutcome({ ...base, rate: 'busy', reads: true })).toMatchObject({ stale: 1000000, cpuPct: 10, lazyDeletes: 20000 })
+    expect(vkexpOutcome({ ...base, rate: 'busy', effort: 5 })).toMatchObject({ regime: 'fast', fast: true })
+    // a flood: every slow cycle stops at its 25 ms limit, fast cycles join, the share climbs to 40%
+    expect(vkexpOutcome({ ...base, rate: 'flood' })).toMatchObject({ stale: 4000000, stalePct: 40, staleMB: 400, checked: 1250000, cpuPct: 62.5, pauseMs: 25, capped: true, fast: true })
+    expect(vkexpOutcome({ ...base, rate: 'flood', effort: 10 })).toMatchObject({ stale: 3496503, cpuPct: 71.5, capped: true })
+  })
+  it('builds a list as 8 Kb listpack nodes, compresses the inner ones with LZF and walks nodes to the middle (valkey.conf, quicklist.c 9.2.2)', () => {
+    const base = { fill: -2, depth: 0, length: 100000 } as const
+    // 19-digit IDs, 10 bytes each: a node takes 816 at -2; the listpack becomes a quicklist at push 818
+    expect(vkqlistOutcome(base)).toMatchObject({ encoding: 'quicklist', nodes: 123, capacity: 816, memoryKb: 981.3, walkNodes: 61, walkEntries: 222, decompress: 0, lpushMoves: 8161, convertedAt: 817 })
+    expect(vkqlistOutcome({ ...base, length: 817 })).toMatchObject({ encoding: 'listpack', nodes: 1, memory: 8177 })
+    expect(vkqlistOutcome({ ...base, length: 818 })).toMatchObject({ encoding: 'quicklist', nodes: 2 })
+    // depth 1: head and tail plain, 121 inner nodes LZF-compressed; a read in the middle decompresses one node
+    expect(vkqlistOutcome({ ...base, depth: 1 })).toMatchObject({ compressed: 121, raw: 2, memoryKb: 797.9, lzfPct: 18.8, decompress: 8167 })
+    expect(vkqlistOutcome({ ...base, depth: 3 })).toMatchObject({ compressed: 117, raw: 6 })
+    // 64 Kb nodes: 16 nodes, 7 skipped, but 65517 bytes decompressed and up to 65511 bytes shifted by LPUSH
+    expect(vkqlistOutcome({ ...base, depth: 1, fill: -5 })).toMatchObject({ nodes: 16, capacity: 6551, walkNodes: 7, decompress: 65517, lpushMoves: 65511 })
+    // 16 entries a node: 6250 nodes and their overhead; a positive fill is exact
+    expect(vkqlistOutcome({ ...base, fill: 16 })).toMatchObject({ nodes: 6250, walkNodes: 3124, perEntry: 12.44 })
+    expect(vkqlistOutcome({ fill: 16, depth: 0, length: 20000 }).nodes).toBe(1250)
+    expect(vkqlistOutcome({ ...base, fill: -1 })).toMatchObject({ nodes: 246, capacity: 407 })
+  })
+  it('embeds a string value while object, key, expire and value fit in 128 bytes, and grows an appended sds by doubling below 1 MB and by 1 MB above (Valkey 9.2.2 object.c, sds.c)', () => {
+    const base = { len: 100, write: 'set', ttl: false } as const
+    // 8 + 15 (12-byte key) + 104 (sdshdr8 value) = 127: one 128-byte allocation
+    expect(vksdsOutcome(base)).toMatchObject({ encoding: 'embstr', allocations: 1, embedSize: 127, usage: 128 })
+    // the 8-byte expire field makes it 135: a 48-byte object and a 112-byte sds
+    expect(vksdsOutcome({ ...base, ttl: true })).toMatchObject({ encoding: 'raw', allocations: 2, embedSize: 135, objAlloc: 48, sdsAlloc: 112, usage: 160 })
+    // APPEND turns the value raw even when it would fit
+    expect(vksdsOutcome({ ...base, write: 'append' })).toMatchObject({ encoding: 'raw', usage: 144, grows: 2, commands: 10 })
+    // 64 x 1 KB: 5 reallocations; the last one asks for 128 KB and gets the 160 KiB class
+    expect(vksdsOutcome({ len: 65536, write: 'append', ttl: true })).toMatchObject({ grows: 5, headerType: 32, sdsAlloc: 163840, free: 98294, usage: 163888 })
+    expect(vksdsOutcome({ len: 65536, write: 'set', ttl: true })).toMatchObject({ grows: 0, sdsAlloc: 81920, free: 16374, usage: 81968 })
+    // exactly 128 KB: header and null byte push either way into the 160 KiB class
+    expect(vksdsOutcome({ len: 131072, write: 'set', ttl: true }).usage).toBe(163888)
+    expect(vksdsOutcome({ len: 131072, write: 'append', ttl: true }).usage).toBe(163888)
+    // past 1 MB growth adds 1 MB: a 3.5 MiB class, not the 5 MiB doubling would give
+    expect(vksdsOutcome({ len: 2097152, write: 'append', ttl: true })).toMatchObject({ grows: 9, sdsAlloc: 3670016, free: 1572854 })
+    expect(vksdsOutcome({ len: 2097152, write: 'set', ttl: true }).sdsAlloc).toBe(2621440)
+  })
+  it('evicts by sampling maxmemory-samples keys into a pool of 16, and lfu-decay-time 0 lets a burst evict its own new keys (Valkey 9.2.2 evict.c, lrulfu.c)', () => {
+    const base = { policy: 'allkeys-lru', samples: 5, decay: 1 } as const
+    // 1000 keys, key j read at second j; 500 new keys force 500 evictions; true LRU evicts keys 1 to 500
+    expect(vksampOutcome(base)).toMatchObject({ trueLru: 428, match: 86, recent: 72, fresh: 0, hitRate: 93, perEviction: 5, cost: 1, pool: 16 })
+    // one sample: the pool evicts each key as it enters, the same victims as allkeys-random
+    expect(vksampOutcome({ ...base, samples: 1 })).toMatchObject({ match: 39, fresh: 113, hitRate: 70 })
+    expect(vksampOutcome({ ...base, policy: 'allkeys-random' })).toMatchObject({ match: 39, fresh: 113, pool: 0, perEviction: 0 })
+    // more samples get closer to true LRU for more work per eviction
+    expect(vksampOutcome({ ...base, samples: 3 })).toMatchObject({ match: 76, hitRate: 88 })
+    expect(vksampOutcome({ ...base, samples: 10 })).toMatchObject({ match: 94, hitRate: 97, cost: 2 })
+    expect(vksampOutcome({ ...base, samples: 64 })).toMatchObject({ match: 99, cost: 12.8 })
+    // LFU: old keys read once sit at 6 and decay one per minute; new keys start at 5
+    expect(vksampOutcome({ ...base, policy: 'allkeys-lfu' })).toMatchObject({ match: 75, fresh: 0, lowestCounter: 0, tiedAtLowest: 659 })
+    expect(vksampOutcome({ ...base, policy: 'allkeys-lfu', decay: 0 })).toMatchObject({ fresh: 295, hitRate: 59, lowestCounter: 5, tiedAtLowest: 500 })
+    expect(vksampOutcome({ ...base, policy: 'allkeys-lfu', decay: 0, samples: 64 }).fresh).toBe(479)
+    expect(vksampOutcome({ ...base, policy: 'allkeys-lfu', decay: 2 })).toMatchObject({ match: 86, tiedAtLowest: 299 })
+  })
+  it('keeps RSS at the pages held, starts defrag only above both thresholds and paces it by active-defrag-cycle-max (Valkey 9.2.2 defrag.c, allocator_defrag.c)', () => {
+    const base = { deletes: 'half', activedefrag: false, cycleMax: 25 } as const
+    // half the 64-byte values deleted, spread out: every slab keeps 32 of 64, no page goes back
+    expect(vkarenaOutcome(base)).toMatchObject({ used: 2048, rss: 4096, memRatio: 2, fragBytes: 2048, fragPct: 100, perSlab: 32, cpu: 0, returned: 0 })
+    // activedefrag at 100% fragmentation runs at the cap: 25%, 32 s, 75000 of 100000 commands a second left
+    expect(vkarenaOutcome({ ...base, activedefrag: true })).toMatchObject({ started: true, cpu: 25, seconds: 32, movedMiB: 1024, rss: 2048, memRatio: 1, capacity: 75000, behind: 0 })
+    expect(vkarenaOutcome({ ...base, activedefrag: true, cycleMax: 75 })).toMatchObject({ cpu: 75, seconds: 10.7, capacity: 25000, behind: 35000 })
+    expect(vkarenaOutcome({ ...base, activedefrag: true, cycleMax: 5 })).toMatchObject({ cpu: 5, seconds: 160, behind: 0 })
+    // 1 key in 16: 256 MiB passes ignore-bytes 100mb but 6.7% is under threshold-lower 10
+    expect(vkarenaOutcome({ ...base, deletes: 'few', activedefrag: true })).toMatchObject({ used: 3840, fragBytes: 256, fragPct: 6.7, started: false, cpu: 0, rss: 4096 })
+    // the oldest half frees whole slabs: nothing to defrag
+    expect(vkarenaOutcome({ ...base, deletes: 'oldest', activedefrag: true })).toMatchObject({ rss: 2048, fragBytes: 0, started: false, reason: 'no fragmentation' })
+  })
+  it('copies page tables at fork and pages on write, doubles memory with huge pages and copies nothing forkless (Valkey 9.2.2 latency, admin and forkless docs)', () => {
+    const base = { gb: 8, rate: 10000, pages: 'small' } as const
+    // 8 GB: 16 MB of page tables, 80 ms here; 320000 writes in a 32 s save copy 14% of the 4 kB pages
+    expect(vkforkOutcome(base)).toMatchObject({ pageTableText: '16 MB', stallMs: 80, saveS: 32, writes: 320000, copiedPct: 14, cowMb: 1159, peakMb: 9367, leftMb: 5993, overcommit0: 'fails: needs 8192 MB free' })
+    // more writes land on pages already copied: 78%, not ten times 14%
+    expect(vkforkOutcome({ ...base, rate: 100000 })).toMatchObject({ copiedPct: 78, cowMb: 6411, leftMb: 741, stallMs: 80 })
+    expect(vkforkOutcome({ ...base, rate: 50000 })).toMatchObject({ copiedPct: 53, cowMb: 4372 })
+    // huge pages: 512 times smaller page tables, but every 2 MB page is copied and the host runs out
+    expect(vkforkOutcome({ ...base, pages: 'huge' })).toMatchObject({ pageTableText: '32 kB', stallMs: 0.2, copiedPct: 100, cowMb: 8192, peakMb: 16384, leftMb: -1024, swapping: true })
+    // Valkey 9.2 forkless save: no fork, no copies, 4 bytes per key
+    expect(vkforkOutcome({ ...base, pages: 'forkless' })).toMatchObject({ stallMs: 0, cowMb: 0, metadataMb: 32, peakMb: 8224, method: 'forkless', overcommit0: 'no fork needed' })
+    // the stall grows with the dataset, not the writes
+    expect(vkforkOutcome({ ...base, gb: 12 })).toMatchObject({ pageTableText: '24 MB', stallMs: 120, saveS: 48, cowMb: 1739 })
+    expect(vkforkOutcome({ ...base, gb: 6 })).toMatchObject({ stallMs: 60, overcommit0: 'allowed' })
+    expect(vkforkOutcome({ ...base, rate: 0 })).toMatchObject({ cowMb: 0, stallMs: 80 })
+  })
+  it('postpones the everysec write for 2 s behind a slow fsync, then stalls, and rewrites the AOF at 100% growth (Valkey 9.2.2 aof.c, server.c, valkey.conf)', () => {
+    const base = { fsync: 'everysec', disk: 2, pct: 100 } as const
+    // healthy disk: one background fsync a second, about 1 s not on disk; a 360 MB base doubles every 30 min
+    expect(vkaofOutcome(base)).toMatchObject({ fsyncs: 1, held: 2, stall: 0, delayed: 0, notOnDisk: 1, atRisk: 2000, rewrites: 2, rewriteMin: 30, aofWorst: 720, replay: 3600000 })
+    // a 1500 ms fsync: back to back, still under the 2000 ms wait, but 3 s not on disk
+    expect(vkaofOutcome({ ...base, disk: 1500 })).toMatchObject({ held: 1500, stall: 0, delayed: 0, notOnDisk: 3 })
+    // a 3000 ms fsync: the write gives up after 2000 ms and blocks 1000 ms, 20 times a minute
+    expect(vkaofOutcome({ ...base, disk: 3000 })).toMatchObject({ held: 2000, stall: 1000, replyWait: 1000, delayed: 20, warning: true, notOnDisk: 6 })
+    // always: the main thread fsyncs before replying; no: no stall, the kernel's 30 s
+    expect(vkaofOutcome({ ...base, fsync: 'always' })).toMatchObject({ fsyncs: 500, stall: 2, replyWait: 4, notOnDisk: 0, atRisk: 0 })
+    expect(vkaofOutcome({ ...base, fsync: 'no', disk: 3000 })).toMatchObject({ fsyncs: 0, stall: 0, notOnDisk: 30, atRisk: 60000 })
+    // the rewrite percentage: 200 rewrites once an hour at 1080 MB; 0 never rewrites
+    expect(vkaofOutcome({ ...base, pct: 200 })).toMatchObject({ rewrites: 1, aofWorst: 1080, replay: 7200000 })
+    expect(vkaofOutcome({ ...base, pct: 0 })).toMatchObject({ rewrites: 0, rewriteEvery: null, aofWorst: 17640, replay: 172800000 })
+  })
+  it('swaps the AOF manifest atomically, loads only the files it names and truncates only the last one (Valkey 9.2.2 aof.c)', () => {
+    const base = { cut: 'none', fails: 0, truncated: true } as const
+    // the rewrite finishes: the manifest, BASE 2 and INCR 2; BASE 1 and INCR 1 were history and are deleted
+    expect(vkmaofOutcome(base)).toMatchObject({ open: 2, filesInDir: 3, incrListed: 1, history: 0, loaded: 2, starts: true, torn: false })
+    // a power cut while the child writes: the old manifest names BASE 1, INCR 1 and INCR 2; the torn tail is truncated
+    expect(vkmaofOutcome({ ...base, cut: 'child' })).toMatchObject({ filesInDir: 4, incrListed: 2, loaded: 3, starts: true, orphan: true, newBase: null })
+    // aof-load-truncated no: a short read at the end of the last file stops the start
+    expect(vkmaofOutcome({ ...base, cut: 'child', truncated: false })).toMatchObject({ loaded: 0, starts: false, filesAfter: 4 })
+    // a cut just after the swap: history files still on disk, skipped by loading, deleted at start
+    expect(vkmaofOutcome({ ...base, cut: 'swap' })).toMatchObject({ filesInDir: 5, history: 2, loaded: 2, filesAfter: 3 })
+    expect(vkmaofOutcome({ ...base, cut: 'swap', fails: 2 })).toMatchObject({ open: 4, filesInDir: 7, history: 4 })
+    // each failed rewrite keeps its INCR file; after 3 in a row automatic retries wait 1, 2, 4 ... minutes, at most 60
+    expect(vkmaofOutcome({ ...base, cut: 'child', fails: 4 })).toMatchObject({ open: 6, incrListed: 6, filesInDir: 8, loaded: 7, delay: 2 })
+    expect([0, 2, 3, 4, 5, 6].map((fails) => vkmaofOutcome({ ...base, fails }).delay)).toEqual([0, 0, 1, 2, 4, 8])
+    expect(vkmaofOutcome({ ...base, fails: 12 }).delay).toBe(60)
+  })
+  it('resyncs partially while the missed stream fits the backlog and loops full syncs past the replica output buffer limit (Valkey 9.2.2 replication.c, networking.c)', () => {
+    const base = { cut: 4, backlog: 10, dual: false }
+    expect(vkbacklogOutcome(base)).toMatchObject({ type: 'partial', reply: '+CONTINUE', missed: 8, covers: 5, sent: 8, backInSync: 4.1, fullPerHour: 0 })
+    // 60 MB missed, 10 MB kept: full sync; over the 64 MB soft limit from 32 s, dropped 60 s later, 97 s after PSYNC
+    expect(vkbacklogOutcome({ ...base, cut: 30 })).toMatchObject({ type: 'looping', reply: '+FULLRESYNC', primaryPeak: 184, dropAt: 97, fullPerHour: 31, backInSync: null })
+    // dual channel: the replica buffers the 220 MB itself and the one full sync completes
+    expect(vkbacklogOutcome({ ...base, cut: 30, dual: true })).toMatchObject({ type: 'full', primaryPeak: 0, replicaPeak: 220, sent: 8220, backInSync: 145, fullPerHour: 1 })
+    // 64 MB covers 32 s: the same cut resyncs 60 MB
+    expect(vkbacklogOutcome({ ...base, cut: 30, backlog: 64 })).toMatchObject({ type: 'partial', sent: 60, backInSync: 30.6 })
+    // a replica limit below repl-backlog-size is raised to it: 128 MB lets the full sync after a 120 s cut finish
+    expect(vkbacklogOutcome({ cut: 120, backlog: 128, dual: false })).toMatchObject({ type: 'full', soft: 128, primaryPeak: 220, backInSync: 235 })
+    expect(vkbacklogOutcome({ ...base, cut: 5 })).toMatchObject({ type: 'partial', sent: 10 })
+    expect(vkbacklogOutcome({ ...base, cut: 6 }).type).toBe('looping')
+  })
+  it('needs the quorum for ODOWN, a majority of every known Sentinel for a leader, and makes voters wait 2 x failover-timeout (Valkey 9.2.2 sentinel.c)', () => {
+    const base = { lost: 'none', quorum: 2, timeout: 180 } as const
+    // five Sentinels see the crash: SDOWN and ODOWN at 30 s, 5 votes of 3 needed, replica 1 promoted at 31 s
+    expect(vksentinOutcome(base)).toMatchObject({ odown: true, odownAt: 30, needed: 3, votes: 5, promotedAt: 31, failovers: 1, chosen: 'replica 1' })
+    // three lost: 2 agree meets quorum 2, but 2 votes are not a majority of the 5 known; aborted at 40 s, next try 390 s
+    expect(vksentinOutcome({ ...base, lost: 'three' })).toMatchObject({ odown: true, votes: 2, promotedAt: null, abortAt: 40, nextTry: 390, failovers: 0 })
+    // two lost: 3 is a majority, but quorum 4 is never reached, so nobody asks for votes
+    expect(vksentinOutcome({ ...base, lost: 'two', quorum: 4 })).toMatchObject({ agreeing: 3, odown: false, votes: 0, promotedAt: null })
+    expect(vksentinOutcome({ ...base, lost: 'two', quorum: 3 })).toMatchObject({ needed: 3, promotedAt: 31 })
+    // a quorum above the majority raises the votes needed; quorum 5 stops at one lost Sentinel
+    expect(vksentinOutcome({ ...base, lost: 'one', quorum: 4 })).toMatchObject({ needed: 4, votes: 4, promotedAt: 31 })
+    expect(vksentinOutcome({ ...base, lost: 'one', quorum: 5 })).toMatchObject({ odown: false, promotedAt: null })
+    // the leader crashes after its election: the four voters wait 2 x failover-timeout
+    expect(vksentinOutcome({ ...base, lost: 'leader' })).toMatchObject({ nextTry: 390, promotedAt: 391, votes: 4, reachableEnd: 4 })
+    expect(vksentinOutcome({ ...base, lost: 'leader', timeout: 60 })).toMatchObject({ promotedAt: 151 })
+    expect(vksentinOutcome({ ...base, lost: 'leader', timeout: 30 })).toMatchObject({ promotedAt: 91 })
+    expect(vksentinOutcome({ ...base, lost: 'leader', quorum: 5 })).toMatchObject({ promotedAt: null })
+    // the election timeout is the smaller of 10 s and failover-timeout
+    expect(vksentinOutcome({ ...base, timeout: 10 }).electionTimeout).toBe(10)
+    expect(vksentinOutcome({ ...base, lost: 'three', timeout: 10 })).toMatchObject({ abortAt: 40, nextTry: 50 })
+  })
+  it('moves slots by snapshot, buffered writes and one claim, fails and rolls back at the replica output buffer limit, and changes owner once per slot with legacy MIGRATE (Valkey cluster spec, atomic slot migration, cluster_migrateslots.c and networking.c 9.2.2)', () => {
+    const base = { method: 'atomic', writes: 10, obuf: '256mb' } as const
+    // 4096 MB at 256 MB/s: a 16 s snapshot; 10 MB/s of writes wait for D, then D claims all 1365 slots at once
+    expect(vkslotOutcome(base)).toMatchObject({ peakMb: 160, failed: false, slotsD: 1365, slotsA: 4096, handovers: 1, jobS: 16.7, owner: 'D, configEpoch 4' })
+    // 20 MB/s would need 320 MB: the link is dropped at the 256 MB hard limit, the import is wiped, A keeps its slots
+    expect(vkslotOutcome({ ...base, writes: 20 })).toMatchObject({ peakMb: 256, failed: true, droppedAt: 12.8, slotsD: 0, slotsA: 5461, handovers: 0, owner: 'A, configEpoch 1' })
+    // the hard limit is reached at >= 256 MB, so 16 MB/s for 16 s already fails; 14 MB/s fits
+    expect(vkslotOutcome({ ...base, writes: 16 })).toMatchObject({ failed: true, droppedAt: 16 })
+    expect(vkslotOutcome({ ...base, writes: 14 })).toMatchObject({ failed: false, peakMb: 224 })
+    // a 1gb hard limit holds the 320 MB, drained in 320 / 236 s after the snapshot
+    expect(vkslotOutcome({ ...base, writes: 20, obuf: '1gb' })).toMatchObject({ peakMb: 320, failed: false, slotsD: 1365, jobS: 17.4 })
+    // legacy MIGRATE buffers nothing but finishes each slot with its own SETSLOT NODE
+    expect(vkslotOutcome({ ...base, writes: 20, method: 'legacy' })).toMatchObject({ peakMb: 0, failed: false, handovers: 1365, slotsD: 1365, jobS: null })
+  })
+  it('turns PFAIL into FAIL only with failure reports from a majority of primaries, and counts heartbeat gossip growing with the square of the cluster (Valkey 9.2.2 cluster_legacy.c)', () => {
+    const base = { nodes: 6, timeout: 15, fault: 'crash' } as const
+    // 3 primaries: P2 and P3 report P1, 2 of 2 needed; FAIL by 1.5 x the timeout; R1 wins epoch 7 with 2 votes
+    expect(vkgossipOutcome(base)).toMatchObject({ primaries: 3, needed: 2, reports: 2, detected: true, failBy: 22.5, votes: 2, epoch: 7, pings: 6, entries: 3, bytes: 2568, busKb: 5.1, down: false })
+    // one broken link: a single report is no majority
+    expect(vkgossipOutcome({ ...base, fault: 'partial' })).toMatchObject({ reports: 1, detected: false, failBy: null, votes: 0, epoch: 6 })
+    // two of three primaries crash: the survivor is a minority, 10923 slots unserved
+    expect(vkgossipOutcome({ ...base, fault: 'two' })).toMatchObject({ reports: 1, detected: false, down: true, unserved: 10923 })
+    expect(vkgossipOutcome({ ...base, nodes: 8, fault: 'two' })).toMatchObject({ down: true, unserved: 8192 })
+    expect(vkgossipOutcome({ ...base, nodes: 10, fault: 'two' })).toMatchObject({ detected: true, secondBy: 24, epoch: 8 })
+    // 400 nodes: both shards fail over, but each node reads 4256 gossip entries a second
+    expect(vkgossipOutcome({ ...base, nodes: 400, fault: 'two' })).toMatchObject({ needed: 101, reports: 198, epoch: 8, pings: 21280, entries: 40, bytes: 6416, busKb: 683, gossipPerNode: 4256, down: false })
+    // the specification's example: 100 nodes, 60 s timeout, 330 pings a second
+    expect(vkgossipOutcome({ nodes: 100, timeout: 60, fault: 'none' })).toMatchObject({ pings: 330, entries: 10, reports: 0 })
+    expect(vkgossipOutcome({ nodes: 400, timeout: 60, fault: 'crash' })).toMatchObject({ gossipPerNode: 1064, busKb: 171, failBy: 90 })
+    expect(vkgossipOutcome({ nodes: 1000, timeout: 15, fault: 'none' })).toMatchObject({ gossipPerNode: 26640, entries: 100 })
+    expect(vkgossipOutcome({ ...base, timeout: 1 })).toMatchObject({ delayMs: 33, failBy: 1.5 })
   })
   it('opens every Redis/Valkey track and the Kubernetes provisioning module', () => {
     const redis = SOFTWARE.find((product) => product.id === 'redis')!

@@ -103,7 +103,7 @@ describe('search', () => {
     expect(search('retries')[0]).toMatchObject({ kind: 'topic', lessonId: 'timeouts-retries-backoff' })
     expect(search('election', 'topic')[0]?.lessonId).toBe('leader-election-locks')
     // A word said only in a step's explanation still finds that step.
-    expect(search('gossip').some((i) => i.kind === 'step' && i.lessonId === 'cap-theorem')).toBe(true)
+    expect(search('gossip', 'step').some((i) => i.kind === 'step' && i.lessonId === 'cap-theorem')).toBe(true)
     // The plural finds what the singular finds (no topic has the word alone: "proxy" finds HAProxy's).
     expect(search('proxies').length).toBeGreaterThan(0)
     // A word of the title that begins with the query: the topic before its own steps ("hash", "Consistent Hashing").

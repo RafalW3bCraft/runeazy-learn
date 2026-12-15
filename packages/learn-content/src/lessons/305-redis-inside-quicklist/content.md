@@ -1,40 +1,33 @@
 ## Overview
 
-A quicklist represents a logical list using linked nodes containing packed entry blocks. It balances localized updates with the memory benefits of packing. The internal representation can depend on list size and engine version, so the public list API should not depend on one layout.
+Valkey keeps a list as a quicklist: a doubly linked list whose nodes are listpacks, compact blocks of entries. Here `timeline:42` gets 100000 post IDs, one LPUSH at a time, newest at the head. The IDs are 64-bit numbers in Twitter's Snowflake layout, so each one takes 10 bytes in a listpack. You choose `list-max-listpack-size`, which caps each node, `list-compress-depth`, which decides how many nodes at each end stay uncompressed, and the length of the list. The model builds the nodes push by push with the rules in Valkey 9.2.2's quicklist.c and runs Valkey's LZF compressor, ported, over the real bytes of every compressed node. The IDs and their spacing are this example's.
 
 ## How it works
 
-- **Packed nodes:** The example chunks values into listpacks with a positive entry-count fill bound and links those packs as nodes. Ten values at fill four require three nodes. Real configuration also supports byte-oriented limits and compression policies; this example does not substitute an entry count for the default byte-size setting.
-- **Worked example:** The ten-entry list is split into packs of at most four entries, producing three quicklist nodes. A fill of eight produces two nodes. Sixteen entries at fill four produce four nodes. This example uses a positive entry-count bound, not the default byte-size configuration.
-- **Operational decisions:** Use the pinned Valkey 8 source to study push, pop and split behavior, then measure the workload before changing fill or compression options. Large entries, traversal and allocator overhead can dominate. Commands such as LRANGE still return logical values even when the underlying nodes split or change representation.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-values: [1,2,3,4,5,6,7,8,9,10]
-positive fill=4
-node-1: [1,2,3,4]
-node-2: [5,6,7,8]
-node-3: [9,10]
-```
+- **A list is a chain of listpacks:** a quicklist is a 40-byte header with head and tail pointers, the number of entries and of nodes; each node is a 32-byte struct pointing to one listpack. A short list is not a quicklist at all: it starts as a single listpack, and `OBJECT ENCODING` reports `listpack`. Before a push would take that listpack past the node limit, Valkey turns it into the first node of a quicklist. Here an 800-ID timeline is one 8007-byte listpack; the 818th LPUSH converts it, and 100000 IDs end up in 123 nodes.
+- **The node limit is in bytes:** `list-max-listpack-size -2`, the default, caps each node at 8 Kb; -1 is 4 Kb and -5 is 64 Kb, which valkey.conf calls not recommended for normal workloads. A positive value is a number of entries, but a node still never grows past 8 Kb. Before each push Valkey estimates the new size as the node's bytes plus the value's length as a string plus 8, so a node takes 816 of these 19-digit IDs at -2, 407 at -1 and 6551 at -5. Valkey writes the settings into each quicklist when it creates it, so `CONFIG SET` changes only lists created after it.
+- **Pushes at the ends stay cheap:** LPUSH prepends to the head node's listpack, and RPUSH appends to the tail's. When the next ID would not fit, a new node starts. So a push costs the same for a list of 10 IDs or 10 million, as the Valkey docs say: O(1) at the head or tail. It is not free: prepending shifts every byte already in the head listpack, up to 8161 bytes at -2 and 65511 at -5, and this model does not count the realloc that may copy the block too.
+- **Reads in the middle walk nodes:** LINDEX, LSET and LINSERT are O(N). For an index, Valkey starts from the nearer end and skips whole nodes by their entry counts without opening them, then walks entry by entry inside one listpack, again from its nearer end. `LINDEX timeline:42 50000` skips 61 nodes and then 222 entries. With 16 entries per node it skips 3124, and the 6250 node structs and listpack headers cost 2.4 more bytes per ID.
+- **Compression skips the ends:** `list-compress-depth 0`, the default, compresses nothing. Depth 1 leaves the head and the tail as plain listpacks and compresses every node between them with LZF; depth 2 leaves two at each end, and so on. A node under 48 bytes, or one LZF cannot shrink by at least 8 bytes, stays plain. At depth 1 121 of the 123 nodes are compressed and the list falls from 981.3 KB to 797.9 KB: these IDs share their high bytes, so LZF saves 18.8%. Other data compresses better or worse.
+- **A compressed node is decompressed to be read:** a read inside a compressed node must decompress the whole node first. In Valkey 9.2 the read decompresses into a buffer of its own and leaves the node compressed; earlier versions decompressed the node in place and compressed it again afterwards. At depth 1 one LINDEX in the middle decompresses 8167 bytes to return one 10-byte ID, and with 64 Kb nodes 65517. Reads near the ends, such as `LRANGE timeline:42 0 19`, never touch a compressed node.
 
 ## Try it
 
-1. Press play at the defaults. With List entries = 10, Positive entry-count fill per node = 4, the Quicklist nodes reading is 3.
-2. Allow eight entries in each node. With List entries = 10, Positive entry-count fill per node = 8, the Quicklist nodes reading is 2.
-3. Use sixteen entries with a four-entry fill. With List entries = 16, Positive entry-count fill per node = 4, the Quicklist nodes reading is 4.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 100000 IDs, list-max-listpack-size -2 and list-compress-depth 0. **Nodes** reads 123, **List memory** 981.3 KB and **LINDEX nodes walked** 61.
+2. Set **list-compress-depth** to 1. **Compressed nodes** reads 121 and **List memory** drops to 797.9 KB, but **LINDEX decompresses** reads 8167 bytes.
+3. Set **list-max-listpack-size** to -5 (64 Kb). **Nodes** falls to 16, but **LINDEX decompresses** reads 65517 bytes and **LPUSH shifts up to** 65511 bytes.
+4. Set **list-max-listpack-size** to 16 entries. **Nodes** rises to 6250, **LINDEX nodes walked** to 3124 and **Bytes per ID** to 11.33.
 
 ## Sources
 
-- [Valkey 8.0.0 source: src/quicklist.c](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/quicklist.c)
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): ADVANCED CONFIG: lists are stored as quicklists whose nodes are listpacks; list-max-listpack-size -2, -5 to -1 for 64 Kb to 4 Kb, -5 and -4 not recommended, -2 or -1 usually the highest performing, positive values a number of elements; list-compress-depth 0, the head and tail always uncompressed
+- [src/quicklist.c and src/quicklist.h (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/quicklist.c): optimization_level 4096 to 65536; SIZE_SAFETY_LIMIT 8192; SIZE_ESTIMATE_OVERHEAD 8; MIN_COMPRESS_BYTES 48; MIN_COMPRESS_IMPROVE 8; __quicklistCompress; quicklistPushHead; quicklistGetIteratorAtIdx seeking from the nearer end; quicklistIterGetNodeEntry; quicklistNode 32 bytes, quicklist 40 bytes
+- [src/t_list.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/t_list.c): listTypeTryConvertListpack converts a listpack to a quicklist when the node limit would be passed, using the current list-max-listpack-size and list-compress-depth; listTypeTryConvertQuicklist converts back only below half the limit
+- [src/listpack.c and src/lzf_c.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/listpack.c): a 6-byte header and a 1-byte end; a 64-bit integer entry is 10 bytes; lpSeek scans from the nearer end; the LZF compressor
+- [src/debug.c and src/config.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/debug.c): DEBUG OBJECT prints ql_nodes, ql_avg_node, ql_listpack_max, ql_compressed and ql_uncompressed_size; DEBUG is off unless enable-debug-command allows it; list-max-ziplist-size is the old name of list-max-listpack-size
+- [Lists (Valkey docs)](https://valkey.io/topics/lists/): lists are linked lists; operations at the head or tail are O(1), LINDEX, LINSERT and LSET usually O(n); capped lists with LTRIM; at most 2^32 - 1 elements
+- [LINDEX](https://valkey.io/commands/lindex/), [LRANGE](https://valkey.io/commands/lrange/) and [OBJECT ENCODING](https://valkey.io/commands/object-encoding/) (Valkey docs): LINDEX O(N) in the elements traversed; LRANGE O(S+N) with S from the nearest end for large lists; list encodings listpack and quicklist
+- [How Twitter Uses Redis to Scale (High Scalability, 2014)](https://highscalability.com/how-twitter-uses-redis-to-scale-105tb-ram-39mm-qps-10000-ins/): a write-up of Yao Yue's talk Scaling Redis at Twitter: the Timeline Service, ziplists used exclusively, and Twitter's Hybrid List, a linked list of ziplists capped in bytes
+- [The Architecture Twitter Uses to Deal with 150M Active Users (High Scalability, 2013)](https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/) and [Timelines at Scale (InfoQ)](https://www.infoq.com/presentations/Twitter-Timeline-Scalability/): Raffi Krikorian's QCon San Francisco 2012 talk: home timelines in a Redis cluster, at most 800 entries, filled by fanout
+- [Redis Quicklist (Matt Stancliff)](https://matt.sh/redis-quicklist): the quicklist as a re-imagining of the linked list of ziplists Twitter used for its timelines
+- [Snowflake (Twitter, 2010)](https://github.com/twitter-archive/snowflake/tree/snowflake-2010): 64-bit IDs of 41 bits of milliseconds, a 10-bit machine id and a 12-bit sequence

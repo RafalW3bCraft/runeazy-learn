@@ -1,40 +1,30 @@
 ## Overview
 
-The event loop coordinates ready descriptors and timed work without assigning one application thread to every connection. Efficient readiness handling does not mean every callback finishes quickly. A long command can delay other callbacks and timers that share its execution path.
+Valkey runs every command on one main thread, in a loop that the source calls ae. Each turn of the loop waits for sockets that are ready, runs the callback of each ready socket, then runs the timers that are due, such as `serverCron`. Nothing in the loop runs two things at once, so a long turn delays everything behind it. Here one primary of a Valkey 9.2 cluster serves a steady load and receives a cluster bus PING from a peer. You choose the workload, `hz`, and `priority-preemptive-poll-interval-us`, the 9.2 setting that lets cluster bus and replication events cut into a long batch. In this example each ready client event costs 10 µs of main-thread time and the slow command takes 30 ms; those figures, and the PING arriving at the worst moment, are this example's.
 
 ## How it works
 
-- **File events and due timers:** The version-pinned ae implementation polls for file events, runs the corresponding callbacks and handles time events according to its loop flags. The teaching example intentionally uses one ready batch followed by timers. It shows a timer becoming late while the queued callbacks still execute successfully.
-- **Worked example:** The teaching loop processes a ready file-event batch consisting of one ten-millisecond callback and one one-millisecond callback, then timers. A timer due at five is handled at eleven, six milliseconds late. A shorter batch can finish before the timer deadline.
-- **Operational decisions:** Separate time spent waiting for readiness from time spent inside a callback. Diagnose expensive command execution, scripts and large values rather than assuming a late timer proves network failure. The source reference is Valkey 8.0.0; later versions and threading configurations can change the surrounding I/O path.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-ready file events -> callbacks -> due time events
-example callbacks: slow=10ms, fast=1ms
-timer due: t=5ms
-timer handled: t=11ms
-late by: 6ms
-```
+- **A loop turn polls then runs callbacks:** `aeMain` calls `aeProcessEvents` in a loop. A call first runs `beforeSleep` (pending writes, the AOF flush, a fast expire cycle), then waits in `aeApiPoll`, which is `epoll_wait` on Linux and `kevent` on macOS and BSD, then fires the read or write callback of every socket that came back ready, and only then runs the time events that are due. A client's callback does a single `read()` per turn, so one busy client cannot hog a turn. At the defaults here 100 clients are ready, so a turn is 1 ms of callbacks.
+- **The nearest timer bounds the wait:** the poll does not wait forever. `usUntilEarliestTimer` finds the earliest timer and the poll waits at most that long; `epoll_wait` takes milliseconds, rounded up. Valkey's timers are `serverCron` and, since Valkey 8.1, `clientsTimeProc` for client checks, and both come back every 1000 / `hz` ms. So an idle server wakes at least `hz` times a second: every 100 ms at the default of 10, every 2 ms at 500.
+- **serverCron runs hz times a second:** `serverCron` returns 1000 / `hz` ms, the delay before it runs again, counted from when it returns. Inside it, `run_with_period(ms)` runs slower tasks every few calls: metrics every 100 ms, `clusterCron` every 100 ms. Active rehashing gets at most 1000000 / `hz` / 100 µs per call, 1 ms at hz 10 and 100 µs at hz 100. valkey.conf allows 1 to 500 and says a value over 100 is usually not a good idea. The old `dynamic-hz` setting is deprecated and ignored since Valkey 8.1.
+- **A long batch makes every timer late:** timers are checked only after every ready socket has been served. With 2000 ready clients a turn is 20 ms, so the last client is served after 20 ms and a `serverCron` that came due just after the poll runs 20 ms late. At hz 100 its period is 10 ms, but it can run only once per 20 ms turn: 50 times a second, not 100.
+- **Priority links preempt a long batch:** since Valkey 9.2, cluster bus links, replication links and slot migration links are polled in a second multiplexer nested in the main one. The loop drains their events first at the start of every turn and, during a batch of client events, checks the clock after every 4th event: once `priority-preemptive-poll-interval-us` (default 2000) has passed since the last priority poll, it drains them again. In the 20 ms batch that happens 9 times, so the PING waits at most 2.01 ms instead of 20 ms. Setting it to 0 turns the mid-batch checks off, and the PING waits for the whole batch, as in every version before 9.2.
+- **One slow command is never split:** the check runs between two events, never inside one. A single 30 ms command (a `SUNION` of two big sets, say) holds the main thread for 30 ms whatever the interval, so the PING waits 30 ms. `INFO` shows the effect as `eventloop_duration_max` in its debug section, and the latency monitor records the `command` event when you set `latency-monitor-threshold`, 0 (off) by default. Preemption only helps priority links: the 99 other clients still wait for the slow command.
 
 ## Try it
 
-1. Press play at the defaults. With Slow ready callback = 10 ms, the Timer lateness ms reading is 6.
-2. Reduce the slow callback to two milliseconds. With Slow ready callback = 2 ms, the Timer lateness ms reading is 0.
-3. Use a twenty-millisecond callback. With Slow ready callback = 20 ms, the Timer lateness ms reading is 16.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 100 ready clients, hz 10 and priority-preemptive-poll-interval-us 2000. **Loop turn length** reads 1 ms, **Cluster PING waits** 1 ms and **Idle poll timeout** 100 ms.
+2. Set **Workload** to 2000 ready clients. **Loop turn length** is 20 ms, **Cron lateness, worst case** 20 ms, but **Cluster PING waits** only 2.01 ms after 9 priority polls.
+3. Set **priority-preemptive-poll-interval-us** to 0. **Cluster PING waits** rises to 20 ms and **Priority polls per turn** is 0, as before Valkey 9.2.
+4. Set **Workload** to the slow command and the interval back to 2000. **Cluster PING waits** is 30 ms with 1 priority poll: a command is never split.
 
 ## Sources
 
-- [Valkey 8.0.0 source: src/ae.c](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/ae.c)
+- [ae.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/ae.c): aeMain, aeProcessEvents (beforesleep, usUntilEarliestTimer, aeApiPoll, aeProcessQoSEvents, aeFireFileEvent, the check every AE_QOS_PREEMPT_CHECK_MASK + 1 events, processTimeEvents), aeActuateQoSEventLoopIfSupported; ae_epoll.c epoll_wait timeout in milliseconds, rounded up
+- [server.c and server.h (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/server.c): serverCron returns 1000 / server.hz, run_with_period, clusterCron every CLUSTER_CRON_PERIOD_MS (100), databasesCron rehash threshold 1000000 / hz / 100 µs, clientsTimeProc (5 to 200 clients per call), CONFIG_DEFAULT_HZ 10, CONFIG_MIN_HZ 1, CONFIG_MAX_HZ 500, beforeSleep
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): hz 10, range 1 to 500, over 100 usually not a good idea; activerehashing up to 1 ms every 100 ms at hz 10; QUALITY OF SERVICE section, priority-preemptive-poll-interval-us 2000; latency-monitor-threshold 0
+- [Valkey documentation: Client handling](https://valkey.io/topics/clients/): one read() per readable client; Event Loop Prioritization (Valkey 9.2): cluster bus, replication and slot migration links first, priority-preemptive-poll-interval-us 2000 default, 0 disables mid-batch preemption, epoll or kqueue only
+- [Valkey documentation: Diagnosing latency issues](https://valkey.io/topics/latency/): single threaded command execution, a slow request makes all other clients wait
+- [Valkey documentation: Latency monitoring](https://valkey.io/topics/latency-monitor/): command and fast-command events, latency-monitor-threshold 0 disables monitoring
+- [Valkey documentation: INFO](https://valkey.io/commands/info/): eventloop_cycles, eventloop_duration_sum, instantaneous_eventloop_duration_usec, eventloop_priority_* (Valkey 9.2), debug section eventloop_duration_cron_sum and eventloop_duration_max
+- [QoS for system critical events (valkey-io/valkey pull request 4076)](https://github.com/valkey-io/valkey/pull/4076): the design and the benchmark of event loop prioritization, merged for Valkey 9.2

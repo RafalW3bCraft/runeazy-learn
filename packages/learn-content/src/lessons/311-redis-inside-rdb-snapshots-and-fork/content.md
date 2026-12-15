@@ -1,39 +1,30 @@
 ## Overview
 
-A background RDB snapshot can use a child process to serialize a consistent view while the parent continues handling work. Copy-on-write initially shares memory pages, but later writes can make the combined memory footprint grow. Background work is not free of foreground effects.
+To write an RDB snapshot in the background, after `BGSAVE` or a `save` point, Valkey calls fork(). The child process sees memory exactly as it was at that instant and writes it to a temporary file, then renames it to `dump.rdb`; the parent keeps serving clients. Two costs come with it. The fork itself runs on the main thread and copies the process's page tables, so every client waits for it. And parent and child share memory pages only until the parent writes one: then the kernel copies that page, so memory grows while the save runs. Here one Valkey on this example's 16 GB host (15360 MB free for it) holds 8 GB of 1 KB keys, the child writes 256 MB a second, so a save takes 32 s, and the app keeps writing random keys. You choose the dataset size, the write rate, and the memory pages: 4 kB pages, transparent huge pages, or the forkless save new in Valkey 9.2.
 
 ## How it works
 
-- **Shared and copied pages:** The example preserves four original page identities for the snapshot child. A parent write replaces a page identity, so the original must remain while the child needs it. The resulting extra-page count comes from unique references across parent and child; it is not a measurement of operating-system fork latency or allocator RSS.
-- **Worked example:** The parent and snapshot child initially share four page identities. Two parent writes allocate two new pages while the child keeps the original versions, producing two extra pages. When the child no longer retains them, those old references disappear. Real fork cost also includes page tables and allocator effects.
-- **Operational decisions:** Plan headroom for write activity during snapshotting and monitor persistence errors and latency. Forking also has page-table and scheduling costs, and write patterns determine copy-on-write exposure. Validate the produced snapshot and recovery path rather than treating a child exit alone as proof of usable backup data.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-child: [p0,p1,p2,p3]
-parent after two writes: [new0,new1,p2,p3]
-unique retained pages: 6
-extra pages while child retains originals: 2
-```
+- **Fork copies the page tables:** fork() does not copy the data, but it does copy the page table that maps the process's memory, at least an 8-byte entry per 4 kB page. The Valkey latency guide's example: a 24 GB instance has a 48 MB page table. Here 8 GB needs 16 MB, and at this example's 10 ms per GB the main thread stops for 80 ms; 12 GB takes 120 ms. Valkey records the time in `latest_fork_usec` (INFO stats). The guide says modern hardware and hardware-assisted virtual machines copy page tables fast, and that old virtualization without hardware support could be very slow.
+- **Shared pages are copied on the first write:** after the fork every page is shared. When the parent changes a key, the kernel first copies the 4 kB page holding it, and the child keeps the old one, so the snapshot stays consistent. The copies are the extra memory. The child measures them itself and Valkey shows them as `current_cow_size` during the save and `rdb_last_cow_size` after it, and logs "Fork CoW for RDB: current ... MB, peak ... MB". While a child runs, Valkey also avoids resizing its hash tables, because a rehash would touch, and copy, many pages.
+- **Writes during the save decide the copy:** what is copied depends on how many different pages the parent writes before the child finishes: the write rate times the save time, spread over the pages. In this model each write dirties one random page: 10000 writes a second for 32 s copy 14% of the pages, 1159 MB; 100000 a second copy 78%, 6411 MB, because more and more writes land on pages already copied. The administration guide warns that a write-heavy instance can use up to 2 times its normal memory while saving.
+- **Huge pages copy 2 MB at a time:** with transparent huge pages the kernel maps memory in 2 MB pages. The page table is 512 times smaller, so the fork is quicker: 0.2 ms here. But the first write to any byte of a huge page copies all 2 MB, and 10000 writes a second reach all 4096 huge pages of 8 GB almost at once: 8192 MB copied, double the memory, and latency while the parent copies. The latency guide describes this, and `disable-thp yes`, the default, makes Valkey switch THP off for its own process when the kernel is set to `always`.
+- **Headroom and overcommit keep the save alive:** the save needs the dataset plus the copies plus the child's page tables: 9367 MB at the defaults, 5993 MB left. When the copies do not fit, the host swaps or the kernel's OOM killer stops a process; a child killed by a signal leaves `rdb_last_bgsave_status:err`, and with `stop-writes-on-bgsave-error yes`, the default, Valkey then refuses writes with a MISCONF error. Before that the fork has to be allowed at all: with `vm.overcommit_memory` 0, the FAQ says, Linux refuses a fork unless there is as much free RAM as the parent uses, which fails here (7168 MB free for 8192 MB). Valkey logs a warning at startup unless it is set to 1.
+- **A forkless save needs no fork:** Valkey 9.2 can take the snapshot inside the running process instead. Start it with `forkless-infrastructure-enabled yes` (4 more bytes per key, 32 MB here) and set `forkless-policy prefer-forkless`: no fork, no page tables to copy and no copy-on-write, so memory stays at 8224 MB. The price: a write to a key being saved may briefly wait, more for very large keys, and Valkey still forks when a module does not support it or a slot import is running. AOF rewrite and atomic slot migration still use fork().
 
 ## Try it
 
-1. Press play at the defaults. With Distinct parent pages modified = 2, Snapshot child still references old pages = On, the Extra fork pages reading is 2.
-2. Finish the snapshot child before these writes. With Distinct parent pages modified = 2, Snapshot child still references old pages = Off, the Extra fork pages reading is 0.
-3. Modify all four pages while the child remains. With Distinct parent pages modified = 4, Snapshot child still references old pages = On, the Extra fork pages reading is 4.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: 8 GB, 10000 writes a second and 4 kB pages. **Copy-on-write memory** reads 1159 MB and **Fork stall** 80 ms.
+2. Set **App writes per second** to 100000. **Copy-on-write memory** rises to 6411 MB and **Memory left in the save** falls to 741 MB.
+3. Set **App writes per second** back to 10000 and **Memory pages** to huge pages. **Fork stall** drops to 0.2 ms but **Copy-on-write memory** reads 8192 MB: swapping.
+4. Set **Memory pages** to the forkless save of Valkey 9.2. **Copy-on-write memory** and **Fork stall** read 0, and **Key metadata** 32 MB.
 
 ## Sources
 
-- [Valkey docs: Persistence](https://valkey.io/topics/persistence/)
+- [Persistence (Valkey docs)](https://valkey.io/topics/persistence/): how an RDB save forks a child that writes a temporary file and replaces the old one, copy-on-write semantics, fork can stop serving clients for milliseconds or about a second with a very big dataset; AOF rewrite uses the same trick
+- [Diagnosing latency issues (Valkey docs)](https://valkey.io/topics/latency/): latency generated by fork, page tables of 24 GB / 4 kB * 8 = 48 MB, latest_fork_usec, fork time on modern and older virtualized systems, latency induced by transparent huge pages and echo never
+- [Administration (Valkey docs)](https://valkey.io/topics/admin/) and [FAQ (Valkey docs)](https://valkey.io/topics/faq/): vm.overcommit_memory = 1, disable THP, up to 2 times the memory while saving in a write-heavy application, proportional to the pages modified; with overcommit_memory 0 the fork fails without as much free RAM as the parent
+- [Forkless operations (Valkey docs)](https://valkey.io/topics/forkless/): Valkey 9.2 forkless save and full sync, memory up to 2x with fork, forkless-infrastructure-enabled (no by default, startup only, 4 bytes per key), forkless-policy require-fork or prefer-forkless, fallbacks to fork, writes can briefly wait, AOF rewrite and atomic slot migration still fork
+- [INFO (Valkey docs)](https://valkey.io/commands/info/) and [BGSAVE (Valkey docs)](https://valkey.io/commands/bgsave/): current_cow_size, current_cow_peak, rdb_last_cow_size, rdb_last_bgsave_status, rdb_current_bgsave_type, latest_fork_usec, total_forks; BGSAVE SCHEDULE and CANCEL
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): save 3600 1 300 100 60 10000 by default, stop-writes-on-bgsave-error yes, disable-thp yes, forkless-infrastructure-enabled no and forkless-policy require-fork, oom-score-adj no with oom-score-adj-values 0 200 800, latency-monitor-threshold 0
+- [src/server.c, src/syscheck.c and src/childinfo.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/server.c): serverFork() times the fork into latest_fork_usec and a fork latency sample; updateDictResizePolicy() avoids hash table resizing while a child runs; checkOvercommit() and checkTHPEnabled() warnings; THPDisable() with PR_SET_THP_DISABLE; the Fork CoW log line from Private_Dirty memory; the MISCONF error
+- [Testing Fork Time on AWS/Xen Infrastructure (Redis blog, 2012)](https://redis.io/blog/testing-fork-time-on-awsxen-infrastructure/) and [Redis latency spikes and the Linux kernel: a few more details (antirez, 2014)](https://www.antirez.com/news/84): fork times measured with latest_fork_usec on Xen and HVM instances; 300 ms spikes after a 6 ms fork, traced to transparent huge pages

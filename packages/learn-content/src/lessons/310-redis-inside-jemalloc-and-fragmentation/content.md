@@ -1,40 +1,29 @@
 ## Overview
 
-Live data bytes, allocator allocations and resident process memory measure different things. Size classes, partially used pages and other process structures can keep resident memory above the application payload size. That difference is not automatically a memory leak.
+Valkey asks its allocator, the jemalloc copy it ships with, for memory every time it stores a value, and gives it back on every delete. jemalloc rounds each request up to a size class and packs small allocations of one class into slabs of whole pages. A delete frees a region inside a slab, not a page, so memory the operating system sees (`used_memory_rss`) can stay far above the data Valkey holds (`used_memory`). Here a cache holds 4096 MiB of 64-byte values, then deletes keys in one of three patterns. You choose the pattern, whether `activedefrag` runs, and its CPU cap `active-defrag-cycle-max`. One value per key, the defrag speed and the app's 60000 commands a second are this example's.
 
 ## How it works
 
-- **Payload and resident pages:** The invented arena has four sixteen-byte slots in each sixty-four-byte page. Three ten-byte payloads occupy forty-eight allocated bytes, but scattered placement can retain two pages. Packing them needs one page in this example. These page and size-class values deliberately do not describe the actual jemalloc configuration or operating-system page size.
-- **Worked example:** The toy allocator has four sixteen-byte slots per sixty-four-byte page. Three ten-byte values scattered into slots zero, four and five keep two pages resident. Packing them into slots zero, one and two needs one page; five values need two. These are invented arena sizes, not a jemalloc or RSS measurement.
-- **Operational decisions:** Compare used_memory, allocator statistics and RSS with the same observation window. Include client buffers, persistence children and release behavior before diagnosing a leak or forcing defragmentation. Not every allocator page can be compacted or returned immediately, and production defragmentation has its own cost and support requirements.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-live payload: 3 * 10 = 30 bytes
-allocated slots: 3 * 16 = 48 bytes
-scattered slots: [0,4,5] -> two 64-byte pages
-packed slots: [0,1,2] -> one 64-byte page
-all sizes are illustrative
-```
+- **Deleted keys leave holes in slabs:** with 4 KiB pages, jemalloc's small size classes are 8, 16, 32, 48, 64, 80 bytes and so on up to 14 KiB, and each slab is sized so that it holds a whole number of regions: for the 64-byte class that is one page of 64 regions (`sc.c` in jemalloc 5.3.0, the version Valkey 9.2.2 bundles). 4096 MiB of 64-byte values fill 1048576 slabs. Delete half the keys spread over the keyspace, as expiring sessions or a cleanup job do, and every slab keeps 32 of its 64 regions. No page is empty, so none can be given back.
+- **RSS counts pages not bytes:** INFO memory shows `used_memory`, the bytes Valkey allocated, and `used_memory_rss`, the pages the process holds. Their ratio is `mem_fragmentation_ratio`, which the INFO page warns also counts code, stack and other process overhead; `allocator_frag_ratio`, active pages over allocated bytes, is the true external fragmentation. Here both read 2.00: 2048 MiB of data in 4096 MiB of pages. The Valkey memory guide gives the same picture: fill 5 GB, delete 2 GB, and RSS probably stays near 5 GB. The holes are not lost: new 64-byte values reuse them before jemalloc takes new pages.
+- **Only empty slabs go back:** delete the oldest half instead, keys that were written one after another, and they sat together in the first half of the slabs. Those slabs become empty, jemalloc purges unused dirty pages over its decay time (`dirty_decay_ms`, 10 s by default) in a background thread (`jemalloc-bg-thread yes`), and RSS falls to 2048 MiB with no help. `MEMORY PURGE` asks jemalloc to purge such pages at once, but it cannot touch a slab that still holds one live value. This model takes the purge as done.
+- **Active defrag moves live values:** with `activedefrag yes` the main thread scans the keyspace and, for each value, asks jemalloc whether moving it helps. `makeDefragDecision` in `allocator_defrag.c` moves a value only when its size class has at least 2 non-full slabs and its slab is less than 1/8 full or no fuller than the class average plus 12.5%. The copy is allocated bypassing the thread cache, so it lands in a fuller slab, and the old region is freed. Here the run moves 1024 MiB, packs the live regions into 524288 full slabs and RSS falls to 2048 MiB. It only works with the bundled jemalloc, the default on Linux, and it pauses while a child process such as `BGSAVE` runs.
+- **The CPU cap sets the pace:** defrag runs in the main thread, in timer runs of at least `active-defrag-cycle-us`, 500 microseconds by default, spaced to reach a CPU target. That target is interpolated between `active-defrag-cycle-min` 1 and `active-defrag-cycle-max` 25 as fragmentation goes from `active-defrag-threshold-lower` 10% to `active-defrag-threshold-upper` 100%, and it is not lowered while a scan runs. At 100% it is the full cap: 25%, 32 s for this example's 2048 MiB, leaving 75000 commands a second, enough for 60000. At a cap of 75 it takes 10.7 s, but only 25000 commands a second are left and 35000 a second fall behind.
+- **Two thresholds decide when it starts:** defrag starts only when both the fragmentation percentage and the fragmented bytes are high enough: at least `active-defrag-threshold-lower` 10% and `active-defrag-ignore-bytes` 100mb. In the 9.2.2 source the percentage is the free regions in existing small slabs divided by the bytes allocated. Delete 1 key in 16 and 256 MiB sit in holes, over 100mb, but that is 6.7% of 3840 MiB, under 10%, so nothing starts and RSS stays at 4096 MiB. The MEMORY DOCTOR report flags allocator fragmentation above 1.1 and 10 MB and suggests `activedefrag`.
 
 ## Try it
 
-1. Press play at the defaults. With Live ten-byte values = 3, Pack live allocations into early slots = Off, the Resident arena bytes reading is 128.
-2. Pack the three allocations into one arena page. With Live ten-byte values = 3, Pack live allocations into early slots = On, the Resident arena bytes reading is 64.
-3. Pack five live allocations. With Live ten-byte values = 5, Pack live allocations into early slots = On, the Resident arena bytes reading is 128.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: half the keys deleted, spread out, and activedefrag no. **used_memory_rss** reads 4096 MiB and **mem_fragmentation_ratio** 2.00.
+2. Turn on **activedefrag**. **active_defrag_running** reads 25%, **Defrag time** 32 s and **used_memory_rss** falls to 2048 MiB.
+3. Set **active-defrag-cycle-max** to 75. **Defrag time** drops to 10.7 s, but **Commands falling behind** reads 35000/s.
+4. Set **Deletes** to 1 key in 16, spread out. **active_defrag_running** reads 0%: 256 MiB of holes is only 6.7%, under the 10% threshold.
 
 ## Sources
 
-- [Valkey docs: Memory optimization](https://valkey.io/topics/memory-optimization/)
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): ACTIVE DEFRAGMENTATION section, activedefrag no, active-defrag-ignore-bytes 100mb, active-defrag-threshold-lower 10, active-defrag-threshold-upper 100, active-defrag-cycle-min 1, active-defrag-cycle-max 25 as CPU percentages, active-defrag-max-scan-fields 1000, active-defrag-cycle-us 500, jemalloc-bg-thread yes; only with the bundled jemalloc
+- [src/defrag.c and src/allocator_defrag.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/defrag.c): updateDefragCpuPercent (both thresholds, INTERPOLATE and LIMIT, not lowered during a scan), computeDefragCycleUs and computeDelayMs, the pause while a child process runs; getAllocatorFragmentation (free small-bin regions over allocated bytes) and makeDefragDecision (2 non-full slabs, under 1/8 full, average plus 12.5%)
+- [INFO (Valkey docs)](https://valkey.io/commands/info/): used_memory, used_memory_rss, mem_fragmentation_ratio and its caveats, allocator_frag_ratio as the true external fragmentation, allocator_active, allocator_resident, active_defrag_running, active_defrag_hits
+- [Memory optimization (Valkey docs)](https://valkey.io/topics/memory-optimization/): memory is not always returned to the OS when keys are removed, the 5 GB and 2 GB example, freed chunks reused, provisioning for peak memory
+- [MEMORY PURGE (Valkey docs)](https://valkey.io/commands/memory-purge/): purges dirty pages so the allocator can reclaim them, jemalloc only
+- [jemalloc manual (jemalloc 5)](https://jemalloc.net/jemalloc.3.html): slabs and regions, the size class table for 4 KiB pages, opt.dirty_decay_ms 10 s, background threads; with [deps/jemalloc/src/sc.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/deps/jemalloc/src/sc.c): slab size as the least common multiple of page and region size
+- [Mesh: Compacting Memory Management for C/C++ Applications (Powers, Tench, Berger, McGregor, UMass Amherst, 2019)](https://arxiv.org/abs/1902.04738): section 6.2.2, Redis 4.0.2 with jemalloc and activedefrag against the Mesh allocator on a benchmark from the Redis test suite

@@ -1,39 +1,29 @@
 ## Overview
 
-I/O helpers can distribute socket-related work while command semantics still depend on the engine execution design. Threading changed across Redis and Valkey releases, so a claim that every part always uses one thread is too broad. This lesson isolates I/O parallelism from command execution.
+Valkey executes commands on one thread, the main thread. Each request also needs work around the command: reading the socket, parsing RESP into arguments, writing the reply, waiting in `epoll_wait`. With `io-threads` above 1 that work moves to I/O threads, and the main thread spends its time on commands. Here 500 clients send one request at a time to one Valkey 9.2 node. You choose `io-threads`, the command and how many vCPUs the node has. The per-request costs (2 µs of I/O and 0.8 µs of command work for a SET of 512 bytes) and the 500 clients are this example's numbers, not measurements.
 
 ## How it works
 
-- **I/O and command phases:** The example assigns eight socket operations across helper capacity, then runs eight commands serially. Its phases do not overlap, making the remaining command cost explicit. It is not a cycle-accurate model of the Valkey 8 I/O implementation and does not claim that adding helpers parallelizes every command or script.
-- **Worked example:** Eight socket operations cost two milliseconds each and eight commands cost one millisecond each. One helper takes sixteen plus eight milliseconds. Four helpers reduce the modeled I/O phase to four milliseconds, but command work still contributes eight; three-millisecond commands raise that phase to twenty-four.
-- **Operational decisions:** Measure CPU usage and latency under the target engine version, connection count and command mix. Avoid increasing helper counts without available CPU or evidence of an I/O bottleneck. Check how transport, parsing, command execution and replies are assigned in the pinned source before transferring assumptions between versions.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-example sockets: 8
-I/O cost: 2ms each
-helpers=1: I/O 16ms + command phase 8ms = 24ms
-helpers=4: I/O 4ms + command phase 8ms = 12ms
-```
+- **The main thread runs every command:** valkey.conf calls the server mostly single threaded, and `io-threads 1`, the default, uses the main thread for everything. With more, the I/O threads only prepare and deliver requests: the command itself, its key lookup and every change to the data still happen on the main thread, one command at a time, so no command needs locks. `io-threads` counts the main thread: `io-threads 9` starts 8 I/O threads. Here, with io-threads 1, the main thread spends 2.8 µs per SET: 357000 requests a second, and it is busy 100% of the time.
+- **Socket work moves to helper threads:** the main thread puts jobs on a queue that the active I/O threads take from: read a client's socket into its query buffer and parse the command, write a reply, run `epoll_wait`, accept a connection, free memory. Parsed commands come back to the main thread, which runs them. Some clients stay on the main thread: replicas, the link to a primary, blocked clients and the Lua debugger. The Valkey 8 design write-up measured `epoll_wait` alone at more than 20% of the main thread's time before it was moved off.
+- **Throughput stops at the main thread:** each request still costs the main thread its command plus a little for handing the job over and back, 0.85 µs here. That caps this node at 1176000 SETs a second whatever `io-threads` says: io-threads 2 gives 500000, 3 gives 1000000, 4 already reaches the cap, and 9 adds nothing. A script that runs 25 µs on the main thread gains only 1.1x, from 37000 to 40000 a second, because almost all of its time was never I/O. For such work, more shards or instances help; more I/O threads do not.
+- **Threads wake up only under load:** since Valkey 9.1 the I/O threads start only when the main thread is active more than 30% of the time. The main thread then samples the job queue every 10 ms and wakes another thread while more than one job is waiting on average; when the queue is empty and 1000 ms have passed since the last change, it puts one back to sleep. Here 3 of the 8 threads are enough to keep the main thread full, so 3 are active. Valkey 8.0 scaled by events per thread instead (`events-per-io-thread`, default 2). Since 9.0 `CONFIG SET io-threads` changes the number at run time.
+- **Prefetching batches key lookups:** before running a batch of parsed commands, the main thread prefetches the hash table entries of all their keys together, so their memory reads overlap instead of waiting one after another. With I/O threads, commands from many clients share a batch of up to `prefetch-batch-max-size 16` keys; 0 turns it off. In the Valkey 8 write-up, `lookupKey` took more than 40% of the main thread's time, prefetching cut that by more than 80%, and SET throughput rose from 780K to over 1.19M a second. This example's 0.8 µs per SET already assumes prefetching is on.
+- **Leave a core for everything else:** valkey.conf suggests I/O threads only on machines with at least 3 cores, leaving at least one spare core, for example 2 or 3 I/O threads on 4 cores. Here one vCPU is left to the kernel and its network work. On 4 vCPUs with `io-threads 9`, 4 threads are busy on 3 vCPUs, each gets 75% of a core, and throughput falls to 882000; io-threads 3 gives 1000000. An active I/O thread busy-waits, so `top` shows it near 100% CPU even when idle: read `used_active_time_main_thread` and `used_active_time_io_thread_N` in INFO, added in 9.1, instead.
 
 ## Try it
 
-1. Press play at the defaults. With Illustrated I/O helpers = 1, Serial command execution time = 1 ms, the Modeled batch ms reading is 24.
-2. Use four I/O helpers. With Illustrated I/O helpers = 4, Serial command execution time = 1 ms, the Modeled batch ms reading is 12.
-3. Keep four helpers but spend three milliseconds per command. With Illustrated I/O helpers = 4, Serial command execution time = 3 ms, the Modeled batch ms reading is 28.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: io-threads 1, SET with 512-byte values, 16 vCPUs. **Throughput** reads 357000/s and **Main thread active** 100%.
+2. Set **io-threads** to 9. **Throughput** rises to 1176000/s, a 3.3x speedup, but **Active I/O threads** reads 3 of 8: the main thread is full.
+3. Set **Command** to EVALSHA, a 25 µs script. **Speedup vs io-threads 1** falls to 1.1x and **Throughput** to 40000/s.
+4. Set **Command** back to SET and **vCPUs on the node** to 4. **Throughput** falls to 882000/s and **CPU share per thread** reads 75%.
 
 ## Sources
 
-- [Valkey 8.0.0 source: src/io_threads.c](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/io_threads.c)
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): THREADED I/O section: mostly single threaded, threads for the read and write syscalls and for protocol parsing, disabled by default, at least 3 cores with one spare core, 4 cores 2 or 3 threads and 8 cores 6, io-threads 1 uses the main thread, io-threads-do-reads deprecated, valkey-benchmark --threads; prefetch-batch-max-size 16 and 0 to disable
+- [src/io_threads.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/io_threads.c): the shared job queue for read, write, poll, accept and free jobs; trySendReadToIOThreads and the clients kept on the main thread; IOThreadsAfterSleep with IO_IGNITION_MAIN_THREAD_ACTIVE_PERCENT 30, IO_SAMPLE_RATE_MS 10 and IO_COOLDOWN_MS 1000; updateIOThreads
+- [src/networking.c and src/config.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/networking.c): ioThreadReadQueryFromClient reads into the query buffer and parses it; io-threads 1 to 256, default 1, modifiable; in [Valkey 8.0.0's io_threads.c](https://github.com/valkey-io/valkey/blob/8.0.0/src/io_threads.c) threads were scaled by events-per-io-thread, default 2
+- [INFO (Valkey documentation)](https://valkey.io/commands/info/): io_threads_active, io_threaded_reads_processed, io_threaded_writes_processed, io_threaded_poll_processed, io_threaded_total_prefetch_batches; used_active_time_main_thread and used_active_time_io_thread_N, added in Valkey 9.1, and why CPU time looks near 100% with I/O threads
+- [Unlock 1 Million RPS: Experience Triple the Speed with Valkey (Valkey blog, 2024)](https://valkey.io/blog/unlock-one-million-rps/): the I/O threads design of Valkey 8, command execution kept single-threaded, epoll_wait over 20% of the main thread's time, 360K to 1.19M requests a second with 8 I/O threads
+- [Unlock 1 Million RPS, part 2 (Valkey blog, 2024)](https://valkey.io/blog/unlock-one-million-rps-part2/): memory access amortization and prefetching, lookupKey over 40% of the main thread, 780K before and over 1.19M after, io-threads 9 counts the main thread
+- [valkey-benchmark (Valkey documentation)](https://valkey.io/topics/benchmark/): command execution is sequential, multiple instances for CPU-intensive workloads, --threads for the benchmark itself

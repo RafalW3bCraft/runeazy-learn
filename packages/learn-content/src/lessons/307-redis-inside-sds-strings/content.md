@@ -1,39 +1,32 @@
 ## Overview
 
-A simple dynamic string stores length and allocation information with a byte buffer. This avoids repeatedly scanning for a terminating zero to learn the payload length and can reserve space for later changes. The payload remains binary-safe even though a compatible terminating byte is also maintained.
+Every string value in Valkey, and every key name, is an SDS string, the "simple dynamic string" of `src/sds.c`. It is a C pointer to the bytes, with a small header in front of them that stores the length and the allocated size. Here one key, `trace:4211:0`, gets a value of 100 bytes, 64 KB, 128 KB or 2 MB, written with one `SET` or built by `APPEND` in pieces (10 bytes for the 100-byte value, 1 KB for the others, as a log grows), with or without a TTL. The model follows Valkey 9.2.2's own rules and the size classes of its allocator, jemalloc, and reads out what `OBJECT ENCODING` and `MEMORY USAGE` would report. The key name and the piece sizes are this example's.
 
 ## How it works
 
-- **Length and reserved capacity:** Appending compares the required payload length with available capacity. If enough capacity exists, it reuses the allocation and updates length; otherwise it grows the buffer. The example counts a possible growth operation and leaves actual allocation strategy, header type and allocator rounding outside the model.
-- **Worked example:** A four-byte payload has eight bytes of reserved payload capacity. Appending five requires a larger buffer, while appending four fits exactly. With sixteen bytes reserved, the five-byte append also fits. The stored payload length is independent of embedded zero bytes and the terminating byte.
-- **Operational decisions:** Read the header macros and growth routines in the pinned source to understand representation choices. Do not confuse logical length with allocated size or C string termination. The exact extra capacity after a growth is an implementation policy, so applications should rely on command behavior rather than an assumed doubling rule.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-payload length=4; reserved payload capacity=8
-append 4 bytes: length=8, reuse buffer
-append 5 bytes: required length=9, grow buffer
-embedded zero bytes do not redefine stored payload length
-```
+- **A header in front of the bytes:** the sds pointer points at the first byte of the value, so C code can treat it as a string, and the byte before it holds the header type. An sdshdr8, 16, 32 or 64 header stores `len` (bytes used) and `alloc` (bytes reserved, without the header and the final null byte). Reading the length is one load, not a scan for a zero byte, so a value may contain zero bytes: strings are binary safe, and Valkey still adds a null byte at the end.
+- **The smallest header that fits:** `sdsReqType` picks the smallest header that can hold the length: sdshdr5, a single byte with the length in its top 5 bits, below 32 bytes; sdshdr8 (3 bytes) up to 252; sdshdr16 (5 bytes) up to 65530; sdshdr32 (9 bytes) up to 4 GB; sdshdr64 (17 bytes) above. sdshdr5 has no room to remember free space, so a string that grows never uses it; key names under 32 bytes do. The allocator rounds every request up to a size class (16, 32, 48, ... 128, then four classes per doubling), and SDS keeps the whole rounded size as `alloc`.
+- **Small strings live inside the object:** a value can sit in the same allocation as its object, the `embstr` encoding. Since Valkey 9.1 the rule adds up the object without its value pointer (8 bytes), the embedded key, an 8-byte expire field if the key has a TTL, and the value with an sdshdr8: at most 128 bytes, two cache lines, embeds. Our 100-byte value under a 12-byte key comes to 127: one 128-byte allocation. With a TTL it comes to 135, so it becomes `raw`: a 48-byte object plus a 112-byte sds, 160 bytes in two allocations. Valkey 8.1 and 9.0 used a 64-byte limit for object, key and value, and 7.2 and 8.0 embedded values of up to 44 bytes; the `OBJECT ENCODING` page still gives the old 44.
+- **APPEND doubles what it needs:** `APPEND` and `SETRANGE` first turn an `embstr` into a `raw` copy, then grow it with `sdsMakeRoomFor`. If the free space is too small, it asks for twice the new length, so the next appends fit without a copy; the `APPEND` page calls the cost amortized O(1). 64 appends of 1 KB reallocate only 5 times, but at 64 KB the buffer is 160 KiB: 98294 bytes free and **MEMORY USAGE** 163888, two and a half times the value.
+- **Past 1 MB growth adds 1 MB:** from a new length of 1 MB (`SDS_MAX_PREALLOC`) growth adds 1 MB instead of doubling, so the slack is bounded. A 2 MB value built from 1 KB pieces grows 9 times and ends in a 3.5 MiB allocation, 1572854 bytes free; doubling would have asked for 4 MB and got a 5 MiB class. Strings stop at `proto-max-bulk-len`, 512mb by default.
+- **Nothing gives the slack back:** Valkey has no command to trim a string, and `APPEND` never gives free space back. One `SET` of 64 KB allocates header + length + 1 and rounds it up: 81920 bytes, 16374 free, because 65546 bytes is just over jemalloc's 64 KiB class. A value of exactly 128 KB costs 160 KiB whichever way it is written. Rewriting a finished value with `SET` drops the `APPEND` slack (a stored argument of 32 KB or more is trimmed when over 10% of it is free); deleting the key frees all of it.
 
 ## Try it
 
-1. Press play at the defaults. With Appended payload bytes = 5, Reserved payload capacity = 8, the Buffer growth operations reading is 1.
-2. Append four bytes to the four-byte payload. With Appended payload bytes = 4, Reserved payload capacity = 8, the Buffer growth operations reading is 0.
-3. Reserve sixteen payload bytes before appending five. With Appended payload bytes = 5, Reserved payload capacity = 16, the Buffer growth operations reading is 0.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: a 100-byte value written with one SET, no TTL. **Encoding** reads embstr, **Allocations** 1 and **MEMORY USAGE** 128.
+2. Turn on **Key has a TTL**. The embed rule now adds up to 135 bytes, over 128: **Encoding** turns raw, **Allocations** 2 and **MEMORY USAGE** 160.
+3. Set **Value length** to 64 KB and **Written with** to APPEND in pieces. **Buffer reallocations** reads 5, **Free space at the end** 98294 and **MEMORY USAGE** 163888.
+4. Set **Written with** to One SET. **Free space at the end** falls to 16374 and **MEMORY USAGE** to 81968; **Buffer reallocations** reads 0.
 
 ## Sources
 
-- [Valkey 8.0.0 source: src/sds.h](https://raw.githubusercontent.com/valkey-io/valkey/8.0.0/src/sds.h)
+- [src/sds.h and src/sds.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/sds.c): sdshdr5/8/16/32/64 with len, alloc and flags; SDS_MAX_PREALLOC (1024 * 1024); sdsReqType; _sdsnewlen keeps the allocator's usable size; _sdsMakeRoomFor returns when avail >= addlen, else doubles below SDS_MAX_PREALLOC and adds it above, never type 5 for growth; strings binary safe and null terminated
+- [src/object.c (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/src/object.c): shouldEmbedStringObject, "Embed when the sum is up to 128 bytes"; createEmbeddedStringObjectWithKeyAndExpire; trimStringObjectIfNeeded (32 KB arguments, more than 10% free); objectComputeSize for MEMORY USAGE; src/db.c dbUnshareStringValue before APPEND and SETRANGE
+- [00-RELEASENOTES (Valkey 9.1.0)](https://github.com/valkey-io/valkey/blob/9.1.0/00-RELEASENOTES): embedded string threshold raised from 64 to 128 bytes; object.c at 8.0.0 and 7.2.4: OBJ_ENCODING_EMBSTR_SIZE_LIMIT 44
+- [APPEND (Valkey documentation)](https://valkey.io/commands/append/): amortized O(1) because the dynamic string library doubles the free space on every reallocation; the time series pattern; no command to trim string objects
+- [SETRANGE (Valkey documentation)](https://valkey.io/commands/setrange/): zero padding, 512 MB strings, the first large allocation can block the server
+- [OBJECT ENCODING (Valkey documentation)](https://valkey.io/commands/object-encoding/): raw, int and embstr for strings; still gives the limit as OBJ_ENCODING_EMBSTR_SIZE_LIMIT or 44 bytes
+- [MEMORY USAGE (Valkey documentation)](https://valkey.io/commands/memory-usage/): the total of memory allocations for a key and its value, including allocator overheads
+- [valkey.conf (Valkey 9.2.2)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): proto-max-bulk-len 512mb; enable-debug-command no (DEBUG SDSLEN in src/debug.c)
+- [JEMALLOC manual, Size classes](https://jemalloc.net/jemalloc.3.html): 8, 16-byte spacing to 128, then four classes per doubling; Valkey 9.2.2 bundles jemalloc 5.3.0
+- [Job logs (GitLab documentation)](https://docs.gitlab.com/administration/cicd/job_logs/): incremental logging appends job log data to Redis and flushes it to a persistent store after 128 KB

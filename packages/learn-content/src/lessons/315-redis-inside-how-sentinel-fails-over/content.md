@@ -1,40 +1,27 @@
 ## Overview
 
-Sentinel separates observations about primary availability from authority to coordinate a failover. Several monitors must cooperate despite delayed messages and partial connectivity. Promotion also requires an eligible replica and must be followed by reconfiguration and client discovery.
+Five Sentinels on five machines watch one Valkey primary under the name `mymaster`, with two replicas. At t = 0 the primary crashes. Before a replica can take over, three separate things must happen: each Sentinel has to decide on its own that the primary is gone, enough of them have to agree, and one Sentinel has to be elected, by a majority, as the leader that runs the failover. You choose which Sentinels are lost first, the `quorum` in `sentinel monitor`, and `failover-timeout`. `down-after-milliseconds` stays at its sentinel.conf default, 30000. Lesson 296 shows what clients see during a failover; this lesson follows the election inside Sentinel, as `src/sentinel.c` in Valkey 9.2.2 runs it.
 
 ## How it works
 
-- **Detection and election:** A monitor can mark subjective down from its own observations, while objective-down state uses the configured quorum. Authorizing a failover leader requires a majority. The five-Sentinel example isolates that distinction and deliberately treats replica eligibility as an input rather than implementing the complete ranking algorithm.
-- **Worked example:** Five Sentinels use a down-detection quorum of two. A failover still needs majority authorization, so two can agree that a primary is down without electing an authorized failover leader. Three reachable agreeing Sentinels plus an eligible replica permit promotion in this simplified example.
-- **Operational decisions:** Check monitor placement, quorum, reachable majority and replica state when failover does not proceed. Rehearse partitions and verify how the returning old primary is handled. Sentinel uses asynchronous replication and cannot guarantee that every acknowledged write survives promotion; lease-style safety assumptions must not be invented for this protocol.
-- **Model boundaries:** The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
-
-## Inspect the operation
-
-This is a small illustrative operation trace, rather than a production configuration.
-
-```text
-Sentinels: 5
-objective-down quorum: 2
-failover authorization majority: 3
-eligible replica: required
-authorize -> select -> promote -> reconfigure -> clients rediscover
-```
+- **Each Sentinel decides alone first:** every Sentinel pings the primary every second. A Sentinel marks it subjectively down, SDOWN, and logs `+sdown`, when no acceptable reply (PONG, -LOADING or -MASTERDOWN) has arrived for the whole `down-after-milliseconds`. sentinel.conf ships with 30000, so here SDOWN comes at 30 s. A reply every 29 s keeps the primary up. SDOWN is one Sentinel's opinion and never starts a failover by itself. This example marks SDOWN on every reachable Sentinel at exactly 30 s.
+- **The quorum turns SDOWN into ODOWN:** a Sentinel that sees SDOWN asks the others with `SENTINEL IS-MASTER-DOWN-BY-ADDR` (the deprecated name Sentinel still sends; `IS-PRIMARY-DOWN-BY-ADDR` is the new one). When at least `quorum` Sentinels, itself included, report the primary down, it marks it objectively down, ODOWN, and logs `+odown master mymaster #quorum 5/2`. The documentation calls this a weak quorum: a form of gossip, not a vote. sentinel.conf's example uses quorum 2. With 2 Sentinels lost and quorum 4, only 3 agree, and there is no ODOWN and no failover at all.
+- **A majority must elect a leader:** ODOWN triggers a failover attempt: the Sentinel logs `+try-failover`, increments its epoch and asks every Sentinel for its vote. Each Sentinel votes once per epoch, for the first Sentinel that asks. The candidate wins with votes from a majority of the Sentinels, and at least `quorum` votes if the quorum is larger: with 5 Sentinels and quorum 2 it needs 3. A candidate that is not elected within 10 s (or `failover-timeout`, if that is shorter) logs `-failover-abort-not-elected`. In this example every reachable Sentinel votes for Sentinel 1, so there is no split vote, and the vote and the promotion take 1 s: a new primary at 31 s.
+- **The leader picks the best replica:** the leader skips replicas that are SDOWN, disconnected, have not answered for 5 s, report `replica-priority 0`, or were cut off from the primary for longer than `down-after-milliseconds` x 10 plus the time the primary has been down. It sorts the rest by lower `replica-priority` (100 by default in valkey.conf), then by larger replication offset, then by smaller run ID. Here both replicas keep priority 100 and replica 1 has processed more data, so it gets `REPLICAOF NO ONE`, and replica 2 is pointed at it, `parallel-syncs 1` at a time.
+- **A voter waits twice the failover timeout:** a Sentinel that voted for another will not start a failover of the same primary for 2 x `failover-timeout`, 360 s at the sentinel.conf default of 180000. That stops the Sentinels from all trying at once. The cost shows when the leader dies right after its election, which `SENTINEL SIMULATE-FAILURE crash-after-election` reproduces: the four voters wait, and the next leader is elected about 390 s after the crash. At `failover-timeout 60000` it is 150 s. A shorter value also aborts a failover sooner when the chosen replica does not turn into a primary, and gives replicas less time to be reconfigured before Sentinel stops pacing them by parallel-syncs.
+- **Lost Sentinels still count as voters:** Sentinels never forget a Sentinel they have seen, even one that has been unreachable for a long time, so that the majority cannot shrink by accident. With Sentinels 3 to 5 down, Sentinels 1 and 2 still reach ODOWN at quorum 2, but 2 votes are not a majority of the 5 known: the attempt is aborted, retried after 2 x failover-timeout, and aborted again. `SENTINEL CKQUORUM mymaster` reports this before an outage: `NOQUORUM 2 usable Sentinels`. Removing a Sentinel for good takes `SENTINEL RESET` on every other Sentinel.
 
 ## Try it
 
-1. Press play at the defaults. With Sentinels agreeing and reachable = 3, An eligible replica is available = On, the Promoted replicas reading is 1.
-2. Leave only two of five Sentinels reachable. With Sentinels agreeing and reachable = 2, An eligible replica is available = On, the Promoted replicas reading is 0.
-3. Restore three Sentinels but remove the eligible replica. With Sentinels agreeing and reachable = 3, An eligible replica is available = Off, the Promoted replicas reading is 0.
-
-## Version scope
-
-The source examples describe Valkey 8.0.0 where a source file is linked. Newer engine releases can change internal representations and execution paths.
-
-## Model limits
-
-The stage runs a bounded teaching example without allocating infrastructure. Its result follows only the stated inputs and assumptions. Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference.
+1. Press play at the defaults: no Sentinel lost, quorum 2, failover-timeout 180 s. **New primary at** reads 31 s and **Votes for the leader** 5.
+2. Set **Sentinels lost** to Sentinels 3 to 5. ODOWN still comes at 30 s, but **Votes for the leader** is 2 of 3 and **Failovers completed** 0.
+3. Set **Sentinels lost** to Sentinels 4 and 5, and **quorum** to 4. **Sentinels agreeing** reads 3, so there is no ODOWN and no vote at all.
+4. Set **quorum** back to 2, **Sentinels lost** to the leader after its election, and **failover-timeout** to 60 s. **New primary at** reads 151 s.
 
 ## Sources
 
-- [Valkey docs: High availability with Valkey Sentinel](https://valkey.io/topics/sentinel/)
+- [High availability with Valkey Sentinel (Valkey docs)](https://valkey.io/topics/sentinel/): Configuring Sentinel (the quorum only detects the failure, a majority must elect the leader, 5 Sentinels with quorum 2 need 3 to authorize); SDOWN and ODOWN failure state (acceptable PING replies, the whole down-after interval, gossip with IS-PRIMARY-DOWN-BY-ADDR); Replica selection and priority; Quorum; Configuration epochs (the 2 * failover-timeout wait after voting); Adding or removing Sentinels (Sentinels never forget); Sentinel commands (CKQUORUM, FAILOVER, SIMULATE-FAILURE, RESET, the deprecated names); Sentinel events
+- [sentinel.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/sentinel.conf): sentinel monitor mymaster 127.0.0.1 6379 2 and the note that a failover always needs a majority; down-after-milliseconds 30000; parallel-syncs 1; failover-timeout 180000 and its four uses
+- [valkey.conf (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/valkey.conf): replica-priority 100, lower is better, 0 never promoted
+- [src/sentinel.c (Valkey 9.2.2 on GitHub)](https://github.com/valkey-io/valkey/blob/9.2.2/src/sentinel.c): sentinelCheckSubjectivelyDown, sentinelCheckObjectivelyDown, sentinelVoteLeader, sentinelGetLeader (voters / 2 + 1 and at least the quorum), sentinelStartFailoverIfNeeded (failover_timeout * 2), sentinelFailoverWaitStart (sentinel_election_timeout 10000), sentinelSelectReplica and compareReplicasForPromotion, sentinelIsQuorumReachable
+- [Bitnami Valkey Helm chart README (bitnami/charts on GitHub)](https://github.com/bitnami/charts/blob/main/bitnami/valkey/README.md): Primary-Replicas with Sentinel; sentinel.quorum 2, sentinel.downAfterMilliseconds 60000, sentinel.failoverTimeout 180000, sentinel.parallelSyncs 1, replica.replicaCount 3; the failover on graceful termination of the primary pod

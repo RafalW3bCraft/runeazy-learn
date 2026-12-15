@@ -1,341 +1,690 @@
 [
   {
     "kind": "sequence",
-    "title": "RDB snapshots and fork",
+    "idea": "overview",
+    "title": "One background save",
     "setup": {
       "actors": [
         {
-          "id": "s0",
-          "label": "Redis process"
+          "id": "a",
+          "label": "App"
         },
         {
-          "id": "s1",
-          "label": "Snapshot child"
+          "id": "p",
+          "label": "Parent"
         },
         {
-          "id": "s2",
-          "label": "Shared pages"
+          "id": "c",
+          "label": "Child"
         },
         {
-          "id": "s3",
-          "label": "Copied pages"
+          "id": "d",
+          "label": "dump.rdb"
         }
       ]
     },
     "steps": [
       {
-        "say": "A background RDB snapshot can use a child process to serialize a consistent view while the parent continues handling work. Copy-on-write initially shares memory pages, but later writes can make the combined memory footprint grow. Background work is not free of foreground effects."
-      },
-      {
-        "say": "Redis process → Snapshot child. Fork snapshot.",
+        "say": "A save point is reached: 10000 changes in 60 seconds. The parent calls fork() on its main thread.",
         "msgs": [
           {
-            "from": "s0",
-            "to": "s1",
-            "label": "Fork snapshot",
-            "tone": "now"
+            "from": "p",
+            "to": "c",
+            "label": "fork(): 80 ms"
+          }
+        ],
+        "note": {
+          "at": "p",
+          "text": "clients wait for the fork"
+        }
+      },
+      {
+        "say": "The child sees memory as it was at the fork and writes it to a temporary RDB file.",
+        "msgs": [
+          {
+            "from": "c",
+            "to": "d",
+            "label": "temp RDB, 32 s"
           }
         ]
       },
       {
-        "say": "Snapshot child → Shared pages. Read stable pages.",
+        "say": "Meanwhile the parent serves writes. Each first write to a shared page makes the kernel copy it.",
         "msgs": [
           {
-            "from": "s1",
-            "to": "s2",
-            "label": "Read stable pages",
-            "tone": "now"
-          }
-        ]
-      },
-      {
-        "say": "Shared pages → Copied pages. Copy on parent write.",
-        "msgs": [
+            "from": "a",
+            "to": "p",
+            "label": "SET user:7"
+          },
           {
-            "from": "s2",
-            "to": "s3",
-            "label": "Copy on parent write",
+            "from": "p",
+            "to": "a",
+            "label": "OK",
             "tone": "ok"
+          }
+        ],
+        "note": {
+          "at": "p",
+          "text": "1159 MB copied"
+        }
+      },
+      {
+        "say": "The child renames the file to dump.rdb and exits; its old pages are freed.",
+        "msgs": [
+          {
+            "from": "c",
+            "to": "d",
+            "label": "rename to dump.rdb",
+            "tone": "ok"
+          },
+          {
+            "from": "c",
+            "to": "p",
+            "label": "exit: CoW 1159 MB"
           }
         ]
       }
-    ],
-    "idea": "overview"
+    ]
+  },
+  {
+    "kind": "bars",
+    "idea": "fork-copies-the-page-tables",
+    "title": "Page tables a fork copies",
+    "setup": {
+      "bars": [
+        {
+          "id": "g2",
+          "label": "2 GB",
+          "max": 48,
+          "unit": " MB"
+        },
+        {
+          "id": "g8",
+          "label": "8 GB",
+          "max": 48,
+          "unit": " MB"
+        },
+        {
+          "id": "g12",
+          "label": "12 GB",
+          "max": 48,
+          "unit": " MB"
+        },
+        {
+          "id": "g24",
+          "label": "24 GB, the docs",
+          "max": 48,
+          "unit": " MB"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "A page table holds at least one 8-byte entry for every 4 kB page the process maps.",
+        "values": {}
+      },
+      {
+        "say": "2 GB is 524288 pages: 4 MB of page table. 8 GB: 16 MB, 80 ms at this example's 10 ms per GB.",
+        "values": {
+          "g2": 4,
+          "g8": 16
+        },
+        "tones": {
+          "g8": "ok"
+        }
+      },
+      {
+        "say": "12 GB: 24 MB and 120 ms. The stall grows with the memory, whatever the write rate.",
+        "values": {
+          "g2": 4,
+          "g8": 16,
+          "g12": 24
+        }
+      },
+      {
+        "say": "The latency guide's example: a 24 GB instance copies a 48 MB page table on every fork.",
+        "values": {
+          "g2": 4,
+          "g8": 16,
+          "g12": 24,
+          "g24": 48
+        },
+        "tones": {
+          "g24": "bad"
+        },
+        "note": "Measure it: BGSAVE, then latest_fork_usec in INFO stats"
+      }
+    ]
   },
   {
     "kind": "sequence",
-    "title": "Shared and copied pages",
+    "idea": "shared-pages-are-copied-on-the-first-write",
+    "title": "One page, copied once",
     "setup": {
       "actors": [
         {
-          "id": "s0",
-          "label": "Redis process"
+          "id": "p",
+          "label": "Parent"
         },
         {
-          "id": "s1",
-          "label": "Snapshot child"
+          "id": "k",
+          "label": "Kernel"
         },
         {
-          "id": "s2",
-          "label": "Shared pages"
+          "id": "g",
+          "label": "Page 1201"
         },
         {
-          "id": "s3",
-          "label": "Copied pages"
+          "id": "c",
+          "label": "Child"
         }
       ]
     },
     "steps": [
       {
-        "say": "The example preserves four original page identities for the snapshot child."
-      },
-      {
-        "say": "A parent write replaces a page identity, so the original must remain while the child needs it.",
+        "say": "After the fork, page 1201 is shared and marked read-only for both processes.",
         "msgs": [
           {
-            "from": "s0",
-            "to": "s1",
-            "label": "Fork snapshot",
-            "tone": "now"
+            "from": "c",
+            "to": "g",
+            "label": "read user:42"
           }
         ]
       },
       {
-        "say": "The resulting extra-page count comes from unique references across parent and child; it is not a measurement of operating-system fork latency or allocator RSS.",
+        "say": "The parent runs SET user:42. Writing to the read-only page traps into the kernel.",
         "msgs": [
           {
-            "from": "s1",
-            "to": "s2",
-            "label": "Read stable pages",
-            "tone": "now"
+            "from": "p",
+            "to": "g",
+            "label": "write user:42"
+          },
+          {
+            "from": "g",
+            "to": "k",
+            "label": "page fault"
           }
         ]
       },
       {
-        "say": "Shared pages → Copied pages. Copy on parent write.",
+        "say": "The kernel copies the 4 kB page for the parent; the child keeps the original.",
         "msgs": [
           {
-            "from": "s2",
-            "to": "s3",
-            "label": "Copy on parent write",
+            "from": "k",
+            "to": "p",
+            "label": "private copy, 4 kB",
             "tone": "ok"
+          }
+        ],
+        "note": {
+          "at": "k",
+          "text": "+4 kB of copy-on-write"
+        }
+      },
+      {
+        "say": "A second write to the same page needs no copy. The snapshot still sees the old value.",
+        "msgs": [
+          {
+            "from": "p",
+            "to": "p",
+            "label": "write user:43, no copy"
+          },
+          {
+            "from": "c",
+            "to": "g",
+            "label": "still the old user:42"
           }
         ]
       }
-    ],
-    "idea": "shared-and-copied-pages"
+    ]
   },
   {
     "kind": "grid",
-    "title": "Compare Extra fork pages",
+    "idea": "writes-during-the-save-decide-the-copy",
+    "title": "8 GB, 32 s, four write rates",
     "setup": {
       "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
+        "Writes",
+        "Pages",
+        "Copied"
       ],
       "rows": [
-        "Distinct parent pages modified",
-        "Snapshot child still references old pages",
-        "Extra fork pages"
+        "0 a second",
+        "10000/s",
+        "50000/s",
+        "100000/s"
       ],
-      "layout": "comparison"
+      "rowHeading": "rate"
     },
     "steps": [
       {
-        "say": "Baseline reads 2 for Extra fork pages. Settings are Distinct parent pages modified = 2, Snapshot child still references old pages = On.",
+        "say": "The save lasts 32 s. What counts is how many different pages the parent writes in that time.",
         "cells": [
           [
-            "2",
-            "",
-            ""
-          ],
-          [
-            "On",
-            "",
-            ""
-          ],
-          [
-            {
-              "t": "2",
-              "tone": "ok"
-            },
-            "",
-            ""
-          ]
-        ],
-        "note": "Extra fork pages · 2"
-      },
-      {
-        "say": "Setup 1 reads 0 for Extra fork pages. Settings are Distinct parent pages modified = 2, Snapshot child still references old pages = Off.",
-        "cells": [
-          [
-            "2",
-            "2",
-            ""
-          ],
-          [
-            "On",
-            "Off",
-            ""
-          ],
-          [
-            "2",
-            {
-              "t": "0",
-              "tone": "ok"
-            },
-            ""
-          ]
-        ],
-        "note": "Extra fork pages · 0"
-      },
-      {
-        "say": "Setup 2 reads 4 for Extra fork pages. Settings are Distinct parent pages modified = 4, Snapshot child still references old pages = On.",
-        "cells": [
-          [
-            "2",
-            "2",
-            "4"
-          ],
-          [
-            "On",
-            "Off",
-            "On"
-          ],
-          [
-            "2",
             "0",
+            "0%",
+            "0 MB"
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "10000 writes a second: 320000 writes over 2.1 million pages, 14% copied.",
+        "cells": [
+          [
+            "0",
+            "0%",
+            "0 MB"
+          ],
+          [
+            "320000",
+            "14%",
             {
-              "t": "4",
+              "t": "1159 MB",
               "tone": "ok"
+            }
+          ],
+          [
+            "",
+            "",
+            ""
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "50000 a second: 1.6 million writes, but many land on pages already copied: 53%.",
+        "cells": [
+          [
+            "0",
+            "0%",
+            "0 MB"
+          ],
+          [
+            "320000",
+            "14%",
+            {
+              "t": "1159 MB",
+              "tone": "ok"
+            }
+          ],
+          [
+            "1600000",
+            "53%",
+            "4372 MB"
+          ],
+          [
+            "",
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "100000 a second: 78% of the pages, 6411 MB. Close to doubling the memory, never more.",
+        "cells": [
+          [
+            "0",
+            "0%",
+            "0 MB"
+          ],
+          [
+            "320000",
+            "14%",
+            {
+              "t": "1159 MB",
+              "tone": "ok"
+            }
+          ],
+          [
+            "1600000",
+            "53%",
+            "4372 MB"
+          ],
+          [
+            "3200000",
+            "78%",
+            {
+              "t": "6411 MB",
+              "tone": "bad"
             }
           ]
         ],
-        "note": "Extra fork pages · 4"
-      },
-      {
-        "say": "Compare extra fork pages using the same example. Baseline 2 · Setup 1 0 · Setup 2 4.",
-        "cells": [
-          [
-            "2",
-            "2",
-            "4"
-          ],
-          [
-            "On",
-            "Off",
-            "On"
-          ],
-          [
-            "2",
-            "0",
-            "4"
-          ]
-        ],
-        "note": "Read across the columns to compare extra fork pages."
+        "note": "A shorter save or fewer writes during it copies less"
       }
-    ],
-    "idea": "worked-example"
+    ]
   },
   {
     "kind": "grid",
-    "title": "Operational decisions",
+    "idea": "huge-pages-copy-2-mb-at-a-time",
+    "title": "4 kB or 2 MB pages",
     "setup": {
       "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
+        "4 kB pages",
+        "Huge pages"
       ],
       "rows": [
-        "Distinct parent pages modified",
-        "Snapshot child still references old pages",
-        "Extra fork pages"
+        "Pages in 8 GB",
+        "Page tables",
+        "Fork stall",
+        "Copied"
       ],
-      "layout": "comparison"
+      "rowHeading": "8 GB"
     },
     "steps": [
       {
-        "say": "Plan headroom for write activity during snapshotting and monitor persistence errors and latency.",
+        "say": "Transparent huge pages map memory in 2 MB pages: 4096 of them for 8 GB, against 2.1 million.",
         "cells": [
           [
-            "2",
-            "2",
-            "4"
+            "2097152",
+            "4096"
           ],
           [
-            "On",
-            "Off",
-            "On"
+            "",
+            ""
           ],
           [
-            "2",
-            "0",
-            "4"
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "One page table entry per 2 MB makes the table 512 times smaller: 32 kB instead of 16 MB.",
+        "cells": [
+          [
+            "2097152",
+            "4096"
+          ],
+          [
+            "16 MB",
+            "32 kB"
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "So the fork is quick: 0.2 ms instead of 80 ms.",
+        "cells": [
+          [
+            "2097152",
+            "4096"
+          ],
+          [
+            "16 MB",
+            "32 kB"
+          ],
+          [
+            "80 ms",
+            {
+              "t": "0.2 ms",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "But the first write anywhere in a huge page copies 2 MB, and 10000 writes a second reach them all.",
+        "cells": [
+          [
+            "2097152",
+            "4096"
+          ],
+          [
+            "16 MB",
+            "32 kB"
+          ],
+          [
+            "80 ms",
+            {
+              "t": "0.2 ms",
+              "tone": "ok"
+            }
+          ],
+          [
+            "1159 MB",
+            {
+              "t": "8192 MB",
+              "tone": "bad"
+            }
           ]
         ],
-        "note": "Read across the columns to compare extra fork pages."
-      },
-      {
-        "say": "Forking also has page-table and scheduling costs, and write patterns determine copy-on-write exposure."
-      },
-      {
-        "say": "Validate the produced snapshot and recovery path rather than treating a child exit alone as proof of usable backup data."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
+        "note": "disable-thp yes, the default, turns THP off for Valkey"
       }
-    ],
-    "idea": "operational-decisions"
+    ]
+  },
+  {
+    "kind": "bars",
+    "idea": "headroom-and-overcommit-keep-the-save-alive",
+    "title": "Memory during an 8 GB save",
+    "setup": {
+      "bars": [
+        {
+          "id": "ds",
+          "label": "Dataset",
+          "max": 16384,
+          "unit": " MB"
+        },
+        {
+          "id": "cow",
+          "label": "Copies, 4 kB pages",
+          "max": 16384,
+          "unit": " MB"
+        },
+        {
+          "id": "thp",
+          "label": "Copies, huge pages",
+          "max": 16384,
+          "unit": " MB"
+        },
+        {
+          "id": "av",
+          "label": "Free for Valkey",
+          "max": 16384,
+          "unit": " MB"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "say": "This example's host has 15360 MB for Valkey. The dataset takes 8192 MB of it.",
+        "values": {
+          "ds": 8192,
+          "av": 15360
+        }
+      },
+      {
+        "say": "With 4 kB pages and 10000 writes a second the copies add 1159 MB: 9367 MB at the peak, it fits.",
+        "values": {
+          "ds": 8192,
+          "cow": 1159,
+          "av": 15360
+        },
+        "tones": {
+          "cow": "ok"
+        }
+      },
+      {
+        "say": "With huge pages the copies are 8192 MB: 16384 MB needed, 1024 MB more than the host has.",
+        "values": {
+          "ds": 8192,
+          "cow": 1159,
+          "thp": 8192,
+          "av": 15360
+        },
+        "tones": {
+          "thp": "bad"
+        }
+      },
+      {
+        "say": "Then the host swaps or the OOM killer stops a process. Valkey refuses writes with MISCONF until a save succeeds.",
+        "values": {
+          "ds": 8192,
+          "cow": 1159,
+          "thp": 8192,
+          "av": 15360
+        },
+        "tones": {
+          "thp": "bad"
+        },
+        "note": "vm.overcommit_memory = 1 lets the fork start at all"
+      }
+    ]
   },
   {
     "kind": "grid",
-    "title": "Model boundaries",
+    "idea": "a-forkless-save-needs-no-fork",
+    "title": "Fork or forkless, 8 GB",
     "setup": {
       "cols": [
-        "Baseline",
-        "Setup 1",
-        "Setup 2"
+        "Fork",
+        "Forkless"
       ],
       "rows": [
-        "Distinct parent pages modified",
-        "Snapshot child still references old pages",
-        "Extra fork pages"
+        "Fork stall",
+        "Copy-on-write",
+        "Extra per key",
+        "Writes"
       ],
-      "layout": "comparison"
+      "rowHeading": "save"
     },
     "steps": [
       {
-        "say": "The stage runs a bounded teaching example without allocating infrastructure.",
+        "say": "Valkey 9.2 can take the snapshot in the running process. It must start with forkless-infrastructure-enabled yes.",
         "cells": [
           [
-            "2",
-            "2",
-            "4"
+            "",
+            ""
           ],
           [
-            "On",
-            "Off",
-            "On"
+            "",
+            ""
           ],
           [
-            "2",
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "No fork: no page tables to copy and no stall, where the fork took 80 ms.",
+        "cells": [
+          [
+            "80 ms",
+            {
+              "t": "none",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "Nothing is shared, so nothing is copied: memory stays flat instead of growing 1159 MB.",
+        "cells": [
+          [
+            "80 ms",
+            {
+              "t": "none",
+              "tone": "ok"
+            }
+          ],
+          [
+            "1159 MB",
+            {
+              "t": "0 MB",
+              "tone": "ok"
+            }
+          ],
+          [
+            "",
+            ""
+          ],
+          [
+            "",
+            ""
+          ]
+        ]
+      },
+      {
+        "say": "The cost: 4 bytes on every key, 32 MB here, and a write to a key being saved may wait briefly.",
+        "cells": [
+          [
+            "80 ms",
+            {
+              "t": "none",
+              "tone": "ok"
+            }
+          ],
+          [
+            "1159 MB",
+            {
+              "t": "0 MB",
+              "tone": "ok"
+            }
+          ],
+          [
             "0",
-            "4"
+            "4 bytes"
+          ],
+          [
+            "never wait",
+            {
+              "t": "may wait",
+              "tone": "bad"
+            }
           ]
         ],
-        "note": "Read across the columns to compare extra fork pages."
-      },
-      {
-        "say": "Its result follows only the stated inputs and assumptions."
-      },
-      {
-        "say": "Real deployments require provider-specific configuration, observed workload evidence and validation of the failure and recovery paths described in the primary reference."
-      },
-      {
-        "say": "Use the worked example to compare the inputs and measured result."
+        "note": "AOF rewrite and slot migration still fork"
       }
-    ],
-    "idea": "model-boundaries"
+    ]
   }
 ]
