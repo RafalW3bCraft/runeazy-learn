@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/runeazy/runeazy-learn/compare/v0.1.0...v0.1.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **release:** publish to github packages instead of npmjs ([#53](https://github.com/runeazy/runeazy-learn/issues/53)) ([cbbabb6](https://github.com/runeazy/runeazy-learn/commit/cbbabb6b6c003922e1df82ee6caac6fd1a74dcfd))
+
 ## 0.1.0 (2026-12-15)
 
 
