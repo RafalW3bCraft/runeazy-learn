@@ -145,13 +145,16 @@ describe('managed cache cloud track', () => {
     expect(vkfailOutcome(base)).toMatchObject({ detected: true, failover: true, promotedAt: 16, failing: 16, lost: 0, dataAgeLimit: 160 })
     // a cut-off primary takes writes until the node timeout; they are lost when replica-a1 is promoted
     expect(vkfailOutcome({ ...base, fault: 'split' })).toMatchObject({ lost: 15000, failing: 45, refusesAt: 15 })
-    expect(vkfailOutcome({ ...base, fault: 'split', timeout: 5 })).toMatchObject({ lost: 5000, failing: 55, promotedAt: 6 })
+    expect(vkfailOutcome({ ...base, fault: 'split', timeout: 5 })).toMatchObject({ lost: 5000, failing: 55, promotedAt: 5.33 })
     // a cut shorter than the timeout causes no failover; a shorter timeout turns it into one
     expect(vkfailOutcome({ ...base, fault: 'blip', timeout: 5 })).toMatchObject({ detected: false, failover: false, lost: 0, failing: 0 })
     expect(vkfailOutcome({ ...base, fault: 'blip', timeout: 2 })).toMatchObject({ failover: true, unneeded: true, lost: 2000 })
     // no replica: slots unserved, cluster-require-full-coverage stops the cluster
     expect(vkfailOutcome({ ...base, replicas: 0 })).toMatchObject({ failover: false, clusterDown: true, failing: null })
     expect(vkfailOutcome({ ...base, timeout: 30, replicas: 1 })).toMatchObject({ promotedAt: 31, dataAgeLimit: 310 })
+    // Valkey 9.2.2: delay = min(node timeout / 30, 500) ms, so a shorter timeout also shortens the election
+    expect(vkfailOutcome(base)).toMatchObject({ delayMs: 500, election: 1 })
+    expect(vkfailOutcome({ ...base, timeout: 2 })).toMatchObject({ delayMs: 66, election: 0.132, failing: 2.13 })
   })
   it('applies modifiable configs at once, restarts for immutable ones and refuses protected ones unless enable-protected-configs allows it (Valkey 8.1 config.c)', () => {
     const base = { setting: 'policy', via: 'api', protected: 'no' }

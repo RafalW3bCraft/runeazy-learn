@@ -6,18 +6,22 @@ import { COLORS, p } from '../types'
 //
 // Valkey Cluster specification (valkey.io/topics/cluster-spec): a node flags another PFAIL when a ping to it has
 // been pending for longer than NODE_TIMEOUT; PFAIL becomes FAIL when a majority of primaries have reported PFAIL or
-// FAIL within NODE_TIMEOUT * 2, and a FAIL message is broadcast. A replica of a FAIL primary waits
-// 500 ms + a random 0 to 500 ms + REPLICA_RANK * 1000 ms (rank 0 is the replica with the highest replication
-// offset), then asks every primary for a vote and wins with a majority. Replication is asynchronous. "For a primary
+// FAIL within NODE_TIMEOUT * 2, and a FAIL message is broadcast. A replica of a FAIL primary waits, then asks every
+// primary for a vote and wins with a majority. The spec gives the wait as 500 ms + a random 0 to 500 ms +
+// REPLICA_RANK * 1000 ms (rank 0 is the replica with the highest replication offset); the 9.2.2 source scales it
+// with the node timeout (below). Replication is asynchronous. "For a primary
 // to be failed over it must be unreachable by the majority of primaries for at least NODE_TIMEOUT, so if the
 // partition is fixed before that time, no writes are lost"; past it, writes the minority side accepted may be lost,
 // but the minority side refuses writes once NODE_TIMEOUT has elapsed without contact with the majority. The majority
 // side is available again after NODE_TIMEOUT plus a few seconds for the election.
-// valkey.conf (8.1): cluster-node-timeout 15000; a replica will not fail over when it has not talked with its
+// valkey.conf (9.2.2): cluster-node-timeout 15000; a replica will not fail over when it has not talked with its
 // primary for longer than (node-timeout * cluster-replica-validity-factor) + repl-ping-replica-period, with
 // cluster-replica-validity-factor 10 and repl-ping-replica-period 10; cluster-require-full-coverage yes stops the
-// whole cluster accepting queries when a hash slot is not served. Source, valkey-io/valkey 8.1 src/cluster_legacy.c:
-// clusterHandleReplicaFailover sets failover_auth_time = now + 500 + random() % 500 + rank * 1000;
+// whole cluster accepting queries when a hash slot is not served. Source, valkey-io/valkey 9.2.2 src/cluster_legacy.c:
+// clusterHandleReplicaFailover takes delay = min(cluster_node_timeout / 30, 500) ms and sets
+// failover_auth_time = now + delay + random() % delay + rank * 2 * delay + failed primary rank * delay, so 500 ms,
+// up to 1 s and 1000 ms per rank at the default 15000 ms, as in 8.1; but a replica of rank 0 with data starts at
+// once when all replicas of the primary see it FAIL (myselfIsBestRankedReplica, new in 9.x);
 // clusterUpdateState turns the state to FAIL ("I am part of a minority partition") when fewer than size / 2 + 1
 // primaries are reachable; src/cluster.c answers "-CLUSTERDOWN The cluster is down".
 //
@@ -25,7 +29,9 @@ import { COLORS, p } from '../types'
 // The app writes to keys in primary A's slots. The fault is a crash of primary A, or a network cut that leaves
 // primary A and the app together on the minority side, for 4 s (a blip) or 60 s (a split).
 // Simplifications, all this example's: every node marks A PFAIL exactly NODE_TIMEOUT after the fault and the FAIL
-// spreads at once; the election takes its worst case for rank 0, 1 s, and the vote round trip is not counted; the app
+// spreads at once; the election takes its worst case for rank 0, 2 * delay (1 s at a timeout of 15 s or more),
+// the case where replica-a2 has not yet seen A FAIL, so replica-a1 cannot start at once; the vote round trip is
+// not counted; the app
 // follows the new primary as soon as it is promoted, or as soon as the cut heals; the app writes 1000 times a second
 // to A's slots; in a crash the replicas are taken to be fully caught up, so the few writes in flight are not counted;
 // the cut-off primary is taken to refuse writes exactly NODE_TIMEOUT after the cut. The rejoin delay, replica
@@ -38,8 +44,15 @@ export interface VkfailSetup { fault: VkfailFault; timeout: number; replicas: nu
 export const VKFAIL_RATE = 1000
 /** This example's: how long the short cut and the long cut last, in seconds. */
 export const VKFAIL_CUT: Record<VkfailFault, number> = { crash: Infinity, blip: 4, split: 60 }
-/** Worst case for the rank 0 replica: 500 ms fixed + up to 500 ms random (cluster_legacy.c). */
-export const VKFAIL_ELECTION_S = 1
+/** The base failover delay in ms, min(cluster_node_timeout / 30, 500) (Valkey 9.2.2 cluster_legacy.c). */
+export function vkfailDelayMs(timeoutS: number) {
+  return Math.min(Math.floor((timeoutS * 1000) / 30), 500)
+}
+/** Worst case for the rank 0 replica, in seconds: delay fixed + up to delay random. */
+export function vkfailElectionS(timeoutS: number) {
+  return (2 * vkfailDelayMs(timeoutS)) / 1000
+}
+const round2 = (x: number) => Math.round(x * 100) / 100
 export const VKFAIL_VALIDITY_FACTOR = 10
 export const VKFAIL_REPL_PING = 10
 
@@ -58,11 +71,12 @@ export function vkfailOutcome(s: VkfailSetup) {
   // A is flagged PFAIL, then FAIL, only if it stays unreachable for longer than the node timeout.
   const detected = cut > t
   const failover = detected && s.replicas > 0
-  const promotedAt = failover ? t + VKFAIL_ELECTION_S : null
+  const election = vkfailElectionS(t)
+  const promotedAt = failover ? round2(t + election) : null
   // Writes A accepted on the minority side between the cut and NODE_TIMEOUT are gone once a replica is promoted.
   const lost = failover && s.fault !== 'crash' ? t * VKFAIL_RATE : 0
   let failing: number | null
-  if (s.fault === 'crash') failing = failover ? t + VKFAIL_ELECTION_S : null
+  if (s.fault === 'crash') failing = failover ? round2(t + election) : null
   else failing = detected ? cut - t : 0
   /** A slot range with no primary and cluster-require-full-coverage yes: every shard refuses queries. */
   const clusterDown = detected && s.replicas === 0
@@ -81,6 +95,8 @@ export function vkfailOutcome(s: VkfailSetup) {
     unneeded,
     failAt: detected ? t : null,
     rank2: s.replicas >= 2 ? 1 : null,
+    delayMs: vkfailDelayMs(t),
+    election,
     dataAgeLimit: t * VKFAIL_VALIDITY_FACTOR + VKFAIL_REPL_PING,
     winner: failover ? 'replica-a1' : null,
   }
@@ -142,8 +158,8 @@ function vkfailSteps(s: VkfailSetup): Step[] {
       return
     }
     ctx.emit({ hops: ['a1', 'bc'], color: COLORS.request, tag: 'FAILOVER_AUTH_REQUEST', back: true, backColor: COLORS.hit, backTag: 'FAILOVER_AUTH_ACK x2' })
-    ctx.log('a1', 'Start of election delayed for 500 to 1000 milliseconds (rank #0)', 'info')
-    if (s.replicas > 1) ctx.log('a2', 'rank #1: would start 1000 ms later, so replica-a1 asks first', 'info')
+    ctx.log('a1', `Start of election delayed for ${o.delayMs} to ${2 * o.delayMs} milliseconds (rank #0), or none once every replica sees A FAIL`, 'info')
+    if (s.replicas > 1) ctx.log('a2', `rank #1: would start ${2 * o.delayMs} ms later, so replica-a1 asks first`, 'info')
     ctx.log('a1', `t=${o.promotedAt}  Failover election won: I'm the new primary.`, 'ok')
   }
   const after: Step = (ctx) => {
@@ -192,8 +208,8 @@ export function vkfailStats(ctx: SimContext): Stat[] {
     { node: 'bc', label: 'Marked FAIL at', value: o.failAt === null ? 'never' : `${o.failAt} s`, num: o.failAt ?? undefined },
     { node: 'bc', label: 'Cluster state', value: o.clusterDown ? 'fail: slots not served' : 'ok', tone: o.clusterDown ? 'bad' : 'good', failure: o.clusterDown ? 'A hash slot range has no primary' : undefined },
     { node: 'a1', label: 'Failover', value: failover, tone: o.failover ? (o.unneeded ? 'bad' : 'good') : o.detected ? 'bad' : 'neutral' },
-    { node: 'a1', label: 'Election delay, worst case', value: `${VKFAIL_ELECTION_S} s`, num: VKFAIL_ELECTION_S },
-    { node: 'a2', label: 'Rank of replica-a2', value: o.rank2 === null ? 'no replica-a2' : '1: asks 1 s later' },
+    { node: 'a1', label: 'Election delay, worst case', value: `${o.election} s`, num: o.election },
+    { node: 'a2', label: 'Rank of replica-a2', value: o.rank2 === null ? 'no replica-a2' : `1: asks ${(2 * o.delayMs) / 1000} s later` },
     { node: 'a2', label: 'Replica data age limit', value: `${o.dataAgeLimit} s`, num: o.dataAgeLimit },
   ]
 }
