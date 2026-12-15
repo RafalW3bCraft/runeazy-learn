@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/runeazy/runeazy-learn/compare/v0.1.1...v0.1.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **deps:** pin actions to commit shas and patch cross-spawn ([#56](https://github.com/runeazy/runeazy-learn/issues/56)) ([4b8298a](https://github.com/runeazy/runeazy-learn/commit/4b8298a7400f76784af4794d656cd683c342a45a))
+
 ## [0.1.1](https://github.com/runeazy/runeazy-learn/compare/v0.1.0...v0.1.1) (2026-12-15)
 
 
