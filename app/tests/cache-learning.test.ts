@@ -4,8 +4,6 @@ import { COURSE } from '../src/lib/course'
 import { SOFTWARE } from '../src/lib/software'
 import { SimEngine } from '@runeazy/learn-engine/sim/engine'
 import { controlDefaults } from '@runeazy/learn-engine/sceneData'
-import { CACHE_LEARNING_TOPICS, type CacheLearningTopic } from '@runeazy/learn-engine/sim/scenarios/cacheLearningTopics'
-import { cacheHashSlot, cacheLearningReading, parseCacheCommands, rehashCacheFixture, RESP_COUNTER, rewriteCacheLog, skiplistFixture } from '@runeazy/learn-engine/sim/scenarios/cacheLearning'
 import { k8scapiOutcome } from '@runeazy/learn-engine/sim/scenarios/k8cCapi'
 import { k8spoolOutcome } from '@runeazy/learn-engine/sim/scenarios/k8cPools'
 import { k8shostOutcome } from '@runeazy/learn-engine/sim/scenarios/k8cHosted'
@@ -47,77 +45,47 @@ import { vkstrOutcome } from '@runeazy/learn-engine/sim/scenarios/vkuStrings'
 import { vkstreamOutcome } from '@runeazy/learn-engine/sim/scenarios/vkuStreams'
 import { vkzsetOutcome } from '@runeazy/learn-engine/sim/scenarios/vkuSorted'
 
-const topic = (family: string) => Object.entries(CACHE_LEARNING_TOPICS).find(([, value]) => value === family)![0] as CacheLearningTopic
+/** The 36 Valkey use and inside lessons, each with its own model. */
+const VALKEY_TOPICS = [
+  'redis-use-strings-and-counters',
+  'redis-use-hashes-lists-and-sets',
+  'redis-use-sorted-sets',
+  'redis-use-streams',
+  'redis-use-keys-ttls-and-scan',
+  'redis-use-sessions-in-redis',
+  'redis-use-distributed-locks',
+  'redis-use-pub-sub-and-simple-queues',
+  'redis-use-pipelining',
+  'redis-use-multi-exec-and-watch',
+  'redis-use-lua-scripts-and-functions',
+  'redis-use-big-keys-and-slow-commands',
+  'redis-use-maxmemory-and-eviction-policies',
+  'redis-use-choosing-rdb-aof-or-both',
+  'redis-use-replicas-and-sentinel',
+  'redis-use-cluster-mode-for-clients',
+  'redis-use-acls-and-tls',
+  'redis-inside-ae-the-event-loop',
+  'redis-inside-resp-and-the-query-buffer',
+  'redis-inside-i-o-threads',
+  'redis-inside-the-command-table',
+  'redis-inside-the-dict-and-incremental-rehashing',
+  'redis-inside-listpack-and-intset',
+  'redis-inside-quicklist',
+  'redis-inside-skiplists-for-sorted-sets',
+  'redis-inside-sds-strings',
+  'redis-inside-expiry-lazy-and-active',
+  'redis-inside-eviction-by-sampling',
+  'redis-inside-jemalloc-and-fragmentation',
+  'redis-inside-rdb-snapshots-and-fork',
+  'redis-inside-aof-and-rewrite',
+  'redis-inside-multi-part-aof',
+  'redis-inside-replication-and-the-backlog',
+  'redis-inside-how-sentinel-fails-over',
+  'redis-inside-cluster-16-384-hash-slots',
+  'redis-inside-the-cluster-bus-and-gossip',
+]
 
 describe('Redis and Valkey learning examples', () => {
-  it('matches known CRC16 slot vectors and the first nonempty tag rule', () => {
-    expect(cacheHashSlot('123456789')).toBe(0x31c3)
-    expect(cacheHashSlot('foo')).toBe(12182)
-    expect(cacheHashSlot('bar')).toBe(5061)
-    expect(cacheHashSlot('{foo}:bar')).toBe(cacheHashSlot('foo'))
-    expect(cacheHashSlot('prefix{foo}suffix')).toBe(cacheHashSlot('foo'))
-    expect(cacheHashSlot('{foo}{bar}')).toBe(cacheHashSlot('foo'))
-    expect(cacheHashSlot('{}{foo}')).not.toBe(cacheHashSlot('foo'))
-    expect(cacheHashSlot('no-closing{foo')).toBeGreaterThanOrEqual(0)
-    expect(cacheHashSlot('用户:{七}')).toBeLessThan(16384)
-  })
-  it('buffers every fragmented command prefix and separates pipelined frames', () => {
-    for (let bytes = 0; bytes < RESP_COUNTER.length; bytes++) {
-      const prefix = RESP_COUNTER.slice(0, bytes)
-      expect(parseCacheCommands(prefix), `prefix ${bytes}`).toEqual({ commands: [], remainder: prefix })
-    }
-    expect(parseCacheCommands(RESP_COUNTER)).toEqual({ commands: [['INCR', 'counter']], remainder: '' })
-    expect(parseCacheCommands(RESP_COUNTER + RESP_COUNTER.slice(0, 12))).toEqual({ commands: [['INCR', 'counter']], remainder: RESP_COUNTER.slice(0, 12) })
-    expect(parseCacheCommands(RESP_COUNTER + RESP_COUNTER).commands).toHaveLength(2)
-    expect(() => parseCacheCommands('*2\r\n$4\r\nINCRxx')).toThrow('terminator')
-    expect(() => parseCacheCommands('*-1\r\n')).toThrow('argument count')
-  })
-  it('keeps every key findable throughout incremental rehash', () => {
-    for (let moved = 0; moved <= 4; moved++) {
-      const tables = rehashCacheFixture(moved)
-      expect(tables.remaining).toBe(8 - 2 * moved)
-      const keys = [...tables.old.flat(), ...tables.next.flat()]
-      expect(new Set(keys).size).toBe(8)
-      for (let index = 0; index < 8; index++) expect(tables.lookup(index)).toBe(true)
-    }
-  })
-  it('traverses fixed skiplist towers and preserves state when compacting a write log', () => {
-    expect(skiplistFixture(13)).toMatchObject({ traversed: 3, found: true })
-    expect(skiplistFixture(15)).toMatchObject({ traversed: 4, found: true })
-    expect(skiplistFixture(16)).toMatchObject({ traversed: 1, found: true })
-    for (let repeats = 1; repeats <= 8; repeats++) {
-      const log = rewriteCacheLog(repeats)
-      expect(log.compact).toHaveLength(2)
-      expect(log.replay(log.compact)).toEqual(log.replay(log.original))
-      expect(log.replay(log.compact)).toEqual({ x: repeats, y: 1 })
-    }
-  })
-  it('distinguishes acknowledgment, ownership-safe release and optimistic conflict checks', () => {
-    expect(cacheLearningReading(topic('streams'), { claim: true, ack: false }).value).toBe(1)
-    expect(cacheLearningReading(topic('streams'), { claim: true, ack: true }).value).toBe(0)
-    expect(cacheLearningReading(topic('locks'), { safe: true, successor: true }).value).toBe(1)
-    expect(cacheLearningReading(topic('locks'), { safe: false, successor: true }).value).toBe(0)
-    expect(cacheLearningReading(topic('watch'), { watch: true, concurrent: true }).value).toBe(1)
-    expect(cacheLearningReading(topic('watch'), { watch: false, concurrent: true }).detail).toContain('Stale write')
-  })
-  it('enforces expiry, eviction eligibility and persistence history boundaries', () => {
-    expect(cacheLearningReading(topic('expiry'), {}).value).toBe(2)
-    expect(cacheLearningReading(topic('expiry'), { read: true }).value).toBe(1)
-    expect(cacheLearningReading(topic('expiry'), { budget: 3 }).value).toBe(0)
-    expect(cacheLearningReading(topic('eviction'), { policy: 'volatile-ttl', ttl: false }).value).toBe(0)
-    expect(cacheLearningReading(topic('eviction'), { policy: 'volatile-ttl', ttl: true }).value).toBe(1)
-    expect(cacheLearningReading(topic('manifest'), {}).value).toBe(2)
-    expect(cacheLearningReading(topic('manifest'), { orphan: true }).value).toBe(99)
-    expect(cacheLearningReading(topic('manifest'), { missing: true }).value).toBe(0)
-    expect(cacheLearningReading(topic('backlog'), { last: 60, sameId: true }).value).toBe(0)
-    expect(cacheLearningReading(topic('backlog'), { last: 50, sameId: true }).value).toBe(1)
-    expect(cacheLearningReading(topic('backlog'), { last: 100, sameId: false }).value).toBe(1)
-  })
-  it('requires a majority separately from the down-detection quorum', () => {
-    expect(cacheLearningReading(topic('sentinel'), { votes: 2, eligible: true })).toMatchObject({ value: 0, detail: 'Down quorum; no majority' })
-    expect(cacheLearningReading(topic('sentinel'), { votes: 3, eligible: true }).value).toBe(1)
-    expect(cacheLearningReading(topic('sentinel'), { votes: 5, eligible: false }).value).toBe(0)
-  })
   it('locks out a user whose blocked attempts are recorded, caps the window with a script, and turns a listpack into a btree past 128 members (rolling-rate-limiter, Valkey 9.2.2 t_zset.c)', () => {
     const base = { rate: 60, record: true, read: 'zrange' } as const
     // 60 a minute against 100 in 60 s: all allowed, a 60-member listpack, the whole window read back each time
@@ -765,7 +733,7 @@ describe('Redis and Valkey learning examples', () => {
   })
   it('fulfills every new experiment through the registered simulation engine', () => {
     const kube = SOFTWARE.find((product) => product.id === 'kubernetes')!.page.levels.find((level) => level.track === 'cloud' && level.name === 'Clusters on demand')!
-    for (const id of [...Object.keys(CACHE_LEARNING_TOPICS), ...(kube.items as string[])]) {
+    for (const id of [...VALKEY_TOPICS, ...(kube.items as string[])]) {
       const lesson = getLesson(id)!
       expect(COURSE.filter((entry) => entry.id === id)).toHaveLength(1)
       expect(lesson.walkthroughs).toHaveLength(3)
