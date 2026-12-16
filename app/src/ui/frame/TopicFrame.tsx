@@ -1,3 +1,4 @@
+import '../../styles/topic.css'
 import { screenNow, useAppStore } from '../../store/useAppStore'
 import { KeysSheet } from '../bar/KeysSheet'
 import { SCREENS } from '../screens'
