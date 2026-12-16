@@ -76,15 +76,39 @@ export function questionsOf(records: Data[]): Record<string, string> {
   return Object.fromEntries(records.filter((record) => record.hook?.question).map((record) => [record.lesson.meta.id, record.hook.question]))
 }
 
+/**
+ * The page's head tag that starts the catalogue's download with the page. The catalogue module awaits that download
+ * before anything renders; without the hint the browser only finds it once the app's scripts have run. `crossorigin`
+ * makes the preload a CORS request with same-origin credentials, as fetch() makes, so fetch() takes the preloaded
+ * response instead of downloading the file again.
+ */
+export function cataloguePreload(href: string) {
+  return { tag: 'link', attrs: { rel: 'preload', href, as: 'fetch', type: 'application/json', crossorigin: 'anonymous' }, injectTo: 'head' as const }
+}
+
+/** The emitted catalogue's file in a build's bundle, if there is one. */
+export function catalogueFile(bundle: Record<string, { type: string; fileName: string; name?: string; names?: string[] }>) {
+  return Object.values(bundle).find((file) => file.type === 'asset' && (file.names?.includes('lesson-catalogue.json') || file.name === 'lesson-catalogue.json'))?.fileName
+}
+
 export function lessonDataPlugin(): Plugin {
   let testing = false
   let serving = false
+  let base = '/'
   let cached: ReturnType<typeof readLessonData> | undefined
   const data = () => cached ??= readLessonData()
   const prefix = '/@lesson-data/'
   return {
     name: 'lesson-data',
-    configResolved(config) { testing = config.mode === 'test' && config.command === 'serve'; serving = config.command === 'serve' },
+    configResolved(config) { testing = config.mode === 'test' && config.command === 'serve'; serving = config.command === 'serve'; base = config.base },
+    transformIndexHtml: {
+      order: 'post',
+      // Builds only: the dev server is not what visitors load.
+      handler(_html, ctx) {
+        const file = ctx.bundle && catalogueFile(ctx.bundle as Parameters<typeof catalogueFile>[0])
+        return file ? [cataloguePreload(base + file)] : undefined
+      },
+    },
     resolveId(id) { if (id.startsWith('virtual:lesson-')) return '\0' + id },
     load(id) {
       if (id === '\0virtual:lesson-catalogue') {

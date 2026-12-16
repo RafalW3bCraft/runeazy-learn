@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { readLessonData, previewLesson } from '../../packages/learn-content/build/lesson-data'
+import { readLessonData, previewLesson, catalogueFile, cataloguePreload } from '../../packages/learn-content/build/lesson-data'
 import type { Lesson } from '@runeazy/learn-engine/types'
 import { createLessonLoader, type LessonPayload } from '@runeazy/learn-content/lessons/loader'
 import { ideasOf, invalidateIdeas } from '@runeazy/learn-content/lessons/ideas'
@@ -71,5 +71,24 @@ describe('on-demand lesson assets', () => {
     await expect(loader.load('caching')).rejects.toThrow('does not match')
     expect(loader.isLoaded('caching')).toBe(false)
     expect(entry.meta.id).toBe('caching')
+  })
+})
+
+describe('catalogue preload', () => {
+  it('finds the emitted catalogue among the build\'s files', () => {
+    const bundle = {
+      'assets/index-a.js': { type: 'chunk', fileName: 'assets/index-a.js' },
+      'assets/lesson-search-b.json': { type: 'asset', fileName: 'assets/lesson-search-b.json', names: ['lesson-search.json'] },
+      'assets/lesson-catalogue-c.json': { type: 'asset', fileName: 'assets/lesson-catalogue-c.json', names: ['lesson-catalogue.json'] },
+    }
+    expect(catalogueFile(bundle)).toBe('assets/lesson-catalogue-c.json')
+    expect(catalogueFile({ 'assets/lesson-catalogue-d.json': { type: 'asset', fileName: 'assets/lesson-catalogue-d.json', name: 'lesson-catalogue.json' } })).toBe('assets/lesson-catalogue-d.json')
+    expect(catalogueFile({})).toBeUndefined()
+  })
+
+  it('preloads it as a credentialed fetch, so fetch() reuses the response', () => {
+    const tag = cataloguePreload('/assets/lesson-catalogue-c.json')
+    expect(tag.attrs).toEqual({ rel: 'preload', href: '/assets/lesson-catalogue-c.json', as: 'fetch', type: 'application/json', crossorigin: 'anonymous' })
+    expect(tag.injectTo).toBe('head')
   })
 })
