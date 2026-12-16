@@ -30,7 +30,9 @@ export function SearchField({ compact }: { compact?: boolean }) {
           <Search className="ic" aria-hidden />
         </button>
       ) : (
-        <button type="button" className="search" aria-label={`Search (${SHORTCUT})`} onClick={() => setOpen(true)}>
+        // No aria-label: the button's name is the label it shows (the long or short one, as the width
+        // allows) and the shortcut, so a voice-control user can say what they see.
+        <button type="button" className="search" onClick={() => setOpen(true)}>
           <Search className="ic" aria-hidden />
           <span className="s-l">Search topics, tools and more</span>
           <span className="s-s">Search</span>
