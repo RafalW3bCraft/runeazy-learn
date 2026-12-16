@@ -1,12 +1,36 @@
-import { Suspense, lazy, useEffect } from 'react'
+import { Suspense, lazy, useEffect, type ComponentType } from 'react'
 import { cameraBridge } from '@runeazy/learn-engine/cameraBridge'
 import { askFullScreen } from './lib/fullscreen'
 import { screenNow, useAppStore } from './store/useAppStore'
 import { ScreenGuard } from './ui/ErrorBoundary'
+import { Loading } from './ui/Loading'
 import { usePageTitle } from './ui/usePageTitle'
+/**
+ * A screen loaded on demand that can also be loaded ahead. Once loaded, lazy's first read gets a result that is already
+ * settled, so React draws the screen in that render. Without it the first visit shows the fallback while the screen
+ * downloads, and React then keeps the fallback up until 300 ms after it first showed (its rule against flicker): the
+ * Learn page sat finished but undrawn for a quarter of a second.
+ */
+function screen<T extends ComponentType>(load: () => Promise<{ default: T }>) {
+  let loaded: { default: T } | undefined
+  const Component = lazy(() => (loaded ? ({ then: (done: (m: { default: T }) => void) => done(loaded!) } as unknown as Promise<{ default: T }>) : load()))
+  return { Component, preload: () => load().then((m) => void (loaded = m)) }
+}
+
 /** Home: Learn by topic, and Behind the screen (src/ui/explore/). */
-const Explore = lazy(() => import('./ui/explore/Explore'))
-const TopicFrame = lazy(() => import('./ui/frame/TopicFrame'))
+const home = screen(() => import('./ui/explore/Explore'))
+const topic = screen(() => import('./ui/frame/TopicFrame'))
+const Explore = home.Component
+const TopicFrame = topic.Component
+
+/**
+ * Loads the screen the visit opens on, before the first render (bootstrap.tsx), so the first render draws it rather
+ * than a fallback. The splash in index.html shows meanwhile. A failed download is left to the render to report.
+ */
+export function preloadFirstScreen() {
+  const name = screenNow(useAppStore.getState())
+  return (name === 'home' || name === 'landing' ? home : topic).preload().catch(() => {})
+}
 
 /**
  * The app: the landing page (outside the frame, as it always was), or the frame that fits the screen on show
@@ -64,14 +88,13 @@ export default function App() {
 
   if (loading || error) return (
     <main className="lesson-loading" aria-busy={Boolean(loading)}>
-      <h1>{error ? 'This lesson could not load' : 'Loading lesson…'}</h1>
-      {error && <><p>{error.message}</p><button onClick={() => void navigate(error.route, error.options)}>Try again</button></>}
+      {error ? <><h1>This lesson could not load</h1><p>{error.message}</p><button onClick={() => void navigate(error.route, error.options)}>Try again</button></> : <Loading label="Loading lesson…" />}
       <button onClick={() => void navigate({ home: { view: 'topics' } })}>Back to Learn</button>
     </main>
   )
   return (
     <ScreenGuard>
-      <Suspense fallback={<main className="lesson-loading" role="status">Loading…</main>}>
+      <Suspense fallback={<main><Loading /></main>}>
         {name === 'home' || name === 'landing' ? <Explore /> : <TopicFrame />}
       </Suspense>
     </ScreenGuard>

@@ -1,5 +1,6 @@
 import { Search } from 'lucide-react'
 import { lazy, Suspense, useEffect, useState } from 'react'
+import { Loading } from '../Loading'
 const SearchSheet = lazy(() => import('./SearchSheet').then((module) => ({ default: module.SearchSheet })))
 
 /** The search shortcut as this computer writes it. */
@@ -39,7 +40,7 @@ export function SearchField({ compact }: { compact?: boolean }) {
           <kbd>{SHORTCUT}</kbd>
         </button>
       )}
-      {open && <Suspense fallback={<div className="lesson-loading" role="status">Loading search… <button onClick={() => setOpen(false)}>Close</button></div>}><SearchSheet onClose={() => setOpen(false)} /></Suspense>}
+      {open && <Suspense fallback={<div className="lesson-loading"><Loading label="Loading search…" /><button onClick={() => setOpen(false)}>Close</button></div>}><SearchSheet onClose={() => setOpen(false)} /></Suspense>}
     </>
   )
 }

@@ -4,7 +4,7 @@ import './styles/index.css'
 import './lib/stageHost'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import App from './App'
+import App, { preloadFirstScreen } from './App'
 import { followAddress } from './lib/address'
 import { runTeacher } from './lib/teacher'
 import { runTopic } from './lib/topic'
@@ -17,6 +17,8 @@ followAddress()
 // screens are drawn.
 runTopic()
 runTeacher()
+// The first screen's code, before the first render: the page then draws whole in one go, not a fallback first.
+await preloadFirstScreen()
 
 // The app's own guard keeps the top bar when a screen fails; this one catches whatever fails outside it (the top bar,
 // the landing page), so the page is never left blank.
