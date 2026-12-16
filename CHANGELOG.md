@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/runeazy/runeazy-learn/compare/v0.1.2...v0.2.0) (2026-12-16)
+
+
+### Features
+
+* **app:** write llms.txt after the build ([#58](https://github.com/runeazy/runeazy-learn/issues/58)) ([33f275c](https://github.com/runeazy/runeazy-learn/commit/33f275cdc84e072ae2578cd2cae4881abb7cf3a2))
+
 ## [0.1.2](https://github.com/runeazy/runeazy-learn/compare/v0.1.1...v0.1.2) (2026-12-15)
 
 
