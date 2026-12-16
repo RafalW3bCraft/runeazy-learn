@@ -35,22 +35,37 @@ export function readLessonData() {
 }
 
 type Data = ReturnType<typeof readLessonData>[number]
-const outline = (walk: any) => walk && ({ id: walk.id, title: walk.title, summary: walk.summary, level: walk.level, kind: walk.kind, steps: walk.steps.map(() => ({ title: '', subtitle: '', text: '' })) })
+const outline = (walk: any) => walk && ({ id: walk.id, title: walk.title, summary: '', level: walk.level, kind: walk.kind, steps: walk.steps.map(() => ({ title: '', subtitle: '', text: '' })) })
+
+/**
+ * The things to try, one numbered line each, cut to what pages outside the topic show: the first sentence, as far
+ * as the first full stop (lib/home.ts experimentTask). The count and the order stay.
+ */
+function tryItems(lines: string[]) {
+  const items: string[] = []
+  for (const line of lines) {
+    const start = /^\d+\.\s+(.*)$/.exec(line)
+    if (start) items.push(start[1])
+    else if (items.length && line.trim()) items[items.length - 1] += ' ' + line.trim()
+  }
+  return items.map((item, i) => `${i + 1}. ${item.split(/(?<=\.)\s/)[0]}`).join('\n')
+}
 
 export function previewLesson({ lesson }: Data) {
-  // Preserve ids, counts and the original task names. Long prose and every animation/artefact load with the topic.
+  // Keep what pages outside an open topic read: ids, counts, task names and headlines. Prose, summaries, the
+  // simulation and every animation or artefact load with the topic.
   const content = lesson.content.split(/^## /m).slice(1).flatMap((section: string) => {
     const [heading, ...lines] = section.split('\n')
     if (!['overview', 'how it works', 'try it'].includes(heading.trim().toLowerCase())) return []
-    const text = heading.trim().toLowerCase() === 'try it' ? lines.join('\n') : lines.map((line: string) => line.split(/(?<=[.!?])\s/)[0]).join('\n')
+    const text = heading.trim().toLowerCase() === 'try it' ? tryItems(lines) : lines.map((line: string) => line.split(/(?<=[.!?])\s/)[0]).join('\n')
     return [`## ${heading}\n${text}`]
   }).join('\n\n')
   return {
     ...lesson, content, operatingCase: undefined, applicationCheck: undefined,
-    scene: { ...lesson.scene, nodes: lesson.scene.nodes.map((node: any) => ({ ...node, info: undefined })) },
+    scene: { ...lesson.scene, sim: undefined, nodes: lesson.scene.nodes.map((node: any) => ({ ...node, info: undefined })) },
     walkthroughs: lesson.walkthroughs.map(outline),
-    inside: lesson.inside?.map((view: any) => ({ id: view.id, part: view.part, title: view.title, summary: view.summary, level: view.level, boxes: [], steps: view.steps.map(() => ({ title: '', text: '', set: {} })) })),
-    real: lesson.real && { company: lesson.real.company, system: lesson.real.system, headline: lesson.real.headline, asOf: lesson.real.asOf, parts: lesson.real.parts, where: lesson.real.where, story: '', facts: [], takeaway: '', sources: [], walk: outline(lesson.real.walk) },
+    inside: lesson.inside?.map((view: any) => ({ id: view.id, part: view.part, title: view.title, summary: '', level: view.level, boxes: [], steps: view.steps.map(() => ({ title: '', text: '', set: {} })) })),
+    real: lesson.real && { company: lesson.real.company, system: lesson.real.system, headline: lesson.real.headline, asOf: lesson.real.asOf, parts: lesson.real.parts, story: '', facts: [], takeaway: '', sources: [], walk: outline(lesson.real.walk) },
     learn: lesson.learn?.map((scene: any) => ({ idea: scene.idea, steps: [] })),
     quiz: lesson.quiz.map(() => ({ q: '', options: [], answer: 0, explain: '' })),
     tries: undefined, guesses: undefined, experiments: lesson.experiments?.map((experiment: any) => ({ do: experiment.do, wait: experiment.wait, watch: [], see: [], why: '', then: '' })),

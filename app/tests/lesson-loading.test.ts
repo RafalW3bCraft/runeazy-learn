@@ -6,6 +6,7 @@ import { ideasOf, invalidateIdeas } from '@runeazy/learn-content/lessons/ideas'
 import { lessonStatus, emptyProgress } from '../src/lib/progress'
 import { pathSteps } from '../src/lib/path'
 import { experimentTask, practiseWords, understandWords } from '../src/lib/home'
+import { tryList } from '../src/lib/markdown'
 
 const records = readLessonData()
 const example = records.find((record) => record.lesson.meta.id === 'caching')!
@@ -28,7 +29,9 @@ describe('on-demand lesson assets', () => {
       for (const progress of [undefined, emptyProgress(), { ...emptyProgress(), ideas: ideasOf(complete).map((idea) => idea.id), examples: complete.walkthroughs.map((walk) => walk.id), views: complete.inside?.map((view) => view.id) ?? [], experiments: [0, 1, 2], quiz: { attempts: 1, best: complete.quiz.length, passed: true, last: complete.quiz.map(() => true) } }]) {
         expect(lessonStatus(short, progress), complete.meta.id).toEqual(lessonStatus(complete, progress))
       }
-      for (let index = 0; index < 3; index++) expect(experimentTask(short, index), complete.meta.id).toBe(experimentTask(complete, index))
+      const things = tryList(complete.content).length
+      expect(tryList(short.content).length, complete.meta.id).toBe(things)
+      for (let index = 0; index < Math.max(things, 3); index++) expect(experimentTask(short, index), complete.meta.id).toBe(experimentTask(complete, index))
     }
   })
   it('downloads one payload, shares concurrent requests and preserves the catalogue reference', async () => {

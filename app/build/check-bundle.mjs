@@ -40,7 +40,10 @@ if (largest.bytes > 500_000) throw new Error(`JavaScript chunk exceeds 500 kB: $
 // 3.2 MB since 2026-11-28: rebuilding the arithmetic-template lessons into full lessons adds about 2 kB each to
 // the catalogue (outlines of their examples, views and experiments). Since 2026-12-05 the hook pictures are their
 // own asset, loaded when a page first draws one, and the catalogue keeps only each hook's question.
-if (catalogue.length > 3_200_000) throw new Error(`The catalogue exceeds 3.2 MB: ${catalogue.length} bytes`)
+// 2.4 MB since 2026-12-17: it no longer carries the simulation settings, the summaries of examples and Inside views,
+// where a real system is used, or more than the first sentence of each thing to try. Nothing outside an open topic
+// read them, and a topic loads its own full lesson.
+if (catalogue.length > 2_400_000) throw new Error(`The catalogue exceeds 2.4 MB: ${catalogue.length} bytes`)
 if (hooks.length > 400_000) throw new Error(`The hook pictures exceed 400 kB: ${hooks.length} bytes`)
 const report = {
   initialJavaScript: initialBytes,
