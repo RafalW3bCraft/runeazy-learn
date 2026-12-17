@@ -31,16 +31,33 @@ describe('roundPath', () => {
   })
 
   it('leaves every real logo with the same commands, flags and numbers, each within half a hundredth', () => {
-    const icons = Object.values(simpleIcons as Record<string, { path?: string }>).filter((icon) => icon?.path)
+    const icons = Object.entries(simpleIcons as Record<string, { path?: string }>).filter(([, icon]) => icon?.path)
     expect(icons.length).toBeGreaterThan(1000)
-    for (const { path } of icons as { path: string }[]) {
+    let mismatchCount = 0
+    const problems: string[] = []
+    const record = (problem: string) => {
+      mismatchCount += 1
+      if (problems.length < 20) problems.push(problem)
+    }
+    for (const [name, { path }] of icons as [string, { path: string }][]) {
       const before = parsePath(path)
       const after = parsePath(roundPath(path))
-      expect(after.map((p) => p.command)).toEqual(before.map((p) => p.command))
+      if (after.length !== before.length) record(`${name}: ${before.length} parts became ${after.length}`)
       before.forEach((part, i) => {
-        expect(after[i].args).toHaveLength(part.args.length)
-        part.args.forEach((n, j) => expect(Math.abs(after[i].args[j] - n)).toBeLessThanOrEqual(0.005 + 1e-9))
+        const rounded = after[i]
+        if (!rounded) return
+        if (rounded.command !== part.command) record(`${name} part ${i}: ${part.command} became ${rounded.command}`)
+        if (rounded.args.length !== part.args.length) {
+          record(`${name} part ${i}: ${part.args.length} numbers became ${rounded.args.length}`)
+          return
+        }
+        part.args.forEach((n, j) => {
+          if (Math.abs(rounded.args[j] - n) > 0.005 + 1e-9) {
+            record(`${name} part ${i} number ${j}: ${n} became ${rounded.args[j]}`)
+          }
+        })
       })
     }
+    expect({ mismatchCount, problems }).toEqual({ mismatchCount: 0, problems: [] })
   })
 })
