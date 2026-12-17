@@ -82,6 +82,7 @@ packages/learn-engine/src/   the engine; it imports only itself
 packages/learn-content/
   src/lessons/               the curriculum (roadmap.ts), the loader (index.ts), the workers, and one folder per topic
   src/content/               the products' tables of contents, operating decisions and application checks
+  src/course/                courses teachers make from the topics: the format and its checks, as a link and a file
   build/lesson-data.ts       the Vite plugin that turns the lessons into assets
 playground/                  the viewer
 tests/                       the repository's checks: the boundary between the packages, their exports
