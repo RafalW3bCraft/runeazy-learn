@@ -7,6 +7,7 @@ import { isCoursesPath, isStudioPath } from '../src/lib/coursesPath'
 import { addNote, addTopic, moveItem, newDraft, newQuestion, putStudioCourse, removeItem, removeStudioCourse, studioCourse, studioCourses, toggleStep } from '../src/lib/studio'
 import StudioPage, { describe as say } from '../src/ui/course/StudioPage'
 import { storage } from './support/app'
+import { TeachLink } from '../src/ui/explore/Explore'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -18,6 +19,14 @@ describe('where the studio is', () => {
     expect(isStudioPath('/studio')).toBe(true)
     expect(isStudioPath('/studio/x')).toBe(false)
     expect(isCoursesPath('/studio/')).toBe(false)
+  })
+})
+
+describe('the way in', () => {
+  it('the Learn page points teachers to the studio', () => {
+    const html = renderToStaticMarkup(createElement(TeachLink))
+    expect(html).toContain('href="/studio/"')
+    expect(text(html)).toBe('Teaching? Make a course from these topics and share it as a link.')
   })
 })
 
