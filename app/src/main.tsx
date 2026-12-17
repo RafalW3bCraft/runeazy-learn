@@ -1,7 +1,13 @@
 import { isCheckoutPath } from './lib/checkoutPath'
+import { isCoursesPath } from './lib/coursesPath'
 
 // This boundary also catches a failed catalogue/module download before React can mount its error guard.
-const entry = isCheckoutPath(location.pathname) ? import('./ui/checkout/entry') : import('./bootstrap')
+// Courses teachers make (/courses/) are a page of their own, as the checkout case is: neither loads the stage.
+const entry = isCheckoutPath(location.pathname)
+  ? import('./ui/checkout/entry')
+  : isCoursesPath(location.pathname)
+    ? import('./ui/course/entry')
+    : import('./bootstrap')
 void entry.catch(() => {
   const root = document.getElementById('root')!
   const message = document.createElement('p')
