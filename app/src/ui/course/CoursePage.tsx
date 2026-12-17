@@ -3,6 +3,7 @@ import { BookmarkPlus, Check, Trash2 } from 'lucide-react'
 import { decodeCourseLink, type CourseLinkRead } from '@runeazy/learn-content/course/link'
 import { getLesson } from '@runeazy/learn-content/lessons'
 import { Button } from '@/components/ui/button'
+import { STUDIO_OPEN, STUDIO_PATH } from '../../lib/coursesPath'
 import { answerQuestion, courseAnswers, forgetCourse, saveCourse, savedCourses, type CourseAnswers, type SavedCourse } from '../../lib/courses'
 import { extensions } from '../../slots/extensions'
 import { CourseView } from './CourseView'
@@ -31,7 +32,7 @@ export default function CoursePage() {
         <a href="/learn" className="font-medium">Learn</a>
         <span className="flex gap-4">
           <a href="/courses/" className="text-muted-foreground hover:text-foreground">Your courses</a>
-          <a href="/studio/" className="text-muted-foreground hover:text-foreground">Make a course</a>
+          {STUDIO_OPEN && <a href={STUDIO_PATH} className="text-muted-foreground hover:text-foreground">Make a course</a>}
         </span>
       </nav>
       <main>{hash.length <= 1 ? <Saved /> : !read ? <p className="mx-auto max-w-3xl text-muted-foreground">Opening the course…</p> : read.ok ? <Opened read={read} fragment={hash.slice(1)} /> : <Broken />}</main>
@@ -91,7 +92,7 @@ function Saved() {
       <h1 className="text-2xl font-semibold">Your courses</h1>
       {list.length === 0 ? (
         <p className="text-muted-foreground">
-          When a teacher sends you a course link, open it and save it here. To make your own, open <a className="underline" href="/studio/">the studio</a>.
+          When a teacher sends you a course link, open it and save it here.{STUDIO_OPEN && <> To make your own, open <a className="underline" href={STUDIO_PATH}>the studio</a>.</>}
         </p>
       ) : (
         <ul className="divide-y divide-border rounded-lg border border-border">

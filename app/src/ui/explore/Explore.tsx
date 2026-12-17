@@ -6,7 +6,7 @@ import { cls } from '@runeazy/learn-engine/lib/cls'
 import { CASE_KINDS, type CaseKind } from '../../lib/casebook'
 import { LAYERS, lowerRole, SUBJECTS, subjectCounts, subjectItemCounts, topicTitle, type Spot, type Subject, type SubjectItem } from '../../lib/explore'
 import { formatRoute } from '../../lib/route'
-import { STUDIO_PATH } from '../../lib/coursesPath'
+import { STUDIO_OPEN, STUDIO_PATH } from '../../lib/coursesPath'
 import { BUILD_CLOUD } from '../../lib/buildCloud'
 import { CASES } from '../../lib/casebook'
 import type { Software } from '../../lib/software'
@@ -256,7 +256,7 @@ function Subjects({ progress, onPick }: { progress: Progress; onPick: (id: strin
         <small>Learn</small>
         <h1>Go deep on one subject.</h1>
         <p>The ideas, whatever software you use: each one a map from the basics down. To use a product, open Tools; to see how it works inside, open Internals.</p>
-        <TeachLink />
+        {STUDIO_OPEN && <TeachLink />}
         {cont && (
           <button type="button" className="bts-continue" onClick={() => goContinue(cont)}>
             <Play size={16} aria-hidden />

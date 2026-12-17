@@ -3,11 +3,12 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { COURSE_LIMITS, COURSE_STEPS, validateCourse, type Course } from '@runeazy/learn-content/course/format'
 import { getLesson } from '@runeazy/learn-content/lessons'
-import { isCoursesPath, isStudioPath } from '../src/lib/coursesPath'
+import { isCoursesPath, isStudioPath, STUDIO_OPEN } from '../src/lib/coursesPath'
 import { addNote, addTopic, moveItem, newDraft, newQuestion, putStudioCourse, removeItem, removeStudioCourse, studioCourse, studioCourses, toggleStep } from '../src/lib/studio'
 import StudioPage, { describe as say } from '../src/ui/course/StudioPage'
 import { storage } from './support/app'
 import { TeachLink } from '../src/ui/explore/Explore'
+import CoursePage from '../src/ui/course/CoursePage'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -23,7 +24,16 @@ describe('where the studio is', () => {
 })
 
 describe('the way in', () => {
-  it('the Learn page points teachers to the studio', () => {
+  it('is hidden for now: nothing in the player links to it', () => {
+    expect(STUDIO_OPEN).toBe(false)
+    storage()
+    vi.stubGlobal('location', { hash: '', pathname: '/courses/', origin: 'http://localhost' })
+    const html = renderToStaticMarkup(createElement(CoursePage))
+    expect(html).not.toContain('/studio/')
+    expect(text(html)).toContain('When a teacher sends you a course link, open it and save it here.')
+  })
+
+  it('the Learn page line, for when it opens, points teachers to the studio', () => {
     const html = renderToStaticMarkup(createElement(TeachLink))
     expect(html).toContain('href="/studio/"')
     expect(text(html)).toBe('Teaching? Make a course from these topics and share it as a link.')
