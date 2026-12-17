@@ -1,11 +1,11 @@
 import { isCheckoutPath } from './lib/checkoutPath'
-import { isCoursesPath } from './lib/coursesPath'
+import { isCoursesPath, isStudioPath } from './lib/coursesPath'
 
 // This boundary also catches a failed catalogue/module download before React can mount its error guard.
-// Courses teachers make (/courses/) are a page of their own, as the checkout case is: neither loads the stage.
+// Courses teachers make (/courses/) and the studio they make them in (/studio/) are pages of their own, as the checkout case is: neither loads the stage.
 const entry = isCheckoutPath(location.pathname)
   ? import('./ui/checkout/entry')
-  : isCoursesPath(location.pathname)
+  : isCoursesPath(location.pathname) || isStudioPath(location.pathname)
     ? import('./ui/course/entry')
     : import('./bootstrap')
 void entry.catch(() => {
