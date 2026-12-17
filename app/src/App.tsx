@@ -1,6 +1,8 @@
 import { Suspense, lazy, useEffect, type ComponentType } from 'react'
 import { cameraBridge } from '@runeazy/learn-engine/cameraBridge'
 import { askFullScreen } from './lib/fullscreen'
+import { useHomeView } from './lib/homePlace'
+import { loadSoftware } from './lib/softwareLoad'
 import { screenNow, useAppStore } from './store/useAppStore'
 import { ScreenGuard } from './ui/ErrorBoundary'
 import { Loading } from './ui/Loading'
@@ -29,7 +31,10 @@ const TopicFrame = topic.Component
  */
 export function preloadFirstScreen() {
   const name = screenNow(useAppStore.getState())
-  return (name === 'home' || name === 'landing' ? home : topic).preload().catch(() => {})
+  if (name !== 'home' && name !== 'landing') return topic.preload().catch(() => {})
+  // A Tools, Internals or Build a cloud page also needs the software data, which the Learn page goes without.
+  const software = name === 'home' && useHomeView.getState().view.view === 'software' ? loadSoftware() : undefined
+  return Promise.all([home.preload(), software]).catch(() => {})
 }
 
 /**

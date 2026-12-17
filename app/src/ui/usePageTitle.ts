@@ -1,7 +1,7 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { getLesson } from '@runeazy/learn-content/lessons'
 import { SUBJECTS } from '../lib/explore'
-import { softwarePage } from '../lib/software'
+import { loadSoftware, softwareNow } from '../lib/softwareLoad'
 import { pathNow, screenNow, useAppStore } from '../store/useAppStore'
 import { useHomeView } from './explore/homeView'
 
@@ -18,6 +18,12 @@ export function usePageTitle() {
   const realm = useAppStore((s) => s.realm)
   const path = useAppStore((s) => (s.home ? undefined : pathNow(s)))
   const view = useHomeView((s) => s.view)
+  // A software page's name comes with the software data, loaded on demand (lib/softwareLoad.ts): its title follows.
+  const [software, setSoftware] = useState(softwareNow)
+  const wantsSoftware = name === 'home' && view.view === 'software' && !software
+  useEffect(() => {
+    if (wantsSoftware) loadSoftware().then((m) => setSoftware(() => m))
+  }, [wantsSoftware])
   useEffect(() => {
     const t = (...parts: (string | undefined)[]) => [...parts.filter(Boolean), SITE].join(' · ')
     let title = `${SITE}: computer science, visually`
@@ -27,7 +33,7 @@ export function usePageTitle() {
     else if (name === 'home') {
       if (view.view === 'software') {
         const [label] = PLACE[view.place]
-        const sw = softwarePage(view.item)
+        const sw = software?.softwarePage(view.item)
         title = t(sw?.name ?? (view.item === 'how-a-cloud-is-built' ? 'How a cloud is built' : undefined), label)
       } else if (view.view === 'cases') title = t('Real cases')
       else if (view.view === 'explore') title = t('Explore: behind the screen')
@@ -38,5 +44,5 @@ export function usePageTitle() {
       title = t(real ?? lesson?.meta.title)
     }
     document.title = title
-  }, [name, lessonId, realm, path, view])
+  }, [name, lessonId, realm, path, view, software])
 }

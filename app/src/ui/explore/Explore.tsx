@@ -8,7 +8,10 @@ import { LAYERS, lowerRole, SUBJECTS, subjectCounts, subjectItemCounts, topicTit
 import { formatRoute } from '../../lib/route'
 import { BUILD_CLOUD } from '../../lib/buildCloud'
 import { CASES } from '../../lib/casebook'
-import { LAYERS as SW_LAYERS, SOFTWARE, softwarePage, type Software } from '../../lib/software'
+import type { Software } from '../../lib/software'
+import type { SoftwareModule } from '../../lib/softwareLoad'
+import { Loading } from '../Loading'
+import { useSoftware } from './useSoftware'
 import type { LessonProgress, Progress } from '../../lib/progress'
 import { writeTopicHref } from '../../lib/contribute'
 import { useAppStore } from '../../store/useAppStore'
@@ -385,7 +388,8 @@ const PLACES = {
 export const BUILD_CLOUD_ITEM = 'how-a-cloud-is-built'
 
 /** Tools, Internals and Build a cloud: laid out like Learn, one card per product, grouped by layer. */
-function PlaceList({ place, progress, onPick, onPlace }: { place: Place; progress: Progress; onPick: (id: string) => void; onPlace: (p: Place) => void }) {
+function PlaceList({ data, place, progress, onPick, onPlace }: { data: SoftwareModule; place: Place; progress: Progress; onPick: (id: string) => void; onPlace: (p: Place) => void }) {
+  const { LAYERS: SW_LAYERS, SOFTWARE } = data
   const P = PLACES[place]
   const levelsOf = (sw: Software) => sw.page.levels.filter((l) => l.track === P.track)
   const list = SOFTWARE.filter((sw) => levelsOf(sw).some((l) => l.items.length))
@@ -445,6 +449,7 @@ type View = HomeView
 export default function Explore() {
   const progress = useAppStore((s) => s.progress)
   const view = useHomeView((st) => st.view)
+  const software = useSoftware(view.view === 'software')
   const realm = useAppStore((st) => st.realm)
   const sections = useRef<Record<string, HTMLElement | null>>({})
   const page = useRef<HTMLDivElement | null>(null)
@@ -480,11 +485,12 @@ export default function Explore() {
         <div className="bts-wide">
           {(() => {
             const place = view.place
-            const sw = softwarePage(view.item)
+            if (!software) return <Loading label="Loading…" />
+            const sw = software.softwarePage(view.item)
             const go = (p: Place, item?: string) => setView({ view: 'software', place: p, item })
             if (place === 'cloud' && view.item === BUILD_CLOUD_ITEM)
               return <SubjectPage subject={BUILD_CLOUD} progress={progress} onBack={() => go(place)} onProduct={(id) => go('cloud', id)} only="cloud" eyebrow={PLACES.cloud.label} backLabel="All of Build a cloud" />
-            if (!sw) return <PlaceList place={place} progress={progress} onPick={(id) => go(place, id)} onPlace={(p) => go(p)} />
+            if (!sw) return <PlaceList data={software} place={place} progress={progress} onPick={(id) => go(place, id)} onPlace={(p) => go(p)} />
             const has = (t: 'use' | 'inside' | 'cloud') => sw.page.levels.some((l) => l.track === t)
             const others = (Object.keys(PLACES) as Place[]).filter((p) => p !== place && has(PLACES[p].track))
             return (
